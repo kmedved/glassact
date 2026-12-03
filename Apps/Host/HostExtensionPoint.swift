@@ -95,6 +95,17 @@ protocol HostControls: AnyObject, Sendable {
     /// Each change is followed by an engine rebuild (`configure`).
     @MainActor var captureIsReduced: Bool { get }
 
+    // Input.
+
+    /// encodeQueue (where `HostEngine.onFilterInput` runs), synchronously:
+    /// release one key (kind 6, `x` its key code, `a` its flags) or mouse
+    /// button (kind 3, `b` the button, at canvas `(x, y)`, `a` the click
+    /// count) that this session's input pressed and hasn't released, as the
+    /// Viewer's own release would, past `onFilterInput`. Anything else (another
+    /// kind, or what the session doesn't hold) is a no-op, so nothing the
+    /// person here holds is lifted.
+    func injectSyntheticRelease(kind: UInt8, x: Int32, y: Int32, a: Int32, b: Int32)
+
     // Remote paths (DESIGN §6.10, §13).
 
     /// Main thread: hand an ICE path (a viewer that arrived through internet

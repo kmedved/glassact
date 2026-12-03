@@ -1735,13 +1735,21 @@ Viewers says:
   no legacy two-tunnel ALPN (the `port + 1` listener refuses a public source
   outright), and the local policy is never asked, so no prompt goes up.
 - **`LocalScope`** says which listener sources are local: IPv4 loopback,
-  RFC 1918, link-local and `100.64/10` (CGNAT, Tailscale); IPv6 loopback,
-  link-local, `fc00::/7` (ULA, Tailscale's `fd7a:115c:a1e0::/48` with it) and
-  any global prefix on-link at one of the Mac's interfaces (up, neither
-  loopback nor point-to-point, 48–128 bits; an interface snapshot at most 2 s
-  old), so a dual-stack LAN viewer keeps sign-in. IPv4-mapped IPv6 is judged
-  as IPv4. Everything else — a global IPv6 address or a port forward reached
-  from the internet — is remote.
+  RFC 1918 and link-local; IPv6 loopback, link-local, `fc00::/7` (ULA,
+  Tailscale's `fd7a:115c:a1e0::/48` with it) and any global prefix on-link at
+  one of the Mac's interfaces (up, neither loopback nor point-to-point,
+  48–128 bits), so a dual-stack LAN viewer keeps sign-in. IPv4-mapped IPv6 is
+  judged as IPv4. **`100.64/10`** is local only while the Mac has an
+  interface up and point-to-point (`IFF_UP | IFF_POINTOPOINT`: Tailscale's
+  `utun`) holding an IPv4 address in it (`Interfaces.hasPointToPointCGNAT`).
+  The range is also ISPs' carrier-grade NAT (Starlink, 5G home, fibre), and
+  without that tunnel a source there is another subscriber: remote, so no
+  prompt and no sign-in. With it, the whole range is local (Tailscale's
+  `utun` is a /32, naming no peers), so a CGNAT neighbour reaching a port
+  forward on a Mac that also runs Tailscale is still local. Both rules read
+  one interface snapshot (`getifaddrs`) at most 2 s old; an IPv4 source reads
+  it only when it is in `100.64/10`. Everything else — a global IPv6 address
+  or a port forward reached from the internet — is remote.
 
 **Source addresses** (listener). A listener session's address moves (NAT
 rebinding) only on a packet rust/quic authenticated — `gq_recv` is true only
@@ -2088,6 +2096,28 @@ clock) and the Viewer's time at the flip.
   without its 100 ms configuration poll and 50 ms first-picture poll, and sets
   the handshake geometry before `start` (the comment always said so).
 
+**Input hooks** (one guard per side for every Viewer — Mac, iPad, iPhone —
+and nil by default, which is upstream's behaviour):
+- `ViewerController.onPrepareInput` (main, synchronous): asked at
+  gesture/key recognition, before anything is queued, for every input the
+  person sends — `sendInput` and `releaseHeldInput`'s releases (an agent's
+  input goes through `ViewerSession` and isn't asked) — with the wire's
+  values (`kind`, canvas `x`/`y`, `a`, `b` as `Int32`). It answers a
+  `ViewerController.PreparedInputAction`: `.allow` sends the input as
+  before; `.drop` queues nothing, and `held` doesn't count it (a release
+  `sendInput` dropped stays held, for `releaseHeldInput` to retry; one
+  `releaseHeldInput` dropped is gone, left to the Host's lease expiry); and
+  `.allowWithPrefixExtension(sub:body:)` sends DARKO_EXT (`sub`, `body`) then
+  the input in one engine-queue turn (`engine.sendDarkoExtension`, then
+  `engine.sendInput`, only while the engine runs), so the two are adjacent on
+  the ordered control stream and the Host hears the extension first. Any
+  stamp is taken by the hook itself, never re-stamped on an async queue.
+- `HostEngine.onFilterInput` (engine queue): each INPUT, once the handshake
+  gate (§13) passed it, with its wire values (`kind` with its flags); false
+  drops it before `onInput` injects it, and it doesn't open an input →
+  update latency measurement.
+- `HostControls.injectSyntheticRelease(kind:x:y:a:b:)`, below.
+
 **Apps.** The apps stay upstream's sources; a fork adds behaviour through
 two extension points and replaces only their one-line default factories,
 `makeHostExtensions` (`Apps/Host/HostExtensions+Default.swift`) and
@@ -2148,6 +2178,15 @@ conforms):
   successful Client Resolution switch is not reduced: the capture is the
   display's new mode. Each change is followed by an engine rebuild, so an
   extension may re-read it after each `configure`.
+- `injectSyntheticRelease(kind:x:y:a:b:)` (encodeQueue, synchronous, so
+  from `onFilterInput` or a timer there it lands ahead of the next input):
+  releases one key (kind 6, `x` the key code) or mouse button (kind 3, `b`
+  the button, at canvas `(x, y)`, mapped and clamped as the Viewer's own
+  release would be) that this session's input pressed and hasn't released,
+  bypassing `onFilterInput`; anything else is a no-op, so nothing the person
+  at the Mac holds is lifted. darko-display's input lease releases the
+  session's held keys and buttons once, at the last accepted pointer
+  position, when a lease generation expires.
 - `attachRemotePath(_:)` (main): hands an ICE path to the listener's server
   as `.remotePinnedOnly` (§13: approved non-agent keys, `glassact-2` only, no
   prompt, no sign-in); the server owns it from there. Without a server it's

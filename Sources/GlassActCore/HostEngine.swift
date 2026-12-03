@@ -617,6 +617,9 @@ public final class HostEngine: @unchecked Sendable {
     /// Remote input (viewer → host): (kind, canvasX, canvasY, a, b). The app
     /// maps canvas→display and injects CGEvents (needs Accessibility TCC).
     public var onInput: ((Int, Int, Int, Int, Int) -> Void)?
+    /// Engine queue: return false to drop a stale/rejected input BEFORE `onInput` injects it
+    /// (darko-display, DESIGN §15). Wire values: `kind` with its flags. Default nil allows all.
+    public var onFilterInput: ((_ kind: UInt8, _ x: Int32, _ y: Int32, _ a: Int32, _ b: Int32) -> Bool)?
     /// Clipboard sync (bidirectional): fired on inbound; the app applies.
     public var onClipboard: ((_ format: UInt8, _ data: [UInt8]) -> Void)?
     public func sendClipboard(format: UInt8, data: [UInt8]) {
@@ -1027,6 +1030,8 @@ public final class HostEngine: @unchecked Sendable {
             case let .resize(mode, width, height, scale):
                 onResizeRequested?(Int(mode), Int(width), Int(height), Int(scale))
             case let .input(kind, x, y, a, b):
+                // A dropped input opens no input → update measurement.
+                if let filter = onFilterInput, !filter(kind, Int32(x), Int32(y), a, b) { break }
                 // Moves don't count: the viewer draws the pointer itself.
                 // Downs, scrolls and key-downs are what change the screen.
                 switch kind & 0x7F {

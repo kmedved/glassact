@@ -193,25 +193,53 @@ import Testing
 
     /// §13 — which listener sources are local.
     @Suite struct LocalScopeRules {
+        static let tailscale = LocalScope.Interfaces(hasPointToPointCGNAT: true)
+        static let noTunnel = LocalScope.Interfaces()
+
         @Test func ipv4() {
-            for local in ["127.0.0.1", "127.8.9.10", "10.0.0.1", "10.255.255.255", "172.16.0.1", "172.31.255.254",
-                          "192.168.1.7", "169.254.10.20", "100.64.0.1", "100.101.102.103", "100.127.255.254"] {
-                #expect(LocalScope.contains(host: local), "\(local) is local")
+            for interfaces in [Self.tailscale, Self.noTunnel] {
+                for local in ["127.0.0.1", "127.8.9.10", "10.0.0.1", "10.255.255.255", "172.16.0.1", "172.31.255.254",
+                              "192.168.1.7", "169.254.10.20"] {
+                    #expect(LocalScope.contains(host: local, interfaces: interfaces), "\(local) is local")
+                }
+                for remote in ["8.8.8.8", "1.1.1.1", "172.15.255.255", "172.32.0.1", "192.169.0.1", "100.63.255.255",
+                               "100.128.0.1", "169.253.0.1", "11.0.0.1", "0.0.0.0", "224.0.0.1"] {
+                    #expect(!LocalScope.contains(host: remote, interfaces: interfaces), "\(remote) is remote")
+                }
             }
-            for remote in ["8.8.8.8", "1.1.1.1", "172.15.255.255", "172.32.0.1", "192.169.0.1", "100.63.255.255",
-                           "100.128.0.1", "169.253.0.1", "11.0.0.1", "0.0.0.0", "224.0.0.1"] {
-                #expect(!LocalScope.contains(host: remote), "\(remote) is remote")
+        }
+
+        /// `100.64/10` is Tailscale's only while this Mac has a point-to-point
+        /// interface (its `utun`) with an address there; otherwise it's an
+        /// ISP's carrier-grade NAT (Starlink, 5G home, fibre), whose other
+        /// subscribers get the remote policy: no prompt, no sign-in.
+        @Test func cgnatIsLocalOnlyWithAPointToPointTunnel() {
+            let cgnat = ["100.64.0.1", "100.64.1.2", "100.101.102.103", "100.127.255.254",
+                         "::ffff:100.64.1.2", "::ffff:100.100.1.1"]
+            for host in cgnat {
+                #expect(LocalScope.contains(host: host, interfaces: Self.tailscale), "\(host): Tailscale is up")
+                #expect(!LocalScope.contains(host: host, interfaces: Self.noTunnel), "\(host): an ISP's CGNAT")
             }
+            // As the listener admits a new connection from it.
+            func admission(_ host: String, _ interfaces: LocalScope.Interfaces) -> PacketAdmission {
+                guard let address = UDPAddress.parseLiteral(host: host, port: 4433) else { return .local }
+                return LocalScope.contains(address, interfaces: interfaces) ? .local : .remotePinnedOnly
+            }
+            #expect(admission("100.64.1.2", Self.noTunnel) == .remotePinnedOnly)
+            #expect(admission("100.64.1.2", Self.tailscale) == .local)
+            // Only that range waits on the tunnel.
+            #expect(admission("192.168.1.7", Self.noTunnel) == .local)
+            #expect(admission("8.8.8.8", Self.tailscale) == .remotePinnedOnly)
         }
 
         @Test func ipv6() {
             for local in ["::1", "fe80::1", "febf::1", "fc00::1", "fd7a:115c:a1e0::1234", "fdff:ffff::1",
-                          "::ffff:192.168.1.7", "::ffff:100.100.1.1", "::ffff:127.0.0.1"] {
-                #expect(LocalScope.contains(host: local, onLink: []), "\(local) is local")
+                          "::ffff:192.168.1.7", "::ffff:127.0.0.1"] {
+                #expect(LocalScope.contains(host: local, interfaces: Self.noTunnel), "\(local) is local")
             }
             for remote in ["2001:db8::1", "2606:4700:4700::1111", "fec0::1", "::", "::2", "::ffff:8.8.8.8",
                            "64:ff9b::808:808", "ff02::1"] {
-                #expect(!LocalScope.contains(host: remote, onLink: []), "\(remote) is remote")
+                #expect(!LocalScope.contains(host: remote, interfaces: Self.tailscale), "\(remote) is remote")
             }
         }
 
@@ -221,20 +249,43 @@ import Testing
                 _ = inet_pton(AF_INET6, text, &a)
                 return LocalScope.Prefix(bytes: withUnsafeBytes(of: a) { Array($0) }, length: length)
             }
-            let onLink = [prefix("2001:db8:1:2::", 64), prefix("2a01:4f8:aaa0:fff0::", 60)]
-            #expect(LocalScope.contains(host: "2001:db8:1:2::abcd", onLink: onLink))
-            #expect(LocalScope.contains(host: "2001:db8:1:2:ffff:ffff:ffff:ffff", onLink: onLink))
-            #expect(!LocalScope.contains(host: "2001:db8:1:3::1", onLink: onLink))
-            #expect(LocalScope.contains(host: "2a01:4f8:aaa0:fffa::1", onLink: onLink), "/60: the 4th group's last digit is free")
-            #expect(!LocalScope.contains(host: "2a01:4f8:aaa0:ffe0::1", onLink: onLink))
-            #expect(!LocalScope.contains(host: "2001:db8:1:2::abcd", onLink: []))
+            let onLink = LocalScope.Interfaces(onLink: [prefix("2001:db8:1:2::", 64), prefix("2a01:4f8:aaa0:fff0::", 60)])
+            #expect(LocalScope.contains(host: "2001:db8:1:2::abcd", interfaces: onLink))
+            #expect(LocalScope.contains(host: "2001:db8:1:2:ffff:ffff:ffff:ffff", interfaces: onLink))
+            #expect(!LocalScope.contains(host: "2001:db8:1:3::1", interfaces: onLink))
+            #expect(LocalScope.contains(host: "2a01:4f8:aaa0:fffa::1", interfaces: onLink), "/60: the 4th group's last digit is free")
+            #expect(!LocalScope.contains(host: "2a01:4f8:aaa0:ffe0::1", interfaces: onLink))
+            #expect(!LocalScope.contains(host: "2001:db8:1:2::abcd", interfaces: LocalScope.Interfaces()))
         }
 
         @Test func thisMacsPrefixesAreGlobalAndBounded() {
-            for p in LocalScope.readOnLinkPrefixes() {
+            for p in LocalScope.readInterfaces().onLink {
                 #expect(p.bytes.count == 16 && (48...128).contains(p.length))
                 #expect(p.bytes[0] & 0xE0 == 0x20, "global unicast only")
             }
+        }
+
+        /// The snapshot's tunnel flag is what `getifaddrs` shows: an up,
+        /// point-to-point interface with an IPv4 address in `100.64/10`.
+        @Test func thisMacsPointToPointCGNATMatchesItsInterfaces() {
+            var head: UnsafeMutablePointer<ifaddrs>?
+            guard getifaddrs(&head) == 0 else { return }
+            defer { freeifaddrs(head) }
+            var expected = false
+            var cursor = head
+            while let ifa = cursor {
+                cursor = ifa.pointee.ifa_next
+                let flags = Int32(bitPattern: ifa.pointee.ifa_flags)
+                guard flags & IFF_UP != 0, flags & IFF_POINTOPOINT != 0, flags & IFF_LOOPBACK == 0,
+                      let addr = ifa.pointee.ifa_addr, Int32(addr.pointee.sa_family) == AF_INET else { continue }
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0,
+                                  NI_NUMERICHOST) == 0 else { continue }
+                let text = String(decoding: host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                let octets = text.split(separator: ".").compactMap { Int($0) }
+                if octets.count == 4, octets[0] == 100, (64...127).contains(octets[1]) { expected = true }
+            }
+            #expect(LocalScope.readInterfaces().hasPointToPointCGNAT == expected)
         }
     }
 }

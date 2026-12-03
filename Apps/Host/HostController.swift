@@ -3923,6 +3923,17 @@ extension HostController: HostControls {
         return (size.w, size.h, CGFloat(size.w) / max(1, CGDisplayBounds(display).width))
     }
 
+    // MARK: Input
+
+    func injectSyntheticRelease(kind: UInt8, x: Int32, y: Int32, a: Int32, b: Int32) {
+        dispatchPrecondition(condition: .onQueue(encodeQueue))
+        let k = kind & InputFlags.kindMask
+        let held = (k == 3 && (0...2).contains(b) && mouseButtonsDown & (1 << Int(b)) != 0)
+            || (k == 6 && keysDown.contains(Int(x)))
+        guard held else { return }
+        injectInput(kind: Int(k), canvasX: Int(x), canvasY: Int(y), a: Int(a), b: Int(b))
+    }
+
     // MARK: Remote paths (DESIGN §6.10, §13)
 
     @MainActor func attachRemotePath(_ path: any PacketTransport) {

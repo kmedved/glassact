@@ -253,8 +253,9 @@ public final class ViewerController: @unchecked Sendable {
     /// at this viewer touching the session — an attached agent yields.
     public func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int) {
         agentDriver?.noteHumanInput()
-        held.sent(kind: kind, x: x, y: y, b: b)
-        session.sendInput(kind: kind, x: x, y: y, a: a, b: b)
+        if prepareAndSend(HeldInput.Event(kind: kind, x: x, y: y, a: a, b: b)) {
+            held.sent(kind: kind, x: x, y: y, b: b)
+        }
     }
 
     /// Main thread: what this Viewer's person has pressed on the Host and not released (`HeldInput`).
@@ -264,7 +265,45 @@ public final class ViewerController: @unchecked Sendable {
     /// its canvas stops taking input (its window resigns key: another app or window has the
     /// keyboard, and would get the releases).
     public func releaseHeldInput() {
-        for e in held.releaseAll() { session.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b) }
+        for e in held.releaseAll() { prepareAndSend(e) }
+    }
+
+    /// What `onPrepareInput` decides for one input (DESIGN §15).
+    public enum PreparedInputAction: Sendable {
+        /// Send it unchanged.
+        case allow
+        /// Send DARKO_EXT (`sub`, `body`) immediately before it, in the same
+        /// engine-queue turn, so the two are adjacent on the ordered control stream.
+        case allowWithPrefixExtension(sub: UInt8, body: [UInt8])
+        /// Send nothing (and `held` doesn't count it).
+        case drop
+    }
+
+    /// Called synchronously on the caller's thread (main) at gesture/key recognition BEFORE
+    /// enqueueing onto `queue` (never re-stamped on async queues), for every input this Viewer's
+    /// person sends: `sendInput` and `releaseHeldInput`'s releases (an agent's go through
+    /// `session`). Wire values: x and y canvas pixels, a and b as `sendInput`'s. Default nil allows
+    /// all inputs unchanged.
+    public var onPrepareInput: ((_ kind: UInt8, _ x: Int32, _ y: Int32, _ a: Int32, _ b: Int32) -> PreparedInputAction)?
+
+    /// Main thread: one input through `onPrepareInput` onto the engine queue; false if dropped.
+    @discardableResult
+    private func prepareAndSend(_ e: HeldInput.Event) -> Bool {
+        let action = onPrepareInput?(e.kind, Int32(clamping: e.x), Int32(clamping: e.y),
+                                     Int32(clamping: e.a), Int32(clamping: e.b)) ?? .allow
+        switch action {
+        case .drop:
+            return false
+        case .allow:
+            session.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b)
+        case let .allowWithPrefixExtension(sub, body):
+            queue.async { [weak session] in
+                guard let engine = session?.engine, engine.state == .running else { return }
+                engine.sendDarkoExtension(sub: sub, body: body)
+                engine.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b)
+            }
+        }
+        return true
     }
 
     /// Main thread: a mouse button's release where the pointer has left the picture: at the last
