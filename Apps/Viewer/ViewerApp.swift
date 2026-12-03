@@ -57,13 +57,13 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var settingsWindow: NSWindow?
     private var canvasWindow: NSWindow?
     private var controller: ViewerController?
-    private var configurePoll: Timer?
+    /// Dialed, waiting for the HELLO to configure the canvas (`onConfigured`).
+    private var awaitingConfigure = false
     /// Connected, waiting for the first picture before showing the session
-    /// window (`presentOnFirstPicture`).
-    private var picturePoll: Timer?
-    private var picturePollInFlight = false
-    private var picturePollGeneration = 0
-    private var picturePollSharedWindow = false
+    /// window (`presentOnFirstPicture`): whether that's the shared window's
+    /// (nil: not waiting). The generation drops a check begun by an older wait.
+    private var pictureWait: Bool?
+    private var pictureWaitGeneration = 0
     /// The scheduled automatic redial, cancellable from the connect window.
     private var pendingRedial: DispatchWorkItem?
     /// When this run of approval-wait redials began (nil when not waiting).
@@ -578,6 +578,14 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             guard let self, let controller, self.controller === controller else { return }
             self.displaysMenu.update(controller.displayPicker)
         }
+        controller.onConfigured = { [weak self, weak controller] grid in
+            guard let self, let controller, self.controller === controller, self.awaitingConfigure else { return }
+            self.configured(grid: grid)
+        }
+        controller.onPictureReady = { [weak self, weak controller] grid in
+            guard let self, let controller, self.controller === controller else { return }
+            self.pictureReady(grid: grid)
+        }
         singleWindowFlow.beginSession(singleWindow: model.shareMode == .window)
         controller.singleWindow = singleWindowFlow.userChoseSingleWindow
         controller.setQualityPrefs(floor: settings.qualityFloor, motionPreference: settings.motionPreference)
@@ -588,7 +596,6 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             print("glassact-viewer: --no-pause — pausing while occluded disabled (demo mode)")
         }
         for e in extensions { e.sessionWillStart(controller, host: host, port: port) }
-        controller.start()
 
         // Handshake geometry (set BEFORE start): the request rides HELLO_OK,
         // the host holds pixels until settled — no data at a rejected size.
@@ -630,30 +637,14 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                                             heightPoints: Int(pts.height), scale: scale)
             requestedGeometry = (UInt8(mode), Int(pts.width), Int(pts.height), scale)
         }
-        // Main-runloop timers fire on the main thread; the bodies are
-        // main-actor methods (assumeIsolated also checks that at runtime).
-        configurePoll = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.configurePollFired() }
-        }
+        // `onConfigured` takes it from here (and the session window waits on
+        // `onPictureReady`): no polling.
+        awaitingConfigure = true
+        controller.start()
     }
-
-    private func configurePollFired() {
-        guard !configurePollInFlight, let controller else { return }
-        configurePollInFlight = true
-        controller.configuredGrid { [weak self] grid in
-            guard let self else { return }
-            self.configurePollInFlight = false
-            // A stale answer from a session that has since been replaced.
-            guard let grid, self.controller === controller, self.configurePoll != nil else { return }
-            self.configured(grid: grid)
-        }
-    }
-
-    private var configurePollInFlight = false
 
     private func configured(grid: TileGrid) {
-        configurePoll?.invalidate()
-        configurePoll = nil
+        awaitingConfigure = false
         approvalWaitStarted = nil
         rememberHostKeyIfNew()
         let supportsWindowList = controller?.hostSupportsWindowList() == true
@@ -665,11 +656,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         applySingleWindowActions(actions)
     }
 
-    private func stopPicturePoll() {
-        picturePoll?.invalidate()
-        picturePoll = nil
-        picturePollInFlight = false
-        picturePollGeneration += 1
+    private func stopPictureWait() {
+        pictureWait = nil
+        pictureWaitGeneration += 1
     }
 
     /// Show the session window only once the canvas has content: on a slow
@@ -678,30 +667,27 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// what's happening until then. Uses the canvas as configured when the
     /// picture arrives (an in-session resize before it only changes the size).
     private func presentOnFirstPicture(sharedWindow: Bool) {
-        if picturePoll != nil && picturePollSharedWindow == sharedWindow { return }
-        stopPicturePoll()
-        picturePollSharedWindow = sharedWindow
-        let generation = picturePollGeneration
+        if pictureWait == sharedWindow { return }
+        stopPictureWait()
+        pictureWait = sharedWindow
+        let generation = pictureWaitGeneration
         model.phase = .loadingPicture
-        picturePoll = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.picturePollFired(sharedWindow: sharedWindow, generation: generation)
-            }
+        // The picture may be here already; `onPictureReady` brings it otherwise.
+        guard let controller else { return }
+        controller.hasPicture { [weak self] ready in
+            guard let self, ready, self.pictureWaitGeneration == generation, self.controller === controller,
+                  let grid = controller.configuredGrid() else { return }
+            self.pictureReady(grid: grid)
         }
     }
 
-    private func picturePollFired(sharedWindow: Bool, generation: Int) {
-        guard !picturePollInFlight, let controller else { return }
-        picturePollInFlight = true
-        controller.hasPicture { [weak self] ready in
-            guard let self, self.picturePollGeneration == generation else { return }
-            self.picturePollInFlight = false
-            guard ready, self.controller === controller, self.picturePoll != nil,
-                  let grid = controller.configuredGrid() else { return }
-            self.stopPicturePoll()
-            self.openCanvasWindow(grid: grid, sharedWindow: sharedWindow)
-            if sharedWindow { self.maybeRequestHostFit(grid: grid) }
-        }
+    /// The canvas has content (`onPictureReady`, or the check as the wait
+    /// began): show the session window the wait is for, if one is.
+    private func pictureReady(grid: TileGrid) {
+        guard let sharedWindow = pictureWait else { return }
+        stopPictureWait()
+        openCanvasWindow(grid: grid, sharedWindow: sharedWindow)
+        if sharedWindow { maybeRequestHostFit(grid: grid) }
     }
 
     /// Trust on first use: the first session with an unpinned host proved
@@ -811,8 +797,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// connect window, ready for the next Connect.
     private func endSession() {
         pendingRedial?.cancel(); pendingRedial = nil
-        configurePoll?.invalidate(); configurePoll = nil
-        stopPicturePoll()
+        awaitingConfigure = false
+        stopPictureWait()
         windowPicker?.close(); windowPicker = nil
         teardownCanvasWindow()
         controller?.agentDriver?.endAgentSession()
@@ -981,9 +967,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let code = awaitingApproval ? failed.verificationCode() : model.phase.approvalCode
         let presentedKey = failed.observedHostFingerprint
         let reason = failed.lastFailureReason
-        configurePoll?.invalidate()
-        configurePoll = nil
-        stopPicturePoll()
+        awaitingConfigure = false
+        stopPictureWait()
         windowPicker?.close()
         windowPicker = nil
         singleWindowFlow.connectionLost()
@@ -1293,7 +1278,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 windowPicker?.close()
                 windowPicker = nil
             case let .requestWindowList(closeTemporaryCanvas):
-                stopPicturePoll()
+                stopPictureWait()
                 if closeTemporaryCanvas {
                     teardownCanvasWindow()
                     controller?.windowVisibilityChanged(visible: true)
@@ -1304,7 +1289,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 controller?.requestWindowList()
             case let .presentFullDisplay(closeExistingCanvas):
                 if closeExistingCanvas {
-                    stopPicturePoll()
+                    stopPictureWait()
                     teardownCanvasWindow()
                     controller?.windowVisibilityChanged(visible: true)
                     showConnectWindow()

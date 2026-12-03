@@ -52,6 +52,17 @@ public final class ViewerController: @unchecked Sendable {
             engine.initialQualityPolicy = (floor, motionPreference == 1, motionPreference == 2)
         }
     }
+    /// Main thread: the presented scale last sent with `updatePresentedScale`
+    /// (percent, clamped to a byte), 0 before any.
+    public var currentPresentedScalePct: UInt8 { lastSentScalePct < 0 ? 0 : UInt8(clamping: lastSentScalePct) }
+    /// Any thread: QUIC's smoothed RTT (RFC 9002's running estimate — the
+    /// transport keeps no true median), µs; nil until the first ACK. The real
+    /// path's RTT (LAN, WAN, relay), for audio's jitter target.
+    public var transportRTTMedianUS: UInt64? { session.transportRTT?.smoothedUS }
+    /// Any thread, lock-free: the engine has changes for the present path
+    /// (`ViewerEngine.hasPendingPresent`). A display link asks
+    /// `SurfacePresenter.wantsBlit(from:)`, which adds the presenter's own debt.
+    public var hasPendingPresent: Bool { engine.hasPendingPresent }
     /// Send the policy (presented scale + stored floor/preference). Throttled
     /// on scale so a resize storm doesn't flood the control stream.
     public func updatePresentedScale(_ pct: Int) {
@@ -442,6 +453,14 @@ public final class ViewerController: @unchecked Sendable {
     /// was reconfigured to new dims without a reconnect. Fired on the main
     /// thread; the app opens or rebuilds the present surfaces to the new grid.
     public var onGeometryChanged: ((_ width: Int, _ height: Int) -> Void)?
+    /// Main thread: the HELLO configured the canvas (once a connection), with
+    /// its grid — what an app polled `configuredGrid` for.
+    public var onConfigured: ((TileGrid) -> Void)?
+    /// Main thread: real content reached the canvas grid it carries (first
+    /// after configuring, and again after each in-session reconfigure) —
+    /// what an app polled `hasPicture` for. A wait that begins later checks
+    /// `hasPicture` once, since the content may already be there.
+    public var onPictureReady: ((TileGrid) -> Void)?
 
     /// Cursor as metadata: cursor state for the present-time composite (main thread).
     public var onCursorUpdate: (() -> Void)? // main thread
@@ -557,6 +576,8 @@ public final class ViewerController: @unchecked Sendable {
         session.onHostEndedSession = { [weak self] reason in self?.onHostEndedSession?(reason) }
         session.onIncompatibleHost = { [weak self] version in self?.onIncompatibleHost?(version) }
         session.onGeometryChanged = { [weak self] w, h in self?.onGeometryChanged?(w, h) }
+        session.onConfigured = { [weak self] grid in self?.onConfigured?(grid) }
+        session.onPictureReady = { [weak self] grid in self?.onPictureReady?(grid) }
         session.onConnectionFailed = { [weak self] in self?.onConnectionFailed?() }
         session.onHostKeyChanged = { [weak self] expected, presented in self?.onHostKeyChanged?(expected, presented) }
         DispatchQueue.main.async { [weak self] in

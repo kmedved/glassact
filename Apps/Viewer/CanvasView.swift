@@ -353,12 +353,14 @@ final class CanvasView: NSView {
             updateCursorLayer()
         }
         // One blit at a time, started on a display tick: the surface it
-        // writes was flipped away from at least one tick earlier.
-        guard !blitInFlight else { return }
-        blitInFlight = true
+        // writes was flipped away from at least one tick earlier. Nothing
+        // new (asked lock-free): no hop to the engine's queue and back, so
+        // an idle picture costs the display link nothing.
         let presenter = self.presenter
-        let generation = presenterGeneration
         let engine = controller.engine
+        guard !blitInFlight, presenter.wantsBlit(from: engine) else { return }
+        blitInFlight = true
+        let generation = presenterGeneration
         let controller = self.controller
         controller.queue.async { [weak self] in
             let frame = presenter.blit(from: engine)

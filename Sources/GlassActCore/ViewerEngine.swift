@@ -2,6 +2,7 @@ import Accelerate
 public import Foundation
 public import GlassActWire
 import GlassActCodec
+import GlassActSync
 public import GlassActTransport
 import os
 
@@ -258,7 +259,10 @@ public final class ViewerEngine: @unchecked Sendable {
     // confined to this engine's queue like everything else here. Canvas,
     // tileSeq, stats and the control stream stay with the engine; components
     // get what they need as parameters and hand back outcomes.
-    private var dirty = DirtyTiles()
+    private var dirty: DirtyTiles
+    /// `dirty.pending`, held apart so a reader off the engine's queue never
+    /// touches `dirty` itself (`hasPendingPresent`).
+    private let presentPending: Atomic<Bool>
     private var reassembler = TileReassembler()
     private var tileCache = ViewerTileCache()
     private var keyframes = KeyframeApplier()
@@ -286,7 +290,18 @@ public final class ViewerEngine: @unchecked Sendable {
     /// for the *current* canvas grid (reset to false on every `configure` /
     /// `reconfigure`, unlike `milestones` which records connect-to-first-picture
     /// once per session). Engine-queue confined.
-    public private(set) var hasCurrentPicture = false
+    public private(set) var hasCurrentPicture = false {
+        didSet { if hasCurrentPicture, !oldValue { onPictureReady?() } }
+    }
+    /// Engine queue: `hasCurrentPicture` turned true — the first content on
+    /// the canvas, and again after each in-session reconfigure. What the app
+    /// waits on to show its session window, instead of polling.
+    public var onPictureReady: (() -> Void)?
+    /// Any thread, lock-free: tiles changed (or applied capture timestamps
+    /// wait) since the present path last drained them (`drainDirtyTiles`).
+    /// A display link reads it before hopping to the engine's queue, so an
+    /// idle picture costs no hops (`SurfacePresenter.wantsBlit`).
+    public var hasPendingPresent: Bool { presentPending.load(ordering: .relaxed) }
     /// `nowUS` of the datagram being applied (tile milestones).
     private var rxNowUS: UInt64 = 0
     private var videoDeframer = VideoDeframer()
@@ -335,6 +350,9 @@ public final class ViewerEngine: @unchecked Sendable {
         self.advertiseCursor = advertiseCursor
         self.video = VideoRegionTable(decoders: decoders)
         self.videoCaps = decoders == nil ? 0 : videoCaps
+        let tiles = DirtyTiles()
+        dirty = tiles
+        presentPending = tiles.pending
         // One spare byte: the Compression framework returns dst.count for a
         // stream that decodes to MORE than fits, so with an exactly-sized
         // buffer an oversize LZ4/LZBITMAP payload would pass the `== tightLen`
@@ -683,6 +701,9 @@ public final class ViewerEngine: @unchecked Sendable {
                 appliedCaptureTS.append(captureUS)
             }
         }
+        // A frame whose tiles all lost to newer records marks nothing, but its
+        // capture time still waits for the present path, which drops it there.
+        if result.blits > 0, captureUS > 0 { presentPending.store(true, ordering: .relaxed) }
         if !result.decoded {
             stats.videoDecodeFailures += 1
             if result.undecodableTooLong {

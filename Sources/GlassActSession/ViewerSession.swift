@@ -91,6 +91,14 @@ public final class ViewerSession: @unchecked Sendable {
     public var onIncompatibleHost: ((_ hostVersion: UInt8) -> Void)?
     /// Main: in-session geometry change (the canvas was reconfigured).
     public var onGeometryChanged: ((_ width: Int, _ height: Int) -> Void)?
+    /// Main: the HELLO configured the canvas (once a connection, just after
+    /// `onRunning`), with its grid.
+    public var onConfigured: ((TileGrid) -> Void)?
+    /// Main: real content (a tile, keyframe or video frame) reached the
+    /// canvas — first after it was configured, and again after each
+    /// in-session reconfigure — with the grid it reached (`hasPicture`'s
+    /// answer turning true).
+    public var onPictureReady: ((TileGrid) -> Void)?
     /// Main: pointer position (canvas pixels) and visibility, metadata mode.
     public var onCursorPos: ((_ x: Int, _ y: Int, _ visible: Bool) -> Void)?
     /// Main: pointer image and hotspot (image pixels), metadata mode.
@@ -105,6 +113,14 @@ public final class ViewerSession: @unchecked Sendable {
     public var onDarkoStream: ((_ data: Data, _ arrivalUS: UInt64) -> Void)?
     /// `queue`: the darko stream ended mid-session (a partial message is garbage).
     public var onDarkoStreamReset: (() -> Void)?
+    /// `queue`: bytes from the host's bulk stream (`0xDB`, DESIGN §15), as
+    /// `onDarkoStream`. Set before `start`.
+    public var onDarkoBulkStream: ((_ data: Data, _ arrivalUS: UInt64) -> Void)?
+    /// `queue`: the bulk stream ended mid-session (a partial message is garbage).
+    public var onDarkoBulkStreamReset: (() -> Void)?
+    /// QUIC's RTT estimate (RFC 9002): smoothed and minimum, µs; nil until
+    /// the first ACK. Any thread.
+    public var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? { transport.transportRTT }
     /// Main: the session's packet path changed (DESIGN §6.10): an ICE pair was
     /// re-selected, a relay took over.
     public var onPathChange: ((PacketPathInfo) -> Void)?
@@ -214,8 +230,16 @@ public final class ViewerSession: @unchecked Sendable {
         engine.onDisplayList = { [weak self] displays in
             DispatchQueue.main.async { self?.onDisplayList?(displays) }
         }
-        engine.onRunning = { [weak self] caps in
-            DispatchQueue.main.async { self?.onRunning?(caps) }
+        engine.onRunning = { [weak self, weak engine] caps in
+            let grid = engine?.grid
+            DispatchQueue.main.async {
+                self?.onRunning?(caps)
+                if let grid { self?.onConfigured?(grid) }
+            }
+        }
+        engine.onPictureReady = { [weak self, weak engine] in
+            guard let grid = engine?.grid else { return }
+            DispatchQueue.main.async { self?.onPictureReady?(grid) }
         }
         engine.onDisplaySelected = { [weak self] result in // engine queue = `queue`
             guard let self else { return }
@@ -260,6 +284,13 @@ public final class ViewerSession: @unchecked Sendable {
         }
         transport.onDarkoStreamReset = { [weak self] in
             self?.onDarkoStreamReset?()
+        }
+        transport.onDarkoBulkStream = { [weak self] data in
+            let arrivalUS = MonotonicClock.nowUS
+            self?.onDarkoBulkStream?(data, arrivalUS)
+        }
+        transport.onDarkoBulkStreamReset = { [weak self] in
+            self?.onDarkoBulkStreamReset?()
         }
         transport.onPathChange = { [weak self] info in
             DispatchQueue.main.async { self?.onPathChange?(info) }

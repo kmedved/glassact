@@ -1,6 +1,7 @@
 public import IOSurface
 import CoreGraphics
 import Dispatch
+import GlassActSync
 
 /// §5 present path, blit half: two IOSurfaces as a flip pool. Each call
 /// blits the union of the last TWO drains' dirty tiles (buffer age: the
@@ -42,6 +43,9 @@ public final class SurfacePresenter: @unchecked Sendable {
     private var previousDirty: [Int] = []
     private var unionMark: [Bool]
     private var captureTimestamps: [UInt64] = []
+    /// This presenter still owes a surface with no new changes: one never
+    /// filled, or the other surface's catch-up of the last drain. Any thread.
+    private let owesBlit = Atomic<Bool>(true)
 
     /// Main thread or any: construction only. Everything else: engine queue.
     public init(grid: TileGrid) {
@@ -71,6 +75,14 @@ public final class SurfacePresenter: @unchecked Sendable {
         IOSurfaceSetValue(surface, kIOSurfaceColorSpace, space)
     }
 
+    /// Any thread, lock-free: whether `blit` may have a frame — the engine
+    /// has changes to drain (`hasPendingPresent`), or this presenter owes a
+    /// surface. False means `blit` would return nil, so a display link that
+    /// asks first makes no queue hop at all while the picture is idle.
+    public func wantsBlit(from engine: ViewerEngine) -> Bool {
+        owesBlit.load(ordering: .relaxed) || engine.hasPendingPresent
+    }
+
     /// Engine queue. Nil when there is nothing new to show — or when the
     /// engine's canvas no longer matches this presenter's grid (§4.10: during
     /// an in-session resize the canvas is reallocated one beat before the
@@ -91,26 +103,64 @@ public final class SurfacePresenter: @unchecked Sendable {
         let blitted: Bool? = engine.withPresentSources { canvas, overlay, showsOverlay in
             let canvasBase = canvas.baseAddress!
             let overlayBase = overlay?.baseAddress
-            func blitTile(_ index: Int) {
-                let (x, y, tw, th) = grid.rect(of: index)
-                // Video overlay (same layout as the canvas) where this tile
-                // shows newer video than its lossless record.
-                let srcBase = overlayBase != nil && showsOverlay(index) ? overlayBase! : canvasBase
-                for row in 0..<th {
-                    dstBase.advanced(by: (y + row) * dstBytesPerRow + x * 4)
-                        .copyMemory(from: srcBase.advanced(by: ((y + row) * grid.width + x) * 4),
-                                    byteCount: tw * 4)
+            let srcBytesPerRow = grid.width * 4
+            // The buffer a tile shows: the video overlay (same layout as the
+            // canvas) where it holds newer video than the lossless record.
+            func source(_ index: Int) -> UnsafeRawPointer {
+                overlayBase != nil && showsOverlay(index) ? overlayBase! : canvasBase
+            }
+            // Tiles `first...last` of one tile row, all from `src`: one copy
+            // per pixel row across all of them (one copy in all when the
+            // span is the full width and both sides are packed), instead of
+            // one per tile per pixel row.
+            func blitSpan(_ first: Int, _ last: Int, from src: UnsafeRawPointer) {
+                let (x, y, _, th) = grid.rect(of: first)
+                let (lastX, _, lastW, _) = grid.rect(of: last)
+                let bytes = (lastX + lastW - x) * 4
+                var dst = dstBase.advanced(by: y * dstBytesPerRow + x * 4)
+                var from = src.advanced(by: y * srcBytesPerRow + x * 4)
+                if bytes == srcBytesPerRow && dstBytesPerRow == srcBytesPerRow {
+                    dst.copyMemory(from: from, byteCount: bytes * th)
+                    return
+                }
+                for _ in 0..<th {
+                    dst.copyMemory(from: from, byteCount: bytes)
+                    dst += dstBytesPerRow
+                    from += srcBytesPerRow
                 }
             }
             if fullBlit {
-                for index in 0..<grid.count { blitTile(index) }
+                for row in 0..<grid.rows {
+                    let end = (row + 1) * grid.cols
+                    var first = row * grid.cols
+                    var src = source(first)
+                    for index in (first + 1)..<end {
+                        let next = source(index)
+                        guard next != src else { continue }
+                        blitSpan(first, index - 1, from: src)
+                        first = index
+                        src = next
+                    }
+                    blitSpan(first, end - 1, from: src)
+                }
             } else {
                 for index in currentDirty { unionMark[index] = true }
-                for index in previousDirty where !unionMark[index] { blitTile(index) }
-                for index in currentDirty {
-                    blitTile(index)
-                    unionMark[index] = false
+                for index in previousDirty { unionMark[index] = true }
+                // The run of marked tiles around `index` on its tile row that
+                // share its source, as one span; clearing their marks means
+                // each tile is copied once, whichever list names it first.
+                func blitRun(at index: Int) {
+                    guard unionMark[index] else { return }
+                    let src = source(index)
+                    let rowStart = index - index % grid.cols, rowEnd = rowStart + grid.cols
+                    var first = index, last = index
+                    while first > rowStart, unionMark[first - 1], source(first - 1) == src { first -= 1 }
+                    while last + 1 < rowEnd, unionMark[last + 1], source(last + 1) == src { last += 1 }
+                    for i in first...last { unionMark[i] = false }
+                    blitSpan(first, last, from: src)
                 }
+                for index in currentDirty { blitRun(at: index) }
+                for index in previousDirty { blitRun(at: index) }
             }
             return true
         }
@@ -118,6 +168,7 @@ public final class SurfacePresenter: @unchecked Sendable {
         primed[back] = true
         back = 1 - back
         swap(&previousDirty, &currentDirty)
+        owesBlit.store(!primed[back] || !previousDirty.isEmpty, ordering: .relaxed)
         let doneUS = Self.uptimeUS()
         let frame = Frame(surface: surface, captureTimestampsUS: captureTimestamps,
                           blitUS: doneUS - startUS, completedUptimeUS: doneUS)

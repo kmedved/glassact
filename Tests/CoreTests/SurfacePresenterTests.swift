@@ -44,6 +44,102 @@ import GlassActTestSupport
         #expect(presenter.blit(from: h.viewer) == nil)
     }
 
+    /// `wantsBlit` is false exactly when `blit` has nothing: idle, the
+    /// display link makes no hop; after a change, it asks until both
+    /// surfaces have caught up.
+    @Test func wantsBlitIsFalseOnlyWhenBlitHasNothing() {
+        var rng = SplitMix64(seed: 78)
+        let h = Harness(width: 320, height: 256)
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()
+        #expect(h.settle())
+        let presenter = SurfacePresenter(grid: TileGrid(width: 320, height: 256))
+        #expect(presenter.wantsBlit(from: h.viewer))
+        #expect(presenter.blit(from: h.viewer) != nil)
+        #expect(presenter.wantsBlit(from: h.viewer), "a new presenter owes its other surface too")
+        #expect(presenter.blit(from: h.viewer) != nil)
+        #expect(!presenter.wantsBlit(from: h.viewer) && !h.viewer.hasPendingPresent)
+        #expect(presenter.blit(from: h.viewer) == nil)
+        var changes = 0
+        for _ in 0..<20 {
+            _ = h.mutateRandomRects(&rng, count: rng.int(0..<2))
+            h.encodeFrame()
+            h.run(untilUS: h.now + 16_000)
+            if h.viewer.hasPendingPresent { changes += 1 }
+            // Ask, then blit, as each display tick would (the third tick
+            // finds both surfaces caught up).
+            for _ in 0..<3 {
+                let wanted = presenter.wantsBlit(from: h.viewer)
+                #expect(wanted == (presenter.blit(from: h.viewer) != nil))
+            }
+            #expect(!presenter.wantsBlit(from: h.viewer), "idle again: no hops")
+        }
+        #expect(changes > 5)
+    }
+
+    /// Video in part of the screen, so tile rows mix overlay and canvas
+    /// tiles: each presented surface equals the composite tile by tile (the
+    /// coalesced spans break wherever the source changes).
+    @Test func coalescedBlitMatchesTheVideoComposite() {
+        var rng = SplitMix64(seed: 79)
+        let side = 640
+        let h = Harness(width: side, height: side, video: true)
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()
+        #expect(h.settle(maxSimMS: 120_000))
+        let grid = TileGrid(width: side, height: side)
+        let presenter = SurfacePresenter(grid: grid)
+        // A 384² box churns (VideoOverlayTests' recipe, enough to form a
+        // region): tile columns 1–6 of rows 1–6 go to video, the rest stay
+        // canvas, now and then changed losslessly.
+        let motion = DirtyRect(x: 64, y: 64, width: 384, height: 384)
+        var mixedRows = 0, presented = 0
+        for tick in 0..<40 {
+            h.frame.fillRect(x: motion.x, y: motion.y, w: motion.width, h: motion.height, &rng)
+            var rects = [motion]
+            if tick % 6 == 5 {
+                h.frame.fillRect(x: 512, y: 128 + 64 * (tick % 4), w: 64, h: 64, &rng)
+                rects.append(DirtyRect(x: 512, y: 128 + 64 * (tick % 4), width: 64, height: 64))
+            }
+            h.encodeFrame(dirtyRects: rects)
+            h.run(untilUS: h.now + 16_667)
+            guard let frame = presenter.blit(from: h.viewer) else { continue }
+            presented += 1
+            let (matches, mixed) = matchesComposite(frame, h, grid)
+            #expect(matches, "tick \(tick): a presented surface diverged from the composite")
+            mixedRows += mixed
+        }
+        #expect(presented > 10)
+        #expect(h.viewer.stats.videoFramesApplied > 0, "setup: the motion must run as video")
+        #expect(mixedRows > 0, "setup: some tile rows must mix overlay and canvas tiles")
+    }
+
+    /// The surface against the present composite (the canvas, with the
+    /// overlay where a tile shows it), and how many tile rows mix the two.
+    private func matchesComposite(_ frame: SurfacePresenter.Frame, _ h: Harness,
+                                  _ grid: TileGrid) -> (Bool, Int) {
+        let s = frame.surface
+        s.lock(options: .readOnly, seed: nil)
+        defer { s.unlock(options: .readOnly, seed: nil) }
+        return h.viewer.withPresentSources { canvas, overlay, shows -> (Bool, Int) in
+            var mixed = 0
+            for row in 0..<grid.rows {
+                let first = shows(row * grid.cols)
+                if (1..<grid.cols).contains(where: { shows(row * grid.cols + $0) != first }) { mixed += 1 }
+            }
+            for t in 0..<grid.count {
+                let (x, y, tw, th) = grid.rect(of: t)
+                let src = overlay != nil && shows(t) ? overlay! : canvas
+                for r in y..<(y + th)
+                where memcmp(s.baseAddress.advanced(by: r * s.bytesPerRow + x * 4),
+                             src.baseAddress!.advanced(by: (r * grid.width + x) * 4), tw * 4) != 0 {
+                    return (false, mixed)
+                }
+            }
+            return (true, mixed)
+        } ?? (false, 0)
+    }
+
     /// Both surfaces say they're sRGB, so Core Animation colour-matches
     /// them to the screen instead of showing sRGB values as P3.
     @Test func surfacesAreTaggedSRGB() throws {

@@ -1,12 +1,19 @@
+import GlassActSync
+
 /// §5 present-side dirty-tile set: one flag per tile, plus a count so an
 /// idle drain is O(1). Apply paths mark; the present path drains.
 ///
 /// Queue confinement: stored inline in `ViewerEngine` and mutated only on
 /// the engine's confining queue (the app's `applyQueue`); apply components
-/// receive it `inout`.
+/// receive it `inout`. `pending` alone is read from any thread.
 struct DirtyTiles {
     private var flags = ContiguousArray<Bool>()
     private(set) var count = 0
+    /// Something for the present path to drain, for readers off the
+    /// engine's queue (the display link's idle check): set by the first mark
+    /// after a drain (and by the engine for capture timestamps alone),
+    /// cleared by the drain.
+    let pending = Atomic<Bool>(false)
     /// Bumped on every mark (and geometry reset): "has anything on screen
     /// changed since I last looked" for readers other than the present
     /// path, which owns `drain` (an agent waiting for the screen to settle).
@@ -24,6 +31,7 @@ struct DirtyTiles {
         flags = ContiguousArray(repeating: false, count: tileCount)
         stamps = ContiguousArray(repeating: 0, count: tileCount)
         count = 0
+        pending.store(false, ordering: .relaxed)
         version &+= 1
         resetVersion = version
     }
@@ -34,6 +42,7 @@ struct DirtyTiles {
         stamps[tile] = version
         if !flags[tile] {
             flags[tile] = true
+            if count == 0 { pending.store(true, ordering: .relaxed) }
             count += 1
         }
     }
@@ -62,6 +71,7 @@ struct DirtyTiles {
     /// contents) and clears the set.
     mutating func drain(into out: inout [Int]) {
         out.removeAll(keepingCapacity: true)
+        pending.store(false, ordering: .relaxed)
         guard count > 0 else { return }
         for i in 0..<flags.count where flags[i] {
             out.append(i)

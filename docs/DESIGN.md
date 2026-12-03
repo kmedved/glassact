@@ -1254,8 +1254,16 @@ the bitmap ACK. That covers records that were:
 - Two IOSurfaces form a flip pool. The blit runs on the apply queue and covers
   the union of the last **two** dirty drains (buffer age).
 - Per tile it reads canvas or overlay, so video composites at present time
-  (INV-8).
-- The main thread only flips `layer.contents` on the display link.
+  (INV-8). Neighbouring tiles of a tile row that read the same buffer are
+  copied as one span, a copy per pixel row across all of them (one copy in
+  all for a full-width span when both sides are packed): the same bytes as
+  tile by tile, in a fraction of the calls.
+- The main thread only flips `layer.contents` on the display link. Each tick
+  first asks `SurfacePresenter.wantsBlit(from:)`, lock-free (the engine's
+  `hasPendingPresent`, set by the first dirty mark after a drain, or the
+  presenter's own debt: a surface never filled, or the other surface's
+  catch-up); false means the blit would find nothing, so an idle picture
+  costs no hop to the apply queue and back.
 - The surfaces are tagged sRGB (§3.2). Core Animation shows an untagged
   surface's values as the screen's own colours, which oversaturates sRGB
   content on a P3 screen.
@@ -1978,7 +1986,10 @@ A private display for agents is deferred (issue #7).
 This fork (branch `darko-v26.12.0`) adds a small set of seams for
 darko-display, whose own packages and apps build on them. Every one is
 additive (§12): a stock peer ignores it, and with nothing attached the
-engines, transport and apps behave exactly as upstream's.
+engines, transport and apps behave exactly as upstream's. The exceptions
+change how, not what: the present path's span copies and idle check (§5),
+and the Mac Viewer's event-driven start (below) show the same pixels and
+windows with less work.
 
 **Wire.**
 - Control type `0xDA` DARKO_EXT, either direction: `sub u8`, then a payload
@@ -1998,6 +2009,23 @@ engines, transport and apps behave exactly as upstream's.
   way. `onDarkoStreamReset` reports a mid-session loss on either side;
   an owner that attaches once the transport runs sets it with
   `setOnDarkoStreamReset`, which hops to the transport's queue.
+  `sendDarkoStream(_:maxUnsentBytes:)` is the capped form for audio: it
+  drops the whole send (and returns false) while the stream's backlog,
+  `darkoStreamBacklogBytes` (bytes queued for the transport plus QUIC's
+  unsent and awaiting-retransmit bytes, not those in flight), is past the
+  cap, so a stalled link sheds fresh packets instead of queueing seconds of
+  stale sound at Control priority. `defaultDarkoAudioMaxUnsentBytes`
+  (16 KB) is about a second of AAC-ELD at 128 kbit/s. A send must be whole
+  messages; the plain `sendDarkoStream(_:)` never drops.
+- The bulk stream: a second host-opened bidirectional stream, prefixed
+  `0xDB`, at bulk priority (video's): Overview thumbnails and other bulk
+  bytes there queue behind control and the darko stream, never ahead of
+  them. `sendDarkoBulkStream` opens it lazily, reopening after a reset at
+  most `maxDarkoBulkStreams` (4) times from the same 64-stream budget;
+  `darkoBulkBacklogBytes` measures its backlog as above. A viewer demuxes
+  and drains it like the darko stream (`onDarkoBulkStream`,
+  `onDarkoBulkStreamReset`, `setOnDarkoBulkStreamReset`), so a viewer that
+  ignores it, or a stock one, still returns its credit.
 - Darko-display claims caps bit `1 << 24` in its own package and sets it
   through `HostEngine.extraHelloCaps`; this package gives it no meaning.
 
@@ -2034,9 +2062,31 @@ listener's source-address rule are in §13.
 
 **Viewer hooks.** `ViewerSession.onDarkoStream` delivers the darko stream
 with each chunk's `MonotonicClock` arrival time, stamped on the apply queue
-before any hop. `ViewerController.onPicturePresented` reports every flip the
-present path passes to `recordGlassToGlass`: the frame's capture timestamps
-(the Host's clock) and the Viewer's time at the flip.
+before any hop; `onDarkoBulkStream` delivers the bulk stream the same way,
+and `onDarkoBulkStreamReset` reports its loss.
+`ViewerController.onPicturePresented` reports every flip the present path
+passes to `recordGlassToGlass`: the frame's capture timestamps (the Host's
+clock) and the Viewer's time at the flip.
+- `ViewerSession.transportRTT` (any thread): QUIC's smoothed and minimum RTT
+  (RFC 9002); `ViewerController.transportRTTMedianUS` is the smoothed one,
+  the running central estimate the transport keeps (it keeps no true
+  median), nil until the first ACK: the real path's RTT, LAN, WAN or relay,
+  for audio's jitter target.
+- `ViewerController.currentPresentedScalePct` (main): the presented scale
+  last sent with `updatePresentedScale`, 0 before any.
+- `ViewerEngine.hasPendingPresent` / `ViewerController.hasPendingPresent`
+  (any thread, lock-free): changes wait for the present path (§5's idle
+  check, which adds the presenter's own debt through `wantsBlit`).
+- Readiness events instead of polling, main thread:
+  `ViewerSession.onConfigured` / `ViewerController.onConfigured` with the
+  grid when the HELLO configures the canvas (once a connection, after
+  `onRunning`), and `onPictureReady` with the grid each time real content
+  first reaches the canvas (after configuring and after each in-session
+  reconfigure; the engine's `onPictureReady` as `hasCurrentPicture` turns
+  true). A wait that begins later checks `hasPicture` once, as the content
+  may be there already. The Mac Viewer opens its session window from these,
+  without its 100 ms configuration poll and 50 ms first-picture poll, and sets
+  the handshake geometry before `start` (the comment always said so).
 
 **Apps.** The apps stay upstream's sources; a fork adds behaviour through
 two extension points and replaces only their one-line default factories,
@@ -2084,14 +2134,20 @@ conforms):
   an extension that tightens the limit re-applies its own after.
 - `setCaptureScale(_:)` (main): capture at 50–99 % of the full size, or at
   the full size (nil or 100), clearing auto-scale's rung first so a halved
-  capture comes back too. In session, full-display sessions only; a later
-  geometry change (a Viewer resize, a display pick) captures at its own
-  size.
+  capture comes back too. Nil on the physical display restores its own
+  pixels (its mode's, within the wire's largest canvas), undoing Scale Down
+  and a refused Client Resolution switch too, and stops Scale Down re-fitting
+  later display changes; 100 keeps the capture's own size. In session,
+  full-display sessions only; a later geometry change (a Viewer resize, a
+  display pick) captures at its own size.
 - `captureIsReduced` (main): the full-display capture is below its full
-  size by the Host's own doing (auto-scale's rung or `setCaptureScale`),
-  including one inherited by a reconnect within the disconnect grace.
-  Each change is followed by an engine rebuild, so an extension may
-  re-read it after each `configure`.
+  size: by the Host's own doing (auto-scale's rung or `setCaptureScale`,
+  including one inherited by a reconnect within the disconnect grace), or,
+  sharing the physical display, below its mode's pixels for any reason
+  (Scale Down, a refused Client Resolution switch, the wire's size cap). A
+  successful Client Resolution switch is not reduced: the capture is the
+  display's new mode. Each change is followed by an engine rebuild, so an
+  extension may re-read it after each `configure`.
 - `attachRemotePath(_:)` (main): hands an ICE path to the listener's server
   as `.remotePinnedOnly` (§13: approved non-agent keys, `glassact-2` only, no
   prompt, no sign-in); the server owns it from there. Without a server it's

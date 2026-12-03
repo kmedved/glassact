@@ -3869,15 +3869,25 @@ extension HostController: HostControls {
 
     @MainActor func setCaptureScale(_ pct: Int?) {
         guard isRunning, singleWindowID == 0 else { return }
-        // The full size: the one auto-scale's rung halved, else the one a
-        // scale here came from (if the capture is still that scale's), else
-        // the capture's own.
+        // The full size. Restoring (nil) on the physical display: its own
+        // pixels, which Scale Down and a refused Client Resolution switch
+        // capture below (the capture's own size would keep their reduction).
+        // Else the one auto-scale's rung halved, else the one a scale here came
+        // from (if the capture is still that scale's), else the capture's own.
         let current = (width: captureWidth, height: captureHeight, pointScale: pixelScale)
         let scaled = extensionScaled.flatMap { $0.width == captureWidth && $0.height == captureHeight ? $0.full : nil }
-        let full = autoScaleFull ?? scaled ?? current
+        let native = pct == nil && virtualDisplay == nil ? physicalNativeCapture : nil
+        let full = native ?? autoScaleFull ?? scaled ?? current
         autoScaledDown = false
         autoScaleFull = nil
         encodeQueue.async { [weak self] in self?.autoScaleRecovery = nil }
+        if native != nil {
+            // The display's own size from here: Scale Down no longer re-fits a
+            // display change, and only a display switch still in place needs
+            // the disconnect grace's restore.
+            lastScaleRequest = nil
+            captureModified = originalDisplayMode != nil
+        }
         let p = min(max(pct ?? 100, 50), 100)
         let pw = (full.width * p / 100) & ~1
         let ph = (full.height * p / 100) & ~1
@@ -3895,7 +3905,22 @@ extension HostController: HostControls {
         if autoScaledDown { return true }
         // A scale here, if the capture is still that scale's (a later
         // geometry change captures at its own size).
-        return extensionScaled.map { $0.width == captureWidth && $0.height == captureHeight } ?? false
+        if extensionScaled.map({ $0.width == captureWidth && $0.height == captureHeight }) == true { return true }
+        // The physical display (a virtual display's capture is its own
+        // pixels): below its mode's pixels is reduced, whatever made it so —
+        // Scale Down, a refused Client Resolution switch, the wire's size cap.
+        guard virtualDisplay == nil, let mode = CGDisplayCopyDisplayMode(physicalDisplay) else { return false }
+        return captureWidth < mode.pixelWidth || captureHeight < mode.pixelHeight
+    }
+
+    /// Main thread: the physical display's capture at its current mode's own
+    /// pixels (within the wire's largest canvas), as `restartCaptureAtNativeSize`
+    /// captures it; nil without a mode.
+    private var physicalNativeCapture: (width: Int, height: Int, pointScale: CGFloat)? {
+        let display = physicalDisplay
+        guard let mode = CGDisplayCopyDisplayMode(display), mode.pixelWidth > 0 else { return nil }
+        let size = CaptureGeometry.clamp(mode.pixelWidth, mode.pixelHeight)
+        return (size.w, size.h, CGFloat(size.w) / max(1, CGDisplayBounds(display).width))
     }
 
     // MARK: Remote paths (DESIGN §6.10, §13)

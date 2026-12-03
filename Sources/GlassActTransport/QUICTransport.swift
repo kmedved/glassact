@@ -103,6 +103,44 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     public var onDarkoStreamReset: () -> Void = {}
     private var darkoStreamID: UInt64?
     private var darkoStreamsOpened = 0
+    /// A `maxUnsentBytes` for audio on the darko stream: about a second of
+    /// AAC-ELD at 128 kbit/s. Past it the link is stalled, and queueing more
+    /// would only play late; a fresh packet is better dropped (the Viewer
+    /// conceals the gap) than heard seconds behind the picture.
+    public static let defaultDarkoAudioMaxUnsentBytes = 16_384
+    /// Darko-stream bytes handed to `sendDarkoStream` and not yet on the wire:
+    /// queued for `queue`, plus QUIC's unsent and awaiting-retransmit bytes
+    /// (not those in flight). Any thread.
+    public var darkoStreamBacklogBytes: Int {
+        max(0, pendingDarkoBytesAtomic.load(ordering: .relaxed) + streamUnsentDarkoAtomic.load(ordering: .relaxed))
+    }
+    private let pendingDarkoBytesAtomic = Atomic<Int>(0)
+    private let streamUnsentDarkoAtomic = Atomic<Int>(0)
+
+    // darko-display bulk stream (DESIGN §15): a second long-lived
+    // host-opened bidirectional stream, prefixed with `0xDB`, at bulk
+    // priority (video's, not control's): Overview thumbnails and other bulk
+    // bytes there never hold up control or the darko stream's audio. Demuxed
+    // and drained like the darko stream; `0xDB` is never control's first
+    // byte (HELLO, 0x01), video's (0x56) or the darko stream's (0xDA).
+    public static let darkoBulkPreamble: UInt8 = 0xDB
+    /// Bulk streams a host opens per connection, from the same budget of
+    /// the viewer's 64 host-opened streams as `maxDarkoStreams`.
+    public static let maxDarkoBulkStreams = 4
+    /// Viewer: the bulk stream's bytes (preamble stripped), in order, on `queue`.
+    public var onDarkoBulkStream: (Data) -> Void = { _ in }
+    /// Either side: the bulk stream ended mid-session; a partial message on
+    /// it is garbage. The host reopens on the next `sendDarkoBulkStream`.
+    /// Fires on `queue` (not at teardown).
+    public var onDarkoBulkStreamReset: () -> Void = {}
+    private var darkoBulkStreamID: UInt64?
+    private var darkoBulkStreamsOpened = 0
+    /// Bulk-stream bytes not yet on the wire, as `darkoStreamBacklogBytes`. Any thread.
+    public var darkoBulkBacklogBytes: Int {
+        max(0, pendingBulkBytesAtomic.load(ordering: .relaxed) + streamUnsentBulkAtomic.load(ordering: .relaxed))
+    }
+    private let pendingBulkBytesAtomic = Atomic<Int>(0)
+    private let streamUnsentBulkAtomic = Atomic<Int>(0)
 
     /// Lifecycle contract: `onState(.ready)` at most once, then exactly one
     /// terminal `.failed`/`.cancelled` — whether the peer, the network, the
@@ -475,23 +513,63 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     /// Host: `data` onto the darko stream (§15), opened lazily like the video
     /// stream. Dropped once `maxDarkoStreams` have been opened.
     public func sendDarkoStream(_ data: Data) {
+        pendingDarkoBytesAtomic.add(data.count, ordering: .relaxed)
         queue.async { [self] in
+            defer { pendingDarkoBytesAtomic.subtract(data.count, ordering: .relaxed) }
             guard !finished, !closing, role == .host, let conn = controlConn else { return }
-            if darkoStreamID == nil {
-                guard darkoStreamsOpened < Self.maxDarkoStreams,
-                      let id = conn.openStream(bidi: true, controlPriority: true) else {
-                    quicDebug("host: darko stream not opened (\(darkoStreamsOpened) opened)")
-                    return
-                }
-                darkoStreamsOpened += 1
-                darkoStreamID = id
-                conn.writeStream(id, data: Data([Self.darkoPreamble]))
-            }
-            if let id = darkoStreamID {
-                conn.writeStream(id, data: data)
-                conn.flush()
-            }
+            guard let id = writeDarkoLane(&darkoStreamID, opened: &darkoStreamsOpened, limit: Self.maxDarkoStreams,
+                                          preamble: Self.darkoPreamble, controlPriority: true,
+                                          data: data, conn: conn) else { return }
+            streamUnsentDarkoAtomic.store(Int(conn.streamUnsent(id)), ordering: .relaxed)
         }
+    }
+
+    /// Host: `data` onto the darko stream unless its backlog
+    /// (`darkoStreamBacklogBytes`) is already past `maxUnsentBytes`: then
+    /// it is dropped whole, and the result is false. For audio
+    /// (`defaultDarkoAudioMaxUnsentBytes`): a stalled link sheds fresh
+    /// packets instead of queueing seconds of stale sound at Control
+    /// priority. `data` must be whole messages, since a drop takes all of it.
+    @discardableResult
+    public func sendDarkoStream(_ data: Data, maxUnsentBytes: Int) -> Bool {
+        guard darkoStreamBacklogBytes <= maxUnsentBytes else { return false }
+        sendDarkoStream(data)
+        return true
+    }
+
+    /// Host: `data` onto the bulk stream (§15), opened lazily at bulk
+    /// priority, so its bytes queue behind control and the darko stream, never
+    /// ahead of them. Dropped once `maxDarkoBulkStreams` have been opened.
+    public func sendDarkoBulkStream(_ data: Data) {
+        pendingBulkBytesAtomic.add(data.count, ordering: .relaxed)
+        queue.async { [self] in
+            defer { pendingBulkBytesAtomic.subtract(data.count, ordering: .relaxed) }
+            guard !finished, !closing, role == .host, let conn = controlConn else { return }
+            guard let id = writeDarkoLane(&darkoBulkStreamID, opened: &darkoBulkStreamsOpened,
+                                          limit: Self.maxDarkoBulkStreams, preamble: Self.darkoBulkPreamble,
+                                          controlPriority: false, data: data, conn: conn) else { return }
+            streamUnsentBulkAtomic.store(Int(conn.streamUnsent(id)), ordering: .relaxed)
+        }
+    }
+
+    /// `queue` only: `data` onto the lane whose stream is `streamID`, opening
+    /// it first (preamble, then `data`) while fewer than `limit` have been.
+    /// The stream written, or nil.
+    private func writeDarkoLane(_ streamID: inout UInt64?, opened: inout Int, limit: Int, preamble: UInt8,
+                                controlPriority: Bool, data: Data, conn: RustQUICConnection) -> UInt64? {
+        if streamID == nil {
+            guard opened < limit, let id = conn.openStream(bidi: true, controlPriority: controlPriority) else {
+                quicDebug("host: darko stream 0x\(String(preamble, radix: 16)) not opened (\(opened) opened)")
+                return nil
+            }
+            opened += 1
+            streamID = id
+            conn.writeStream(id, data: Data([preamble]))
+        }
+        guard let id = streamID else { return nil }
+        conn.writeStream(id, data: data)
+        conn.flush()
+        return id
     }
 
     /// Any thread: sets `onDarkoStreamReset` on `queue`, where it fires, for
@@ -505,14 +583,36 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         }
     }
 
+    /// Any thread: sets `onDarkoBulkStreamReset` on `queue`, as
+    /// `setOnDarkoStreamReset` does for the darko stream.
+    public func setOnDarkoBulkStreamReset(_ handler: @escaping @Sendable () -> Void) {
+        queue.async { [self] in
+            guard !finished else { return }
+            onDarkoBulkStreamReset = handler
+        }
+    }
+
     /// Tests only: reset the host's darko stream as a mid-session stream failure would.
     func testKillDarkoStream() {
         queue.async { [self] in
             guard !finished, let conn = controlConn, let id = darkoStreamID else { return }
             darkoStreamID = nil
+            streamUnsentDarkoAtomic.store(0, ordering: .relaxed)
             conn.resetStream(id, error: 1)
             conn.flush()
             onDarkoStreamReset()
+        }
+    }
+
+    /// Tests only: reset the host's bulk stream as a mid-session stream failure would.
+    func testKillDarkoBulkStream() {
+        queue.async { [self] in
+            guard !finished, let conn = controlConn, let id = darkoBulkStreamID else { return }
+            darkoBulkStreamID = nil
+            streamUnsentBulkAtomic.store(0, ordering: .relaxed)
+            conn.resetStream(id, error: 1)
+            conn.flush()
+            onDarkoBulkStreamReset()
         }
     }
 
@@ -670,7 +770,12 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
                 self.onVideoReset()
             } else if streamID == self.darkoStreamID {
                 self.darkoStreamID = nil
+                self.streamUnsentDarkoAtomic.store(0, ordering: .relaxed)
                 self.onDarkoStreamReset()
+            } else if streamID == self.darkoBulkStreamID {
+                self.darkoBulkStreamID = nil
+                self.streamUnsentBulkAtomic.store(0, ordering: .relaxed)
+                self.onDarkoBulkStreamReset()
             }
         }
         conn.onClosed = { [weak self] info, reason in
@@ -941,6 +1046,10 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             onDarkoStream(data)
             return
         }
+        if streamID == darkoBulkStreamID {
+            onDarkoBulkStream(data)
+            return
+        }
         if ignoredStreams.contains(streamID) {
             return
         }
@@ -956,6 +1065,18 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             darkoStreamID = streamID
             let rest = data.dropFirst()
             if !rest.isEmpty { onDarkoStream(Data(rest)) }
+            return
+        }
+        // The bulk stream (§15), likewise: 0xDB is never control's first byte.
+        if data[data.startIndex] == Self.darkoBulkPreamble {
+            quicDebug("viewer: adopted darko bulk stream \(streamID)")
+            if let old = darkoBulkStreamID, old != streamID {
+                ignoredStreams.insert(old)
+                onDarkoBulkStreamReset()
+            }
+            darkoBulkStreamID = streamID
+            let rest = data.dropFirst()
+            if !rest.isEmpty { onDarkoBulkStream(Data(rest)) }
             return
         }
         if data[data.startIndex] == Self.videoPreamble {
@@ -996,6 +1117,11 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             ignoredStreams.insert(streamID)
             darkoStreamID = nil
             onDarkoStreamReset()
+        } else if streamID == darkoBulkStreamID {
+            quicDebug("viewer darko bulk stream \(streamID) ended (reset=\(wasReset))")
+            ignoredStreams.insert(streamID)
+            darkoBulkStreamID = nil
+            onDarkoBulkStreamReset()
         }
     }
 
@@ -1020,6 +1146,12 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         }
         if let vidID = videoStreamID {
             streamUnsentVideoAtomic.store(Int(conn.streamUnsent(vidID)), ordering: .relaxed)
+        }
+        if let id = darkoStreamID, role == .host {
+            streamUnsentDarkoAtomic.store(Int(conn.streamUnsent(id)), ordering: .relaxed)
+        }
+        if let id = darkoBulkStreamID, role == .host {
+            streamUnsentBulkAtomic.store(Int(conn.streamUnsent(id)), ordering: .relaxed)
         }
         if oneConnection && datagramRingCount > 0 && !paceTimerArmed {
             pumpDatagrams()
@@ -1088,8 +1220,11 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
 
         videoStreamID = nil
         darkoStreamID = nil
+        darkoBulkStreamID = nil
         pendingVideoBytesAtomic.store(0, ordering: .relaxed)
         streamUnsentVideoAtomic.store(0, ordering: .relaxed)
+        streamUnsentDarkoAtomic.store(0, ordering: .relaxed)
+        streamUnsentBulkAtomic.store(0, ordering: .relaxed)
         pendingControl.removeAll()
         ignoredStreams.removeAll()
         for i in datagramRing.indices { datagramRing[i] = nil }
@@ -1104,6 +1239,8 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         onVideoReset = {}
         onDarkoStream = { _ in }
         onDarkoStreamReset = {}
+        onDarkoBulkStream = { _ in }
+        onDarkoBulkStreamReset = {}
         onPathChange = { _ in }
         onState = { _ in }
         let hook = onTeardown

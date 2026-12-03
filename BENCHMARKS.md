@@ -59,7 +59,7 @@ quoting it against a change.
 | xxh64, one core | 11.5 GB/s (3,600 tiles in 5.1 ms) | one 5K frame | 2026-09-26 |
 | Idle | 0 datagrams after settle; 25.2 s with no frames and no datagrams | idle | 2026-08-05 |
 | Glass-to-glass, loopback | p50 34.6 ms / p95 67.7 ms (n = 5000) | live 5K loopback session | 2026-08-05 |
-| Full 5K present blit | 4.1 ms | `SurfacePresenterTests` | 2026-09-27 |
+| Full 5K present blit | 0.89 ms (M5 Max; tile by tile 2.47 ms there) | `SurfacePresenterTests` | 2026-12-03 |
 | Full loop, pinned HEVC + per-tile handoff, standard faults (total bytes, all settled byte-exact) | typing-cc 8.85 MB · cursor-drag 16.81 MB · scroll-win 18.40 MB · photos 38.19 MB | loop replay `--video vt` | 2026-10-10 |
 | Faulted golden, tiles only | 45.98 MB, settled byte-exact at 21.1 s | scroll v3 | 2026-09-30 |
 | Golden status | byte-identical ×3 seeds under the standard faults on every reference trace | all | 2026-08-05 onward |
@@ -367,6 +367,7 @@ the numbers and the reasoning.
 | `-Ounchecked` on GlassActCodec | removed | within run-to-run noise (≤ 1 % p50) | [entry](#-ounchecked-on-glassactcodec--measured-dropped-2026-09-26) |
 | In-place scroll, ACK walk, xxh64 fast path | kept | viewer scroll CPU 3224 → 1922 ms | [entry](#review-pass-section-5-performance-2026-09-26) |
 | Present blit off the main thread | kept | Viewer main blocked 89–92 % → 0 % | [blit](#present-blit-off-the-main-thread-2026-09-27), [A/B](#live-ab-viewer-main-thread-same-machine-loopback-2026-09-27) |
+| Present blit in spans (neighbouring tiles of a row from the same buffer in one copy per pixel row) and no display-link hop while idle (`wantsBlit`) | kept (darko-display fork) | full 5K blit 2.47 → 0.89 ms (M5 Max, release); an idle picture's 120 Hz link 240 queue hops a second → 0 | [entry](#present-blit-in-spans-and-no-idle-display-link-hops-darko-display-fork-2026-12-03) |
 | Carry skipped captures' damage forward | kept | fixes tiles left stale until touched; bytes unchanged | [entry](#stale-tiles-damage-from-skipped-captures-is-carried-forward-2026-09-30) |
 | Hot-map churn keyed on hash changes, not "un-ACKed" | kept | 1 s RTT sessions converge; photos loop 14 → 9 regions | [entry](#high-rtt-convergence-hot-map-read-un-acked-as-churn-2026-08-10) |
 | Allocation-free scroll path (preallocated signatures, votes, probe buffers; pooled marks) | kept | `maybeEmitScroll` 779–2,097 → 2 allocations per tick (the SCROLL `Data`); timing unchanged | [entry](#allocation-free-scroll-ticks-2026-10-18) |
@@ -398,6 +399,30 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Present blit in spans, and no idle display-link hops (darko-display fork) (2026-12-03)
+
+`SurfacePresenter` copied each 64×64 tile a pixel row at a time: a full 5K
+blit was 3,600 tiles × 64 rows = 230,400 `copyMemory` calls of 256 bytes.
+It now copies neighbouring tiles of a tile row that read the same buffer
+(canvas or video overlay) as one span, one copy per pixel row across all of
+them; a full-width span with both sides packed is one copy for the whole
+tile row. The bytes are the same: `coalescedBlitMatchesTheVideoComposite`
+checks every presented surface against the tile-by-tile composite while a
+video region runs in part of the screen (rows mixing overlay and canvas),
+beside the existing canvas-equality test.
+
+`SurfacePresenterTests.fullFiveKBlitCost` (warm surfaces, every tile in the
+union), release, M5 Max, one build per variant then six `--skip-build`
+runs each: tile by tile **2.38–2.57 ms** (median 2.47), spans **0.86–0.92
+ms** (median 0.89), 2.8× less. (The 4.1 ms of 2026-09-27 was another Mac.)
+
+The display link also asks `wantsBlit(from:)` first, lock-free (the
+engine's `hasPendingPresent`, or the presenter's own owed surface): an idle
+picture made a hop to the apply queue and one back every tick, 240 a
+second at 120 Hz on an iPad, for a blit that returned nil; now none.
+`wantsBlitIsFalseOnlyWhenBlitHasNothing` checks it says no exactly when the
+blit would find nothing.
 
 ### Glass Act AV1: key-frame complexity predictor and removing the thin-link HEVC fallback (2026-11-30)
 
