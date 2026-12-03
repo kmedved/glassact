@@ -435,6 +435,17 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         }
     }
 
+    /// Any thread: sets `onDarkoStreamReset` on `queue`, where it fires, for
+    /// an owner that attaches once the transport runs (a darko session at
+    /// `.ready`). Setting the property from another thread then would race
+    /// its reads. After the terminal state it does nothing.
+    public func setOnDarkoStreamReset(_ handler: @escaping @Sendable () -> Void) {
+        queue.async { [self] in
+            guard !finished else { return }
+            onDarkoStreamReset = handler
+        }
+    }
+
     /// Tests only: reset the host's darko stream as a mid-session stream failure would.
     func testKillDarkoStream() {
         queue.async { [self] in

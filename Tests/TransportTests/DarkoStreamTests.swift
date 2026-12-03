@@ -138,6 +138,22 @@ import GlassActTestSupport
         }
     }
 
+    /// A reset handler attached once the transport runs
+    /// (`setOnDarkoStreamReset`, as a darko session does at `.ready`) is set
+    /// on the transport's queue and fires there.
+    @Test func resetHandlerSetAfterReadyFires() throws {
+        let host = Received(), client = Received(), late = Received()
+        try withSession(host: host, client: client) { s in
+            s.host.setOnDarkoStreamReset { late.darkoReset() }
+            let piece = Data([0x01, 0xEE])
+            s.host.sendDarkoStream(piece)
+            #expect(waitUntil(5) { client.darko == piece })
+            s.host.testKillDarkoStream()
+            #expect(waitUntil(5) { late.darkoResets == 1 && client.darkoResets >= 1 })
+            #expect(host.darkoResets == 0, "the late handler replaced the first")
+        }
+    }
+
     /// A lost darko stream resets both sides and reopens on the next send —
     /// at most `maxDarkoStreams` times a connection (the viewer's stream
     /// budget is shared with control and video).

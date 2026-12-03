@@ -87,4 +87,10 @@ protocol HostControls: AnyObject, Sendable {
     /// later geometry change (a Viewer resize, a display pick) captures at
     /// its own size.
     @MainActor func setCaptureScale(_ pct: Int?)
+    /// Main thread: the capture is smaller than its full size by the Host's
+    /// own doing — auto-scale's rung (§4.9) or `setCaptureScale` — including
+    /// one a session left behind that a reconnect within the disconnect
+    /// grace inherits. Full-display captures only (a window's never is).
+    /// Each change is followed by an engine rebuild (`configure`).
+    @MainActor var captureIsReduced: Bool { get }
 }

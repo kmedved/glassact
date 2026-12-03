@@ -1089,6 +1089,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         captureModified = false
         lastScaleRequest = nil
         autoScaledDown = false
+        extensionScaled = nil
         autoScaleFull = nil
         autoScaleRecoverHoldS = 60
         autoScaleRecovered = false
@@ -1145,6 +1146,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         captureModified = false
         lastScaleRequest = nil
         autoScaledDown = false
+        extensionScaled = nil
         autoScaleFull = nil
         autoScaleRecoverHoldS = 60
         autoScaleRecovered = false
@@ -2275,6 +2277,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         captureModified = false
         lastScaleRequest = nil
         autoScaledDown = false    // native rebuild clears the rung
+        extensionScaled = nil     // and a `setCaptureScale` scale
         autoScaleFull = nil
         encodeQueue.async { [weak self] in self?.autoScaleRecovery = nil }
         onStatus(status)
@@ -3858,5 +3861,13 @@ extension HostController: HostControls {
         onStatus("capture scale \(p) % — \(pw)×\(ph)")
         restartCapture(pixelWidth: pw, pixelHeight: ph, pointScale: full.pointScale * CGFloat(p) / 100,
                        origin: contentOrigin, inSession: true)
+    }
+
+    @MainActor var captureIsReduced: Bool {
+        guard isRunning, singleWindowID == 0 else { return false }
+        if autoScaledDown { return true }
+        // A scale here, if the capture is still that scale's (a later
+        // geometry change captures at its own size).
+        return extensionScaled.map { $0.width == captureWidth && $0.height == captureHeight } ?? false
     }
 }

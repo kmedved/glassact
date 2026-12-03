@@ -1897,7 +1897,9 @@ engines, transport and apps behave exactly as upstream's.
   and reads it whether or not anything listens (`onDarkoStream`), so its
   flow-control credit always comes back and it never stalls the connection.
   A stock viewer files it under its ignored streams and drains it the same
-  way. `onDarkoStreamReset` reports a mid-session loss on either side.
+  way. `onDarkoStreamReset` reports a mid-session loss on either side;
+  an owner that attaches once the transport runs sets it with
+  `setOnDarkoStreamReset`, which hops to the transport's queue.
 - Darko-display claims caps bit `1 << 24` in its own package and sets it
   through `HostEngine.extraHelloCaps`; this package gives it no meaning.
 
@@ -1978,6 +1980,11 @@ conforms):
   capture comes back too. In session, full-display sessions only; a later
   geometry change (a Viewer resize, a display pick) captures at its own
   size.
+- `captureIsReduced` (main): the full-display capture is below its full
+  size by the Host's own doing (auto-scale's rung or `setCaptureScale`),
+  including one inherited by a reconnect within the disconnect grace.
+  Each change is followed by an engine rebuild, so an extension may
+  re-read it after each `configure`.
 
 *Viewer* (`Apps/Viewer/ViewerExtensionPoint.swift`). `ViewerExtension`,
 main thread:
