@@ -142,7 +142,17 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     // RESIZE support (§3.5): the viewer picks a
     // geometry policy — "Client Resolution" switches the HOST DISPLAY
     // (personal/unattended hosts), "Scale" downsamples the capture.
-    private var lastFilter: SCContentFilter?
+    private var lastFilter: SCContentFilter? {
+        didSet { noteCaptureTargetChanged() } // HostExtensionPoint.swift
+    }
+    /// The session half of each `HostExtension` (HostExtensionPoint.swift).
+    /// Set once on main at launch, before listening; read-only after (the
+    /// encode queue reads it too).
+    var sessionExtensions: [any HostSessionExtension] = []
+    /// Main thread: a `captureTargetChanged` is queued.
+    private var captureTargetNotePending = false
+    /// Main thread: `setCaptureScale`'s full size, and the capture it made.
+    private var extensionScaled: (full: (width: Int, height: Int, pointScale: CGFloat), width: Int, height: Int)?
     private var captureWidth = 0
     private var captureHeight = 0
     private var originalDisplayMode: CGDisplayMode?
@@ -3069,7 +3079,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let encoders = HostVideoEncoders(choice: Self.av1Encoder, callbackQueue: encodeQueue)
         let engine = HostEngine(
             width: width, height: height, transport: transport,
-            videoEncoderFactory: video ? { encoders.encoder(forCodec: $0) } : nil,
+            videoEncoderFactory: video ? { [sessionExtensions] codec in
+                encoders.encoder(forCodec: codec).map { e in sessionExtensions.reduce(e) { $1.wrapEncoder($0) } }
+            } : nil,
             videoCodecPreference: encoders.preference,
             videoAV1FromGlassAct: encoders.av1FromGlassAct,
             startFrameSeq: startFrameSeq,
@@ -3347,6 +3359,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             self?.onStatus("session failed — \(reason)")
             transport?.cancel()
         }
+        for e in sessionExtensions { e.configure(engine: engine, transport: transport, controls: self) }
         return engine
     }
 
@@ -3360,6 +3373,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private func handleScalePressureConstrained(why: String) {
         guard isRunning, singleWindowID == 0 else { return }
         guard !autoScaledDown else { return }          // already down a rung
+        guard extensionsAllowAutoScale else { return }
         guard captureWidth >= 1920 else { return }     // too small to be worth halving
         autoScaledDown = true
         captureModified = true // disconnect grace restores to native
@@ -3489,6 +3503,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 self.transportStateChanged(state)
             }
         }
+        noteSessionBegan(transport)
         transport.start()
 
         let timer = DispatchSource.makeTimerSource(queue: encodeQueue)
@@ -3634,6 +3649,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let ending = transport
         transport = nil
         ending?.cancel() // no-op if it already ended
+        if ending != nil { noteSessionEnded() }
         encodeQueue.async { [weak self] in
             self?.releaseHeldInput()
             self?.engine = nil
@@ -3750,5 +3766,67 @@ struct ChangeHotspots {
             return "\(n)× \((c1 - c0 + 1) * ts)×\((r1 - r0 + 1) * ts)@\(c0 * ts),\(r0 * ts)"
         }
         return "changes \(framesChanged)/\(framesTotal) frames: " + top.joined(separator: " · ") + noRects
+    }
+}
+
+// MARK: - Extensions (HostExtensionPoint.swift, DESIGN §15)
+
+extension HostController: HostControls {
+    /// Main thread: what capture shows now.
+    var captureTarget: HostCaptureTarget {
+        HostCaptureTarget(windowID: singleWindowID,
+                          sharedDisplayID: lastFilter == nil ? nil : physicalDisplay,
+                          virtualDisplayID: virtualDisplay?.displayID)
+    }
+
+    /// Main thread (`lastFilter`'s didSet). Told a main-queue turn later:
+    /// the sites set the window, display and filter in either order.
+    private func noteCaptureTargetChanged() {
+        guard !sessionExtensions.isEmpty, !captureTargetNotePending else { return }
+        captureTargetNotePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.captureTargetNotePending = false
+            let target = self.captureTarget
+            for e in self.sessionExtensions { e.captureTargetChanged(target) }
+        }
+    }
+
+    /// Main thread.
+    private var extensionsAllowAutoScale: Bool {
+        MainActor.assumeIsolated { sessionExtensions.allSatisfy { $0.allowsAutoScale() } }
+    }
+
+    /// Main thread.
+    private func noteSessionBegan(_ transport: QUICTransport) {
+        MainActor.assumeIsolated { for e in sessionExtensions { e.sessionBegan(transport: transport) } }
+    }
+
+    /// Main thread.
+    private func noteSessionEnded() {
+        MainActor.assumeIsolated { for e in sessionExtensions { e.sessionEnded() } }
+    }
+
+    @MainActor func setCaptureScale(_ pct: Int?) {
+        guard isRunning, singleWindowID == 0 else { return }
+        // The full size: the one auto-scale's rung halved, else the one a
+        // scale here came from (if the capture is still that scale's), else
+        // the capture's own.
+        let current = (width: captureWidth, height: captureHeight, pointScale: pixelScale)
+        let scaled = extensionScaled.flatMap { $0.width == captureWidth && $0.height == captureHeight ? $0.full : nil }
+        let full = autoScaleFull ?? scaled ?? current
+        autoScaledDown = false
+        autoScaleFull = nil
+        encodeQueue.async { [weak self] in self?.autoScaleRecovery = nil }
+        let p = min(max(pct ?? 100, 50), 100)
+        let pw = (full.width * p / 100) & ~1
+        let ph = (full.height * p / 100) & ~1
+        extensionScaled = nil
+        if p < 100 { extensionScaled = (full: full, width: pw, height: ph) }
+        guard pw != captureWidth || ph != captureHeight else { return }
+        if p < 100 { captureModified = true } // disconnect grace restores to native
+        onStatus("capture scale \(p) % — \(pw)×\(ph)")
+        restartCapture(pixelWidth: pw, pixelHeight: ph, pointScale: full.pointScale * CGFloat(p) / 100,
+                       origin: contentOrigin, inSession: true)
     }
 }

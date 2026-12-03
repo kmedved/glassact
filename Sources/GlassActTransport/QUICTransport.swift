@@ -85,6 +85,25 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     /// region (fresh START + sync frame on re-formation). Fires on `queue`.
     public var onVideoReset: () -> Void = {}
 
+    // darko-display stream (DESIGN §15): one long-lived host-opened
+    // bidirectional stream at Control priority, prefixed with `0xDA`. Never
+    // control's first byte (HELLO, 0x01) nor video's (0x56). A viewer that
+    // leaves `onDarkoStream` unset still reads (and drains) it, so a darko
+    // stream never stalls the connection.
+    public static let darkoPreamble: UInt8 = 0xDA
+    /// Darko streams a host opens per connection: every host-opened stream
+    /// counts against the viewer's 64 (rust/quic never raises it), shared
+    /// with control and video-stream replacements.
+    public static let maxDarkoStreams = 4
+    /// Viewer: the darko stream's bytes (preamble stripped), in order, on `queue`.
+    public var onDarkoStream: (Data) -> Void = { _ in }
+    /// Either side: the darko stream ended mid-session; a partial message on
+    /// it is garbage. The host reopens on the next `sendDarkoStream`. Fires on
+    /// `queue` (not at teardown: the terminal state ends it).
+    public var onDarkoStreamReset: () -> Void = {}
+    private var darkoStreamID: UInt64?
+    private var darkoStreamsOpened = 0
+
     /// Lifecycle contract: `onState(.ready)` at most once, then exactly one
     /// terminal `.failed`/`.cancelled` — whether the peer, the network, the
     /// establishment deadline, or a local `cancel()` ended it. After the
@@ -394,6 +413,39 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         }
     }
 
+    /// Host: `data` onto the darko stream (§15), opened lazily like the video
+    /// stream. Dropped once `maxDarkoStreams` have been opened.
+    public func sendDarkoStream(_ data: Data) {
+        queue.async { [self] in
+            guard !finished, !closing, role == .host, let conn = controlConn else { return }
+            if darkoStreamID == nil {
+                guard darkoStreamsOpened < Self.maxDarkoStreams,
+                      let id = conn.openStream(bidi: true, controlPriority: true) else {
+                    quicDebug("host: darko stream not opened (\(darkoStreamsOpened) opened)")
+                    return
+                }
+                darkoStreamsOpened += 1
+                darkoStreamID = id
+                conn.writeStream(id, data: Data([Self.darkoPreamble]))
+            }
+            if let id = darkoStreamID {
+                conn.writeStream(id, data: data)
+                conn.flush()
+            }
+        }
+    }
+
+    /// Tests only: reset the host's darko stream as a mid-session stream failure would.
+    func testKillDarkoStream() {
+        queue.async { [self] in
+            guard !finished, let conn = controlConn, let id = darkoStreamID else { return }
+            darkoStreamID = nil
+            conn.resetStream(id, error: 1)
+            conn.flush()
+            onDarkoStreamReset()
+        }
+    }
+
     public var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? {
         let smoothed = rttSmoothedUS.load(ordering: .relaxed)
         guard smoothed > 0 else { return nil }
@@ -546,6 +598,9 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
                 self.videoStreamID = nil
                 self.streamUnsentVideoAtomic.store(0, ordering: .relaxed)
                 self.onVideoReset()
+            } else if streamID == self.darkoStreamID {
+                self.darkoStreamID = nil
+                self.onDarkoStreamReset()
             }
         }
         conn.onClosed = { [weak self] info, reason in
@@ -801,7 +856,25 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             onVideo(data)
             return
         }
+        if streamID == darkoStreamID {
+            onDarkoStream(data)
+            return
+        }
         if ignoredStreams.contains(streamID) {
+            return
+        }
+        // A darko stream (§15). Demuxed like video, ahead of control
+        // adoption: control speaks HELLO (0x01) first, so a 0xDA stream is
+        // never control, whichever stream's bytes arrive first.
+        if data[data.startIndex] == Self.darkoPreamble {
+            quicDebug("viewer: adopted darko stream \(streamID)")
+            if let old = darkoStreamID, old != streamID {
+                ignoredStreams.insert(old)
+                onDarkoStreamReset()
+            }
+            darkoStreamID = streamID
+            let rest = data.dropFirst()
+            if !rest.isEmpty { onDarkoStream(Data(rest)) }
             return
         }
         if data[data.startIndex] == Self.videoPreamble {
@@ -837,6 +910,11 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             ignoredStreams.insert(streamID)
             videoStreamID = nil
             onVideoReset()
+        } else if streamID == darkoStreamID {
+            quicDebug("viewer darko stream \(streamID) ended (reset=\(wasReset))")
+            ignoredStreams.insert(streamID)
+            darkoStreamID = nil
+            onDarkoStreamReset()
         }
     }
 
@@ -926,6 +1004,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         datagramSocket = nil
 
         videoStreamID = nil
+        darkoStreamID = nil
         pendingVideoBytesAtomic.store(0, ordering: .relaxed)
         streamUnsentVideoAtomic.store(0, ordering: .relaxed)
         pendingControl.removeAll()
@@ -940,6 +1019,8 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         onDatagram = { _ in }
         onVideo = { _ in }
         onVideoReset = {}
+        onDarkoStream = { _ in }
+        onDarkoStreamReset = {}
         onState = { _ in }
         let hook = onTeardown
         onTeardown = nil

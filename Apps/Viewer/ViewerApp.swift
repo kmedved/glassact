@@ -44,6 +44,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private let model = ConnectModel()
+    /// A fork's extensions (ViewerExtensionPoint.swift); none upstream.
+    private let extensions = makeViewerExtensions()
     /// MetricKit crash and hang reports, and the notice after one (§13).
     private var crashReporter: CrashReporter!
     /// Sparkle updates (§13).
@@ -314,8 +316,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     @objc private func showSettings() {
         if settingsWindow == nil {
+            let extras = extensions.compactMap { $0.settingsPictureSection() }
             let view = SettingsView(settings: settings, viewerFingerprint: viewerFingerprint, knownHosts: knownHosts,
-                                    nearby: model.nearby) { [weak self] key, fingerprint in
+                                    nearby: model.nearby, pictureExtras: extras) { [weak self] key, fingerprint in
                 self?.forgetRememberedWindowSizes(addressKey: key, fingerprint: fingerprint)
             }
             let hosting = NSHostingController(rootView: view)
@@ -408,7 +411,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             // Mouse-driven while a session has focus: every key equivalent
             // goes to the host (CanvasView.performKeyEquivalent).
             item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
-        ])
+        ] + extensions.flatMap { $0.viewMenuItems() })
         let window = submenu("Window", [
             item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
             item("Zoom", #selector(NSWindow.performZoom(_:))),
@@ -452,7 +455,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func buildConnectWindow() {
-        let view = ConnectView(model: model) { [weak self] in
+        let sections = extensions.compactMap { $0.connectSection() }
+        let view = ConnectView(model: model, extraSections: sections) { [weak self] in
             self?.scheduleConnectWindowRefit()
         }
         let hosting = NSHostingController(rootView: view)
@@ -513,7 +517,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         note(trustingOnFirstUse ? "connecting to a new host (trust on first use)…" : "connecting…")
         let controller = ViewerController(host: host, port: port, fingerprint: fingerprint,
                                           identity: viewerIdentity, cursorMetadata: cursorMetadata,
-                                          videoDecoders: .glassAct(av1: settings.videoAV1))
+                                          videoDecoders: extensions.reduce(.glassAct(av1: settings.videoAV1)) {
+                                              $1.videoDecoders($0)
+                                          })
         controller.pasteboard = MacPasteboard()
         controller.onStatus = { text in
             print("glassact-viewer: \(text)")
@@ -565,6 +571,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             controller.setPauseEnabled(false)
             print("glassact-viewer: --no-pause — pausing while occluded disabled (demo mode)")
         }
+        for e in extensions { e.sessionWillStart(controller, host: host, port: port) }
         controller.start()
 
         // Handshake geometry (set BEFORE start): the request rides HELLO_OK,
@@ -793,7 +800,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         windowPicker?.close(); windowPicker = nil
         teardownCanvasWindow()
         controller?.agentDriver?.endAgentSession()
+        let ended = controller != nil
         controller?.stop(); controller = nil
+        if ended { for e in extensions { e.sessionDidEnd() } }
         updateAgentSharing()
         reconnect.reset()
         approvalWaitStarted = nil
@@ -966,6 +975,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         teardownCanvasWindow()
         failed.stop()
         controller = nil
+        for e in extensions { e.sessionDidEnd() }
         // A first dial that never reached a session may be the host refusing
         // a key it hasn't approved — under TLS 1.3 that can look like any
         // dropped connection from here. Ask it (once per Connect) how new

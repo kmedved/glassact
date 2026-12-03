@@ -66,6 +66,8 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     /// Sparkle updates (§13). An update waits while a viewer is connected.
     private var updater: AppUpdater!
     private var crashNoticeWindow: NSWindow?
+    /// A fork's extensions (HostExtensionPoint.swift); none upstream.
+    private let extensions = makeHostExtensions()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -93,6 +95,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
                 self?.phaseChanged()
             }
         }
+        controller.sessionExtensions = extensions.compactMap { $0.session }
         crashReporter = CrashReporter(appName: "Glass Act Host", prefix: "host") { [weak self] text in
             self?.controller.onStatus(text)
         }
@@ -120,6 +123,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
             statusLine = "identity error: \(error)"
         }
         phaseChanged()
+        for e in extensions { e.hostDidLaunch(controller) }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -447,6 +451,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         if controller.authorizedViewers.count > 0 {
             menu.addItem(approvedViewersItem())
         }
+        for e in extensions { for item in e.statusMenuItems() { menu.addItem(item) } }
         menu.addItem(.separator())
 
         menu.addItem(developerItem())

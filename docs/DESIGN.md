@@ -1874,3 +1874,74 @@ hand-rolled JSON-RPC 2.0 over stdio) whose tools mirror computer use.
 - A headless agent leaving doesn't trigger the lock-on-leave.
 
 A private display for agents is deferred (issue #7).
+
+## 15. darko-display extensions
+
+This fork (branch `darko-v26.12.0`) adds a small set of seams for
+darko-display, whose own packages and apps build on them. Every one is
+additive (§12): a stock peer ignores it, and with nothing attached the
+engines, transport and apps behave exactly as upstream's.
+
+**Wire.**
+- Control type `0xDA` DARKO_EXT, either direction: `sub u8`, then a payload
+  this package never interprets (darko-display's sub-ops live in its own
+  package). The sub-op is required: an empty body is malformed (INV-6).
+  Released peers skip the type by its length.
+- The darko stream: one host-opened bidirectional stream at Control
+  priority, prefixed `0xDA` (never control's first byte, HELLO `0x01`, nor
+  video's `0x56`); the bytes after the preamble belong to darko-display.
+  `QUICTransport.sendDarkoStream` opens it lazily and keeps it for the
+  connection, reopening after a reset at most `maxDarkoStreams` (4) times:
+  every host-opened stream counts against the viewer's 64-stream budget,
+  which rust/quic never raises. A viewer demuxes it by preamble, like video,
+  and reads it whether or not anything listens (`onDarkoStream`), so its
+  flow-control credit always comes back and it never stalls the connection.
+  A stock viewer files it under its ignored streams and drains it the same
+  way. `onDarkoStreamReset` reports a mid-session loss on either side.
+- Darko-display claims caps bit `1 << 24` in its own package and sets it
+  through `HostEngine.extraHelloCaps`; this package gives it no meaning.
+
+**Handshake order.** `ViewerEngine.onHello` fires on every HELLO, with its
+caps, before the engine answers: a DARKO_EXT sent from it reaches the host
+ahead of HELLO_OK on the ordered control stream. `HostEngine` doesn't hold
+DARKO_EXT for the handshake (§13's held messages act on this Mac; this one
+only sets the session's mode), so a mode it carries is in force before the
+session opens and its first encode tick.
+
+**Engine knobs** (Host, engine queue, set per engine — a rebuilt engine
+starts with upstream's defaults, so the app re-applies them, below):
+- `lossyFirstPaintEnabled` (default true): the cold start's q90 first paint
+  (§4.7). Off, the first picture is the lossless keyframe alone.
+- `videoSuppressed` (default false): no region forms (`formRegion`, which
+  both the cold start and `videoPhase` go through; a codec upgrade needs a
+  live region). Turning it on dissolves a live region as the quiet dissolve
+  does: tiles whose ACKed
+  canvas matches are revealed, the rest repainted losslessly. With both off,
+  the viewer only ever presents tiles exactly as captured (INV-8's canvas,
+  with nothing over it).
+- `regionQuietFloorTicks` (default nil): a floor under the region's
+  adaptive quiet limit (§4.6), bounded to an hour; the wall-time dissolve
+  scales from the same limit.
+
+**Viewer hooks.** `ViewerSession.onDarkoStream` delivers the darko stream
+with each chunk's `MonotonicClock` arrival time, stamped on the apply queue
+before any hop. `ViewerController.onPicturePresented` reports every flip the
+present path passes to `recordGlassToGlass`: the frame's capture timestamps
+(the Host's clock) and the Viewer's time at the flip.
+
+**Apps.** The apps stay upstream's sources; a fork adds behaviour through
+two extension points and replaces only their one-line default factories
+(`makeHostExtensions`, `makeViewerExtensions`, which return none here):
+- Host (`Apps/Host/HostExtensionPoint.swift`): `HostExtension` (main thread:
+  launch, status-menu items) and its `HostSessionExtension`, whose
+  `configure(engine:transport:controls:)` runs on every engine the Host
+  builds, before its HELLO, and `wrapEncoder` on each video encoder; plus
+  session start and end, an auto-scale veto (§4.9), capture-target changes,
+  and `HostControls.setCaptureScale` to bring a halved or scaled capture
+  back to full size, or scale it, in session.
+- Viewer (`Apps/Viewer/ViewerExtensionPoint.swift`): a connect-window
+  section, Settings › Picture rows, View-menu items, the dial's video
+  decoders, and the dial's controller before `start`.
+- `AppPaths` reads the app's `GlassActAppFolder` Info.plist string (default
+  "Glass Act"), so a fork's Host keeps its identities and approvals apart
+  from a stock one's.

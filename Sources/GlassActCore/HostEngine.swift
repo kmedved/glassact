@@ -886,6 +886,41 @@ public final class HostEngine: @unchecked Sendable {
         kfOut?.deallocate()
     }
 
+    // MARK: - darko-display extensions (§15)
+
+    /// DARKO_EXT (0xDA) from the viewer: (sub-op, payload), on the engine
+    /// queue. Not held for the handshake (`waitsForHandshake`): a viewer
+    /// sends its mode ahead of HELLO_OK, so it applies before the first
+    /// encode tick.
+    public var onDarkoExtension: ((_ sub: UInt8, _ body: [UInt8]) -> Void)?
+    /// DARKO_EXT to the viewer, once this engine's HELLO went out. A stock
+    /// viewer skips the type by its length.
+    public func sendDarkoExtension(sub: UInt8, body: [UInt8]) {
+        guard state == .helloSent || state == .running else { return }
+        sendControl(.darkoExtension(sub: sub, body: body))
+    }
+    /// The cold start's q90 lossy first paint ahead of its lossless keyframe
+    /// (§4.7). Off, the first picture is the lossless keyframe alone. Set
+    /// before the first encode tick; every engine (an in-session rebuild
+    /// too) starts with it on.
+    public var lossyFirstPaintEnabled = true
+    /// Holds the session on lossless tiles: no region forms (`formRegion`),
+    /// and turning it on dissolves a live one — tiles whose ACKed canvas
+    /// matches are revealed, the rest repainted losslessly. Engine queue.
+    public var videoSuppressed = false {
+        didSet { if videoSuppressed { dissolveRegion() } }
+    }
+    /// Floor under a region's quiet limit, in ticks (nil = upstream's
+    /// adaptive limit alone). Raising it delays the lossless settle; the
+    /// wall-time dissolve in `tick` scales from the same limit. Applies to
+    /// the next region formed and raises a live one's limit.
+    public var regionQuietFloorTicks: Int? {
+        didSet { if regionActive { regionQuietLimit = max(regionQuietLimit, regionQuietFloor) } }
+    }
+    /// `regionQuietFloorTicks`, bounded (an hour at 20 fps) so the wall-time
+    /// scaling can't overflow.
+    var regionQuietFloor: Int { min(max(regionQuietFloorTicks ?? 0, 0), 72_000) }
+
     // MARK: - Control plane
 
     public func start(nowUS: UInt64) {
@@ -1035,6 +1070,8 @@ public final class HostEngine: @unchecked Sendable {
                                           limitedSinceUS: limitedSinceUS)
             case let .syncRequest(region, generation):
                 noteSyncRequest(region: region, generation: generation)
+            case let .darkoExtension(sub, body):
+                onDarkoExtension?(sub, body)
             case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice, .hostDisplay, .displayList, .displaySelected:
                 break // host-originated / not addressed to the host
             }
@@ -1439,8 +1476,10 @@ public final class HostEngine: @unchecked Sendable {
         // ordered stream — a full picture in a blink, transient by
         // construction (see KeyframeCodec.webpLossyStriped).
         if !firstBatchSent && coldStartKeyframes && !kfActive {
-            sendLossyFirstPaint(c0: 0, r0: 0, c1: grid.cols - 1, r1: grid.rows - 1,
-                                frame: frame, bytesPerRow: bytesPerRow)
+            if lossyFirstPaintEnabled {
+                sendLossyFirstPaint(c0: 0, r0: 0, c1: grid.cols - 1, r1: grid.rows - 1,
+                                    frame: frame, bytesPerRow: bytesPerRow)
+            }
             if sendKeyframe(c0: 0, r0: 0, c1: grid.cols - 1, r1: grid.rows - 1,
                             frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS) {
                 firstBatchSent = true

@@ -9,6 +9,8 @@ import GlassActSession
 /// and one button to cancel.
 struct ConnectView: View {
     @Bindable var model: ConnectModel
+    /// A fork's sections (`ViewerExtension.connectSection`), below Nearby.
+    var extraSections: [AnyView] = []
     var onContentSizeChanged: () -> Void = {}
 
     var body: some View {
@@ -69,6 +71,7 @@ struct ConnectView: View {
                 .transition(.opacity)
             }
             nearbySection
+            ForEach(extraSections.indices, id: \.self) { extraSections[$0] }
             VStack(alignment: .leading, spacing: 6) {
                 SectionLabel("Address")
                 TextField("Address", text: $model.host, prompt: Text("Name or IP address"))

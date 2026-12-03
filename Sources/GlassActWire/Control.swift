@@ -369,6 +369,10 @@ public enum ControlMessage: Equatable, Sendable {
     /// host → viewer: the answer to one
     /// DISPLAY_SELECT (not to 0, which is answered by DISPLAY_LIST). Type 0x62.
     case displaySelected(WireDisplaySelection)
+    /// darko-display extension (§15), either direction: a sub-op byte, then
+    /// a sub-op payload this package never interprets. Stock peers skip the
+    /// unknown type by its length. Type 0xDA.
+    case darkoExtension(sub: UInt8, body: [UInt8])
     /// Single-window mode — viewer → host: a window-chrome action on the
     /// shared window:
     ///   1 fullscreen  — toggle the host window full-screen (via Accessibility);
@@ -499,6 +503,7 @@ public enum ControlMessage: Equatable, Sendable {
         case .displayList: 0x60
         case .displaySelect: 0x61
         case .displaySelected: 0x62
+        case .darkoExtension: 0xDA
         }
     }
 
@@ -722,6 +727,9 @@ public enum ControlMessage: Equatable, Sendable {
             body.writeU8(r.pointerPlaced ? 1 : 0)
             body.writeU32(UInt32(bitPattern: r.pointerX))
             body.writeU32(UInt32(bitPattern: r.pointerY))
+        case let .darkoExtension(sub, payload):
+            body.writeU8(sub)
+            body.writeBytes(payload)
         }
         return body.bytes
     }
@@ -945,6 +953,10 @@ public enum ControlMessage: Equatable, Sendable {
                 requestedID: req, status: status, displayID: id, x: Int32(bitPattern: x), y: Int32(bitPattern: y),
                 width: w, height: h, pictureWidth: pw, pictureHeight: ph, pointerPlaced: placed == 1,
                 pointerX: Int32(bitPattern: px), pointerY: Int32(bitPattern: py)))
+        case 0xDA:
+            guard let sub = r.readU8() else { return nil }
+            let payload = unsafe r.readBytes(r.remaining).map { unsafe [UInt8]($0) } ?? []
+            return .darkoExtension(sub: sub, body: payload)
         default:
             return nil
         }
@@ -954,6 +966,7 @@ public enum ControlMessage: Equatable, Sendable {
     /// using its declared length.
     public static func isKnownType(_ t: UInt8) -> Bool {
         (0x01...0x1E).contains(t) || (0x60...0x62).contains(t) // 0x60–0x62: display choice (§4.10)
+            || t == 0xDA // darko-display extension (§15)
     }
 }
 

@@ -582,11 +582,17 @@ public final class ViewerController: @unchecked Sendable {
     /// Main thread: an offset fetch is on its way back from the engine's queue.
     private var offsetFetchPending = false
 
+    /// Main thread: every flip the present path reports to `recordGlassToGlass`
+    /// — its capture timestamps (the Host's clock, raw) and the Viewer's
+    /// `MonotonicClock` at the flip (DESIGN §15: audio lip sync).
+    public var onPicturePresented: ((_ captureTimestampsUS: [UInt64], _ presentedUS: UInt64) -> Void)?
+
     /// Called by the present path (main thread) as a frame flips, with its
     /// capture timestamps (the Host's clock) and the Viewer's `MonotonicClock`
     /// at the flip. Dropped until the clock offset is known, which this then
     /// fetches at once rather than at the next 2 s refresh.
     public func recordGlassToGlass(captureTimestampsUS: [UInt64], presentedUS: UInt64) {
+        onPicturePresented?(captureTimestampsUS, presentedUS)
         guard !captureTimestampsUS.isEmpty else { return }
         guard let offset = hostClockOffsetUS else {
             fetchHostClockOffset()

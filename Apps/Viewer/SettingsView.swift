@@ -10,6 +10,8 @@ struct SettingsView: View {
     let viewerFingerprint: String
     let knownHosts: KnownHosts
     let nearby: NearbyHosts
+    /// A fork's rows (`ViewerExtension.settingsPictureSection`), end of Picture.
+    var pictureExtras: [AnyView] = []
     var onForgetHost: (_ key: String, _ fingerprint: String) -> Void = { _, _ in }
     @State private var clipboard = NSPasteboard.general.accessBehavior
     @State private var hosts: [(key: String, fingerprint: String)] = []
@@ -32,6 +34,7 @@ struct SettingsView: View {
                 }
                 Toggle("Fill the screen in full screen", isOn: $settings.fullScreenReshapesHost)
                 Toggle("Use AV1 video", isOn: $settings.videoAV1)
+                ForEach(pictureExtras.indices, id: \.self) { pictureExtras[$0] }
             } header: {
                 Text("Picture")
             } footer: {

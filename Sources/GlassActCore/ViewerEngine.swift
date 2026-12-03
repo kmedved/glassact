@@ -372,6 +372,20 @@ public final class ViewerEngine: @unchecked Sendable {
         overlayOn[t] && Serial.newer(overlaySeq[t], than: tileSeq[t])
     }
 
+    // MARK: - darko-display extensions (§15)
+
+    /// Every HELLO (the first and each in-session re-HELLO), with its caps,
+    /// on the apply queue — before this engine answers it, so a DARKO_EXT
+    /// sent from here reaches the host ahead of HELLO_OK on the ordered
+    /// control stream.
+    public var onHello: ((_ hostCaps: UInt32) -> Void)?
+    /// DARKO_EXT (0xDA) from the host: (sub-op, payload), on the apply queue.
+    public var onDarkoExtension: ((_ sub: UInt8, _ body: [UInt8]) -> Void)?
+    /// DARKO_EXT to the host. A stock host skips the type by its length.
+    public func sendDarkoExtension(sub: UInt8, body: [UInt8]) {
+        sendControl(.darkoExtension(sub: sub, body: body))
+    }
+
     // MARK: - Control plane
 
     public func handleControl(_ data: Data, nowUS: UInt64) {
@@ -384,6 +398,7 @@ public final class ViewerEngine: @unchecked Sendable {
             switch message {
             case let .hello(ver, width, height, tileSize, pixfmt, hostCaps):
                 self.hostCaps = hostCaps
+                onHello?(hostCaps)
                 milestones.hellos += 1
                 if milestones.firstHelloUS == 0 { milestones.firstHelloUS = max(nowUS, 1) }
                 // In-session geometry change (§4.10): a HELLO while already running
@@ -514,6 +529,8 @@ public final class ViewerEngine: @unchecked Sendable {
                 onHostNotice?(code)
             case let .hostDisplay(width, height):
                 onHostDisplay?(Int(width), Int(height))
+            case let .darkoExtension(sub, body):
+                onDarkoExtension?(sub, body)
             case .helloOK, .ack, .pong, .scrollAck, .pauseHint, .keyframeAck, .deltaNack,
                  .resize, .input, .quality, .windowSelect, .viewerLog, .textInput, .agentState, .uiTreeRequest,
                  .viewerInfo, .syncRequest, .received, .viewerBye, .displaySelect:

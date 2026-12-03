@@ -1,5 +1,5 @@
 public import CoreGraphics
-import Foundation
+public import Foundation
 #if os(macOS)
 import SystemConfiguration
 #endif
@@ -99,6 +99,12 @@ public final class ViewerSession: @unchecked Sendable {
     public var onCursorImage: ((_ image: CGImage, _ hotspot: CGPoint, _ scale: Int) -> Void)?
     /// Main: the host's clipboard changed (format 1 = UTF-8 text).
     public var onClipboard: ((_ format: UInt8, _ data: [UInt8]) -> Void)?
+    /// `queue`: bytes from the host's darko stream (DESIGN §15), in order, with
+    /// their `MonotonicClock` arrival time, stamped before any hop. Set before
+    /// `start`. A consumer hops off `queue` at once (it is the apply queue).
+    public var onDarkoStream: ((_ data: Data, _ arrivalUS: UInt64) -> Void)?
+    /// `queue`: the darko stream ended mid-session (a partial message is garbage).
+    public var onDarkoStreamReset: (() -> Void)?
 
     /// Main, valid inside onConnectionFailed: why the dial ended, and whether
     /// it looked like a host waiting on its user to approve this viewer.
@@ -222,6 +228,13 @@ public final class ViewerSession: @unchecked Sendable {
         }
         transport.onVideoReset = { [weak engine] in
             engine?.resetVideoStream()
+        }
+        transport.onDarkoStream = { [weak self] data in
+            let arrivalUS = MonotonicClock.nowUS
+            self?.onDarkoStream?(data, arrivalUS)
+        }
+        transport.onDarkoStreamReset = { [weak self] in
+            self?.onDarkoStreamReset?()
         }
         // All transport callbacks fire on `queue`.
         transport.onState = { [weak self] state in

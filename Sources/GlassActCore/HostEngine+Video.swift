@@ -79,7 +79,7 @@ extension HostEngine {
     /// Forms the full-screen region (trimmed to even pixel dimensions —
     /// HEVC 4:2:0 needs them) and submits its first frame as a sync frame.
     func formRegion(frame: UnsafeRawBufferPointer, bytesPerRow: Int, nowUS: UInt64) {
-        guard let factory = videoEncoderFactory, !videoStalled else { return }
+        guard let factory = videoEncoderFactory, !videoStalled, !videoSuppressed else { return }
         let c0 = 0, r0 = 0
         var c1 = grid.cols - 1
         var r1 = grid.rows - 1
@@ -95,8 +95,8 @@ extension HostEngine {
         // quiet limit undershot the workload's gaps — escalate it so the
         // region survives them (each avoided dissolve saves a lossless
         // repaint); a re-form after a long calm resets the limit.
-        regionQuietLimit = videoTickCounter - lastDissolveTick <= Self.videoReformWindowTicks
-            ? Self.videoQuietTicksMax : Self.videoQuietTicksLimit
+        regionQuietLimit = max(videoTickCounter - lastDissolveTick <= Self.videoReformWindowTicks
+            ? Self.videoQuietTicksMax : Self.videoQuietTicksLimit, regionQuietFloor)
         // Try negotiated codecs in preference order; a codec whose encoder
         // won't start simply yields to the next.
         regionGeneration &+= 1
