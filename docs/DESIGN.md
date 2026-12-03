@@ -1930,18 +1930,83 @@ present path passes to `recordGlassToGlass`: the frame's capture timestamps
 (the Host's clock) and the Viewer's time at the flip.
 
 **Apps.** The apps stay upstream's sources; a fork adds behaviour through
-two extension points and replaces only their one-line default factories
-(`makeHostExtensions`, `makeViewerExtensions`, which return none here):
-- Host (`Apps/Host/HostExtensionPoint.swift`): `HostExtension` (main thread:
-  launch, status-menu items) and its `HostSessionExtension`, whose
-  `configure(engine:transport:controls:)` runs on every engine the Host
-  builds, before its HELLO, and `wrapEncoder` on each video encoder; plus
-  session start and end, an auto-scale veto (§4.9), capture-target changes,
-  and `HostControls.setCaptureScale` to bring a halved or scaled capture
-  back to full size, or scale it, in session.
-- Viewer (`Apps/Viewer/ViewerExtensionPoint.swift`): a connect-window
-  section, Settings › Picture rows, View-menu items, the dial's video
-  decoders, and the dial's controller before `start`.
-- `AppPaths` reads the app's `GlassActAppFolder` Info.plist string (default
-  "Glass Act"), so a fork's Host keeps its identities and approvals apart
-  from a stock one's.
+two extension points and replaces only their one-line default factories,
+`makeHostExtensions` (`Apps/Host/HostExtensions+Default.swift`) and
+`makeViewerExtensions` (`Apps/Viewer/ViewerExtensions+Default.swift`),
+which return none here: a fork's project compiles its own definitions in
+place of those two files. With none, every call site below is a no-op.
+
+*Host* (`Apps/Host/HostExtensionPoint.swift`). `HostExtension`, main
+thread: `hostDidLaunch(_:)` once, at the end of
+`applicationDidFinishLaunching`, after the Host started listening;
+`statusMenuItems()`, the status menu's Options section, each time it
+opens; and `session`, its `HostSessionExtension`, read once at launch.
+The session half, each hook on the queue it names:
+- `sessionBegan(transport:)` (main) at the transport's `.ready`, where the
+  Host reads the peer for AgentAccess, so `transport.peerCertificate` (an
+  agent or not) and `remoteAddress` are known; it comes before the
+  engine's start is queued. `sessionEnded()` (main) pairs with it: only a
+  session that began ends.
+- `configure(engine:transport:controls:)` (encodeQueue) on every engine
+  the Host builds, the session's first and each in-session rebuild
+  (resize, display pick, auto-scale): always after `sessionBegan` and
+  before that engine's `start` (its HELLO). An engine made before `.ready`
+  is configured at the `.ready` hop, one made after as it is made. Flags
+  and callbacks don't carry over from the engine it replaces.
+- `wrapEncoder(_:)` (encodeQueue): each video encoder as the engine makes
+  it, chained through every extension; returns the encoder the engine uses.
+- `allowsAutoScale()` (main): every extension must allow link pressure's
+  halved capture (§4.9) before the rung comes down.
+- `captureTargetChanged(_:)` (main): what capture shows changed, coalesced
+  per main-queue turn (the Host sets window, display and filter in either
+  order). `HostCaptureTarget` carries `windowID` (0: the full display),
+  `sharedDisplayID`, `virtualDisplayID`, and in single-window mode
+  `windowOwnerPID` / `windowOwnerName`, the picked window's app from the
+  Host's own `SCWindow` list.
+
+`HostControls`, what an extension may ask of the Host (`HostController`
+conforms):
+- `encodeQueue` (any thread): the queue the engines are confined to, where
+  `configure` and `wrapEncoder` run.
+- `baseRateLimit` (any thread): Options › Bandwidth as a `RateLimit`; each
+  engine has it before `configure`. Changing the setting in session sets
+  the running engine's `rateLimit` to it directly (stored first, as the
+  `glassact.bandwidthLimitMbit` default, then queued on `encodeQueue`), so
+  an extension that tightens the limit re-applies its own after.
+- `setCaptureScale(_:)` (main): capture at 50–99 % of the full size, or at
+  the full size (nil or 100), clearing auto-scale's rung first so a halved
+  capture comes back too. In session, full-display sessions only; a later
+  geometry change (a Viewer resize, a display pick) captures at its own
+  size.
+
+*Viewer* (`Apps/Viewer/ViewerExtensionPoint.swift`). `ViewerExtension`,
+main thread:
+- `viewerDidLaunch(_:)` once, at the end of
+  `applicationDidFinishLaunching`, after the connect window and the menus
+  were built, with the app's `ViewerAppControls` (`ViewerAppDelegate`
+  conforms): `knownHosts`, the instance the Viewer's dials read, so a key
+  remembered there is the next dial's pin; and
+  `connect(host:port:fingerprint:name:)`, a dial pinned to `fingerprint`
+  whatever was typed or remembered for that address (never trust on first
+  use), its session called `name`. Its redials keep the pin until the user
+  connects anew; it is ignored while a connection is in progress.
+- `connectSection()`: a section of the connect window below Nearby, built
+  once with the window. `settingsPictureSection()`: rows at the end of
+  Settings › Picture. `viewMenuItems()`: items at the end of the View menu,
+  built once at launch.
+- `videoDecoders(_:host:port:)`: what the next dial decodes and offers,
+  given the Viewer's own choice and the dial's address (so a fork can tell
+  a stock Host it has seen before); before that dial's `sessionWillStart`.
+- `sessionWillStart(_:host:port:)`: the dial's `ViewerController` before
+  `start`, to attach engine and session hooks (`controller.engine` is
+  confined to `controller.queue`). `sessionDidEnd()`: that controller
+  stopped, the session ended or the dial failed (a redial starts over with
+  `sessionWillStart`).
+
+*App folder.* `AppPaths.folderName` is the app's `GlassActAppFolder`
+Info.plist string, else "Glass Act" (also for an empty name, one with a
+`/`, `.` or `..`); `dataDirectory` (`~/Library/Application
+Support/<folder>`) and `logsDirectory` (`~/Library/Logs/<folder>`) follow
+it. A fork's Host sets its own, so its identity, approvals and logs stay
+apart from a stock Glass Act Host's on the same Mac. The sandboxed
+Viewer's are already in its own container.
