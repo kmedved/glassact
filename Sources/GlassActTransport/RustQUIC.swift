@@ -299,6 +299,8 @@ final class UDPSocket: @unchecked Sendable {
     private static let maxPacketsPerDrain = 64
 
     let boundPort: UInt16
+    /// The dialed peer ("192.168.1.7:4433"); "" for a listener.
+    let peerDescription: String
     private let fd: Int32
     private let queue: DispatchQueue
     private let rxBuf: UnsafeMutablePointer<UInt8>
@@ -308,15 +310,19 @@ final class UDPSocket: @unchecked Sendable {
     private let connected: Bool
 
     /// Connected client sockets receive packets without per-packet sockaddr copies.
-    var onClientPacket: ((UnsafeMutablePointer<UInt8>, Int, UInt64) -> Void)?
+    var onPacket: ((UnsafeMutablePointer<UInt8>, Int, UInt64) -> Void)?
     /// Unconnected listener sockets pass the source sockaddr by pointer (valid for the call).
     var onServerPacket: ((UnsafeMutablePointer<UInt8>, Int, UnsafePointer<sockaddr_storage>, socklen_t, UInt64) -> Void)?
     /// Fires once at the end of a `drainReadable()` batch when at least one packet was read.
     var onDrainComplete: ((UInt64) -> Void)?
+    /// `PacketTransport`: a socket's path never changes or fails on its own.
+    var onPathChange: ((PacketPathInfo) -> Void)?
+    var onFailure: ((String) -> Void)?
 
-    private init(fd: Int32, boundPort: UInt16, connected: Bool, queue: DispatchQueue) {
+    private init(fd: Int32, boundPort: UInt16, connected: Bool, queue: DispatchQueue, peerDescription: String = "") {
         self.fd = fd
         self.boundPort = boundPort
+        self.peerDescription = peerDescription
         self.connected = connected
         self.queue = queue
         self.rxBuf = .allocate(capacity: Self.rxBufferSize)
@@ -408,7 +414,9 @@ final class UDPSocket: @unchecked Sendable {
             Darwin.close(fd)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
-        return UDPSocket(fd: fd, boundPort: 0, connected: true, queue: queue)
+        let host = address.hostString
+        let peer = host.contains(":") ? "[\(host)]:\(address.port)" : "\(host):\(address.port)"
+        return UDPSocket(fd: fd, boundPort: 0, connected: true, queue: queue, peerDescription: peer)
     }
 
     func start() {
@@ -429,9 +437,11 @@ final class UDPSocket: @unchecked Sendable {
     func cancel() {
         guard !closed else { return }
         closed = true
-        onClientPacket = nil
+        onPacket = nil
         onServerPacket = nil
         onDrainComplete = nil
+        onPathChange = nil
+        onFailure = nil
         if let src = readSource {
             readSource = nil
             src.cancel()
@@ -466,7 +476,7 @@ final class UDPSocket: @unchecked Sendable {
                     break
                 }
                 readAny = true
-                onClientPacket?(rxBuf, n, nowUS)
+                onPacket?(rxBuf, n, nowUS)
                 if closed { return }
             }
         } else {
@@ -495,6 +505,25 @@ final class UDPSocket: @unchecked Sendable {
     }
 }
 
+/// A dialed (connected) socket is the default packet path (DESIGN §6.10).
+/// A listener is not one: its packets come from many peers, demuxed by
+/// `QUICServer` through `onServerPacket`.
+extension UDPSocket: PacketTransport {
+    var maxPacket: Int { RustQUICConnection.defaultMaxPacket }
+    var pathInfo: PacketPathInfo { .directUDP }
+
+    /// A socket is bound to its queue when made: `queue` must be that one.
+    func start(on queue: DispatchQueue) {
+        precondition(queue === self.queue, "a UDPSocket runs on the queue it was made with")
+        start()
+    }
+
+    func send(_ bytes: UnsafePointer<UInt8>, count: Int) {
+        guard !closed, count > 0, connected else { return }
+        _ = Darwin.send(fd, bytes, count, 0)
+    }
+}
+
 // MARK: - Rust QUIC connection wrapper
 
 /// Serial-queue-confined wrapper around `gq_conn_t`, handling packet transmission,
@@ -513,13 +542,26 @@ final class RustQUICConnection: @unchecked Sendable {
     /// First 8 bytes of `localCID` as an unaligned little-endian `UInt64` for zero-alloc
     /// short-header demux on `QUICServer`.
     let localCID64: UInt64
-    var peerAddress: UDPAddress
+    /// Listener egress: where packets go. Moves only on an authenticated,
+    /// confirmed packet from a new source (`receiveOnly(…from:fromLen:)`, §13);
+    /// `private(set)` so nothing else can move it. Unused on a path.
+    private(set) var peerAddress: UDPAddress
+
+    /// Where a connection's packets go: a listener socket (to `peerAddress`),
+    /// or a connected path (DESIGN §6.10).
+    enum Egress {
+        case listener(UDPSocket, UDPAddress)
+        case path(any PacketTransport)
+    }
 
     private var raw: OpaquePointer?
     private let txBuf: UnsafeMutablePointer<UInt8>
     private let streamReadBuf: UnsafeMutablePointer<UInt8>
     private let streamIDsBuf: UnsafeMutablePointer<UInt64>
+    /// Listener egress (weak: the server owns its sockets).
     private weak var socket: UDPSocket?
+    /// Path egress (weak: the transport or server owns the path).
+    private weak var path: (any PacketTransport)?
 
     private var protocolTimer: (any DispatchSourceTimer)?
     private var scheduledDeadlineUS: UInt64 = .max
@@ -541,14 +583,21 @@ final class RustQUICConnection: @unchecked Sendable {
 
     private init(
         raw: OpaquePointer,
-        peerAddress: UDPAddress,
         queue: DispatchQueue,
-        socket: UDPSocket
+        egress: Egress
     ) {
         self.raw = raw
-        self.peerAddress = peerAddress
+        switch egress {
+        case let .listener(socket, address):
+            self.peerAddress = address
+            self.socket = socket
+            self.path = nil
+        case let .path(path):
+            self.peerAddress = UDPAddress(storage: sockaddr_storage(), length: 0)
+            self.socket = nil
+            self.path = path
+        }
         self.queue = queue
-        self.socket = socket
         self.txBuf = .allocate(capacity: Self.txBufferSize)
         self.streamReadBuf = .allocate(capacity: Self.streamReadBufferSize)
         self.streamIDsBuf = .allocate(capacity: Self.maxPolledStreams)
@@ -572,14 +621,16 @@ final class RustQUICConnection: @unchecked Sendable {
         streamIDsBuf.deallocate()
     }
 
+    /// `maxPacket`: the largest UDP payload either side may send (rust/quic
+    /// advertises it as `max_udp_payload_size`; at least 1200): the path's.
     static func makeClient(
         alpns: [String],
         identity: SecIdentity?,
         serverName: String?,
         idleTimeoutMS: UInt64 = UInt64(QUICTransport.idleTimeoutMS),
-        peerAddress: UDPAddress,
+        maxPacket: Int = defaultMaxPacket,
+        path: any PacketTransport,
         queue: DispatchQueue,
-        socket: UDPSocket,
         verifyPeer: @escaping (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool
     ) -> RustQUICConnection? {
         let alpnsWire = QUICCryptoContext.encodeALPNs(alpns)
@@ -599,7 +650,7 @@ final class RustQUICConnection: @unchecked Sendable {
                         server_name: sniBuf.baseAddress.map { UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self) },
                         server_name_len: sniBuf.count,
                         require_client_auth: false,
-                        max_packet: Self.defaultMaxPacket,
+                        max_packet: maxPacket,
                         max_idle_timeout_ms: idleTimeoutMS,
                         initial_max_data: 0,
                         initial_max_stream_data_bidi: 0,
@@ -613,7 +664,7 @@ final class RustQUICConnection: @unchecked Sendable {
             }
         }
         guard let ptr else { return nil }
-        return RustQUICConnection(raw: ptr, peerAddress: peerAddress, queue: queue, socket: socket)
+        return RustQUICConnection(raw: ptr, queue: queue, egress: .path(path))
     }
 
     static func makeServer(
@@ -621,9 +672,9 @@ final class RustQUICConnection: @unchecked Sendable {
         identity: SecIdentity,
         requireClientAuth: Bool,
         idleTimeoutMS: UInt64 = UInt64(QUICTransport.idleTimeoutMS),
-        peerAddress: UDPAddress,
+        maxPacket: Int = defaultMaxPacket,
+        egress: Egress,
         queue: DispatchQueue,
-        socket: UDPSocket,
         verifyPeer: @escaping (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool
     ) -> RustQUICConnection? {
         let alpnsWire = QUICCryptoContext.encodeALPNs(alpns)
@@ -642,7 +693,7 @@ final class RustQUICConnection: @unchecked Sendable {
                     server_name: nil,
                     server_name_len: 0,
                     require_client_auth: requireClientAuth,
-                    max_packet: Self.defaultMaxPacket,
+                    max_packet: maxPacket,
                     max_idle_timeout_ms: idleTimeoutMS,
                     initial_max_data: 0,
                     initial_max_stream_data_bidi: 0,
@@ -655,7 +706,7 @@ final class RustQUICConnection: @unchecked Sendable {
             }
         }
         guard let ptr else { return nil }
-        return RustQUICConnection(raw: ptr, peerAddress: peerAddress, queue: queue, socket: socket)
+        return RustQUICConnection(raw: ptr, queue: queue, egress: egress)
     }
 
     static func peekDCID(_ pkt: UnsafePointer<UInt8>, count: Int) -> (dcid: Data, isInitial: Bool)? {
@@ -807,15 +858,42 @@ final class RustQUICConnection: @unchecked Sendable {
     func receiveOnly(_ bytes: UnsafeMutablePointer<UInt8>, count: Int, nowUS: UInt64) -> Bool {
         guard let raw else { return false }
         let accepted = gq_recv(raw, nowUS, bytes, count)
-        if accepted {
-            if !notifiedEstablished || !notifiedConfirmed || gq_is_closed(raw) {
-                batchDirty = false
-                stepAfterInput(nowUS: nowUS)
-            } else {
-                batchDirty = true
-            }
-        }
+        if accepted { stepOrBatch(raw, nowUS: nowUS) }
         return accepted
+    }
+
+    /// Listener ingress (§13): whether a packet from a new source address
+    /// moves `peerAddress` there. Only when rust/quic authenticated it
+    /// (`gq_recv` is true only once AEAD opened a packet number it hadn't
+    /// seen) AND the handshake is confirmed: Initial keys derive from the
+    /// client's DCID, so before confirmation anyone who saw it can forge one.
+    @inline(__always)
+    static func adoptsSource(accepted: Bool, confirmed: Bool) -> Bool { accepted && confirmed }
+
+    /// Listener ingress: `receiveOnly`, following the peer to `from` only as
+    /// `adoptsSource` allows (NAT rebinding), before anything is flushed. A
+    /// spoofed or forged packet from another address never redirects the
+    /// session; until confirmation the address stays the first Initial's.
+    @discardableResult
+    func receiveOnly(_ bytes: UnsafeMutablePointer<UInt8>, count: Int, nowUS: UInt64,
+                     from: UnsafePointer<sockaddr_storage>, fromLen: socklen_t) -> Bool {
+        guard let raw else { return false }
+        let accepted = gq_recv(raw, nowUS, bytes, count)
+        if Self.adoptsSource(accepted: accepted, confirmed: accepted && gq_is_confirmed(raw)) {
+            peerAddress.updateIfDifferent(from: from, length: fromLen)
+        }
+        if accepted { stepOrBatch(raw, nowUS: nowUS) }
+        return accepted
+    }
+
+    @inline(__always)
+    private func stepOrBatch(_ raw: OpaquePointer, nowUS: UInt64) {
+        if !notifiedEstablished || !notifiedConfirmed || gq_is_closed(raw) {
+            batchDirty = false
+            stepAfterInput(nowUS: nowUS)
+        } else {
+            batchDirty = true
+        }
     }
 
     func finishReceiveBatch(nowUS: UInt64) {
@@ -826,7 +904,13 @@ final class RustQUICConnection: @unchecked Sendable {
 
     func flush(nowUS: UInt64 = MonotonicClock.nowUS) {
         guard let raw else { return }
-        if let sock = socket {
+        if let path {
+            while true {
+                let n = gq_poll_transmit(raw, nowUS, txBuf, Self.txBufferSize)
+                if n == 0 { break }
+                path.send(txBuf, count: n)
+            }
+        } else if let sock = socket {
             while true {
                 let n = gq_poll_transmit(raw, nowUS, txBuf, Self.txBufferSize)
                 if n == 0 { break }
@@ -877,6 +961,7 @@ final class RustQUICConnection: @unchecked Sendable {
         keepAliveArmed = false
         batchDirty = false
         socket = nil
+        path = nil
         onEstablished = nil
         onConfirmed = nil
         onClosed = nil

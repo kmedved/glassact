@@ -1,0 +1,538 @@
+import Darwin
+import Foundation
+import GlassActSync
+import GlassActTestSupport
+import Testing
+@testable import GlassActTransport
+
+/// DESIGN §6.10, §13 — QUIC over an attached packet path, admitted under the
+/// remote policy: approved keys only (`authorizeRemotePeer`, nil refuses
+/// all), the one-connection ALPN only, never the local policy's prompt or
+/// sign-in. Paths are in-memory (`LoopbackPacketTransport`); the QUIC is real.
+@Suite struct QUICRemoteAdmissionTests {
+    @Suite(.serialized, .tags(.quic), .notInFastLane) struct OverPath {
+        @Test func approvedRemoteKeyConnects() throws {
+            let h = try RemoteHarness(remote: .approve)
+            defer { h.server.cancel() }
+            let controlBytes = Atomic<Int>(0)
+            let hostDatagrams = Atomic<Int>(0)
+            let viewerPathChanges = Atomic<Int>(0)
+            let (viewerEnd, hostEnd) = LoopbackPacketTransport.pair()
+            h.server.attach(path: hostEnd, admission: .remotePinnedOnly)
+            let dial = h.dial(over: viewerEnd) { client in
+                client.onControl = { controlBytes.add($0.count, ordering: .relaxed) }
+                client.onPathChange = { _ in viewerPathChanges.add(1, ordering: .relaxed) }
+            }
+            defer { dial.client.cancel() }
+            guard dial.ready, let host = h.host(after: 5) else {
+                Issue.record("the approved key didn't connect: \(dial.client.lastFailReason)")
+                return
+            }
+            #expect(host.pathInfo.isRemotePath)
+            #expect(host.pathInfo.kind == .ice)
+            #expect(dial.client.pathInfo.kind == .ice)
+            #expect(host.remoteAddress == hostEnd.peerDescription)
+            #expect(h.localAsked.load(ordering: .relaxed) == 0, "the local policy is never asked")
+            #expect(h.remoteAsked.load(ordering: .relaxed) >= 1)
+
+            h.serverQueue.sync { host.onDatagram = { _ in hostDatagrams.add(1, ordering: .relaxed) } }
+            host.sendControl(Data(repeating: 7, count: 64))
+            dial.client.sendDatagram(Data(repeating: 9, count: 300))
+            #expect(Wait.until(5) { controlBytes.load(ordering: .relaxed) == 64 && hostDatagrams.load(ordering: .relaxed) == 1 })
+
+            // A path change reaches the transport; a remote session stays remote whatever the path says.
+            hostEnd.simulatePathChange(PacketPathInfo(kind: .ice, route: .relayed, relayProtocol: .tls, isRemotePath: false))
+            #expect(Wait.until(2) { host.pathInfo.route == .relayed })
+            #expect(host.pathInfo.relayProtocol == .tls && host.pathInfo.isRemotePath)
+            viewerEnd.simulatePathChange(PacketPathInfo(kind: .ice, route: .relayed, relayProtocol: .udp, isRemotePath: true))
+            #expect(Wait.until(2) { viewerPathChanges.load(ordering: .relaxed) == 1 })
+            #expect(dial.client.pathInfo.route == .relayed)
+
+            // The session's end cancels its path, and the server forgets it.
+            dial.client.cancel()
+            #expect(Wait.until(5) { hostEnd.isCancelled && h.server.testAttachedPaths() == 0 })
+            #expect(viewerEnd.isCancelled)
+        }
+
+        @Test func unknownRemoteKeyIsRefusedWithoutAskingTheLocalPolicy() throws {
+            let h = try RemoteHarness(remote: .refuse, localAllows: true)
+            defer { h.server.cancel() }
+            let (viewerEnd, hostEnd) = LoopbackPacketTransport.pair()
+            h.server.attach(path: hostEnd, admission: .remotePinnedOnly)
+            let dial = h.dial(over: viewerEnd)
+            defer { dial.client.cancel() }
+            #expect(!dial.ready)
+            #expect(dial.ended, "the refusal ends the dial promptly")
+            #expect(h.remoteAsked.load(ordering: .relaxed) >= 1)
+            #expect(h.localAsked.load(ordering: .relaxed) == 0, "no prompt: the local policy is never asked")
+            #expect(h.transports.load(ordering: .relaxed) == 0)
+        }
+
+        @Test(arguments: [QUICTransport.signInALPN, QUICTransport.alpn])
+        func signInAndLegacyALPNsAreRefused(alpn: String) throws {
+            let h = try RemoteHarness(remote: .approve)
+            defer { h.server.cancel() }
+            let outcome = h.rawHandshake(alpns: [alpn])
+            #expect(outcome.closed, "the handshake fails")
+            #expect(!outcome.established)
+            #expect(h.signInAsked.load(ordering: .relaxed) == 0, "the sign-in handler never runs")
+            #expect(h.localAsked.load(ordering: .relaxed) == 0)
+            #expect(h.transports.load(ordering: .relaxed) == 0)
+        }
+
+        @Test func nilRemoteAuthorizerRefusesEveryone() throws {
+            let h = try RemoteHarness(remote: nil, localAllows: true)
+            defer { h.server.cancel() }
+            let (viewerEnd, hostEnd) = LoopbackPacketTransport.pair()
+            h.server.attach(path: hostEnd, admission: .remotePinnedOnly)
+            let dial = h.dial(over: viewerEnd)
+            defer { dial.client.cancel() }
+            #expect(!dial.ready)
+            #expect(dial.ended)
+            #expect(h.localAsked.load(ordering: .relaxed) == 0)
+            #expect(h.transports.load(ordering: .relaxed) == 0)
+        }
+
+        /// A 1200-byte path (ICE/TURN): the Initial is exactly 1200, nothing
+        /// either side sends exceeds it under a 5 MB datagram burst plus a video burst.
+        @Test func mtu1200BurstStaysUnderThePathCeiling() throws {
+            let h = try RemoteHarness(remote: .approve)
+            defer { h.server.cancel() }
+            let datagrams = Atomic<Int>(0)
+            let videoBytes = Atomic<Int>(0)
+            let (viewerEnd, hostEnd) = LoopbackPacketTransport.pair(maxPacket: 1200)
+            h.server.attach(path: hostEnd, admission: .remotePinnedOnly)
+            let dial = h.dial(over: viewerEnd) { client in
+                client.onDatagram = { _ in datagrams.add(1, ordering: .relaxed) }
+                client.onVideo = { videoBytes.add($0.count, ordering: .relaxed) }
+            }
+            defer { dial.client.cancel() }
+            guard dial.ready, let host = h.host(after: 5) else {
+                Issue.record("no session over the 1200-byte path")
+                return
+            }
+            #expect(viewerEnd.firstSent.load(ordering: .relaxed) == 1200, "the Initial is padded to exactly 1200")
+            #expect(host.maxDatagramSize == 1168, "1200 − short header (1 + 8 + 4) − tag (16) − frame (3)")
+            #expect(dial.client.maxDatagramSize == 1168)
+
+            let size = host.maxDatagramSize
+            let batches = (5_000_000 / size + 499) / 500
+            let sent = batches * 500 // ≥ 5 MB
+            let payload = Data(repeating: 0xAB, count: size)
+            for _ in 0..<batches {
+                host.sendDatagrams([Data](repeating: payload, count: 500))
+            }
+            let video = 1_000_000
+            host.sendVideo(Data(repeating: 0x56, count: video))
+            var last = -1
+            let deadline = Date().addingTimeInterval(20)
+            while Date() < deadline { // until delivery stops moving
+                Thread.sleep(forTimeInterval: 0.25)
+                let now = datagrams.load(ordering: .relaxed)
+                if (now >= sent && videoBytes.load(ordering: .relaxed) == video) || now == last { break }
+                last = now
+            }
+            let got = datagrams.load(ordering: .relaxed)
+            #expect(got * 100 >= sent * 90, "delivered \(got)/\(sent) over a lossless path")
+            #expect(Wait.until(10) { videoBytes.load(ordering: .relaxed) == video }, "the video stream arrives whole")
+            #expect(hostEnd.largestSent.load(ordering: .relaxed) == 1200, "bulk fills packets to the ceiling")
+            #expect(viewerEnd.largestSent.load(ordering: .relaxed) <= 1200)
+            #expect(hostEnd.oversize.load(ordering: .relaxed) == 0 && viewerEnd.oversize.load(ordering: .relaxed) == 0)
+        }
+
+        /// A path session's connection ID arriving on the direct listener is
+        /// dropped there (and the reverse is a pointer compare too).
+        @Test func crossIngressConnectionIDIsDropped() throws {
+            let h = try RemoteHarness(remote: .approve, listen: true)
+            defer { h.server.cancel() }
+            let controlBytes = Atomic<Int>(0)
+            let (viewerEnd, hostEnd) = LoopbackPacketTransport.pair()
+            h.server.attach(path: hostEnd, admission: .remotePinnedOnly)
+            let dial = h.dial(over: viewerEnd) { client in
+                client.onControl = { controlBytes.add($0.count, ordering: .relaxed) }
+            }
+            defer { dial.client.cancel() }
+            guard dial.ready, let host = h.host(after: 5), let port = h.server.port else {
+                Issue.record("no session over the path")
+                return
+            }
+            dial.client.sendDatagram(Data(repeating: 1, count: 100)) // a fresh 1-RTT packet to replay
+            #expect(Wait.until(2) { viewerEnd.lastShortHeader() != nil })
+            guard let genuine = viewerEnd.lastShortHeader() else { return }
+
+            let injector = try TestUDPSocket(family: AF_INET, host: "127.0.0.1")
+            defer { injector.close() }
+            for _ in 0..<5 { injector.send(genuine, toHost: "127.0.0.1", port: port) }
+            #expect(Wait.until(2) { h.server.testCrossIngressDrops() == 5 })
+            host.sendControl(Data(repeating: 3, count: 32))
+            #expect(injector.receiveCount(within: 0.5) == 0, "the listener never answers for a path session")
+            #expect(Wait.until(3) { controlBytes.load(ordering: .relaxed) == 32 }, "the session carries on over its path")
+            #expect(!h.serverQueue.sync { host.isFinished })
+        }
+
+        /// At most `maxPaths` attached at once; a path that fails before a
+        /// session is forgotten and cancelled.
+        @Test func attachedPathsAreBounded() throws {
+            let h = try RemoteHarness(remote: .approve)
+            defer { h.server.cancel() }
+            var ends: [LoopbackPacketTransport] = []
+            for _ in 0..<(QUICServer.maxPaths + 1) {
+                let (_, hostEnd) = LoopbackPacketTransport.pair()
+                ends.append(hostEnd)
+                h.server.attach(path: hostEnd, admission: .remotePinnedOnly)
+            }
+            #expect(h.server.testAttachedPaths() == QUICServer.maxPaths)
+            #expect(ends.last?.isCancelled == true, "one past the cap is cancelled at once")
+            #expect(ends.dropLast().allSatisfy { !$0.isCancelled })
+            ends[0].simulateFailure("ICE failed")
+            #expect(Wait.until(2) { ends[0].isCancelled && h.server.testAttachedPaths() == QUICServer.maxPaths - 1 })
+            h.server.cancel()
+            #expect(Wait.until(2) { ends.allSatisfy(\.isCancelled) })
+        }
+    }
+
+    /// §13 — which listener sources are local.
+    @Suite struct LocalScopeRules {
+        @Test func ipv4() {
+            for local in ["127.0.0.1", "127.8.9.10", "10.0.0.1", "10.255.255.255", "172.16.0.1", "172.31.255.254",
+                          "192.168.1.7", "169.254.10.20", "100.64.0.1", "100.101.102.103", "100.127.255.254"] {
+                #expect(LocalScope.contains(host: local), "\(local) is local")
+            }
+            for remote in ["8.8.8.8", "1.1.1.1", "172.15.255.255", "172.32.0.1", "192.169.0.1", "100.63.255.255",
+                           "100.128.0.1", "169.253.0.1", "11.0.0.1", "0.0.0.0", "224.0.0.1"] {
+                #expect(!LocalScope.contains(host: remote), "\(remote) is remote")
+            }
+        }
+
+        @Test func ipv6() {
+            for local in ["::1", "fe80::1", "febf::1", "fc00::1", "fd7a:115c:a1e0::1234", "fdff:ffff::1",
+                          "::ffff:192.168.1.7", "::ffff:100.100.1.1", "::ffff:127.0.0.1"] {
+                #expect(LocalScope.contains(host: local, onLink: []), "\(local) is local")
+            }
+            for remote in ["2001:db8::1", "2606:4700:4700::1111", "fec0::1", "::", "::2", "::ffff:8.8.8.8",
+                           "64:ff9b::808:808", "ff02::1"] {
+                #expect(!LocalScope.contains(host: remote, onLink: []), "\(remote) is remote")
+            }
+        }
+
+        @Test func onLinkGlobalPrefixesAreLocal() {
+            func prefix(_ text: String, _ length: Int) -> LocalScope.Prefix {
+                var a = in6_addr()
+                _ = inet_pton(AF_INET6, text, &a)
+                return LocalScope.Prefix(bytes: withUnsafeBytes(of: a) { Array($0) }, length: length)
+            }
+            let onLink = [prefix("2001:db8:1:2::", 64), prefix("2a01:4f8:aaa0:fff0::", 60)]
+            #expect(LocalScope.contains(host: "2001:db8:1:2::abcd", onLink: onLink))
+            #expect(LocalScope.contains(host: "2001:db8:1:2:ffff:ffff:ffff:ffff", onLink: onLink))
+            #expect(!LocalScope.contains(host: "2001:db8:1:3::1", onLink: onLink))
+            #expect(LocalScope.contains(host: "2a01:4f8:aaa0:fffa::1", onLink: onLink), "/60: the 4th group's last digit is free")
+            #expect(!LocalScope.contains(host: "2a01:4f8:aaa0:ffe0::1", onLink: onLink))
+            #expect(!LocalScope.contains(host: "2001:db8:1:2::abcd", onLink: []))
+        }
+
+        @Test func thisMacsPrefixesAreGlobalAndBounded() {
+            for p in LocalScope.readOnLinkPrefixes() {
+                #expect(p.bytes.count == 16 && (48...128).contains(p.length))
+                #expect(p.bytes[0] & 0xE0 == 0x20, "global unicast only")
+            }
+        }
+    }
+}
+
+// MARK: - Harness
+
+/// A server whose remote policy is fixed, counting what each policy hook was asked.
+final class RemoteHarness: @unchecked Sendable {
+    enum Remote { case approve, refuse }
+
+    let server: QUICServer
+    let serverQueue = DispatchQueue(label: "test.remote.server")
+    let hostIdentity: SecIdentity
+    let hostFingerprint: String
+    let viewerIdentity: SecIdentity
+    let viewerFingerprint: String
+    let localAsked = Atomic<Int>(0)
+    let remoteAsked = Atomic<Int>(0)
+    let signInAsked = Atomic<Int>(0)
+    let transports = Atomic<Int>(0)
+    private let hostBox = Mutex<QUICTransport?>(nil)
+    private let hostReady = DispatchSemaphore(value: 0)
+
+    struct NotListening: Error {}
+
+    init(remote: Remote?, localAllows: Bool = false, listen: Bool = false) throws {
+        let hostID = try QUICLoopbackTests.makeTestIdentity()
+        let viewerID = try QUICLoopbackTests.makeTestIdentity()
+        hostIdentity = hostID.0
+        hostFingerprint = hostID.1
+        viewerIdentity = viewerID.0
+        viewerFingerprint = viewerID.1
+        let localAsked = self.localAsked
+        let remoteAsked = self.remoteAsked
+        let signInAsked = self.signInAsked
+        let approved = viewerFingerprint
+        let authorizeRemote: (@Sendable (QUICTransport.PeerCertificate) -> Bool)? = remote.map { policy in
+            { @Sendable peer in
+                remoteAsked.add(1, ordering: .relaxed)
+                return policy == .approve && peer.fingerprint == approved
+            }
+        }
+        server = try QUICServer(
+            port: 0, identity: hostIdentity, queue: serverQueue,
+            authorizePeer: { _ in
+                localAsked.add(1, ordering: .relaxed)
+                return localAllows
+            },
+            authorizeRemotePeer: authorizeRemote,
+            signIn: { _, _, _, _ in signInAsked.add(1, ordering: .relaxed) })
+        let transports = self.transports
+        let hostBox = self.hostBox
+        let hostReady = self.hostReady
+        server.onTransport = { transport in
+            transports.add(1, ordering: .relaxed)
+            hostBox.withLock { $0 = transport }
+            transport.onState = { if $0 == .ready { hostReady.signal() } }
+            transport.start()
+        }
+        if listen {
+            let listening = DispatchSemaphore(value: 0)
+            server.onReady = { listening.signal() }
+            server.start()
+            guard listening.wait(timeout: .now() + 5) == .success else { throw NotListening() }
+        }
+    }
+
+    /// The host transport once it's ready.
+    func host(after seconds: Double) -> QUICTransport? {
+        guard hostReady.wait(timeout: .now() + seconds) == .success else { return nil }
+        return hostBox.withLock { $0 }
+    }
+
+    struct Dial {
+        let client: QUICTransport
+        let ready: Bool
+        /// It reached a terminal state (refused) within the wait.
+        let ended: Bool
+    }
+
+    /// `QUICTransport.connect(path:)` with the viewer's key, pinned to the host's.
+    func dial(over path: LoopbackPacketTransport, configure: (QUICTransport) -> Void = { _ in }) -> Dial {
+        let client = QUICTransport.connect(path: path, fingerprint: hostFingerprint, identity: viewerIdentity,
+                                           queue: DispatchQueue(label: "test.remote.client"))
+        configure(client)
+        let ready = DispatchSemaphore(value: 0)
+        let ended = DispatchSemaphore(value: 0)
+        client.onState = { state in
+            switch state {
+            case .ready: ready.signal()
+            case .failed, .cancelled: ended.signal()
+            default: break
+            }
+        }
+        client.start()
+        // Whichever comes first; a refused dial ends long before the 10 s establish deadline.
+        let deadline = Date().addingTimeInterval(8)
+        while Date() < deadline {
+            if ready.wait(timeout: .now() + 0.05) == .success { return Dial(client: client, ready: true, ended: false) }
+            if ended.wait(timeout: .now() + 0.05) == .success { return Dial(client: client, ready: false, ended: true) }
+        }
+        return Dial(client: client, ready: false, ended: false)
+    }
+
+    /// A bare client connection offering `alpns` over a fresh attached path.
+    func rawHandshake(alpns: [String]) -> (established: Bool, closed: Bool) {
+        let (viewerEnd, hostEnd) = LoopbackPacketTransport.pair()
+        server.attach(path: hostEnd, admission: .remotePinnedOnly)
+        let queue = DispatchQueue(label: "test.remote.raw")
+        let closed = DispatchSemaphore(value: 0)
+        let established = Atomic<Bool>(false)
+        let connBox = Mutex<UnsafeSendableConn?>(nil)
+        let identity = viewerIdentity
+        queue.sync {
+            guard let conn = RustQUICConnection.makeClient(
+                alpns: alpns, identity: identity, serverName: nil, maxPacket: viewerEnd.maxPacket,
+                path: viewerEnd, queue: queue, verifyPeer: { _, _, _ in true }
+            ) else { return }
+            conn.onEstablished = { established.store(true, ordering: .relaxed) }
+            conn.onClosed = { _, _ in closed.signal() }
+            viewerEnd.onPacket = { [weak conn] ptr, count, nowUS in
+                conn?.receiveOnly(ptr, count: count, nowUS: nowUS)
+            }
+            viewerEnd.onDrainComplete = { [weak conn] nowUS in conn?.finishReceiveBatch(nowUS: nowUS) }
+            viewerEnd.start(on: queue)
+            conn.flush()
+            connBox.withLock { $0 = UnsafeSendableConn(conn: conn) }
+        }
+        let didClose = closed.wait(timeout: .now() + 5) == .success
+        queue.sync {
+            connBox.withLock { $0?.conn.invalidate() }
+            viewerEnd.cancel()
+        }
+        return (established.load(ordering: .relaxed), didClose)
+    }
+
+    struct UnsafeSendableConn: @unchecked Sendable { let conn: RustQUICConnection }
+}
+
+enum Wait {
+    /// Polls `condition` until it holds or `seconds` pass.
+    static func until(_ seconds: Double, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !condition() {
+            if Date() >= deadline { return false }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return true
+    }
+}
+
+// MARK: - In-memory packet path
+
+/// One end of an in-memory packet path (`pair`): what one end sends, the
+/// other receives on its queue, in order, optionally with seeded loss and a
+/// fixed delay. Records what it sent: the first packet's size (a client's
+/// Initial), the largest, any over `maxPacket`, and the last 1-RTT packet.
+final class LoopbackPacketTransport: PacketTransport, @unchecked Sendable {
+    let maxPacket: Int
+    let peerDescription: String
+    var pathInfo: PacketPathInfo { info.withLock { $0 } }
+    var onPacket: ((UnsafeMutablePointer<UInt8>, Int, UInt64) -> Void)?
+    var onDrainComplete: ((UInt64) -> Void)?
+    var onPathChange: ((PacketPathInfo) -> Void)?
+    var onFailure: ((String) -> Void)?
+
+    let firstSent = Atomic<Int>(0)
+    let largestSent = Atomic<Int>(0)
+    let oversize = Atomic<Int>(0)
+    var isCancelled: Bool { cancelled.load(ordering: .relaxed) }
+
+    private weak var peer: LoopbackPacketTransport?
+    private let info: Mutex<PacketPathInfo>
+    private let cancelled = Atomic<Bool>(false)
+    private let dropPermille: Int
+    private let delayMS: Int
+    private let rng: Mutex<UInt64>
+    private let lastShort = Mutex<[UInt8]?>(nil)
+    private struct Inbox {
+        var packets: [[UInt8]] = []
+        var queue: DispatchQueue?
+        var drainScheduled = false
+    }
+    private let inbox = Mutex(Inbox())
+
+    private init(name: String, maxPacket: Int, info: PacketPathInfo, dropPermille: Int, delayMS: Int, seed: UInt64) {
+        peerDescription = name
+        self.maxPacket = maxPacket
+        self.info = Mutex(info)
+        self.dropPermille = dropPermille
+        self.delayMS = delayMS
+        rng = Mutex(seed | 1)
+    }
+
+    /// `viewer` dials, `host` is attached to the server.
+    static func pair(maxPacket: Int = 1200, dropPermille: Int = 0, seed: UInt64 = 1, delayMS: Int = 0,
+                     info: PacketPathInfo = PacketPathInfo(kind: .ice, isRemotePath: true))
+        -> (viewer: LoopbackPacketTransport, host: LoopbackPacketTransport) {
+        let viewer = LoopbackPacketTransport(name: "loopback-viewer", maxPacket: maxPacket, info: info,
+                                             dropPermille: dropPermille, delayMS: delayMS, seed: seed)
+        let host = LoopbackPacketTransport(name: "loopback-host", maxPacket: maxPacket, info: info,
+                                           dropPermille: dropPermille, delayMS: delayMS, seed: seed &+ 1)
+        viewer.peer = host
+        host.peer = viewer
+        return (viewer, host)
+    }
+
+    func start(on queue: DispatchQueue) {
+        let pending = inbox.withLock { box -> Bool in
+            box.queue = queue
+            guard !box.packets.isEmpty, !box.drainScheduled else { return false }
+            box.drainScheduled = true
+            return true
+        }
+        if pending { queue.async { self.drain() } }
+    }
+
+    func send(_ bytes: UnsafePointer<UInt8>, count: Int) {
+        guard !isCancelled, count > 0 else { return }
+        if firstSent.load(ordering: .relaxed) == 0 { firstSent.store(count, ordering: .relaxed) }
+        if count > largestSent.load(ordering: .relaxed) { largestSent.store(count, ordering: .relaxed) }
+        if count > maxPacket { oversize.add(1, ordering: .relaxed) }
+        let packet = Array(UnsafeBufferPointer(start: bytes, count: count))
+        if bytes[0] & 0xC0 == 0x40 { lastShort.withLock { $0 = packet } }
+        if dropPermille > 0 {
+            let drop = rng.withLock { s -> Bool in
+                s ^= s << 13; s ^= s >> 7; s ^= s << 17
+                return Int(s % 1000) < dropPermille
+            }
+            if drop { return }
+        }
+        guard let peer else { return }
+        if delayMS > 0 {
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(delayMS)) { peer.deliver(packet) }
+        } else {
+            peer.deliver(packet)
+        }
+    }
+
+    func cancel() {
+        guard !cancelled.load(ordering: .relaxed) else { return }
+        cancelled.store(true, ordering: .relaxed)
+        inbox.withLock { $0.packets.removeAll() }
+        onPacket = nil
+        onDrainComplete = nil
+        onPathChange = nil
+        onFailure = nil
+    }
+
+    /// The last short-header (1-RTT) packet this end sent.
+    func lastShortHeader() -> [UInt8]? { lastShort.withLock { $0 } }
+
+    /// The path changed (e.g. a relay took over): on the path's queue.
+    func simulatePathChange(_ newInfo: PacketPathInfo) {
+        guard let queue = inbox.withLock({ $0.queue }) else { return }
+        queue.async { [self] in
+            info.withLock { $0 = newInfo }
+            onPathChange?(newInfo)
+        }
+    }
+
+    /// The path failed: on the path's queue.
+    func simulateFailure(_ reason: String) {
+        guard let queue = inbox.withLock({ $0.queue }) else { return }
+        queue.async { [self] in
+            guard !isCancelled else { return }
+            onFailure?(reason)
+        }
+    }
+
+    private func deliver(_ packet: [UInt8]) {
+        guard !isCancelled else { return }
+        let queue = inbox.withLock { box -> DispatchQueue? in
+            box.packets.append(packet)
+            guard let queue = box.queue, !box.drainScheduled else { return nil }
+            box.drainScheduled = true
+            return queue
+        }
+        queue?.async { self.drain() }
+    }
+
+    private func drain() {
+        let batch = inbox.withLock { box -> [[UInt8]] in
+            box.drainScheduled = false
+            let packets = box.packets
+            box.packets.removeAll(keepingCapacity: true)
+            return packets
+        }
+        guard !batch.isEmpty, !isCancelled else { return }
+        let nowUS = MonotonicClock.nowUS
+        for packet in batch {
+            var copy = packet
+            copy.withUnsafeMutableBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                onPacket?(base, buf.count, nowUS)
+            }
+            if isCancelled { return }
+        }
+        onDrainComplete?(nowUS)
+    }
+}

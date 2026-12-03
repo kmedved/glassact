@@ -1,7 +1,7 @@
 public import CoreGraphics
 public import Foundation
 public import GlassActCore
-import GlassActTransport
+public import GlassActTransport
 public import GlassActWire
 import os
 public import Security
@@ -152,12 +152,28 @@ public final class ViewerController: @unchecked Sendable {
     /// `videoDecoders`: what video is decoded with and offered (the apps:
     /// `ViewerVideoDecoders.glassAct(av1:)`, the user's AV1 opt-in).
     /// `deviceName`: what the host's approved-viewers list calls this device.
-    public init(host: String, port: UInt16, fingerprint: String, identity: SecIdentity?,
-                cursorMetadata: Bool = true, videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
-                deviceName: String = ViewerSession.computerName) {
-        session = ViewerSession(host: host, port: port, fingerprint: fingerprint, identity: identity,
-                                options: .init(cursorMetadata: cursorMetadata, video: true, videoDecoders: videoDecoders,
-                                               deviceName: deviceName))
+    public convenience init(host: String, port: UInt16, fingerprint: String, identity: SecIdentity?,
+                            cursorMetadata: Bool = true, videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
+                            deviceName: String = ViewerSession.computerName) {
+        self.init(session: ViewerSession(host: host, port: port, fingerprint: fingerprint, identity: identity,
+                                         options: .init(cursorMetadata: cursorMetadata, video: true,
+                                                        videoDecoders: videoDecoders, deviceName: deviceName)),
+                  cursorMetadata: cursorMetadata)
+    }
+
+    /// Over an already-connected packet path (DESIGN §6.10), which the
+    /// session owns from here; otherwise as `init(host:…)`.
+    public convenience init(path: any PacketTransport, fingerprint: String, identity: SecIdentity?,
+                            cursorMetadata: Bool = true, videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
+                            deviceName: String = ViewerSession.computerName) {
+        self.init(session: ViewerSession(path: path, fingerprint: fingerprint, identity: identity,
+                                         options: .init(cursorMetadata: cursorMetadata, video: true,
+                                                        videoDecoders: videoDecoders, deviceName: deviceName)),
+                  cursorMetadata: cursorMetadata)
+    }
+
+    private init(session: ViewerSession, cursorMetadata: Bool) {
+        self.session = session
         sessionTarget = session.target
         cursorMode = cursorMetadata ? "metadata" : "burned"
         engine.onVideoCodecChanged = { [weak self] codec in
@@ -171,6 +187,15 @@ public final class ViewerController: @unchecked Sendable {
         engine.onHostNotice = { [weak self] code in
             DispatchQueue.main.async { self?.onHostNotice?(code) }
         }
+    }
+
+    /// What the session's packet path is now (DESIGN §6.10). Any thread.
+    public var pathInfo: PacketPathInfo { session.pathInfo }
+    /// Main thread: the session's packet path changed (an ICE pair was
+    /// re-selected, a relay took over).
+    public var onPathChange: ((PacketPathInfo) -> Void)? {
+        get { session.onPathChange }
+        set { session.onPathChange = newValue }
     }
 
     /// Auto-reconnect hook (main thread): fired when the transport dies.

@@ -524,11 +524,18 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         model.notice = nil
         if model.phase == .idle { model.phase = .connecting }
         note(trustingOnFirstUse ? "connecting to a new host (trust on first use)…" : "connecting…")
-        let controller = ViewerController(host: host, port: port, fingerprint: fingerprint,
-                                          identity: viewerIdentity, cursorMetadata: cursorMetadata,
-                                          videoDecoders: extensions.reduce(.glassAct(av1: settings.videoAV1)) {
-                                              $1.videoDecoders($0, host: host, port: port)
-                                          })
+        let target = ViewerDialTarget(host: host, port: port, fingerprint: fingerprint,
+                                      identity: viewerIdentity, cursorMetadata: cursorMetadata,
+                                      videoDecoders: extensions.reduce(.glassAct(av1: settings.videoAV1)) {
+                                          $1.videoDecoders($0, host: host, port: port)
+                                      },
+                                      deviceName: ViewerSession.computerName)
+        var extensionController: ViewerController?
+        for e in extensions where extensionController == nil { extensionController = e.makeController(for: target) }
+        let controller = extensionController
+            ?? ViewerController(host: target.host, port: target.port, fingerprint: target.fingerprint,
+                                identity: target.identity, cursorMetadata: target.cursorMetadata,
+                                videoDecoders: target.videoDecoders, deviceName: target.deviceName)
         controller.pasteboard = MacPasteboard()
         controller.onStatus = { text in
             print("glassact-viewer: \(text)")

@@ -91,6 +91,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         return capture
     }()
     private var identity: SecIdentity?
+    /// The identity's private key, for `HostControls.signWithHostKey` (any thread).
+    private let hostKey = OSAllocatedUnfairLock<UnsafeSendableBox<SecKey>?>(initialState: nil)
     // Session lifecycle (main-thread): the server, the active transport, and
     // its tick timer are created, replaced, and torn down only on main;
     // transport callbacks hop here and are identity-checked, so a late
@@ -287,6 +289,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let (loaded, source) = try QUICIdentity.loadForApp(directory: Self.dataDirectory, name: "identity",
                                                            commonName: "glassact-host")
         identity = loaded
+        var key: SecKey?
+        if SecIdentityCopyPrivateKey(loaded, &key) == errSecSuccess, let key {
+            let box = UnsafeSendableBox(key)
+            hostKey.withLock { $0 = box }
+        }
         fingerprint = try QUICIdentity.fingerprint(of: loaded)
         print("glassact-host key: \(QUICIdentity.keyString(fingerprint))")
         onStatus("identity: \(source.description)")
@@ -309,9 +316,16 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     let agentAudit = AgentAudit(directory: HostController.dataDirectory)
     /// Main: the approved-viewers list changed (its window follows).
     var onApprovalsChanged: (() -> Void)?
+    /// Main: extensions' approval observers (`HostControls.addApprovalsObserver`).
+    private var approvalsObservers: [@MainActor () -> Void] = []
 
     private func approvalsChanged() {
-        DispatchQueue.main.async { [weak self] in self?.onApprovalsChanged?() }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.onApprovalsChanged?()
+            let observers = self.approvalsObservers
+            MainActor.assumeIsolated { for observer in observers { observer() } }
+        }
     }
     private var approvalsPending: Set<String> = [] // main-thread
     private var deniedThisRun: Set<String> = []   // main-thread
@@ -330,6 +344,16 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             DispatchQueue.main.async { [weak self] in self?.requestApproval(peer) }
         }
         return false
+    }
+
+    /// Listener queue (TLS verify block). Remote paths (ICE; public source
+    /// addresses, DESIGN §13): approved viewer keys only, whatever
+    /// `newViewerPolicy` says. Never prompts and never offers sign-in, so a
+    /// stranger on the internet can neither raise a dialog nor try a
+    /// password. Agents are refused remotely.
+    private func authorizeRemote(peer: QUICTransport.PeerCertificate) -> Bool {
+        !peer.isAgent && authorizedViewers.contains(peer.fingerprint)
+            && !authorizedViewers.all.contains { $0.kind == .agent && $0.fingerprint == QUICIdentity.normalize(peer.fingerprint) }
     }
 
     // MARK: - New viewers: sign in with this Mac's account
@@ -2890,6 +2914,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                                      authorizePeer: { [weak self] peer in
                                          self?.authorize(peer: peer) ?? false
                                      },
+                                     authorizeRemotePeer: { [weak self] peer in
+                                         self?.authorizeRemote(peer: peer) ?? false
+                                     },
                                      signIn: { request, peer, address, reply in
                                          gate.handle(request, peer: peer, address: address, reply: reply)
                                      })
@@ -3869,5 +3896,51 @@ extension HostController: HostControls {
         // A scale here, if the capture is still that scale's (a later
         // geometry change captures at its own size).
         return extensionScaled.map { $0.width == captureWidth && $0.height == captureHeight } ?? false
+    }
+
+    // MARK: Remote paths (DESIGN §6.10, §13)
+
+    @MainActor func attachRemotePath(_ path: any PacketTransport) {
+        guard let server else {
+            onStatus("remote path from \(path.peerDescription) refused — not listening")
+            path.cancel()
+            return
+        }
+        onStatus("remote path from \(path.peerDescription) attached")
+        server.attach(path: path, admission: .remotePinnedOnly)
+    }
+
+    func signWithHostKey(_ message: Data) -> Data? {
+        guard let key = hostKey.withLock({ $0 })?.value else { return nil }
+        return SecKeyCreateSignature(key, .ecdsaSignatureMessageX962SHA256, message as CFData, nil) as Data?
+    }
+
+    var hostPublicKeyX963: Data? {
+        guard let key = hostKey.withLock({ $0 })?.value, let pub = SecKeyCopyPublicKey(key) else { return nil }
+        return SecKeyCopyExternalRepresentation(pub, nil) as Data?
+    }
+
+    @MainActor var remoteViewerFingerprints: [String] {
+        authorizedViewers.all.filter { $0.kind != .agent }.map(\.fingerprint)
+    }
+
+    @MainActor func addApprovalsObserver(_ observer: @escaping @MainActor () -> Void) {
+        approvalsObservers.append(observer)
+    }
+
+    // MARK: The shared window
+
+    @MainActor var sharedWindowElement: AXUIElement? {
+        guard singleWindowID != 0,
+              let window = enumeratedWindows.first(where: { $0.windowID == singleWindowID }) else { return nil }
+        return sharedAX(for: window) // snapshots originalWindowFrame first, if not yet
+    }
+
+    @MainActor func sharedWindowGeometryChanged() {
+        guard isRunning, singleWindowID != 0, !isScreenLockedNow, let ax = sharedAXWindow,
+              let window = enumeratedWindows.first(where: { $0.windowID == singleWindowID }),
+              let frame = axFrame(ax) else { return }
+        contentOrigin = frame.origin   // a move alone: recaptureShared returns early at the same size
+        recaptureShared(window, ax: ax) // a new size: restarts capture at the new frame
     }
 }

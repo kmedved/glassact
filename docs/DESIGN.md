@@ -1312,6 +1312,9 @@ QUIC DCID) and classifies once established:
   never handed to the session code. `SignInClient` continues to interoperate with it.
 - anything else → closed.
 
+A connection from a remote ingress (an attached ICE path, or a public source
+address on the listener: §6.10, §13) is offered `glassact-2` only.
+
 All connections:
 - run full mutual TLS with the same SPKI key IDs (§13);
 - idle out after 30 s, with QUIC keepalives (PING) every 5 s and a 10 s
@@ -1343,6 +1346,56 @@ fixed seed.
   path's delay swings and a busy one stays fast; the modeled
   `transportRTT` sees the waits. It draws from its own seeded stream, so
   the other faults' sequences don't change (`FaultConfig.powerSaveWakeMinUS`).
+
+### 6.10 Packet paths (darko-display fork)
+
+QUIC runs over a **packet path** (`PacketTransport`,
+`Sources/GlassActTransport/PacketTransport.swift`): one connected datagram
+path to one peer. The viewer's dialed UDP socket is the default path; an ICE
+agent's selected pair supplies another (darko-display M2), and a
+Network.framework peer-to-peer or USB link will (M3). QUIC doesn't change.
+- **The protocol.** Confined to the queue passed to `start(on:)`: every
+  callback fires there (`onPacket` per packet, `onDrainComplete` per batch,
+  `onPathChange`, `onFailure` — never after `cancel()`), and `send` never
+  blocks (a full path drops). `cancel()` is idempotent. `maxPacket` is the
+  largest UDP payload glassact-quic may emit on it (at least 1200), `pathInfo`
+  what it is (`PacketPathInfo`: kind `.udp`/`.ice` (`.peerToPeer`, `.usb`
+  reserved), route `.direct`/`.relayed`, the relay's protocol, and
+  `isRemotePath`), `peerDescription` its peer for logs.
+- **`UDPSocket`** conforms when dialed: `maxPacket` 1232, `.directUDP`. The
+  listener is not a path: its packets come from many peers, demuxed by
+  `QUICServer` with their source addresses.
+- **`max_packet`.** `RustQUICConnection.makeClient` / `makeServer` take the
+  path's `maxPacket` into `gq_config_t.max_packet` (no FFI change: rust/quic
+  takes any value ≥ 1200). It is advertised as `max_udp_payload_size`, and each
+  side sends at most the smaller of its own and its peer's; Initials are
+  padded to 1200 either way. On a 1200-byte path (ICE/TURN: 1200 + 4 B of
+  ChannelData + 48 B of IPv6/UDP fits a 1280 MTU) the client's Initial is
+  exactly 1200 and the datagram payload 1168 (`handshake_and_bulk_at_max_packet_1200`,
+  `QUICRemoteAdmissionTests`).
+- **Viewer.** `QUICTransport.connect(path:fingerprint:identity:queue:)` dials
+  over a connected path: `glassact-2` only (a path has no `port + 1` for the
+  legacy tunnel), no SNI. The transport owns the path from there and cancels
+  it at teardown; `ViewerSession(path:…)` and `ViewerController(path:…)` wrap it.
+  `pathInfo` (any thread) is the path's now; `onPathChange` fires on a change
+  (on the transport's queue; the session and controller hop to main).
+- **Host: one server, many ingresses.** `QUICServer.attach(path:admission:)`
+  adds a path beside the listener (at most `maxPaths`, 4), so one session
+  (`current`) is still arbitrated in one place. The server starts the path on
+  its own queue and demuxes its packets by connection ID during the handshake;
+  the session adopted on it rebinds the path's `onPacket` straight to its
+  connection, as a viewer's is (no lookup, no allocation per packet), and owns
+  the path from there (its teardown cancels it). A path that carries no
+  session within `classifyTimeoutS` (10 s), or fails first, is dropped and
+  cancelled. **Cross-ingress guard:** a connection belongs to the ingress it
+  arrived on: a listener packet carrying a path session's connection ID is
+  dropped, and the reverse (the listener's fast path only ever holds a
+  listener session).
+- **Admission** (`PacketAdmission`, §13): `.local` is the Host's own policy
+  (on a path: `glassact-2` and sign-in, no legacy ALPN); `.remotePinnedOnly`
+  admits approved keys only. A host `QUICTransport` carries its session's
+  `pathInfo`, with `isRemotePath` set for a remote admission whatever the path
+  reports later, and `remoteAddress` is the path's `peerDescription`.
 
 ---
 
@@ -1662,6 +1715,38 @@ What an observer still sees:
   `<key ID> [view] [kind=] [label=] [device=] [name=] [addr=] [approved=] [seen=]`.
   A bare key ID means full control.
 
+**Remote ingresses** (darko-display fork, §6.10): an ICE path (a viewer that
+arrived through internet signaling) and a **public source address** on the
+listener are admitted as `PacketAdmission.remotePinnedOnly`, whatever New
+Viewers says:
+- Approved keys only, checked by `QUICServer`'s `authorizeRemotePeer` inside
+  the TLS verify block; nil refuses every remote connection (fail closed).
+  The Host's `authorizeRemote` admits approved non-agent keys (an agent's
+  certificate name or approval refuses it).
+- `glassact-2` only: no sign-in exchange (a stranger can't try a password),
+  no legacy two-tunnel ALPN (the `port + 1` listener refuses a public source
+  outright), and the local policy is never asked, so no prompt goes up.
+- **`LocalScope`** says which listener sources are local: IPv4 loopback,
+  RFC 1918, link-local and `100.64/10` (CGNAT, Tailscale); IPv6 loopback,
+  link-local, `fc00::/7` (ULA, Tailscale's `fd7a:115c:a1e0::/48` with it) and
+  any global prefix on-link at one of the Mac's interfaces (up, neither
+  loopback nor point-to-point, 48–128 bits; an interface snapshot at most 2 s
+  old), so a dual-stack LAN viewer keeps sign-in. IPv4-mapped IPv6 is judged
+  as IPv4. Everything else — a global IPv6 address or a port forward reached
+  from the internet — is remote.
+
+**Source addresses** (listener). A listener session's address moves (NAT
+rebinding) only on a packet rust/quic authenticated — `gq_recv` is true only
+once AEAD opened a packet number it hadn't seen — once the handshake is
+confirmed (`RustQUICConnection.adoptsSource`; Initial keys derive from the
+client's DCID, so anyone who saw it can forge one). Until then the address
+stays the first Initial's. `peerAddress` is `private(set)`, moved only by
+`receiveOnly(…from:fromLen:)`, before anything is flushed. (Upstream moved it
+on any packet carrying the session's connection ID, before decrypting: one
+forged short header from anywhere steered the next flush to the forger;
+`QUICAddressSpoofTests`.) A path session has no address to move: its path is
+a connected 5-tuple.
+
 **The Viewer is sandboxed** (App Sandbox, outgoing network only). It's the
 app that decodes untrusted data from any Host it connects to (tile codecs,
 video, the wire), so a flaw in its own code stays inside its container.
@@ -1769,6 +1854,19 @@ automatic checks.
   to 10 min (an Allow resets it; `ApprovalPromptGate`). A key turned away
   meanwhile is refused as usual and asks again on its next retry.
 - First contact is only as safe as the person comparing codes.
+- **A direct session can still be redirected by an attacker who sees its
+  packets** (darko-display fork): one who forwards a genuine packet from
+  another address before the original arrives (RFC 9000 §9.3.3) moves the
+  address, since rust/quic answers PATH_CHALLENGE but never sends one (no path
+  validation; it advertises `disable_active_migration`). They get ciphertext
+  only, and an attacker so placed can drop the traffic anyway. The fix is a
+  PATH_CHALLENGE initiator in rust/quic plus a "new largest packet number"
+  receive flag, a follow-up. ICE paths aren't exposed: they're connected
+  5-tuples behind ICE consent checks.
+- A flood of spoofed Initials can fill a public listener's 16 handshake slots
+  (`maxClassifying`): an admission denial of service until they time out.
+  ICE is the recommended way in from the internet over a port forward; Retry
+  tokens would close it.
 - The Host is unsandboxed and uses two private APIs: CGVirtualDisplay, and
   login.framework's `SACLockScreenImmediate` to lock the screen (below).
   Remote input needs Accessibility, which no sandboxed app can have.
@@ -1925,6 +2023,15 @@ starts with upstream's defaults, so the app re-applies them, below):
   adaptive quiet limit (§4.6), bounded to an hour; the wall-time dissolve
   scales from the same limit.
 
+**Packet paths** (§6.10). `PacketTransport`, `PacketPathInfo` and
+`PacketAdmission`; `QUICTransport.connect(path:fingerprint:identity:queue:)`,
+`pathInfo` and `onPathChange`; `QUICServer.attach(path:admission:)` and its
+`authorizeRemotePeer` (nil refuses every remote connection); and
+`ViewerSession(path:fingerprint:identity:options:)` /
+`ViewerController(path:fingerprint:identity:cursorMetadata:videoDecoders:deviceName:)`,
+each with `pathInfo` and `onPathChange` (main). Remote admission and the
+listener's source-address rule are in §13.
+
 **Viewer hooks.** `ViewerSession.onDarkoStream` delivers the darko stream
 with each chunk's `MonotonicClock` arrival time, stamped on the apply queue
 before any hop. `ViewerController.onPicturePresented` reports every flip the
@@ -1985,6 +2092,27 @@ conforms):
   including one inherited by a reconnect within the disconnect grace.
   Each change is followed by an engine rebuild, so an extension may
   re-read it after each `configure`.
+- `attachRemotePath(_:)` (main): hands an ICE path to the listener's server
+  as `.remotePinnedOnly` (§13: approved non-agent keys, `glassact-2` only, no
+  prompt, no sign-in); the server owns it from there. Without a server it's
+  cancelled.
+- `signWithHostKey(_:)` (any thread): an ECDSA P-256 / SHA-256 signature
+  (X9.62 DER) by the Host's identity key, which never leaves the Host (a
+  Secure Enclave key included); nil without an identity. `hostPublicKeyX963`
+  (any thread): that key's public half, 65 bytes; its SPKI hash is the Host's
+  key ID.
+- `remoteViewerFingerprints` (main): the approved keys a remote path may
+  admit (agents left out). `addApprovalsObserver(_:)` (main): a closure run on
+  main after every change to the approvals (approve, sign-in, forget, rename,
+  view-only, last-seen notes — so also when the set didn't change), kept for
+  the Host's lifetime beside the app's own `onApprovalsChanged`.
+- `sharedWindowElement` (main): the shared window's Accessibility element in
+  single-window mode (the one the Host restores on revert; asking snapshots
+  its original frame first), nil for a full display or without
+  Accessibility. `sharedWindowGeometryChanged()` (main): an extension moved or
+  resized it; the Host re-reads its frame, so input maps through the new
+  origin (a move alone too: the recapture returns early at an unchanged
+  size) and capture follows a new size. Single-window sessions only.
 
 *Viewer* (`Apps/Viewer/ViewerExtensionPoint.swift`). `ViewerExtension`,
 main thread:
@@ -2004,6 +2132,14 @@ main thread:
 - `videoDecoders(_:host:port:)`: what the next dial decodes and offers,
   given the Viewer's own choice and the dial's address (so a fork can tell
   a stock Host it has seen before); before that dial's `sessionWillStart`.
+- `makeController(for:)`: the dial's `ViewerController` (say,
+  `ViewerController(path:…)` over a path the extension connected, §6.10), or
+  nil for the Viewer's own `ViewerController(host:…)`. `ViewerDialTarget`
+  carries what the Viewer's own would be made with: host, port, the pinned
+  key, this Viewer's identity, cursor metadata, the decoders after every
+  `videoDecoders`, and the device name. The first extension to return one
+  wins; the Viewer wires and starts it like its own (`sessionWillStart`
+  included).
 - `sessionWillStart(_:host:port:)`: the dial's `ViewerController` before
   `start`, to attach engine and session hooks (`controller.engine` is
   confined to `controller.queue`). `sessionDidEnd()`: that controller

@@ -132,7 +132,12 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
 
     // Primary QUIC connection (`glassact-2` carries everything; legacy `glassact` carries control + video).
     private var controlConn: RustQUICConnection?
-    private var controlSocket: UDPSocket? // viewer-owned; server owns its listener socket
+    /// The control connection's packet path (§6.10): the viewer's dialed
+    /// socket or injected path, or a host session's attached path. Owned:
+    /// cancelled at teardown. nil for a host session on the listener.
+    private var controlPath: (any PacketTransport)?
+    /// Viewer: the path `connect(path:)` handed over, until `start` dials it.
+    private var injectedPath: (any PacketTransport)?
     private var controlCleanup: (@Sendable () -> Void)?
     private var controlConnConfirmed = false
     private var controlStreamID: UInt64?
@@ -180,6 +185,16 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     public private(set) var pacingDroppedDatagrams = 0
 
     private var announcedReady = false
+    /// What the control connection's path is (§6.10): `.directUDP` for a
+    /// dialed socket or the listener; a host session admitted under the
+    /// remote policy (an attached remote path, or a public source on the
+    /// listener) has `isRemotePath`. Any thread.
+    public var pathInfo: PacketPathInfo { pathInfoState.withLock { $0 } }
+    private let pathInfoState = Mutex<PacketPathInfo>(.directUDP)
+    /// The path changed mid-session (an ICE pair re-selected, a relay took
+    /// over). Fires on `queue`; released at teardown.
+    public var onPathChange: (PacketPathInfo) -> Void = { _ in }
+
     /// Server pairing: remote host string of the control connection (host role).
     var remoteHostString: String = ""
     /// Host side: viewer SPKI key ID from the control connection, for legacy two-tunnel pairing.
@@ -256,16 +271,60 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         return transport
     }
 
+    /// Viewer side: dial over an already-connected packet path (§6.10: an ICE
+    /// agent's, or in time a peer-to-peer or USB link), pinning the host's
+    /// certificate fingerprint. One-connection ALPN only (a path has no
+    /// `port + 1` for the legacy datagram tunnel), no SNI. The transport owns
+    /// `path` from here (it cancels it at teardown) and sets its callbacks;
+    /// set this transport's callbacks, then `start()`.
+    public static func connect(
+        path: any PacketTransport, fingerprint: String, identity: SecIdentity? = nil,
+        queue: DispatchQueue = DispatchQueue(label: "glassact.quic.client")
+    ) -> QUICTransport {
+        let transport = QUICTransport(role: .viewer, queue: queue)
+        transport.clientIdentity = identity
+        transport.injectedPath = path
+        transport.dialHost = path.peerDescription
+        transport.pinnedFingerprint = QUICIdentity.normalize(fingerprint)
+        transport.pathInfoState.withLock { $0 = path.pathInfo }
+        return transport
+    }
+
     init(role: Role, queue: DispatchQueue) {
         self.role = role
         self.queue = queue
     }
 
-    /// Host side (called by QUICServer): adopt the established control connection.
-    func attachControl(_ conn: RustQUICConnection, oneConnection: Bool, cleanup: @escaping @Sendable () -> Void) {
+    /// Host side (called by QUICServer, on `queue`): adopt the established
+    /// control connection. `path`: the attached path it arrived on (nil: the
+    /// listener), owned from here and cancelled at teardown; its path changes
+    /// and failure become this transport's. `pathInfo`: what the session's
+    /// path is, as admitted.
+    func attachControl(_ conn: RustQUICConnection, oneConnection: Bool, pathInfo: PacketPathInfo = .directUDP,
+                       path: (any PacketTransport)? = nil, cleanup: @escaping @Sendable () -> Void) {
         self.controlConn = conn
         self.oneConnection = oneConnection
         self.controlCleanup = cleanup
+        pathInfoState.withLock { $0 = pathInfo }
+        if let path {
+            controlPath = path
+            observe(path, remote: pathInfo.isRemotePath)
+        }
+    }
+
+    /// `queue`: `path`'s changes and failure become this transport's.
+    /// `remote`: the session was admitted as remote, whatever the path says later.
+    private func observe(_ path: any PacketTransport, remote: Bool) {
+        path.onPathChange = { [weak self] info in
+            guard let self, !self.finished else { return }
+            var info = info
+            if remote { info.isRemotePath = true }
+            self.pathInfoState.withLock { $0 = info }
+            self.onPathChange(info)
+        }
+        path.onFailure = { [weak self] reason in
+            self?.fail("path failed: \(reason)")
+        }
     }
 
     /// Host side (server, `queue`): an establishing legacy session hands its
@@ -675,6 +734,11 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
 
     private func startViewer() {
         onState(.connecting)
+        if let path = injectedPath {
+            injectedPath = nil
+            dialViewerControl(over: path, alpns: [Self.oneConnALPN], sni: nil)
+            return
+        }
         let host = dialHost
         let port = dialControlPort
         UDPAddress.resolve(host: host, port: port, queue: queue) { [weak self] address in
@@ -695,29 +759,35 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             fail("viewer control socket failed: \(error)")
             return
         }
-        let expected = pinnedFingerprint
-        let observed = observedHost
         let useLegacyOnly = forceLegacyTwoTunnel || dialDatagramHost != nil
         let alpns = useLegacyOnly ? [Self.alpn] : [Self.oneConnALPN, Self.alpn]
         let sni = UDPAddress.parseLiteral(host: dialHost, port: 0) == nil ? dialHost : nil
+        dialViewerControl(over: socket, alpns: alpns, sni: sni)
+    }
+
+    /// `queue`: the control connection over `path` (a dialed socket, or an
+    /// injected path), which this transport owns from here.
+    private func dialViewerControl(over path: any PacketTransport, alpns: [String], sni: String?) {
+        let expected = pinnedFingerprint
+        let observed = observedHost
 
         guard let conn = RustQUICConnection.makeClient(
             alpns: alpns,
             identity: clientIdentity,
             serverName: sni,
-            peerAddress: address,
+            maxPacket: path.maxPacket,
+            path: path,
             queue: queue,
-            socket: socket,
             verifyPeer: { keyID, _, _ in
                 observed.value.withLock { $0 = keyID }
                 return expected.isEmpty || keyID == expected
             }
         ) else {
-            socket.cancel()
+            path.cancel()
             fail("viewer QUIC client init failed (AES hardware required)")
             return
         }
-        controlSocket = socket
+        controlPath = path
         controlConn = conn
 
         conn.onEstablished = { [weak self] in
@@ -765,13 +835,14 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             self?.refreshAfterStep()
         }
 
-        socket.onClientPacket = { [weak conn] ptr, count, nowUS in
+        path.onPacket = { [weak conn] ptr, count, nowUS in
             conn?.receiveOnly(ptr, count: count, nowUS: nowUS)
         }
-        socket.onDrainComplete = { [weak conn] nowUS in
+        path.onDrainComplete = { [weak conn] nowUS in
             conn?.finishReceiveBatch(nowUS: nowUS)
         }
-        socket.start()
+        observe(path, remote: false)
+        path.start(on: queue)
         conn.flush()
     }
 
@@ -807,9 +878,8 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             alpns: [Self.alpn],
             identity: clientIdentity,
             serverName: sni,
-            peerAddress: address,
+            path: socket,
             queue: queue,
-            socket: socket,
             verifyPeer: { keyID, _, _ in
                 observed.value.withLock { if $0 == nil { $0 = keyID } }
                 return expected.isEmpty || keyID == expected
@@ -846,7 +916,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             }
         }
 
-        socket.onClientPacket = { [weak conn] ptr, count, nowUS in
+        socket.onPacket = { [weak conn] ptr, count, nowUS in
             conn?.receiveOnly(ptr, count: count, nowUS: nowUS)
         }
         socket.onDrainComplete = { [weak conn] nowUS in
@@ -1001,8 +1071,10 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         controlConn = nil
         controlCleanup?()
         controlCleanup = nil
-        controlSocket?.cancel()
-        controlSocket = nil
+        controlPath?.cancel()
+        controlPath = nil
+        injectedPath?.cancel()
+        injectedPath = nil
 
         if let dg = datagramConn {
             dg.closeAndFlush(app: true, error: 0)
@@ -1032,6 +1104,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         onVideoReset = {}
         onDarkoStream = { _ in }
         onDarkoStreamReset = {}
+        onPathChange = { _ in }
         onState = { _ in }
         let hook = onTeardown
         onTeardown = nil
@@ -1122,6 +1195,12 @@ private final class SignInExchange: @unchecked Sendable {
 /// and `glassact-signin`; `port + 1` for legacy `glassact` datagram tunnels).
 /// With `port == 0`, both are ephemeral — read `port` / `datagramPort` once
 /// `onReady` fires.
+///
+/// One server, many ingresses (§6.10): beside the listener it demuxes
+/// attached packet paths (`attach(path:admission:)`), and one session
+/// (`current`) is arbitrated across all of them. Each connection is admitted
+/// under its ingress's policy (§13): a path's `PacketAdmission`, and on the
+/// listener `LocalScope` (a public source address is remote).
 public final class QUICServer: @unchecked Sendable {
     public typealias SignInHandler = @Sendable (
         _ request: SignInRequest, _ peer: QUICTransport.PeerCertificate, _ address: String,
@@ -1140,12 +1219,33 @@ public final class QUICServer: @unchecked Sendable {
         return p == 0 ? nil : UInt16(p)
     }
 
+    /// Where a connection's packets arrive: the listener, or one attached path.
+    enum Ingress: Equatable {
+        case listener
+        case path(ObjectIdentifier)
+    }
+
     private final class ConnEntry: @unchecked Sendable {
         let conn: RustQUICConnection
         let cids: [Data]
-        init(conn: RustQUICConnection, cids: [Data]) {
+        let ingress: Ingress
+        let admission: PacketAdmission
+        init(conn: RustQUICConnection, cids: [Data], ingress: Ingress = .listener, admission: PacketAdmission = .local) {
             self.conn = conn
             self.cids = cids
+            self.ingress = ingress
+            self.admission = admission
+        }
+    }
+
+    /// An attached path and whether a session was adopted on it. `queue` only.
+    private final class PathSlot {
+        let path: any PacketTransport
+        let admission: PacketAdmission
+        var adopted = false
+        init(path: any PacketTransport, admission: PacketAdmission) {
+            self.path = path
+            self.admission = admission
         }
     }
 
@@ -1153,6 +1253,7 @@ public final class QUICServer: @unchecked Sendable {
     private let identity: SecIdentity
     private let queue: DispatchQueue
     private let authorize: (@Sendable (QUICTransport.PeerCertificate) -> Bool)?
+    private let authorizeRemote: (@Sendable (QUICTransport.PeerCertificate) -> Bool)?
     private let signIn: SignInHandler?
 
     private let boundControlPort = Atomic<Int>(0)
@@ -1170,21 +1271,33 @@ public final class QUICServer: @unchecked Sendable {
     private var fastDatagramConn: RustQUICConnection?
     private var pendingControlBatch: RustQUICConnection?
     private var pendingDatagramBatch: RustQUICConnection?
+    private var pendingPathBatch: RustQUICConnection?
     private var classifying: [ObjectIdentifier: ConnEntry] = [:]
     private var signIns: [ObjectIdentifier: SignInExchange] = [:]
     private var current: QUICTransport?
     private var pendingDatagram: ConnEntry?
+    private var paths: [ObjectIdentifier: PathSlot] = [:]
+    /// Packets dropped for carrying a connection ID from another ingress.
+    private var crossIngressDrops = 0
 
     static let maxClassifying = 16
     static let maxSignIns = 4
+    /// Attached paths at once (§6.10).
+    static let maxPaths = 4
     static let classifyTimeoutS = 10.0
     static let signInTimeoutS = 15.0
 
+    /// `authorizePeer` (or `authorizeViewer`) admits viewers under the local
+    /// policy; nil admits any. `authorizeRemotePeer` admits viewers on remote
+    /// ingresses (§13: an attached `.remotePinnedOnly` path, or a public
+    /// source address on the listener): it must answer at once, from approved
+    /// keys only, and **nil refuses every remote connection**.
     public init(
         port: UInt16, identity: SecIdentity,
         queue: DispatchQueue = DispatchQueue(label: "glassact.quic.server", qos: .userInteractive),
         authorizeViewer: (@Sendable (String) -> Bool)? = nil,
         authorizePeer: (@Sendable (QUICTransport.PeerCertificate) -> Bool)? = nil,
+        authorizeRemotePeer: (@Sendable (QUICTransport.PeerCertificate) -> Bool)? = nil,
         signIn: SignInHandler? = nil
     ) throws {
         guard port < UInt16.max else { throw QUICError.invalidPort }
@@ -1197,6 +1310,7 @@ public final class QUICServer: @unchecked Sendable {
         self.identity = identity
         self.queue = queue
         self.authorize = authorize
+        self.authorizeRemote = authorizeRemotePeer
         self.signIn = authorize == nil ? nil : signIn
     }
 
@@ -1280,6 +1394,8 @@ public final class QUICServer: @unchecked Sendable {
                 pendingDatagram = nil
                 pending.conn.invalidate()
             }
+            for slot in paths.values { slot.path.cancel() }
+            paths.removeAll()
             controlConnsByCID.removeAll()
             datagramConnsByCID.removeAll()
             fastControlConn = nil
@@ -1288,8 +1404,107 @@ public final class QUICServer: @unchecked Sendable {
             fastDatagramCID = 0
             pendingControlBatch = nil
             pendingDatagramBatch = nil
+            pendingPathBatch = nil
         }
     }
+
+    // MARK: - Attached packet paths (§6.10)
+
+    /// Host: demux `path`'s packets like the listener's (§6.10); connections
+    /// on it are admitted under `admission` (an ICE path: `.remotePinnedOnly`;
+    /// a peer-to-peer or USB link: `.local`). Any thread. The server owns the
+    /// path from here: it sets its callbacks and starts it on the server's
+    /// queue, hands it to the session it carries (which cancels it at
+    /// teardown), and cancels it when no session came of it within
+    /// `classifyTimeoutS`, when it fails first, past `maxPaths`, or with the
+    /// server. Its steady-state packets go straight to the session's
+    /// connection (no connection-ID lookup).
+    public func attach(path: any PacketTransport, admission: PacketAdmission) {
+        queue.async { [self] in
+            let pid = ObjectIdentifier(path)
+            guard paths[pid] == nil else { return }
+            guard !failed, paths.count < Self.maxPaths else {
+                quicDebug("server: path \(path.peerDescription) refused (\(paths.count) attached)")
+                path.cancel()
+                return
+            }
+            paths[pid] = PathSlot(path: path, admission: admission)
+            path.onPacket = { [weak self] ptr, count, nowUS in
+                self?.handlePathPacket(ptr, count: count, nowUS: nowUS, pid: pid)
+            }
+            path.onDrainComplete = { [weak self] nowUS in
+                guard let self, let conn = self.pendingPathBatch else { return }
+                self.pendingPathBatch = nil
+                conn.finishReceiveBatch(nowUS: nowUS)
+            }
+            path.onPathChange = nil
+            path.onFailure = { [weak self] reason in
+                guard let self, let slot = self.paths[pid], !slot.adopted else { return }
+                quicDebug("server: path \(slot.path.peerDescription) failed before a session: \(reason)")
+                self.dropPath(pid)
+            }
+            path.start(on: queue)
+            queue.asyncAfter(deadline: .now() + Self.classifyTimeoutS) { [weak self] in
+                guard let self, let slot = self.paths[pid], !slot.adopted else { return }
+                quicDebug("server: path \(slot.path.peerDescription) carried no session")
+                self.dropPath(pid)
+            }
+        }
+    }
+
+    /// `queue`: a path's packet before its session was adopted (after, the
+    /// path delivers to the connection directly).
+    private func handlePathPacket(_ ptr: UnsafeMutablePointer<UInt8>, count: Int, nowUS: UInt64, pid: ObjectIdentifier) {
+        guard !failed, let slot = paths[pid],
+              let (dcid, isInitial) = RustQUICConnection.peekDCID(ptr, count: count) else { return }
+        if let entry = controlConnsByCID[dcid] {
+            guard entry.ingress == .path(pid) else {
+                crossIngressDrops += 1
+                return
+            }
+            if let prev = pendingPathBatch, prev !== entry.conn {
+                pendingPathBatch = nil
+                prev.finishReceiveBatch(nowUS: nowUS)
+            }
+            pendingPathBatch = entry.conn
+            _ = entry.conn.receiveOnly(ptr, count: count, nowUS: nowUS)
+            return
+        }
+        guard isInitial, count >= 1200, dcid.count >= 8, !slot.adopted else { return }
+        acceptNewControlConnection(
+            initialPacket: ptr, count: count, clientDCID: dcid,
+            egress: .path(slot.path), ingress: .path(pid), admission: slot.admission,
+            maxPacket: slot.path.maxPacket, nowUS: nowUS
+        )
+    }
+
+    /// `queue`: forget an attached path that carries no session, ending any
+    /// handshake on it, and cancel it.
+    private func dropPath(_ pid: ObjectIdentifier) {
+        guard let slot = paths.removeValue(forKey: pid) else { return }
+        for (id, entry) in classifying where entry.ingress == .path(pid) {
+            classifying[id] = nil
+            removeControlEntry(entry)
+            entry.conn.closeAndFlush(app: true, error: 0)
+            entry.conn.invalidate()
+        }
+        slot.path.cancel()
+    }
+
+    // MARK: - Tests
+
+    /// Tests: the listener session's connection ID, and where its packets go.
+    func testCurrentPeer() -> (cid: Data, host: String, port: UInt16)? {
+        queue.sync {
+            fastControlConn.map { ($0.localCID, $0.peerAddress.hostString, $0.peerAddress.port) }
+        }
+    }
+
+    /// Tests: packets dropped for carrying another ingress's connection ID.
+    func testCrossIngressDrops() -> Int { queue.sync { crossIngressDrops } }
+
+    /// Tests: paths attached and not yet forgotten.
+    func testAttachedPaths() -> Int { queue.sync { paths.count } }
 
     // MARK: - Packet demux & handshake classification
 
@@ -1302,27 +1517,27 @@ public final class QUICServer: @unchecked Sendable {
 
         // Steady-state fast path: 1-RTT short header (`0x40` set, `0x80` clear) with our
         // 8-byte local CID at offset 1. Zero allocation, zero FFI peek, zero dictionary lookup.
+        // (Only a listener session takes it: a path session's CID never matches here.)
+        // The source address moves only as `receiveOnly(…from:)` authenticates it (§13).
         if count >= 9 && (ptr[0] & 0xC0) == 0x40 {
             let cid64 = UnsafeRawPointer(ptr).loadUnaligned(fromByteOffset: 1, as: UInt64.self)
             if !isDatagramPort {
                 if let fast = fastControlConn, cid64 == fastControlCID {
-                    fast.peerAddress.updateIfDifferent(from: from, length: fromLen)
                     if let prev = pendingControlBatch, prev !== fast {
                         pendingControlBatch = nil
                         prev.finishReceiveBatch(nowUS: nowUS)
                     }
                     pendingControlBatch = fast
-                    _ = fast.receiveOnly(ptr, count: count, nowUS: nowUS)
+                    _ = fast.receiveOnly(ptr, count: count, nowUS: nowUS, from: from, fromLen: fromLen)
                     return
                 }
             } else if let fast = fastDatagramConn, cid64 == fastDatagramCID {
-                fast.peerAddress.updateIfDifferent(from: from, length: fromLen)
                 if let prev = pendingDatagramBatch, prev !== fast {
                     pendingDatagramBatch = nil
                     prev.finishReceiveBatch(nowUS: nowUS)
                 }
                 pendingDatagramBatch = fast
-                _ = fast.receiveOnly(ptr, count: count, nowUS: nowUS)
+                _ = fast.receiveOnly(ptr, count: count, nowUS: nowUS, from: from, fromLen: fromLen)
                 return
             }
         }
@@ -1331,67 +1546,96 @@ public final class QUICServer: @unchecked Sendable {
 
         if isDatagramPort {
             if let entry = datagramConnsByCID[dcid] {
-                entry.conn.peerAddress.updateIfDifferent(from: from, length: fromLen)
                 if let prev = pendingDatagramBatch, prev !== entry.conn {
                     pendingDatagramBatch = nil
                     prev.finishReceiveBatch(nowUS: nowUS)
                 }
                 pendingDatagramBatch = entry.conn
-                _ = entry.conn.receiveOnly(ptr, count: count, nowUS: nowUS)
+                _ = entry.conn.receiveOnly(ptr, count: count, nowUS: nowUS, from: from, fromLen: fromLen)
                 return
             }
             guard isInitial, count >= 1200, dcid.count >= 8 else { return }
+            let address = UDPAddress(storage: from.pointee, length: fromLen)
+            // The legacy two-tunnel ALPN is local only (§13): a public source never gets one.
+            guard LocalScope.contains(address) else { return }
             acceptNewDatagramConnection(
                 initialPacket: ptr, count: count, clientDCID: dcid,
-                from: UDPAddress(storage: from.pointee, length: fromLen), nowUS: nowUS
+                from: address, nowUS: nowUS
             )
         } else {
             if let entry = controlConnsByCID[dcid] {
-                entry.conn.peerAddress.updateIfDifferent(from: from, length: fromLen)
+                // Cross-ingress guard: a path session's packets arrive on its path only.
+                guard entry.ingress == .listener else {
+                    crossIngressDrops += 1
+                    return
+                }
                 if let prev = pendingControlBatch, prev !== entry.conn {
                     pendingControlBatch = nil
                     prev.finishReceiveBatch(nowUS: nowUS)
                 }
                 pendingControlBatch = entry.conn
-                _ = entry.conn.receiveOnly(ptr, count: count, nowUS: nowUS)
+                _ = entry.conn.receiveOnly(ptr, count: count, nowUS: nowUS, from: from, fromLen: fromLen)
                 return
             }
-            guard isInitial, count >= 1200, dcid.count >= 8 else { return }
+            guard isInitial, count >= 1200, dcid.count >= 8, let socket = controlSocket else { return }
+            let address = UDPAddress(storage: from.pointee, length: fromLen)
             acceptNewControlConnection(
                 initialPacket: ptr, count: count, clientDCID: dcid,
-                from: UDPAddress(storage: from.pointee, length: fromLen), nowUS: nowUS
+                egress: .listener(socket, address), ingress: .listener,
+                admission: LocalScope.contains(address) ? .local : .remotePinnedOnly,
+                maxPacket: RustQUICConnection.defaultMaxPacket, nowUS: nowUS
             )
         }
     }
 
     private func acceptNewControlConnection(
-        initialPacket: UnsafeMutablePointer<UInt8>, count: Int,
-        clientDCID: Data, from: UDPAddress, nowUS: UInt64
+        initialPacket: UnsafeMutablePointer<UInt8>, count: Int, clientDCID: Data,
+        egress: RustQUICConnection.Egress, ingress: Ingress, admission: PacketAdmission,
+        maxPacket: Int, nowUS: UInt64
     ) {
-        guard classifying.count < Self.maxClassifying, let socket = controlSocket else { return }
-        let acceptsSignIn = signIn != nil
-        let alpns = acceptsSignIn
-            ? [QUICTransport.oneConnALPN, QUICTransport.alpn, QUICTransport.signInALPN]
-            : [QUICTransport.oneConnALPN, QUICTransport.alpn]
-        let authorize = self.authorize
-
-        guard let conn = RustQUICConnection.makeServer(
-            alpns: alpns,
-            identity: identity,
-            requireClientAuth: authorize != nil,
-            peerAddress: from,
-            queue: queue,
-            socket: socket,
-            verifyPeer: { keyID, commonName, alpn in
+        guard classifying.count < Self.maxClassifying else { return }
+        let alpns: [String]
+        let requireClientAuth: Bool
+        let verifyPeer: (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool
+        switch admission {
+        case .remotePinnedOnly:
+            // §13: approved keys only, on the one-connection ALPN only — no
+            // sign-in exchange, no legacy two-tunnel ALPN, no approval prompt
+            // (the local `authorize` is never asked). nil refuses everyone.
+            let authorizeRemote = self.authorizeRemote
+            alpns = [QUICTransport.oneConnALPN]
+            requireClientAuth = true
+            verifyPeer = { keyID, commonName, alpn in
+                guard alpn == QUICTransport.oneConnALPN, let authorizeRemote else { return false }
+                return authorizeRemote(QUICTransport.PeerCertificate(fingerprint: keyID, commonName: commonName))
+            }
+        case .local:
+            let acceptsSignIn = signIn != nil
+            let authorize = self.authorize
+            // A path has no `port + 1`, so no legacy two-tunnel session.
+            let legacy = ingress == .listener ? [QUICTransport.alpn] : []
+            alpns = [QUICTransport.oneConnALPN] + legacy + (acceptsSignIn ? [QUICTransport.signInALPN] : [])
+            requireClientAuth = authorize != nil
+            verifyPeer = { keyID, commonName, alpn in
                 guard let authorize else { return true }
                 if acceptsSignIn && alpn == QUICTransport.signInALPN {
                     return true
                 }
                 return authorize(QUICTransport.PeerCertificate(fingerprint: keyID, commonName: commonName))
             }
+        }
+
+        guard let conn = RustQUICConnection.makeServer(
+            alpns: alpns,
+            identity: identity,
+            requireClientAuth: requireClientAuth,
+            maxPacket: maxPacket,
+            egress: egress,
+            queue: queue,
+            verifyPeer: verifyPeer
         ) else { return }
 
-        let entry = ConnEntry(conn: conn, cids: [conn.localCID, clientDCID])
+        let entry = ConnEntry(conn: conn, cids: [conn.localCID, clientDCID], ingress: ingress, admission: admission)
         let id = ObjectIdentifier(conn)
         for cid in entry.cids { controlConnsByCID[cid] = entry }
         classifying[id] = entry
@@ -1403,9 +1647,9 @@ public final class QUICServer: @unchecked Sendable {
             switch alpn {
             case QUICTransport.oneConnALPN?:
                 self.adoptSession(readyEntry, oneConnection: true)
-            case QUICTransport.alpn?:
+            case QUICTransport.alpn? where admission == .local && ingress == .listener:
                 self.adoptSession(readyEntry, oneConnection: false)
-            case QUICTransport.signInALPN? where self.signIn != nil:
+            case QUICTransport.signInALPN? where self.signIn != nil && admission == .local:
                 self.answerSignIn(readyEntry)
             default:
                 self.removeControlEntry(readyEntry)
@@ -1449,9 +1693,8 @@ public final class QUICServer: @unchecked Sendable {
             alpns: [QUICTransport.alpn],
             identity: identity,
             requireClientAuth: authorize != nil,
-            peerAddress: from,
+            egress: .listener(socket, from),
             queue: queue,
-            socket: socket,
             verifyPeer: { keyID, commonName, _ in
                 guard let authorize else { return true }
                 return authorize(QUICTransport.PeerCertificate(fingerprint: keyID, commonName: commonName))
@@ -1509,8 +1752,26 @@ public final class QUICServer: @unchecked Sendable {
         return false
     }
 
+    /// The attached path an entry arrived on (nil: the listener).
+    private func pathSlot(of entry: ConnEntry) -> PathSlot? {
+        guard case let .path(pid) = entry.ingress else { return nil }
+        return paths[pid]
+    }
+
+    /// Where an entry's peer is, for logs, sign-in throttling and pairing.
+    private func remoteHost(of entry: ConnEntry) -> String {
+        pathSlot(of: entry)?.path.peerDescription ?? entry.conn.peerAddress.hostString
+    }
+
     private func adoptSession(_ entry: ConnEntry, oneConnection: Bool) {
-        let remoteHost = entry.conn.peerAddress.hostString
+        let slot = pathSlot(of: entry)
+        if case .path = entry.ingress, slot == nil { // its path was dropped meanwhile
+            removeControlEntry(entry)
+            entry.conn.closeAndFlush(app: true, error: 0)
+            entry.conn.invalidate()
+            return
+        }
+        let remoteHost = remoteHost(of: entry)
         var handoff: (RustQUICConnection, @Sendable () -> Void)?
         if let current, !current.isFinished {
             guard !current.isEstablished else {
@@ -1529,10 +1790,29 @@ public final class QUICServer: @unchecked Sendable {
         let transport = QUICTransport(role: .host, queue: queue)
         transport.remoteHostString = remoteHost
         transport.pairingKey = entry.conn.peerCertificate?.fingerprint
-        fastControlCID = entry.conn.localCID64
-        fastControlConn = entry.conn
-        transport.attachControl(entry.conn, oneConnection: oneConnection) { [weak self] in
+        var pathInfo = slot?.path.pathInfo ?? .directUDP
+        if entry.admission == .remotePinnedOnly { pathInfo.isRemotePath = true }
+        if let slot {
+            // Zero-alloc steady state: the path delivers to the connection
+            // directly, as a viewer's does — no CID lookup, no `Data`.
+            slot.adopted = true
+            let conn = entry.conn
+            slot.path.onPacket = { [weak conn] ptr, count, nowUS in
+                conn?.receiveOnly(ptr, count: count, nowUS: nowUS)
+            }
+            slot.path.onDrainComplete = { [weak conn] nowUS in
+                conn?.finishReceiveBatch(nowUS: nowUS)
+            }
+            if pendingPathBatch === conn { pendingPathBatch = nil }
+        } else {
+            fastControlCID = entry.conn.localCID64
+            fastControlConn = entry.conn
+        }
+        transport.attachControl(entry.conn, oneConnection: oneConnection, pathInfo: pathInfo,
+                                path: slot?.path) { [weak self] in
             self?.removeControlEntry(entry)
+            // The transport cancels the path at teardown.
+            if case let .path(pid) = entry.ingress { self?.paths[pid] = nil }
         }
 
         if !oneConnection {
@@ -1597,7 +1877,7 @@ public final class QUICServer: @unchecked Sendable {
             return
         }
         let id = ObjectIdentifier(entry.conn)
-        let address = entry.conn.peerAddress.hostString
+        let address = remoteHost(of: entry)
         let exchange = SignInExchange(conn: entry.conn, queue: queue, handle: { request, reply in
             signIn(request, peer, address, reply)
         }, onEnd: { [weak self] in
@@ -1618,6 +1898,9 @@ public final class QUICServer: @unchecked Sendable {
         }
         if pendingControlBatch === entry.conn {
             pendingControlBatch = nil
+        }
+        if pendingPathBatch === entry.conn {
+            pendingPathBatch = nil
         }
         for cid in entry.cids where controlConnsByCID[cid] === entry {
             controlConnsByCID[cid] = nil

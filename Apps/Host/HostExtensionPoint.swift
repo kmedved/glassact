@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import GlassActCore
 import GlassActTransport
@@ -93,4 +94,38 @@ protocol HostControls: AnyObject, Sendable {
     /// grace inherits. Full-display captures only (a window's never is).
     /// Each change is followed by an engine rebuild (`configure`).
     @MainActor var captureIsReduced: Bool { get }
+
+    // Remote paths (DESIGN §6.10, §13).
+
+    /// Main thread: hand an ICE path (a viewer that arrived through internet
+    /// signaling) to the listener's server, admitted under the remote policy:
+    /// approved non-agent keys only, the one-connection ALPN only, never a
+    /// prompt or sign-in. The server owns the path from here; without a
+    /// server (not listening) it's cancelled.
+    @MainActor func attachRemotePath(_ path: any PacketTransport)
+    /// Any thread: `message` signed with this Host's identity key (ECDSA
+    /// P-256 over SHA-256, an X9.62 DER signature), or nil (no identity yet,
+    /// or the key refused). The key never leaves the Host.
+    func signWithHostKey(_ message: Data) -> Data?
+    /// Any thread: this Host's identity public key, X9.63 (65 bytes,
+    /// uncompressed P-256); its fingerprint is the Host's key fingerprint.
+    var hostPublicKeyX963: Data? { get }
+    /// Main thread: the approved keys a remote path may admit (non-agent).
+    @MainActor var remoteViewerFingerprints: [String] { get }
+    /// Main thread: `observer` runs on main after every change to the
+    /// approved viewers (an approval, a sign-in, forget, rename, view-only,
+    /// and last-seen notes: it can run without a change to the set). Kept
+    /// for the Host's lifetime, beside the app's own `onApprovalsChanged`.
+    @MainActor func addApprovalsObserver(_ observer: @escaping @MainActor () -> Void)
+
+    // The shared window (single-window mode).
+
+    /// Main thread: the shared window's Accessibility element in
+    /// single-window mode (the one the Host restores on revert); nil for a
+    /// full display or without Accessibility.
+    @MainActor var sharedWindowElement: AXUIElement? { get }
+    /// Main thread: an extension moved or resized the shared window. The Host
+    /// re-reads its frame: capture follows a new size, and input maps through
+    /// its new origin (a move alone included). Single-window sessions only.
+    @MainActor func sharedWindowGeometryChanged()
 }

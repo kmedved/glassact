@@ -2,6 +2,7 @@ import AppKit
 import GlassActCore
 import GlassActSession
 import GlassActTransport
+import Security
 import SwiftUI
 
 // Extension seams for a fork's Viewer app (DESIGN §15). A fork compiles these
@@ -25,6 +26,11 @@ protocol ViewerExtension: AnyObject {
     /// What the next dial, to `host:port`, decodes and offers, given what the
     /// Viewer would. Before that dial's `sessionWillStart`.
     func videoDecoders(_ decoders: ViewerVideoDecoders, host: String, port: UInt16) -> ViewerVideoDecoders
+    /// The controller for a dial (e.g. `ViewerController(path:…)` over a
+    /// path the extension connected, DESIGN §6.10), or nil for the Viewer's
+    /// own `ViewerController(host:…)`. The first extension to return one
+    /// wins; the Viewer wires and starts it like its own.
+    func makeController(for target: ViewerDialTarget) -> ViewerController?
     /// A dial's controller, before `start`: attach engine and session hooks
     /// here (`controller.engine` is confined to `controller.queue`).
     func sessionWillStart(_ controller: ViewerController, host: String, port: UInt16)
@@ -41,8 +47,24 @@ extension ViewerExtension {
     func videoDecoders(_ decoders: ViewerVideoDecoders, host: String, port: UInt16) -> ViewerVideoDecoders {
         decoders
     }
+    func makeController(for target: ViewerDialTarget) -> ViewerController? { nil }
     func sessionWillStart(_ controller: ViewerController, host: String, port: UInt16) {}
     func sessionDidEnd() {}
+}
+
+/// A dial the Viewer is about to make: what its own
+/// `ViewerController(host:…)` would be made with.
+struct ViewerDialTarget {
+    var host: String
+    var port: UInt16
+    /// The pinned host key ("" = trust on first use).
+    var fingerprint: String
+    /// This Viewer's certificate (mutual TLS).
+    var identity: SecIdentity?
+    var cursorMetadata: Bool
+    /// After every extension's `videoDecoders`.
+    var videoDecoders: ViewerVideoDecoders
+    var deviceName: String
 }
 
 /// What an extension may ask of the Viewer app. `ViewerAppDelegate` conforms.

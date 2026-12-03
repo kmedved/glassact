@@ -4,7 +4,7 @@ public import Foundation
 import SystemConfiguration
 #endif
 public import GlassActCore
-import GlassActTransport
+public import GlassActTransport
 public import Security
 public import GlassActWire
 
@@ -105,6 +105,11 @@ public final class ViewerSession: @unchecked Sendable {
     public var onDarkoStream: ((_ data: Data, _ arrivalUS: UInt64) -> Void)?
     /// `queue`: the darko stream ended mid-session (a partial message is garbage).
     public var onDarkoStreamReset: (() -> Void)?
+    /// Main: the session's packet path changed (DESIGN §6.10): an ICE pair was
+    /// re-selected, a relay took over.
+    public var onPathChange: ((PacketPathInfo) -> Void)?
+    /// What the session's packet path is now (`.directUDP` for a dialed host). Any thread.
+    public var pathInfo: PacketPathInfo { transport.pathInfo }
 
     /// Main, valid inside onConnectionFailed: why the dial ended, and whether
     /// it looked like a host waiting on its user to approve this viewer.
@@ -135,13 +140,33 @@ public final class ViewerSession: @unchecked Sendable {
     /// empty = trust on first use.
     /// `datagramPort`: the host's datagram listener when it isn't `port + 1`
     /// (tests bind both to random ports).
-    public init(host: String, port: UInt16, fingerprint: String, identity: SecIdentity?,
-                datagramPort: UInt16? = nil, options: Options = Options()) {
+    public convenience init(host: String, port: UInt16, fingerprint: String, identity: SecIdentity?,
+                            datagramPort: UInt16? = nil, options: Options = Options()) {
+        self.init(target: "host=\(host) port=\(port)", fingerprint: fingerprint, identity: identity,
+                  options: options) { queue in
+            QUICTransport.connect(host: host, port: port, fingerprint: fingerprint,
+                                  datagramPort: datagramPort, identity: identity, queue: queue)
+        }
+    }
+
+    /// Over an already-connected packet path (DESIGN §6.10: an ICE agent's,
+    /// in time a peer-to-peer or USB link), which the session owns from here
+    /// (it's cancelled with the session). `fingerprint` pins the host as in
+    /// `init(host:…)`; a path's host is always pinned in practice.
+    public convenience init(path: any PacketTransport, fingerprint: String, identity: SecIdentity?,
+                            options: Options = Options()) {
+        self.init(target: "path=\(path.peerDescription)", fingerprint: fingerprint, identity: identity,
+                  options: options) { queue in
+            QUICTransport.connect(path: path, fingerprint: fingerprint, identity: identity, queue: queue)
+        }
+    }
+
+    private init(target: String, fingerprint: String, identity: SecIdentity?, options: Options,
+                 transport makeTransport: (DispatchQueue) -> QUICTransport) {
         pinnedHostFingerprint = QUICIdentity.normalize(fingerprint)
         viewerFingerprint = identity.flatMap { try? QUICIdentity.fingerprint(of: $0) } ?? ""
-        target = "host=\(host) port=\(port)"
-        transport = QUICTransport.connect(host: host, port: port, fingerprint: fingerprint,
-                                          datagramPort: datagramPort, identity: identity, queue: queue)
+        self.target = target
+        transport = makeTransport(queue)
         engine = ViewerEngine(transport: transport, videoDecoders: options.video ? options.videoDecoders : nil,
                               advertiseCursor: options.cursorMetadata)
         engine.deviceName = options.deviceName
@@ -235,6 +260,9 @@ public final class ViewerSession: @unchecked Sendable {
         }
         transport.onDarkoStreamReset = { [weak self] in
             self?.onDarkoStreamReset?()
+        }
+        transport.onPathChange = { [weak self] info in
+            DispatchQueue.main.async { self?.onPathChange?(info) }
         }
         // All transport callbacks fire on `queue`.
         transport.onState = { [weak self] state in

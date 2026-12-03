@@ -32,6 +32,10 @@ struct Pair {
     rng: Rng,
     c_key_id: [u8; 32],
     s_key_id: [u8; 32],
+    /// Largest datagram each side emitted, and the client's first (its Initial).
+    largest_c2s: usize,
+    largest_s2c: usize,
+    first_c2s: usize,
 }
 
 impl Pair {
@@ -42,6 +46,29 @@ impl Pair {
         server_alpns: Vec<Vec<u8>>,
         server_accepts_client: bool,
         client_accepts_server: bool,
+    ) -> Self {
+        Self::with_max_packets(
+            client_tp,
+            server_tp,
+            client_alpns,
+            server_alpns,
+            server_accepts_client,
+            client_accepts_server,
+            1452,
+            1452,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_max_packets(
+        client_tp: TransportParams,
+        server_tp: TransportParams,
+        client_alpns: Vec<Vec<u8>>,
+        server_alpns: Vec<Vec<u8>>,
+        server_accepts_client: bool,
+        client_accepts_server: bool,
+        client_max_packet: usize,
+        server_max_packet: usize,
     ) -> Self {
         let c_crypto = AppleCrypto::generate("glassact-viewer").unwrap();
         let s_crypto = AppleCrypto::generate("glassact-host").unwrap();
@@ -55,10 +82,10 @@ impl Pair {
                 alpns: client_alpns,
                 cert_der: c_cert,
                 server_name: None,
-                max_packet: 1452,
+                max_packet: client_max_packet,
                 transport_params: client_tp,
             },
-            DeliveryRate::new(1452),
+            DeliveryRate::new(client_max_packet as u64),
             Box::new(c_crypto),
             Box::new(move |peer, _| client_accepts_server && peer.key_id == s_key_id),
         )
@@ -69,10 +96,10 @@ impl Pair {
                 alpns: server_alpns,
                 cert_der: s_cert,
                 require_client_auth: true,
-                max_packet: 1452,
+                max_packet: server_max_packet,
                 transport_params: server_tp,
             },
-            DeliveryRate::new(1452),
+            DeliveryRate::new(server_max_packet as u64),
             Box::new(s_crypto),
             Box::new(move |peer, _| server_accepts_client && peer.key_id == c_key_id),
         )
@@ -90,10 +117,21 @@ impl Pair {
             rng: Rng(42),
             c_key_id,
             s_key_id,
+            largest_c2s: 0,
+            largest_s2c: 0,
+            first_c2s: 0,
         }
     }
 
     fn enqueue(&mut self, to_server: bool, pkt: Vec<u8>) {
+        if to_server {
+            if self.first_c2s == 0 {
+                self.first_c2s = pkt.len();
+            }
+            self.largest_c2s = self.largest_c2s.max(pkt.len());
+        } else {
+            self.largest_s2c = self.largest_s2c.max(pkt.len());
+        }
         if self.loss_pct > 0 && (self.rng.next() % 100) < self.loss_pct {
             return;
         }
@@ -555,4 +593,67 @@ fn peek_dcid_parses_long_and_short_headers() {
         0xc0, 0, 0, 0, 1, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
     assert!(peek_dcid(&bad_len, CID_LEN).is_none());
+}
+
+/// A packet path with a 1200-byte ceiling (ICE/TURN, DESIGN §6.10): one endpoint configured at
+/// `max_packet = 1200` holds BOTH directions to 1200 (it advertises `max_udp_payload_size = 1200`),
+/// the client's first Initial is exactly 1200, and bulk stream + datagram traffic completes.
+#[test]
+fn handshake_and_bulk_at_max_packet_1200() {
+    for (client_mp, server_mp) in [(1232usize, 1200usize), (1200, 1232), (1200, 1200)] {
+        let mut p = Pair::with_max_packets(
+            TransportParams::glassact(client_mp as u64),
+            TransportParams::glassact(server_mp as u64),
+            vec![b"glassact-2".to_vec()],
+            vec![b"glassact-2".to_vec()],
+            true,
+            true,
+            client_mp,
+            server_mp,
+        );
+        p.drive(2_000_000, |p| p.client.is_confirmed() && p.server.is_confirmed());
+        assert!(p.client.is_confirmed() && p.server.is_confirmed(), "{client_mp}/{server_mp}: no handshake");
+        assert_eq!(p.first_c2s, 1200, "the client's Initial is padded to exactly 1200");
+        assert!(p.client.max_datagram_payload() > 0 && p.server.max_datagram_payload() > 0);
+
+        // 512 KiB on a stream plus 400 max-size datagrams each way.
+        let payload: Vec<u8> = (0..512 * 1024u32).map(|i| (i.wrapping_mul(131) >> 5) as u8).collect();
+        let s = p.server.open_stream(true, StreamPriority::Normal).unwrap();
+        p.server.stream_write(s, &payload);
+        p.server.stream_finish(s);
+        let dg_server = vec![0xA5u8; p.server.max_datagram_payload()];
+        let dg_client = vec![0x5Au8; p.client.max_datagram_payload()];
+        let mut sent_s = 0;
+        let mut sent_c = 0;
+        let mut got_s = 0;
+        let mut got_c = 0;
+        let mut received = Vec::with_capacity(payload.len());
+        let mut dg_buf = [0u8; 2048];
+        p.drive(20_000_000, |p| {
+            while sent_s < 400 && p.server.datagram_room() > 0 && p.server.send_datagram(p.now, &dg_server) {
+                sent_s += 1;
+            }
+            while sent_c < 400 && p.client.datagram_room() > 0 && p.client.send_datagram(p.now, &dg_client) {
+                sent_c += 1;
+            }
+            while p.client.recv_datagram(&mut dg_buf).is_some() {
+                got_c += 1;
+            }
+            while p.server.recv_datagram(&mut dg_buf).is_some() {
+                got_s += 1;
+            }
+            let r = p.client.stream_readable(s);
+            if !r.is_empty() {
+                received.extend_from_slice(r);
+                let n = r.len();
+                p.client.stream_consume(s, n);
+            }
+            p.client.stream_finished(s) && sent_s == 400 && sent_c == 400 && got_c == 400 && got_s == 400
+        });
+        assert_eq!(received, payload, "{client_mp}/{server_mp}: stream incomplete");
+        assert_eq!((got_c, got_s), (400, 400), "{client_mp}/{server_mp}: datagrams lost on a lossless pair");
+        assert!(p.largest_c2s <= 1200, "{client_mp}/{server_mp}: client sent {} B", p.largest_c2s);
+        assert!(p.largest_s2c <= 1200, "{client_mp}/{server_mp}: server sent {} B", p.largest_s2c);
+        assert_eq!(p.largest_s2c, 1200, "bulk fills packets to the ceiling");
+    }
 }
