@@ -76,7 +76,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var viewerIdentitySource = ""
     private var viewerFingerprint = ""
     /// Remembered host keys (trust on first use, ~/Library/Application Support/Glass Act/known_host_keys).
-    private let knownHosts = KnownHosts(
+    let knownHosts = KnownHosts(
         url: AppPaths.dataDirectory.appendingPathComponent(IdentityFiles.knownHosts))
     /// Remembered session window content sizes per host and display mode (#194).
     private let windowSizes = SessionWindowSizeStore()
@@ -84,6 +84,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var dialPort: UInt16 = 0
     /// The key this dial pinned ("" = trust on first use).
     private var dialPin = ""
+    /// A fork's pinned dial (`ViewerAppControls.connect`): its address, key
+    /// and name, kept for its redials until the user connects anew.
+    private var extensionDial: (host: String, port: UInt16, fingerprint: String, name: String)?
     /// This Connect already asked the host how new viewers get in (§3.9);
     /// later redials don't ask again.
     private var askedHowToJoin = false
@@ -144,7 +147,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         updater = AppUpdater { [weak self] text in self?.note(text) }
         updater.start()
         model.restore()
-        model.onConnect = { [weak self] in self?.connect() }
+        model.onConnect = { [weak self] in
+            self?.extensionDial = nil
+            self?.connect()
+        }
         model.onCancel = { [weak self] in self?.cancelConnecting() }
         model.onSignIn = { [weak self] in self?.signIn() }
         buildMainMenu()
@@ -158,6 +164,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             model.notice = .init(kind: .problem,
                                  text: "This viewer has no identity, so hosts will refuse it. See the session log.")
         }
+        for e in extensions { e.viewerDidLaunch(self) }
         // Scriptable demos: --host H --port P --fingerprint F auto-connects.
         let args = CommandLine.arguments
         func value(of flag: String) -> String? {
@@ -502,15 +509,17 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             return
         }
         let typed = model.hostKey.trimmingCharacters(in: .whitespaces)
-        // Pin: what the user typed, else the key remembered for this
-        // host:port, else trust on first use (remembered once a session
-        // actually comes up — see rememberHostKeyIfNew).
-        let fingerprint = typed.isEmpty ? (knownHosts.fingerprint(host: host, port: port) ?? "") : typed
+        let pinned = extensionDial.flatMap { $0.host == host && $0.port == port ? $0 : nil }
+        // Pin: a fork's pinned dial's key, else what the user typed, else the
+        // key remembered for this host:port, else trust on first use
+        // (remembered once a session actually comes up — see rememberHostKeyIfNew).
+        let fingerprint = pinned?.fingerprint
+            ?? (typed.isEmpty ? (knownHosts.fingerprint(host: host, port: port) ?? "") : typed)
         trustingOnFirstUse = fingerprint.isEmpty
         dialHost = host
         dialPort = port
         dialPin = fingerprint
-        sessionName = model.displayName
+        sessionName = pinned?.name ?? model.displayName
         model.save()
         model.notice = nil
         if model.phase == .idle { model.phase = .connecting }
@@ -518,7 +527,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let controller = ViewerController(host: host, port: port, fingerprint: fingerprint,
                                           identity: viewerIdentity, cursorMetadata: cursorMetadata,
                                           videoDecoders: extensions.reduce(.glassAct(av1: settings.videoAV1)) {
-                                              $1.videoDecoders($0)
+                                              $1.videoDecoders($0, host: host, port: port)
                                           })
         controller.pasteboard = MacPasteboard()
         controller.onStatus = { text in
@@ -1855,5 +1864,17 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
            windowSizeEditedByUser || size != openedCanvasSize {
             recordWindowSizeIfEligible(size)
         }
+    }
+}
+
+// MARK: - Extensions (ViewerExtensionPoint.swift, DESIGN §15)
+
+extension ViewerAppDelegate: ViewerAppControls {
+    func connect(host: String, port: UInt16, fingerprint: String, name: String) {
+        guard controller == nil, model.phase == .idle else { return }
+        extensionDial = (host, port, fingerprint, name)
+        model.host = host
+        model.port = String(port)
+        connect()
     }
 }

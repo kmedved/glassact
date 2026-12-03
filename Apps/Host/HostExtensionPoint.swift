@@ -30,13 +30,15 @@ extension HostExtension {
 /// every engine the Host builds: a session's first and each in-session
 /// rebuild (resize, display pick, auto-scale), before its HELLO.
 protocol HostSessionExtension: AnyObject, Sendable {
-    /// encodeQueue, before `start`: set the engine's flags and callbacks
-    /// (they don't carry over from the engine it replaces).
+    /// encodeQueue, before `start` and after `sessionBegan`: set the engine's
+    /// flags and callbacks (they don't carry over from the engine it replaces).
     func configure(engine: HostEngine, transport: QUICTransport, controls: any HostControls)
     /// encodeQueue: each video encoder as the engine makes it (e.g. to cap
     /// its bitrate). Returns the encoder the engine uses.
     func wrapEncoder(_ encoder: any VideoRegionEncoder) -> any VideoRegionEncoder
-    /// Main thread: a viewer's transport was adopted, before it starts.
+    /// Main thread: a viewer's session is up — its transport ready, its peer
+    /// known (`transport.peerCertificate`, `remoteAddress`) — before its
+    /// engine starts (its HELLO). `configure` for that engine comes after.
     @MainActor func sessionBegan(transport: QUICTransport)
     /// Main thread: that session ended.
     @MainActor func sessionEnded()
@@ -65,10 +67,20 @@ struct HostCaptureTarget: Equatable, Sendable {
     /// The virtual display made for the viewer (geoMode 4), if one exists:
     /// the physical displays mirror it while it does.
     var virtualDisplayID: CGDirectDisplayID?
+    /// The shared window's app in single-window mode (the window the viewer
+    /// picked), else nil.
+    var windowOwnerPID: pid_t?
+    var windowOwnerName: String?
 }
 
 /// What an extension may ask of the Host. `HostController` conforms.
 protocol HostControls: AnyObject, Sendable {
+    /// Any thread: the queue the engines are confined to, where `configure`
+    /// and `wrapEncoder` run.
+    var encodeQueue: DispatchQueue { get }
+    /// Any thread: the Host's own bandwidth setting (Options › Bandwidth) as
+    /// an engine rate limit; each engine has it before `configure`.
+    var baseRateLimit: RateLimit { get }
     /// Main thread: capture at `pct` % (50–99) of the full size, or at the
     /// full size (nil or 100). Clears auto-scale's rung first, so a halved
     /// capture comes back too. In session; full-display sessions only. A

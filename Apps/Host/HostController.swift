@@ -72,7 +72,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private(set) var isListening = false
     private(set) var isRecording = false
 
-    private let encodeQueue = DispatchQueue(label: "glassact.host.encode", qos: .userInteractive)
+    /// The engines' queue (also `HostControls.encodeQueue`).
+    let encodeQueue = DispatchQueue(label: "glassact.host.encode", qos: .userInteractive)
     private let slot = LatestFrameSlot()
     /// Main thread. Capture and its recovery (§4.1); frames land in `slot`
     /// and are drained on `encodeQueue`.
@@ -151,6 +152,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     var sessionExtensions: [any HostSessionExtension] = []
     /// Main thread: a `captureTargetChanged` is queued.
     private var captureTargetNotePending = false
+    /// Main thread: the extensions were told `sessionBegan` (at the
+    /// transport's `.ready`) and not yet `sessionEnded`.
+    private var extensionSessionBegan = false
+    /// encodeQueue: the session's `sessionBegan` went out, so each engine made
+    /// from here on is configured as it's made (one made earlier is configured
+    /// at the `.ready` hop, before its start).
+    private var extensionsConfigureEngines = false
     /// Main thread: `setCaptureScale`'s full size, and the capture it made.
     private var extensionScaled: (full: (width: Int, height: Int, pointScale: CGFloat), width: Int, height: Int)?
     private var captureWidth = 0
@@ -3359,7 +3367,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             self?.onStatus("session failed — \(reason)")
             transport?.cancel()
         }
-        for e in sessionExtensions { e.configure(engine: engine, transport: transport, controls: self) }
+        if extensionsConfigureEngines { configureExtensions(engine, transport: transport) }
         return engine
     }
 
@@ -3503,7 +3511,6 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 self.transportStateChanged(state)
             }
         }
-        noteSessionBegan(transport)
         transport.start()
 
         let timer = DispatchSource.makeTimerSource(queue: encodeQueue)
@@ -3573,10 +3580,15 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             // is answered, and finds the policy loaded.
             let peer = transport?.peerCertificate
             agentAccess.beginSession(peer: peer, viewOnly: peer.map { authorizedViewers.isViewOnly($0.fingerprint) } ?? false)
+            if let transport { noteSessionBegan(transport) }
             let connectedUS = MonotonicClock.nowUS
             encodeQueue.async { [weak self] in
                 guard let self else { return }
                 self.viewerConnectedUS = connectedUS
+                self.extensionsConfigureEngines = true
+                if let engine = self.engine, let transport = self.sessionTransport {
+                    self.configureExtensions(engine, transport: transport)
+                }
                 if let engine = self.engine {
                     let locked = self.isScreenLockedNow
                     engine.setHostNotice(self.effectiveHostNotice(locked: locked))
@@ -3649,8 +3661,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let ending = transport
         transport = nil
         ending?.cancel() // no-op if it already ended
-        if ending != nil { noteSessionEnded() }
+        noteSessionEnded()
         encodeQueue.async { [weak self] in
+            self?.extensionsConfigureEngines = false
             self?.releaseHeldInput()
             self?.engine = nil
             self?.sessionTransport = nil
@@ -3774,9 +3787,22 @@ struct ChangeHotspots {
 extension HostController: HostControls {
     /// Main thread: what capture shows now.
     var captureTarget: HostCaptureTarget {
-        HostCaptureTarget(windowID: singleWindowID,
-                          sharedDisplayID: lastFilter == nil ? nil : physicalDisplay,
-                          virtualDisplayID: virtualDisplay?.displayID)
+        let owner = singleWindowID == 0 ? nil
+            : enumeratedWindows.first(where: { $0.windowID == singleWindowID })?.owningApplication
+        return HostCaptureTarget(windowID: singleWindowID,
+                                 sharedDisplayID: lastFilter == nil ? nil : physicalDisplay,
+                                 virtualDisplayID: virtualDisplay?.displayID,
+                                 windowOwnerPID: owner?.processID,
+                                 windowOwnerName: owner?.applicationName)
+    }
+
+    /// Any thread (UserDefaults).
+    var baseRateLimit: RateLimit { Self.rateLimit(forMbit: bandwidthLimitMbit) }
+
+    /// encodeQueue: `engine` is about to start on `transport`, or was made in
+    /// a session whose `sessionBegan` went out.
+    private func configureExtensions(_ engine: HostEngine, transport: QUICTransport) {
+        for e in sessionExtensions { e.configure(engine: engine, transport: transport, controls: self) }
     }
 
     /// Main thread (`lastFilter`'s didSet). Told a main-queue turn later:
@@ -3797,13 +3823,17 @@ extension HostController: HostControls {
         MainActor.assumeIsolated { sessionExtensions.allSatisfy { $0.allowsAutoScale() } }
     }
 
-    /// Main thread.
+    /// Main thread: the transport is ready (`.ready`), before the engine's
+    /// start is queued.
     private func noteSessionBegan(_ transport: QUICTransport) {
+        extensionSessionBegan = true
         MainActor.assumeIsolated { for e in sessionExtensions { e.sessionBegan(transport: transport) } }
     }
 
-    /// Main thread.
+    /// Main thread: the session `noteSessionBegan` told of ended.
     private func noteSessionEnded() {
+        guard extensionSessionBegan else { return }
+        extensionSessionBegan = false
         MainActor.assumeIsolated { for e in sessionExtensions { e.sessionEnded() } }
     }
 
