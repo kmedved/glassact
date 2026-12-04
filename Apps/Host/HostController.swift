@@ -65,7 +65,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private(set) var fingerprint = ""
     /// Main thread: capture is running. It runs only while something needs frames — a
     /// viewer's session, or a trace being recorded — not merely because the Host is.
-    private(set) var isRunning = false
+    private(set) var isRunning = false {
+        didSet { if isRunning != oldValue { captureEpoch &+= 1 } }
+    }
+    /// Main thread: bumped as capture starts and stops (darko-display, DESIGN §15): a
+    /// capture exclusion confirms only against the capture that was running when it began.
+    private var captureEpoch = 0
     /// Main thread: viewers can connect. The listener runs from launch (once the identity
     /// and Screen Recording are there) until the Host quits; quitting is how the person
     /// at the Mac stops sharing.
@@ -146,8 +151,24 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     // geometry policy — "Client Resolution" switches the HOST DISPLAY
     // (personal/unattended hosts), "Scale" downsamples the capture.
     private var lastFilter: SCContentFilter? {
-        didSet { noteCaptureTargetChanged() } // HostExtensionPoint.swift
+        didSet { // HostExtensionPoint.swift
+            noteCaptureTargetChanged()
+            if lastFilter !== oldValue { noteCaptureFilterChanged() }
+        }
     }
+    // Capture exclusion (darko-display, DESIGN §15; main thread). Windows a full-display capture
+    // leaves out (`setCaptureExcludedWindows`), and the display filter last built against them
+    // (`displayFilter`) with whether it leaves every one out (one not listed yet can't be). A
+    // display filter from anywhere else — the system picker's, one saved before a window pick
+    // or a virtual display, a recovered stream's — is rebuilt with them (`reconcileCaptureExclusion`).
+    private var captureExcludedWindowIDs: Set<CGWindowID> = []
+    private weak var exclusionFilter: SCContentFilter?
+    private var exclusionComplete = true
+    /// Bumped by every reconcile: one still enumerating when another begins abandons its
+    /// result, and the newer one answers every waiter.
+    private var exclusionGeneration = 0
+    private var exclusionWaiters: [@MainActor (Bool) -> Void] = []
+    private var exclusionReconcilePending = false
     /// The session half of each `HostExtension` (HostExtensionPoint.swift).
     /// Set once on main at launch, before listening; read-only after (the
     /// encode queue reads it too).
@@ -890,11 +911,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     self.retryDefaultDisplay(after: 2, reason: "no display available to capture")
                     return
                 }
-                let filter = SCContentFilter(display: display, excludingWindows: [])
                 let displayID = display.displayID
+                let listed = UnsafeSendableBox((display, content))
                 DispatchQueue.main.async {
                     guard self.captureWanted else { return } // the viewer left meanwhile
-                    self.start(filter: filter, displayID: displayID)
+                    self.start(filter: self.displayFilter(listed.value.0, content: listed.value.1), displayID: displayID)
                 }
             } catch {
                 self.retryDefaultDisplay(after: 5, reason: "display enumeration failed: \(error.localizedDescription)")
@@ -1688,7 +1709,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         captureWidth = pixelWidth
         captureHeight = pixelHeight
         guard capture.restart(filter: filter, width: pixelWidth, height: pixelHeight) else { return false }
-        encodeQueue.async { [weak self] in
+        encodeQueue.async { [weak self, pixelWidth, pixelHeight] in
             guard let self else { return }
             self.lastFrame = nil
             if inSession {
@@ -1910,13 +1931,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     refuse(.notOffered, "display \(id) isn't offered (offered: \(offered))")
                     return
                 }
-                self.switchDisplay(to: display, requested: id, pointer: asked)
+                self.switchDisplay(to: display, requested: id, pointer: asked, content: content)
             }
         }
     }
 
-    /// Main thread.
-    private func switchDisplay(to display: SCDisplay, requested id: UInt32, pointer asked: CGPoint?) {
+    /// Main thread. `content`: the listing `display` came from (the windows capture leaves out).
+    private func switchDisplay(to display: SCDisplay, requested id: UInt32, pointer asked: CGPoint?,
+                               content: SCShareableContent?) {
         let did = display.displayID
         let bounds = CGDisplayBounds(did)
         let rect = DisplayChoice.Rect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: bounds.height)
@@ -1939,7 +1961,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             return
         }
         let previous = (filter: lastFilter, display: sharedDisplayID)
-        lastFilter = SCContentFilter(display: display, excludingWindows: [])
+        lastFilter = displayFilter(display, content: content)
         sharedDisplayID = did
         // The size: Scale fits this display into the viewer's request; else its own pixels. A
         // halved capture (auto-scale's rung) stays halved: `restartCapture` keeps the rung.
@@ -1996,14 +2018,16 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 names[CGDirectDisplayID(n.uint32Value)] = screen.localizedName
             }
         }
+        let excludedIDs = captureExcludedWindowIDs
         Task {
             guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             else { return }
+            let excluded = Self.windows(excludedIDs, in: content)
             var list: [WireDisplay] = []
             for d in content.displays.prefix(16) where d.displayID != own {
                 let id = d.displayID
                 let b = CGDisplayBounds(id)
-                let thumb = await Self.displayThumbnail(d)
+                let thumb = await Self.displayThumbnail(d, excluding: excluded)
                 list.append(WireDisplay(displayID: id, name: names[id] ?? "Display \(id)",
                                         x: Int32(b.minX), y: Int32(b.minY),
                                         width: UInt16(clamping: Int(b.width)), height: UInt16(clamping: Int(b.height)),
@@ -2022,8 +2046,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
     }
 
-    /// A small still of a whole display (at most 320 × 200), as the window list's pictures.
-    private static func displayThumbnail(_ display: SCDisplay) async -> (format: UInt8, width: Int, height: Int, bytes: [UInt8])? {
+    /// A small still of a whole display (at most 320 × 200), as the window list's pictures,
+    /// without the windows capture leaves out.
+    private static func displayThumbnail(_ display: SCDisplay, excluding excluded: [SCWindow])
+        async -> (format: UInt8, width: Int, height: Int, bytes: [UInt8])? {
         let fw = max(CGFloat(display.width), 1), fh = max(CGFloat(display.height), 1)
         let f = min(320 / fw, 200 / fh, 1)
         let config = SCStreamConfiguration()
@@ -2033,7 +2059,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         config.colorSpaceName = CGColorSpace.sRGB
         config.showsCursor = false
         guard let cg = try? await SCScreenshotManager.captureImage(
-                contentFilter: SCContentFilter(display: display, excludingWindows: []), configuration: config),
+                contentFilter: SCContentFilter(display: display, excludingWindows: excluded), configuration: config),
               let encoded = encodeThumbnail(cg) else { return nil }
         return (encoded.format, cg.width, cg.height, encoded.bytes)
     }
@@ -2413,7 +2439,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 self.shareVirtualDisplayWhenReady(vd, attempt: attempt + 1)
                 return
             }
-            self.lastFilter = SCContentFilter(display: display, excludingWindows: [])
+            self.lastFilter = self.displayFilter(display, content: content)
             let bounds = CGDisplayBounds(vd.displayID)
             self.onStatus("virtual display \(vd.widthPoints)×\(vd.heightPoints) online"
                           + (vd.isMirrored ? ", desktop mirrored to it" : " (mirroring refused)") + " — sharing it")
@@ -3222,10 +3248,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             let scope = self.agentAccess.scope()
             engine?.sendAgentScope(control: scope.control, reason: scope.reason)
         }
-        engine.onViewerBye = { [weak self] reason in
+        engine.onViewerBye = { [weak self, weak transport] reason in
             DispatchQueue.main.async {
-                self?.viewerBye = reason
-                self?.onStatus("viewer leaving — \(ViewerBye.describe(reason))")
+                // Read by this session's own teardown, which may already have let `transport`
+                // go (`.cancelled`); never left for a successor (§6.10) to read as its own.
+                guard let self, self.transport == nil || self.transport === transport else { return }
+                self.viewerBye = reason
+                self.onStatus("viewer leaving — \(ViewerBye.describe(reason))")
             }
         }
         engine.onViewerInfo = { [weak self] name in
@@ -3263,10 +3292,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     CGRect(x: (rect.minX - origin.x) * scale, y: (rect.minY - origin.y) * scale,
                            width: rect.width * scale, height: rect.height * scale)
                 }
-                // The live engine (an in-session geometry rebuild may have replaced it).
+                // The live engine (an in-session geometry rebuild may have replaced it), of
+                // this session only: never another viewer's after a reconnect or takeover.
                 engineQueue.async { [weak self] in
                     guard let self else { return }
                     self.uiTreeBusy = false
+                    guard self.sessionTransport === transport else { return }
                     if self.isScreenLockedNow {
                         self.agentAudit.denied("UI tree", "the screen locked while reading")
                         self.engine?.sendUITree(requestID: requestID, status: UITreeStatus.refused, json: [])
@@ -3290,12 +3321,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 mode = Int(GeometryMode.native)
             }
             self.onStatus("geometry requested: mode \(mode) \(w)×\(h) @\(scale)x")
-            DispatchQueue.main.async {
-                if mode == 3 && !self.captureModified {
+            let granted = mode
+            self.onMain(forSessionOn: transport) {
+                if granted == 3 && !self.captureModified {
                     self.onStatus("already native — proceeding")
                     self.encodeQueue.async { self.engine?.reofferHelloFinal(nowUS: MonotonicClock.nowUS) }
                 } else {
-                    self.applyResize(mode: mode, widthPoints: w, heightPoints: h, scale: scale)
+                    self.applyResize(mode: granted, widthPoints: w, heightPoints: h, scale: scale)
                 }
             }
         }
@@ -3329,7 +3361,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 self.agentAudit.denied("window select", denial.reason)
                 return
             }
-            DispatchQueue.main.async { self.handleWindowSelect(windowID) }
+            self.onMain(forSessionOn: transport) { self.handleWindowSelect(windowID) }
         }
         engine.onDisplaySelect = { [weak self] displayID, place, x, y in
             guard let self else { return }
@@ -3349,7 +3381,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 self.agentAudit.denied("display select", denial.reason)
                 return
             }
-            DispatchQueue.main.async {
+            self.onMain(forSessionOn: transport) {
                 self.handleDisplaySelect(displayID, pointer: place ? CGPoint(x: Int(x), y: Int(y)) : nil)
             }
         }
@@ -3365,7 +3397,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 self.agentAudit.denied("window control", denial.reason)
                 return
             }
-            DispatchQueue.main.async { self.handleWindowControl(action, width: Int(width), height: Int(height)) }
+            self.onMain(forSessionOn: transport) { self.handleWindowControl(action, width: Int(width), height: Int(height)) }
         }
         engine.onViewerLog = { [weak self] name, offset, total, data in
             self?.logInbox.receive(name: name, offset: Int(offset), total: Int(total), data: data) { [weak self] text in
@@ -3373,12 +3405,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
         }
         engine.onScalePressureConstrained = { [weak self, weak engine] in
+            guard let self else { return }
             let why = engine?.scaleReason ?? ""
-            DispatchQueue.main.async { self?.handleScalePressureConstrained(why: why) }
+            self.onMain(forSessionOn: transport) { self.handleScalePressureConstrained(why: why) }
         }
         engine.onLinkRoomForFullResolution = { [weak self, weak engine] in
+            guard let self else { return }
             let why = engine?.scaleReason ?? ""
-            DispatchQueue.main.async { self?.handleScaleRecovery(why: why) }
+            self.onMain(forSessionOn: transport) { self.handleScaleRecovery(why: why) }
         }
         if let recovery = autoScaleRecovery {
             engine.armScaleRecovery(fullPixels: recovery.pixels, holdUS: recovery.holdUS)
@@ -3462,7 +3496,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
 
     /// Main thread. A new viewer session. Anything left of a previous one
     /// is torn down first — the server only hands us a new transport after
-    /// the old one ended (or was superseded while still establishing), so
+    /// the old one ended (or was superseded while still establishing, or its
+    /// own viewer key redialed: §6.10's same-key takeover), so
     /// this also cancels its tick timer, which would otherwise pile up (one
     /// more 10 ms timer per reconnect, all ticking the engine).
     private func adopt(_ transport: QUICTransport) {
@@ -3494,16 +3529,23 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
         }
         // Clipboard sync is session-scoped (one timer), not per engine rebuild.
-        startClipboardSync { [weak self] fmt, data in
-            guard let self else { return }
+        startClipboardSync { [weak self, weak transport] fmt, data in
+            guard let self, let transport else { return }
             // Not to a View Only key, nor an agent whose control is off.
             guard self.agentAccess.admitShare() == nil else { return }
-            self.encodeQueue.async { self.engine?.sendClipboard(format: fmt, data: data) }
+            self.encodeQueue.async {
+                guard self.sessionTransport === transport else { return } // this session's engine only
+                self.engine?.sendClipboard(format: fmt, data: data)
+            }
         }
+        // Every hop below is fenced to this transport's session (`sessionTransport` on
+        // encodeQueue, `transport` on main): a takeover (§6.10) or a reconnect adopts the
+        // next transport while this one's hops may still be queued, and they must not reach
+        // the successor's engine or session state.
         // Route control through self.engine (not a captured engine) so an
         // in-session geometry rebuild (§4.10) swaps the engine transparently.
-        transport.onControl = { [weak self] data in
-            guard let self else { return }
+        transport.onControl = { [weak self, weak transport] data in
+            guard let self, let transport else { return }
             // Stamp ARRIVAL, on the transport queue: read after the hop, a
             // message that lands during a slow encode tick (a cold start,
             // a keyframe) would be timed at the tick's end — ACK delay and
@@ -3511,7 +3553,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             // auto-scale read as a congested path.
             let arrivedUS = MonotonicClock.nowUS
             self.encodeQueue.async {
-                guard let engine = self.engine else { return }
+                guard self.sessionTransport === transport, let engine = self.engine else { return }
                 let wasRunning = engine.state == .running
                 engine.handleControl(data, nowUS: arrivedUS)
                 if !wasRunning && engine.state == .running {
@@ -3526,14 +3568,17 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     }
                     if self.pendingDisplayListAfterSwitch {
                         self.pendingDisplayListAfterSwitch = false
-                        DispatchQueue.main.async { self.sendDisplayList() }
+                        self.onMain(forSessionOn: transport) { self.sendDisplayList() }
                     }
                 }
             }
         }
-        transport.onVideoReset = { [weak self] in
-            guard let self else { return }
-            self.encodeQueue.async { self.engine?.videoChannelReset() }
+        transport.onVideoReset = { [weak self, weak transport] in
+            guard let self, let transport else { return }
+            self.encodeQueue.async {
+                guard self.sessionTransport === transport else { return }
+                self.engine?.videoChannelReset()
+            }
         }
         transport.onState = { [weak self, weak transport] state in
             DispatchQueue.main.async {
@@ -3548,8 +3593,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // Handshake deadline + PONG liveness (package logic, tested there);
         // timer handler only, i.e. encodeQueue.
         var watchdog = HostSessionWatchdog()
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
+        timer.setEventHandler { [weak self, weak transport] in
+            guard let self, let transport, self.sessionTransport === transport else { return }
             guard let engine = self.engine else {
                 // Capture hasn't delivered a frame for this session (the display won't
                 // wake, capture failed): end it under the viewer's own handshake deadline.
@@ -3557,7 +3602,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                    MonotonicClock.nowUS &- self.engineAwaitedSinceUS > Self.firstFrameDeadlineUS {
                     self.engineAwaitsFrame = nil
                     self.engineStartPending = false
-                    self.resetSessionFromTimer("no frame from capture in \(Self.firstFrameDeadlineUS / 1_000_000) s — session reset")
+                    self.resetSessionFromTimer("no frame from capture in \(Self.firstFrameDeadlineUS / 1_000_000) s — session reset",
+                                               transport: transport)
                 }
                 return
             }
@@ -3566,7 +3612,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             self.drainPendingWhileStatic(nowUS: now)
             self.publishCursorState(engine)
             if case let .reset(reason) = watchdog.check(engine, nowUS: now) {
-                self.resetSessionFromTimer("\(reason) — session reset")
+                self.resetSessionFromTimer("\(reason) — session reset", transport: transport)
             }
         }
         timer.resume()
@@ -3577,13 +3623,26 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// handshake deadline, `Session.handshakeTimeoutUS`).
     static let firstFrameDeadlineUS: UInt64 = 10_000_000
 
-    /// encodeQueue (tick timer). The transport's resulting terminal state
-    /// runs the normal teardown on main.
-    private func resetSessionFromTimer(_ status: String) {
+    /// encodeQueue (tick timer of `transport`'s session). The transport's
+    /// resulting terminal state runs the normal teardown on main.
+    private func resetSessionFromTimer(_ status: String, transport: QUICTransport) {
         engine = nil
-        DispatchQueue.main.async { [weak self] in
+        // The server resets its current session: not one a takeover (§6.10) already gave
+        // to this one's successor.
+        onMain(forSessionOn: transport) { [weak self] in
             self?.server?.resetSession()
             self?.onStatus(status)
+        }
+    }
+
+    /// Any thread: `body` on main, only while `transport` still carries the session
+    /// there. A takeover (§6.10) or a reconnect adopts the next transport before main
+    /// reaches a hop the superseded session queued: its resize, pick or reset must not
+    /// land on the new session, nor on none.
+    private func onMain(forSessionOn transport: QUICTransport, _ body: @escaping @Sendable () -> Void) {
+        DispatchQueue.main.async { [weak self, weak transport] in
+            guard let self, let transport, self.transport === transport else { return }
+            body()
         }
     }
 
@@ -3946,6 +4005,16 @@ extension HostController: HostControls {
         server.attach(path: path, admission: .remotePinnedOnly)
     }
 
+    @MainActor func attachLocalPath(_ path: any PacketTransport) {
+        guard let server else {
+            onStatus("local path from \(path.peerDescription) refused — not listening")
+            path.cancel()
+            return
+        }
+        onStatus("local path from \(path.peerDescription) attached")
+        server.attach(path: path, admission: .local)
+    }
+
     func signWithHostKey(_ message: Data) -> Data? {
         guard let key = hostKey.withLock({ $0 })?.value else { return nil }
         return SecKeyCreateSignature(key, .ecdsaSignatureMessageX962SHA256, message as CFData, nil) as Data?
@@ -3978,5 +4047,128 @@ extension HostController: HostControls {
               let frame = axFrame(ax) else { return }
         contentOrigin = frame.origin   // a move alone: recaptureShared returns early at the same size
         recaptureShared(window, ax: ax) // a new size: restarts capture at the new frame
+    }
+
+    // MARK: Capture exclusion and the lock (darko-display)
+
+    @MainActor func setCaptureExcludedWindows(_ ids: Set<CGWindowID>, done: @escaping @MainActor (Bool) -> Void) {
+        // A new set, or one the last listing missed some of, is built afresh.
+        if ids != captureExcludedWindowIDs || !exclusionComplete { exclusionFilter = nil }
+        captureExcludedWindowIDs = ids
+        exclusionWaiters.append(done)
+        reconcileCaptureExclusion()
+    }
+
+    @MainActor func lockScreenNow(_ done: @escaping @MainActor (Bool) -> Void) {
+        lockScreen(then: done)
+    }
+
+    /// Main thread. A full-display filter of `display` leaving out the excluded windows that
+    /// `content` lists (none without a listing): the one built against them from now on.
+    private func displayFilter(_ display: SCDisplay, content: SCShareableContent?) -> SCContentFilter {
+        let excluded = Self.windows(captureExcludedWindowIDs, in: content)
+        let filter = SCContentFilter(display: display, excludingWindows: excluded)
+        exclusionFilter = filter
+        exclusionComplete = excluded.count == captureExcludedWindowIDs.count
+        return filter
+    }
+
+    /// The windows `content` lists among `ids`.
+    private static func windows(_ ids: Set<CGWindowID>, in content: SCShareableContent?) -> [SCWindow] {
+        guard !ids.isEmpty, let content else { return [] }
+        return content.windows.filter { ids.contains($0.windowID) }
+    }
+
+    /// Main thread: the display the full-display capture's filter shows: the virtual display
+    /// once capture moved onto it (until then it's still the physical display's), else the
+    /// physical one.
+    private var filteredDisplayID: CGDirectDisplayID {
+        if let vd = virtualDisplay, lastFilter !== physicalFilter { return vd.displayID }
+        return physicalDisplay
+    }
+
+    /// Main thread (`lastFilter`'s didSet): capture took another filter. Brought in line once
+    /// the main queue turns: the sites set the filter, display and size in either order.
+    private func noteCaptureFilterChanged() {
+        guard !captureExcludedWindowIDs.isEmpty, !exclusionReconcilePending else { return }
+        exclusionReconcilePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.exclusionReconcilePending = false
+            self.reconcileCaptureExclusion()
+        }
+    }
+
+    /// Main thread. The full-display capture's filter brought in line with
+    /// `captureExcludedWindowIDs`: rebuilt from a fresh listing and applied live, else by a
+    /// restart at the same size (no engine rebuild). Then every waiting
+    /// `setCaptureExcludedWindows` is answered. A newer reconcile supersedes one still under
+    /// way, and one that finds the capture moved meanwhile starts over.
+    private func reconcileCaptureExclusion() {
+        exclusionGeneration += 1
+        let generation = exclusionGeneration
+        guard isRunning, let current = lastFilter else {
+            // No capture, so no filter to confirm them in. They're kept: the next start
+            // builds them in (`displayFilter`) and reconciles again as it sets `lastFilter`,
+            // and `captureTargetChanged` tells the extension to re-check. Leaving out nothing
+            // holds now.
+            answerExclusion(captureExcludedWindowIDs.isEmpty)
+            return
+        }
+        if singleWindowID != 0 { // a running window capture's filter shows nothing else
+            answerExclusion(true)
+            return
+        }
+        if current === preferredFilter {
+            // The system picker's filter can't take an exclusion (and never had one).
+            answerExclusion(captureExcludedWindowIDs.isEmpty)
+            return
+        }
+        if current === exclusionFilter { // the running capture's, built against these ids
+            answerExclusion(exclusionComplete)
+            return
+        }
+        let displayID = filteredDisplayID
+        let epoch = captureEpoch
+        let boxed = UnsafeSendableBox(current)
+        Task { @MainActor in
+            let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            guard generation == self.exclusionGeneration else { return } // the newer one answers
+            guard self.isRunning, self.captureEpoch == epoch, self.singleWindowID == 0,
+                  self.lastFilter === boxed.value, self.filteredDisplayID == displayID else {
+                self.reconcileCaptureExclusion() // capture moved meanwhile
+                return
+            }
+            guard let display = content?.displays.first(where: { $0.displayID == displayID }) else {
+                self.onStatus("capture exclusion: display \(displayID) isn't listed")
+                self.answerExclusion(false)
+                return
+            }
+            let filter = self.displayFilter(display, content: content)
+            let complete = self.exclusionComplete
+            // Confirmed only by this capture taking the filter: live, else by a restart.
+            var applied = await self.capture.update(filter: filter)
+            guard generation == self.exclusionGeneration else { return }
+            guard self.isRunning, self.captureEpoch == epoch, self.lastFilter === boxed.value else {
+                self.reconcileCaptureExclusion() // stopped, restarted or moved meanwhile
+                return
+            }
+            if !applied {
+                applied = self.capture.restart(filter: filter, width: self.captureWidth, height: self.captureHeight)
+                if !applied { self.capture.retryNow() } // the old stream is gone: recovery rebuilds it
+            }
+            if applied { self.lastFilter = filter }
+            self.onStatus("capture exclusion: \(self.captureExcludedWindowIDs.count) window(s)"
+                          + (applied ? (complete ? " left out" : ", some not listed") : " — the capture couldn't take it"))
+            self.answerExclusion(applied && complete)
+        }
+    }
+
+    /// Main thread: every waiting `setCaptureExcludedWindows` gets `ok`.
+    private func answerExclusion(_ ok: Bool) {
+        guard !exclusionWaiters.isEmpty else { return }
+        let waiters = exclusionWaiters
+        exclusionWaiters = []
+        MainActor.assumeIsolated { for done in waiters { done(ok) } }
     }
 }

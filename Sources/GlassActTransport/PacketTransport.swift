@@ -12,9 +12,9 @@ public struct PacketPathInfo: Sendable, Equatable {
         case udp
         /// An ICE agent's selected pair (host, server-reflexive or relayed).
         case ice
-        /// Reserved: Network.framework peer-to-peer (AWDL).
+        /// A Network.framework peer-to-peer link (AWDL).
         case peerToPeer
-        /// Reserved: a USB link (usbmuxd).
+        /// A USB wired link (CDC NCM IPv6 link-local).
         case usb
     }
 

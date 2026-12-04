@@ -168,6 +168,27 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
         return true
     }
 
+    /// darko-display (DESIGN §15). The running stream shows `filter` from
+    /// now on, in place (`SCStream.updateContentFilter`): the same size and
+    /// settings, no new stream, so the engine needs no rebuild. False, with
+    /// nothing changed, when no stream is running (not started, mid-restart
+    /// or recovering, stopped), the backend can't, or the stream was
+    /// replaced or stopped while the update was under way; the caller then
+    /// restarts at the same size (`restart(filter:width:height:)`).
+    @MainActor
+    public func update(filter: Backend.Filter) async -> Bool {
+        guard isActive, let stream else { return false }
+        let generation = generation
+        let updated = await Self.update(backend, stream, Unchecked(filter))
+        return updated && generation == self.generation && self.stream === stream
+    }
+
+    /// The backend's update, off the main actor: `filter` isn't Sendable.
+    private nonisolated static func update(_ backend: Backend, _ stream: Backend.Stream,
+                                           _ filter: Unchecked<Backend.Filter>) async -> Bool {
+        await backend.update(stream, filter: filter.value)
+    }
+
     /// Main thread. Stop capturing; anything in flight is abandoned.
     public func stop() {
         isActive = false

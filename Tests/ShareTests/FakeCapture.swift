@@ -52,6 +52,32 @@ final class FakeBackend: CaptureBackend {
         MainActor.assumeIsolated { screenRecording }
     }
 
+    /// `update(_:filter:)` swaps a running stream's filter in place; off (the
+    /// default), it answers false as a backend without the call does.
+    var liveUpdates = false
+    /// Updates wait in `update` until `releaseUpdates()`.
+    var holdUpdates = false
+    private var heldUpdates: [CheckedContinuation<Void, Never>] = []
+
+    nonisolated func update(_ stream: FakeStream, filter: String) async -> Bool {
+        await liveUpdate(stream, filter)
+    }
+
+    private func liveUpdate(_ stream: FakeStream, _ filter: String) async -> Bool {
+        log.append("update \(stream.index)")
+        if holdUpdates { await withCheckedContinuation { heldUpdates.append($0) } }
+        guard liveUpdates else { return false }
+        stream.updatedFilters.append(filter)
+        return true
+    }
+
+    func releaseUpdates() {
+        holdUpdates = false
+        let held = heldUpdates
+        heldUpdates = []
+        for c in held { c.resume() }
+    }
+
     func releaseStarts() {
         holdStarts = false
         for stream in streams { stream.release() }
@@ -74,6 +100,8 @@ final class FakeStream: CaptureStream {
     private(set) var started = false
     private(set) var stopped = false
     private(set) var applied: [CaptureSettings] = []
+    /// Filters `FakeBackend.update` swapped in, in order.
+    var updatedFilters: [String] = []
     nonisolated(unsafe) var stalled = false
 
     init(index: Int, filter: String, settings: CaptureSettings, backend: FakeBackend,
@@ -187,6 +215,7 @@ final class Rig {
     func finish() async {
         capture.stop()
         backend.releaseStarts()
+        backend.releaseUpdates()
         sleeper.pass()
         await settle()
     }

@@ -27,6 +27,17 @@ public protocol CaptureBackend: Sendable {
     /// Whether Screen Recording is still granted. A revoked grant is the
     /// one failure retrying can't fix.
     func screenRecordingAllowed() -> Bool
+
+    /// darko-display (DESIGN §15): `stream`, running, shows `filter` from
+    /// now on, in place: the same size and settings, no new stream. False
+    /// when the backend can't or the system refused, the stream unchanged;
+    /// the default can't (`ScreenCapture.update(filter:)`'s caller then
+    /// restarts at the same size).
+    func update(_ stream: Stream, filter: Filter) async -> Bool
+}
+
+extension CaptureBackend {
+    public func update(_ stream: Stream, filter: Filter) async -> Bool { false }
 }
 
 /// One capture stream. Main-thread calls, or main-actor tasks.

@@ -33,6 +33,10 @@ public struct ScreenCaptureKitBackend: CaptureBackend {
     }
 
     public func screenRecordingAllowed() -> Bool { CGPreflightScreenCaptureAccess() }
+
+    public func update(_ stream: SCKCaptureStream, filter: SCContentFilter) async -> Bool {
+        await stream.update(filter: filter)
+    }
 }
 
 /// One `SCStream`.
@@ -75,6 +79,17 @@ public final class SCKCaptureStream: CaptureStream, @unchecked Sendable {
 
     public func stop() async {
         try? await stream.stopCapture()
+    }
+
+    /// The running stream shows `filter` from now on (`updateContentFilter`):
+    /// the same configuration, no restart. False if the system refused it.
+    func update(filter: SCContentFilter) async -> Bool {
+        do {
+            try await stream.updateContentFilter(filter)
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// Main thread. The change lands in `configuration` now, in call

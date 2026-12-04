@@ -114,6 +114,13 @@ protocol HostControls: AnyObject, Sendable {
     /// prompt or sign-in. The server owns the path from here; without a
     /// server (not listening) it's cancelled.
     @MainActor func attachRemotePath(_ path: any PacketTransport)
+    /// Main thread: hand a nearby link's path (peer-to-peer Wi-Fi while the
+    /// Host's pairing window is open) to the listener's server, admitted
+    /// under the LOCAL policy (§13): approved keys, the approval prompt and
+    /// sign-in, the one-connection ALPN only (a path has no legacy tunnel).
+    /// It shares `QUICServer.maxPaths` with ICE. The server owns the path from
+    /// here; without a server (not listening) it's cancelled.
+    @MainActor func attachLocalPath(_ path: any PacketTransport)
     /// Any thread: `message` signed with this Host's identity key (ECDSA
     /// P-256 over SHA-256, an X9.62 DER signature), or nil (no identity yet,
     /// or the key refused). The key never leaves the Host.
@@ -139,4 +146,30 @@ protocol HostControls: AnyObject, Sendable {
     /// re-reads its frame: capture follows a new size, and input maps through
     /// its new origin (a move alone included). Single-window sessions only.
     @MainActor func sharedWindowGeometryChanged()
+
+    // Capture exclusion and the lock.
+
+    /// Main thread: a full-display capture leaves out these windows from
+    /// now on (replacing the last set; empty leaves out nothing), and every
+    /// display filter the Host makes later keeps them out (a display pick,
+    /// a virtual display, a recovered stream, the return from single-window
+    /// mode, DISPLAY_LIST's pictures). A running capture takes them live
+    /// (`ScreenCapture.update(filter:)`), else restarts at the same size.
+    /// `done` (main) gets whether the running capture now leaves every one
+    /// out: true at once for a running single-window capture (its filter
+    /// shows nothing else), else only once that capture took a filter built
+    /// against them (live, or by the restart). With no capture running, true
+    /// for an empty set and false otherwise (nothing to confirm yet: the next
+    /// start leaves them out, then `captureTargetChanged`). False while the
+    /// capture is, or the next one will be, the system picker's filter
+    /// (Choose Display…, which can't take an exclusion), for a window
+    /// ScreenCaptureKit doesn't list yet, or when the update and restart both
+    /// failed. A call superseded by a newer one, or by a capture change
+    /// mid-update (a stop or restart included), is answered with the newer
+    /// outcome. Re-check after `captureTargetChanged`.
+    @MainActor func setCaptureExcludedWindows(_ ids: Set<CGWindowID>, done: @escaping @MainActor (Bool) -> Void)
+    /// Main thread: lock this Mac now, as the Host's own lock after a
+    /// session does (login.framework's `SACLockScreenImmediate`, ⌃⌘Q as the
+    /// fallback). `done` (main) gets whether the screen locked within 3 s.
+    @MainActor func lockScreenNow(_ done: @escaping @MainActor (Bool) -> Void)
 }

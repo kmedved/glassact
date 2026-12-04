@@ -436,6 +436,19 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         }
     }
 
+    /// `queue` only (the server's: darko-display, DESIGN §6.10). A newer
+    /// dial replaced this session. It goes quiet now, before the successor's
+    /// `onTransport`: work already queued ahead of its teardown (its packets,
+    /// a stream's end) reaches no control, video, darko or path callback.
+    /// Then it ends as `cancel()` does, with `.cancelled` coming after the
+    /// successor is handed over, so the owner sees the new session first.
+    func supersede() {
+        guard !finished else { return }
+        releaseDeliveryCallbacks()
+        if lastFailReason.isEmpty { lastFailReason = "replaced by a newer dial" }
+        cancel()
+    }
+
     /// Graceful local end: `last` goes out as the control stream's final bytes,
     /// then the stream ends (FIN), giving the peer `grace` to hang up cleanly.
     public func close(after last: Data, grace: TimeInterval = 1) {
@@ -1233,6 +1246,16 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         queuedDatagramBytesAtomic.store(0, ordering: .relaxed)
         paceTimer?.cancel()
         paceTimer = nil
+        releaseDeliveryCallbacks()
+        onState = { _ in }
+        let hook = onTeardown
+        onTeardown = nil
+        hook?(self)
+    }
+
+    /// `queue` only: every delivery callback back to a no-op (`onState`
+    /// still reports the end).
+    private func releaseDeliveryCallbacks() {
         onControl = { _ in }
         onDatagram = { _ in }
         onVideo = { _ in }
@@ -1242,10 +1265,6 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         onDarkoBulkStream = { _ in }
         onDarkoBulkStreamReset = {}
         onPathChange = { _ in }
-        onState = { _ in }
-        let hook = onTeardown
-        onTeardown = nil
-        hook?(self)
     }
 }
 
@@ -1911,17 +1930,25 @@ public final class QUICServer: @unchecked Sendable {
         let remoteHost = remoteHost(of: entry)
         var handoff: (RustQUICConnection, @Sendable () -> Void)?
         if let current, !current.isFinished {
-            guard !current.isEstablished else {
+            // darko-display (DESIGN §6.10, §13): the same viewer key redialing on one connection
+            // (a cable pulled or plugged, Wi-Fi ↔ cellular) replaces its own established session
+            // now, instead of being refused until the dead path's idle timeout. The key is the
+            // client certificate this handshake just proved; legacy two-tunnel sessions, sign-in
+            // and viewers without one (`pairingKey == nil`) never take over.
+            let sameViewer = oneConnection && current.oneConnection && current.pairingKey != nil
+                && current.pairingKey == entry.conn.peerCertificate?.fingerprint
+            guard !current.isEstablished || sameViewer else {
                 removeControlEntry(entry)
                 entry.conn.closeAndFlush(app: true, error: 0)
                 entry.conn.invalidate()
                 return
             }
-            quicDebug("server: newer dial supersedes a session still establishing")
+            quicDebug(current.isEstablished ? "server: the same viewer redialed; its new connection replaces the session"
+                                            : "server: newer dial supersedes a session still establishing")
             if !oneConnection, Self.sameHost(current.remoteHostString, remoteHost) {
                 handoff = current.takeDatagramForHandoff()
             }
-            current.cancel()
+            current.supersede() // quiet before `onTransport` hands over its successor
         }
 
         let transport = QUICTransport(role: .host, queue: queue)

@@ -1315,7 +1315,8 @@ QUIC DCID) and classifies once established:
 - `glassact-2` → a one-connection session (immediately ready once confirmed).
 - `glassact` → a legacy two-tunnel session (waits for the `port + 1` datagram
   tunnel). Only a classified session may displace one that is still establishing,
-  so a dial refused at TLS can't cancel a viewer mid-connect.
+  so a dial refused at TLS can't cancel a viewer mid-connect. (darko-display: the
+  same viewer key's `glassact-2` dial also replaces an established one, §6.10.)
 - `glassact-signin` → one sign-in exchange (§3.9), at most 4 at once. It is
   never handed to the session code. `SignInClient` continues to interoperate with it.
 - anything else → closed.
@@ -1404,6 +1405,25 @@ Network.framework peer-to-peer or USB link will (M3). QUIC doesn't change.
   admits approved keys only. A host `QUICTransport` carries its session's
   `pathInfo`, with `isRemotePath` set for a remote admission whatever the path
   reports later, and `remoteAddress` is the path's `peerDescription`.
+- **Same-key takeover** (fork deviation from §6's classification, where
+  only a session still establishing may be displaced). A `glassact-2` dial
+  whose viewer key (the client certificate its handshake just proved)
+  equals the established one-connection session's `pairingKey` replaces it
+  at once, on any ingress and under either admission: a viewer that lost
+  its path (a cable pulled, a peer-to-peer link gone, Wi-Fi ↔ cellular)
+  redials instead of being refused until the dead path's 30 s idle timeout.
+  The old transport is cancelled (its path with it) and `onTransport` fires
+  again; the Host's `adopt` ends the old session first. Legacy two-tunnel
+  sessions (old or new), sign-in connections and sessions without a viewer
+  key (`pairingKey == nil`: no client auth) never take over, and a
+  different key is still refused while a session is established. A remote
+  dial can only take over its own key, which `authorizeRemotePeer` has
+  already approved (`QUICSessionTakeoverTests`). The replaced transport goes
+  quiet before its successor is handed over (`supersede()`: packets queued
+  ahead of its teardown reach no callback), and the Host fences every hop a
+  session's callbacks queue to that session's transport (`sessionTransport`
+  on the encode queue, `transport` on main), so nothing the replaced session
+  sent reaches its successor's engine or session state.
 
 ---
 
@@ -2191,6 +2211,34 @@ conforms):
   as `.remotePinnedOnly` (§13: approved non-agent keys, `glassact-2` only, no
   prompt, no sign-in); the server owns it from there. Without a server it's
   cancelled.
+- `attachLocalPath(_:)` (main, fork addition): the same for a nearby link
+  (peer-to-peer Wi-Fi while the Host's pairing window is open), admitted as
+  `.local`: the Host's own policy, so approved keys, the approval prompt and
+  sign-in, on `glassact-2` only (a path has no legacy tunnel). It shares
+  `maxPaths` with ICE. Without a server it's cancelled.
+- `setCaptureExcludedWindows(_:done:)` (main, fork addition): windows a
+  full-display capture leaves out (`SCContentFilter(display:excludingWindows:)`
+  of the windows still listed), kept for every later display filter the Host
+  makes: capture start, a display pick, a virtual display, a recovered
+  stream, a return from single-window mode, and DISPLAY_LIST's thumbnails.
+  A running capture takes it live through `ScreenCapture.update(filter:)`
+  (`SCStream.updateContentFilter`, no restart or engine rebuild), falling back
+  to a restart at the same size. `done` (main) gets whether the running
+  capture now leaves them out: true at once for a running single-window
+  capture (a window filter shows nothing else), else only once that capture
+  (the one running when the call began, not one stopped or restarted since)
+  took a filter built against them. With no capture running there's no
+  filter to confirm, so a non-empty set is false (an empty one true): the
+  ids wait for the next start, which builds them in and fires
+  `captureTargetChanged`. False too while the capture is, or the next one
+  will be, the system picker's filter (Choose Display…), which can't take an
+  exclusion, for a window ScreenCaptureKit doesn't list yet, or when the
+  update and restart both failed. A call superseded by a newer one, or by a
+  capture change mid-update, gets the newer outcome. An extension re-checks
+  after `captureTargetChanged`.
+- `lockScreenNow(_:)` (main, fork addition): locks this Mac now, as the
+  post-session lock does (`SACLockScreenImmediate`, ⌃⌘Q as the fallback);
+  the closure (main) gets whether the screen locked within 3 s.
 - `signWithHostKey(_:)` (any thread): an ECDSA P-256 / SHA-256 signature
   (X9.62 DER) by the Host's identity key, which never leaves the Host (a
   Secure Enclave key included); nil without an identity. `hostPublicKeyX963`
