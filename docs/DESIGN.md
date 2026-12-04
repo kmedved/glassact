@@ -1805,6 +1805,13 @@ forged short header from anywhere steered the next flush to the forger;
 `QUICAddressSpoofTests`.) A path session has no address to move: its path is
 a connected 5-tuple.
 
+**Classifying handshake slots.** `QUICServer` bounds in-flight unauthenticated
+handshakes at `maxClassifying = 16` (10 s timeout), partitioned so no single
+unauthenticated peer can exhaust the pool: at most `maxClassifyingPerSource = 4`
+per port-stripped listener IP, at most `maxClassifyingPerPath = 2` per attached
+path (AWDL, USB, ICE), and at most `maxClassifyingAttached = 8` across all
+attached paths combined, reserving the remaining slots for the UDP listener.
+
 **The Viewer is sandboxed** (App Sandbox, outgoing network only). It's the
 app that decodes untrusted data from any Host it connects to (tile codecs,
 video, the wire), so a flaw in its own code stays inside its container.

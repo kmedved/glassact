@@ -621,6 +621,9 @@ impl<C: Controller> Recovery<C> {
     }
 
     fn pto_time_and_space(&self, is_client: bool, has_handshake_keys: bool) -> Option<(u64, Space)> {
+        /// Confirmed 1-RTT PTO backoff ceiling: bounds post-blackout recovery without exceeding
+        /// ~2 probes/s over the 30 s idle timeout, and never shrinks below a single PTO period.
+        const MAX_APP_PTO_US: u64 = 500_000;
         let base = self.smoothed_rtt + (4 * self.rttvar).max(GRANULARITY_US);
         let shift = self.pto_count.min(16);
         let total_eliciting: u64 = self
@@ -660,7 +663,13 @@ impl<C: Controller> Recovery<C> {
                 continue;
             };
             let dur = base + if space == Space::App { self.max_ack_delay } else { 0 };
-            let t = last + (dur << shift);
+            let backed_off = dur.saturating_mul(1u64 << shift);
+            let interval = if space == Space::App {
+                backed_off.min(MAX_APP_PTO_US.max(dur))
+            } else {
+                backed_off
+            };
+            let t = last + interval;
             if best.is_none_or(|(bt, _)| t < bt) {
                 best = Some((t, space));
             }
@@ -710,6 +719,17 @@ impl<C: Controller> Recovery<C> {
                     || p.max_stream_data_sent.is_some()
                     || p.reset_stream_id.is_some())
         })
+    }
+
+    /// The oldest unacknowledged packet still in flight in `space` carrying a chunk on a matching stream.
+    pub fn oldest_in_flight_stream(&self, space: Space, mut matches: impl FnMut(u64) -> bool) -> Option<&SentPacket> {
+        self.spaces[space as usize].sent.iter().find(|p| {
+            p.state == State::InFlight && p.chunks().iter().any(|c| matches(c.stream))
+        })
+    }
+
+    pub fn has_ack_eliciting_in_flight(&self, space: Space) -> bool {
+        self.spaces[space as usize].ack_eliciting_in_flight > 0
     }
 
     pub fn has_rtt(&self) -> bool {

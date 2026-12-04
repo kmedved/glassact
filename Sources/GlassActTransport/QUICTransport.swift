@@ -1381,16 +1381,28 @@ public final class QUICServer: @unchecked Sendable {
         case path(ObjectIdentifier)
     }
 
+    /// Which peer or attached path owns a classifying handshake slot, so one
+    /// unauthenticated sender cannot consume all `maxClassifying` slots.
+    enum ClassifySource: Hashable {
+        /// Port-stripped normalized host string on the UDP listener.
+        case listenerHost(String)
+        /// One attached `PacketTransport` (AWDL, USB, or ICE).
+        case path(ObjectIdentifier)
+    }
+
     private final class ConnEntry: @unchecked Sendable {
         let conn: RustQUICConnection
         let cids: [Data]
         let ingress: Ingress
         let admission: PacketAdmission
-        init(conn: RustQUICConnection, cids: [Data], ingress: Ingress = .listener, admission: PacketAdmission = .local) {
+        let classifySource: ClassifySource
+        init(conn: RustQUICConnection, cids: [Data], ingress: Ingress = .listener, admission: PacketAdmission = .local,
+             classifySource: ClassifySource = .listenerHost("")) {
             self.conn = conn
             self.cids = cids
             self.ingress = ingress
             self.admission = admission
+            self.classifySource = classifySource
         }
     }
 
@@ -1438,11 +1450,37 @@ public final class QUICServer: @unchecked Sendable {
     private var crossIngressDrops = 0
 
     static let maxClassifying = 16
+    /// Per-source cap on the UDP listener (by port-stripped IP), so one peer
+    /// rotating UDP ports cannot starve other viewers.
+    static let maxClassifyingPerSource = 4
+    /// Per-attached-path cap (AWDL, USB, or ICE).
+    static let maxClassifyingPerPath = 2
+    /// Combined cap across all attached paths, reserving the remaining slots
+    /// for the UDP listener (LAN / Tailscale).
+    static let maxClassifyingAttached = 8
     static let maxSignIns = 4
     /// Attached paths at once (§6.10).
     static let maxPaths = 4
     static let classifyTimeoutS = 10.0
     static let signInTimeoutS = 15.0
+
+    /// Whether a new handshake from `incoming` fits within `maxClassifying` and
+    /// its per-source / attached-path shares.
+    static func canAcceptClassifying(existing: [ClassifySource], incoming: ClassifySource) -> Bool {
+        guard existing.count < maxClassifying else { return false }
+        var sameSource = 0
+        var attachedTotal = 0
+        for source in existing {
+            if source == incoming { sameSource += 1 }
+            if case .path = source { attachedTotal += 1 }
+        }
+        switch incoming {
+        case .listenerHost:
+            return sameSource < maxClassifyingPerSource
+        case .path:
+            return sameSource < maxClassifyingPerPath && attachedTotal < maxClassifyingAttached
+        }
+    }
 
     /// `authorizePeer` (or `authorizeViewer`) admits viewers under the local
     /// policy; nil admits any. `authorizeRemotePeer` admits viewers on remote
@@ -1659,6 +1697,7 @@ public final class QUICServer: @unchecked Sendable {
         acceptNewControlConnection(
             initialPacket: ptr, count: count, clientDCID: dcid,
             egress: .path(slot.path), ingress: .path(pid), admission: slot.admission,
+            classifySource: .path(pid),
             maxPacket: slot.path.maxPacket, nowUS: nowUS
         )
     }
@@ -1768,6 +1807,7 @@ public final class QUICServer: @unchecked Sendable {
                 initialPacket: ptr, count: count, clientDCID: dcid,
                 egress: .listener(socket, address), ingress: .listener,
                 admission: LocalScope.contains(address, arrivalInterface: socket.arrivalInterface) ? .local : .remotePinnedOnly,
+                classifySource: .listenerHost(address.hostString),
                 maxPacket: RustQUICConnection.defaultMaxPacket, nowUS: nowUS
             )
         }
@@ -1776,9 +1816,11 @@ public final class QUICServer: @unchecked Sendable {
     private func acceptNewControlConnection(
         initialPacket: UnsafeMutablePointer<UInt8>, count: Int, clientDCID: Data,
         egress: RustQUICConnection.Egress, ingress: Ingress, admission: PacketAdmission,
+        classifySource: ClassifySource,
         maxPacket: Int, nowUS: UInt64
     ) {
-        guard classifying.count < Self.maxClassifying else { return }
+        guard Self.canAcceptClassifying(existing: classifying.values.map(\.classifySource),
+                                        incoming: classifySource) else { return }
         let alpns: [String]
         let requireClientAuth: Bool
         let verifyPeer: (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool
@@ -1826,7 +1868,8 @@ public final class QUICServer: @unchecked Sendable {
             verifyPeer: verifyPeer
         ) else { return }
 
-        let entry = ConnEntry(conn: conn, cids: [conn.localCID, clientDCID], ingress: ingress, admission: admission)
+        let entry = ConnEntry(conn: conn, cids: [conn.localCID, clientDCID], ingress: ingress, admission: admission,
+                              classifySource: classifySource)
         let id = ObjectIdentifier(conn)
         for cid in entry.cids { controlConnsByCID[cid] = entry }
         classifying[id] = entry
@@ -1877,7 +1920,10 @@ public final class QUICServer: @unchecked Sendable {
         initialPacket: UnsafeMutablePointer<UInt8>, count: Int,
         clientDCID: Data, from: UDPAddress, nowUS: UInt64
     ) {
-        guard classifying.count < Self.maxClassifying, let socket = datagramSocket else { return }
+        let classifySource = ClassifySource.listenerHost(from.hostString)
+        guard Self.canAcceptClassifying(existing: classifying.values.map(\.classifySource),
+                                        incoming: classifySource),
+              let socket = datagramSocket else { return }
         let authorize = self.authorize
 
         guard let conn = RustQUICConnection.makeServer(
@@ -1892,7 +1938,7 @@ public final class QUICServer: @unchecked Sendable {
             }
         ) else { return }
 
-        let entry = ConnEntry(conn: conn, cids: [conn.localCID, clientDCID])
+        let entry = ConnEntry(conn: conn, cids: [conn.localCID, clientDCID], classifySource: classifySource)
         let id = ObjectIdentifier(conn)
         for cid in entry.cids { datagramConnsByCID[cid] = entry }
         classifying[id] = entry

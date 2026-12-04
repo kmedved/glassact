@@ -811,3 +811,170 @@ fn only_the_highest_packet_number_may_migrate() {
     assert_eq!(p.server.stats.packets_received, before + 1, "a late packet above the floor is new");
     assert!(!p.server.recv_may_migrate());
 }
+
+/// Post-blackout recovery: after a 3 s two-way blackout with periodic 125 ms control heartbeats
+/// and heavy normal-stream traffic filling cwnd, receiving any authentic peer packet after
+/// restore immediately arms a rate-limited probe that retransmits the oldest unacked control
+/// chunk, and bounded 1-RTT PTO (<= 500 ms) prevents multi-second silence even without peer traffic.
+#[test]
+fn post_blackout_3s_control_stream_recovers_promptly() {
+    let mut p = confirmed_pair();
+    let ctrl = p.server.open_stream(true, StreamPriority::Control).unwrap();
+    let bulk = p.server.open_stream(true, StreamPriority::Normal).unwrap();
+
+    // Establish RTT & deliver an initial control marker.
+    p.server.stream_write(ctrl, b"HELLO000");
+    let mut got_ctrl = Vec::new();
+    p.drive(500_000, |p| {
+        let r = p.client.stream_readable(ctrl);
+        if !r.is_empty() {
+            got_ctrl.extend_from_slice(r);
+            let n = r.len();
+            p.client.stream_consume(ctrl, n);
+        }
+        got_ctrl.len() >= 8
+    });
+    assert_eq!(got_ctrl, b"HELLO000");
+
+    // 3-second bidirectional blackout: drop all packets while server sends 125 ms control
+    // heartbeats and bursts of normal stream data (filling cwnd).
+    let blackout_start = p.now;
+    let blackout_end = blackout_start + 3_000_000;
+    let mut next_hb = blackout_start + 125_000;
+    let mut buf = [0u8; 2048];
+    let mut expected_ctrl_bytes = got_ctrl.len();
+    p.server.stream_write(bulk, &vec![0xBB; 64 * 1024]);
+    while p.now < blackout_end {
+        let next_t = [p.client.timeout(), p.server.timeout(), Some(next_hb), Some(blackout_end)]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap();
+        p.now = next_t;
+        if p.now >= next_hb && p.now < blackout_end {
+            p.server.stream_write(ctrl, b"LEASE_HB_0123456");
+            expected_ctrl_bytes += 16;
+            next_hb += 125_000;
+        }
+        if p.client.timeout().is_some_and(|t| t <= p.now) {
+            p.client.on_timeout(p.now);
+        }
+        if p.server.timeout().is_some_and(|t| t <= p.now) {
+            p.server.on_timeout(p.now);
+        }
+        // Drop every packet in both directions during the blackout.
+        while p.client.poll_transmit(p.now, &mut buf).is_some() {}
+        while p.server.poll_transmit(p.now, &mut buf).is_some() {}
+    }
+    p.c2s.clear();
+    p.s2c.clear();
+    assert!(p.server.rec.pto_count > 0, "server must have entered PTO backoff during 3 s blackout");
+
+    // Restore traffic at `blackout_end` and measure time until the client receives fresh control
+    // bytes after the blackout (including a post-restore lease written at +125 ms).
+    let restore_at = p.now;
+    p.server.stream_write(ctrl, b"POST_RESTORE_OK!");
+    expected_ctrl_bytes += 16;
+
+    // 1. Peer-packet liveness trigger: if the client sends a single authentic packet at +15 ms,
+    // the server immediately arms a probe retransmitting the oldest control hole, delivering ALL
+    // control bytes well under 150 ms.
+    p.now = restore_at + 15_000;
+    let mut ping = client_packet(&mut p, b"wake");
+    p.server.recv(p.now, &mut ping);
+    let mut first_post_restore_ctrl: Option<u64> = None;
+    p.drive(2_000_000, |p| {
+        let r = p.client.stream_readable(ctrl);
+        if !r.is_empty() {
+            if first_post_restore_ctrl.is_none() {
+                first_post_restore_ctrl = Some(p.now - restore_at);
+            }
+            got_ctrl.extend_from_slice(r);
+            let n = r.len();
+            p.client.stream_consume(ctrl, n);
+        }
+        let br = p.client.stream_readable(bulk);
+        if !br.is_empty() {
+            let n = br.len();
+            p.client.stream_consume(bulk, n);
+        }
+        got_ctrl.len() >= expected_ctrl_bytes
+    });
+    let first_ms = first_post_restore_ctrl.expect("control stream never delivered") / 1000;
+    let full_ms = (p.now - restore_at) / 1000;
+    assert!(first_ms < 150, "first post-restore control byte took {first_ms} ms (expected < 150 ms)");
+    assert!(full_ms < 250, "full control flush took {full_ms} ms (expected < 250 ms)");
+    assert!(got_ctrl.ends_with(b"POST_RESTORE_OK!"));
+}
+
+/// Even with ZERO client packets after a 3 s blackout, bounded 1-RTT PTO (<= 500 ms) ensures
+/// the server probes and delivers the stalled control stream well under 650 ms (not 1.9–3.8 s).
+#[test]
+fn post_blackout_3s_recovers_within_bounded_pto_without_client_wake() {
+    let mut p = confirmed_pair();
+    let ctrl = p.server.open_stream(true, StreamPriority::Control).unwrap();
+    let bulk = p.server.open_stream(true, StreamPriority::Normal).unwrap();
+
+    p.server.stream_write(ctrl, b"INIT1234");
+    let mut got_ctrl = Vec::new();
+    p.drive(500_000, |p| {
+        let r = p.client.stream_readable(ctrl);
+        if !r.is_empty() {
+            got_ctrl.extend_from_slice(r);
+            let n = r.len();
+            p.client.stream_consume(ctrl, n);
+        }
+        got_ctrl.len() >= 8
+    });
+
+    let blackout_end = p.now + 3_000_000;
+    let mut next_hb = p.now + 125_000;
+    let mut buf = [0u8; 2048];
+    let mut expected = got_ctrl.len();
+    p.server.stream_write(bulk, &vec![0xCC; 64 * 1024]);
+    while p.now < blackout_end {
+        let next_t = [p.client.timeout(), p.server.timeout(), Some(next_hb), Some(blackout_end)]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap();
+        p.now = next_t;
+        if p.now >= next_hb && p.now < blackout_end {
+            p.server.stream_write(ctrl, b"HEARTBEAT_16BYTE");
+            expected += 16;
+            next_hb += 125_000;
+        }
+        if p.client.timeout().is_some_and(|t| t <= p.now) {
+            p.client.on_timeout(p.now);
+        }
+        if p.server.timeout().is_some_and(|t| t <= p.now) {
+            p.server.on_timeout(p.now);
+        }
+        while p.client.poll_transmit(p.now, &mut buf).is_some() {}
+        while p.server.poll_transmit(p.now, &mut buf).is_some() {}
+    }
+    p.c2s.clear();
+    p.s2c.clear();
+
+    let restore_at = p.now;
+    p.server.stream_write(ctrl, b"FINAL_OK_16BYTES");
+    expected += 16;
+
+    p.drive(2_000_000, |p| {
+        let r = p.client.stream_readable(ctrl);
+        if !r.is_empty() {
+            got_ctrl.extend_from_slice(r);
+            let n = r.len();
+            p.client.stream_consume(ctrl, n);
+        }
+        let br = p.client.stream_readable(bulk);
+        if !br.is_empty() {
+            let n = br.len();
+            p.client.stream_consume(bulk, n);
+        }
+        got_ctrl.len() >= expected
+    });
+    let elapsed_ms = (p.now - restore_at) / 1000;
+    assert!(elapsed_ms < 650, "silent-client 3 s blackout recovery took {elapsed_ms} ms (expected < 650 ms)");
+    assert!(got_ctrl.ends_with(b"FINAL_OK_16BYTES"));
+}

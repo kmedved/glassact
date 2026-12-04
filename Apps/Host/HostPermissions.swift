@@ -53,42 +53,59 @@ final class HostPermissions {
 
     @ObservationIgnored private var browser: NWBrowser?
 
-    /// Each `AXIsProcessTrusted` is a TCC request (tccd logs a
-    /// `TCCAccessRequest()` for it), and the app checks every second. While
-    /// Accessibility is denied that would be one a second for as long as the
-    /// Host runs, so then it asks at most every `deniedAccessibilityRecheckS`,
-    /// and at once when the system says an app's Accessibility changed
-    /// (`com.apple.accessibility.api`), when the Host comes to the front (back
-    /// from System Settings) and after its own prompt. Granted, it checks on
-    /// every refresh, so a switch turned off is caught at once.
+    /// Each `CGPreflightScreenCaptureAccess` and `AXIsProcessTrusted` call is a
+    /// TCC request (tccd logs a `TCCAccessRequest() IPC` for it), and the app
+    /// checks every second. While either grant is denied that would log once a
+    /// second for as long as the Host runs, so each denied grant is re-checked
+    /// at most every `deniedRecheckS`, and immediately when the Host comes to
+    /// the front (back from System Settings), after its own prompt, and (for
+    /// Accessibility) when macOS posts `com.apple.accessibility.api`. Once
+    /// granted, every refresh checks it so a revocation is caught at once.
     nonisolated static let deniedAccessibilityRecheckS: TimeInterval = 10
+    nonisolated static let deniedScreenRecheckS: TimeInterval = 10
+    @ObservationIgnored private var screenCheckedAt: TimeInterval = ProcessInfo.processInfo.systemUptime
+    @ObservationIgnored private var screenStale = false
     @ObservationIgnored private var accessibilityCheckedAt: TimeInterval = ProcessInfo.processInfo.systemUptime
     @ObservationIgnored private var accessibilityStale = false
     /// The Host's one `HostPermissions` lives as long as the app; these hold it weakly.
     @ObservationIgnored private var observers: [any NSObjectProtocol] = []
 
     init() {
-        let recheck: @Sendable (Notification) -> Void = { [weak self] _ in
+        let recheckAccessibility: @Sendable (Notification) -> Void = { [weak self] _ in
             MainActor.assumeIsolated { // queue: .main
                 guard let self else { return }
                 self.accessibilityStale = true
                 self.refresh()
             }
         }
+        let recheckAll: @Sendable (Notification) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated { // queue: .main
+                guard let self else { return }
+                self.screenStale = true
+                self.accessibilityStale = true
+                self.refresh()
+            }
+        }
         observers = [
             DistributedNotificationCenter.default().addObserver(
-                forName: Notification.Name("com.apple.accessibility.api"), object: nil, queue: .main, using: recheck),
+                forName: Notification.Name("com.apple.accessibility.api"), object: nil, queue: .main,
+                using: recheckAccessibility),
             NotificationCenter.default.addObserver(
-                forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main, using: recheck),
+                forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main, using: recheckAll),
         ]
     }
 
     func refresh() {
-        let screen = CGPreflightScreenCaptureAccess()
-        if screen != screenRecording { screenRecording = screen }
+        let now = ProcessInfo.processInfo.systemUptime
+        if Self.shouldCheckScreenRecording(granted: screenRecording, stale: screenStale,
+                                           sinceLastCheckS: now - screenCheckedAt) {
+            screenCheckedAt = now
+            screenStale = false
+            let screen = CGPreflightScreenCaptureAccess()
+            if screen != screenRecording { screenRecording = screen }
+        }
         let available = Self.screenRecordingAllowedByPolicy()
         if available != screenRecordingAvailable { screenRecordingAvailable = available }
-        let now = ProcessInfo.processInfo.systemUptime
         if Self.shouldCheckAccessibility(granted: accessibility, stale: accessibilityStale,
                                          sinceLastCheckS: now - accessibilityCheckedAt) {
             accessibilityCheckedAt = now
@@ -98,6 +115,11 @@ final class HostPermissions {
         }
         let paste = PasteAccess.current
         if paste != clipboard { clipboard = paste }
+    }
+
+    /// Whether `refresh` asks TCC about Screen Recording now (see `deniedScreenRecheckS`).
+    nonisolated static func shouldCheckScreenRecording(granted: Bool, stale: Bool, sinceLastCheckS: TimeInterval) -> Bool {
+        granted || stale || sinceLastCheckS >= deniedScreenRecheckS
     }
 
     /// Whether `refresh` asks TCC about Accessibility now (see `deniedAccessibilityRecheckS`).
@@ -112,6 +134,7 @@ final class HostPermissions {
 
     func requestScreenRecording() {
         captureNeedsRelaunch = true // granting it only takes effect on relaunch
+        screenStale = true
         // The system alert (with its own Open System Settings button) only
         // ever appears once per app; after that, Settings is the only way.
         if !UserDefaults.standard.bool(forKey: Self.askedScreenKey) {

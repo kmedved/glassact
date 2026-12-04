@@ -93,6 +93,36 @@ import Testing
             #expect(h.transports.load(ordering: .relaxed) == 0)
         }
 
+        /// One flooding attached path cannot exhaust `maxClassifying` and starve another viewer.
+        @Test func floodingAttachedPathCannotStarveAnotherViewer() throws {
+            let h = try RemoteHarness(remote: .approve)
+            defer { h.server.cancel() }
+            let (floodViewer, floodHost) = LoopbackPacketTransport.pair()
+            h.server.attach(path: floodHost, admission: .remotePinnedOnly)
+            // Send 16 distinct 1200-byte QUIC v1 Initial headers (different 8-byte DCIDs) from one peer.
+            for i: UInt8 in 0..<16 {
+                var pkt = Data(repeating: 0, count: 1200)
+                pkt[0] = 0xc3 // long header, Initial
+                pkt[1] = 0x00; pkt[2] = 0x00; pkt[3] = 0x00; pkt[4] = 0x01 // QUIC v1
+                pkt[5] = 8 // DCID len
+                for b in 0..<8 { pkt[6 + b] = i &+ UInt8(b) &+ 1 }
+                pkt[14] = 8 // SCID len
+                pkt.withUnsafeBytes { raw in
+                    floodViewer.send(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), count: raw.count)
+                }
+            }
+            // Wait briefly for the server queue to ingest the flood.
+            Thread.sleep(forTimeInterval: 0.05)
+
+            // A genuine approved viewer on a second path must still connect cleanly.
+            let (viewerEnd, hostEnd) = LoopbackPacketTransport.pair()
+            h.server.attach(path: hostEnd, admission: .remotePinnedOnly)
+            let dial = h.dial(over: viewerEnd)
+            defer { dial.client.cancel() }
+            #expect(dial.ready, "a second viewer must not be starved by one flooding path: \(dial.client.lastFailReason)")
+            #expect(h.host(after: 5) != nil)
+        }
+
         /// A 1200-byte path (ICE/TURN): the Initial is exactly 1200, nothing
         /// either side sends exceeds it under a 5 MB datagram burst plus a video burst.
         @Test func mtu1200BurstStaysUnderThePathCeiling() throws {
@@ -366,6 +396,34 @@ import Testing
             #expect(interfaces.pointToPointCGNAT == expected)
             #expect(interfaces.hasPointToPointCGNAT == !expected.isEmpty)
         }
+    }
+    @Test func classifyingBudgetPreventsSingleSourceOrAttachedExhaustion() {
+        let objects = (0..<5).map { _ in NSObject() }
+        defer { withExtendedLifetime(objects) {} }
+        let p1 = QUICServer.ClassifySource.path(ObjectIdentifier(objects[0]))
+        let p2 = QUICServer.ClassifySource.path(ObjectIdentifier(objects[1]))
+        let p3 = QUICServer.ClassifySource.path(ObjectIdentifier(objects[2]))
+        let p4 = QUICServer.ClassifySource.path(ObjectIdentifier(objects[3]))
+        let p5 = QUICServer.ClassifySource.path(ObjectIdentifier(objects[4]))
+        let ipA = QUICServer.ClassifySource.listenerHost("192.0.2.10")
+        let ipB = QUICServer.ClassifySource.listenerHost("192.0.2.20")
+
+        // One listener IP caps at 4, leaving room for another IP.
+        let fourA = Array(repeating: ipA, count: QUICServer.maxClassifyingPerSource)
+        #expect(!QUICServer.canAcceptClassifying(existing: fourA, incoming: ipA))
+        #expect(QUICServer.canAcceptClassifying(existing: fourA, incoming: ipB))
+
+        // One attached path caps at 2, leaving room for another path and the listener.
+        let twoP1 = Array(repeating: p1, count: QUICServer.maxClassifyingPerPath)
+        #expect(!QUICServer.canAcceptClassifying(existing: twoP1, incoming: p1))
+        #expect(QUICServer.canAcceptClassifying(existing: twoP1, incoming: p2))
+        #expect(QUICServer.canAcceptClassifying(existing: twoP1, incoming: ipA))
+
+        // Four attached paths hit the combined attached cap (8) while leaving 8 slots for the listener.
+        let eightAttached = [p1, p1, p2, p2, p3, p3, p4, p4]
+        #expect(eightAttached.count == QUICServer.maxClassifyingAttached)
+        #expect(!QUICServer.canAcceptClassifying(existing: eightAttached, incoming: p5))
+        #expect(QUICServer.canAcceptClassifying(existing: eightAttached, incoming: ipA))
     }
 }
 

@@ -307,6 +307,8 @@ pub struct Connection<C = NewReno> {
     pub dg_max_wait_us: u64,
     /// Whether the last `recv` carried the highest-numbered non-probing 1-RTT packet so far.
     recv_may_migrate: bool,
+    /// When the last peer-liveness recovery probe was armed (rate-limited to one per PTO period).
+    last_liveness_probe_us: Option<u64>,
     pub stats: Stats,
 }
 
@@ -495,6 +497,7 @@ impl<C: Controller> Connection<C> {
             blocked_at: None,
             dg_max_wait_us: 0,
             recv_may_migrate: false,
+            last_liveness_probe_us: None,
             stats: Stats::default(),
         }
     }
@@ -603,6 +606,7 @@ impl<C: Controller> Connection<C> {
             blocked_at: None,
             dg_max_wait_us: 0,
             recv_may_migrate: false,
+            last_liveness_probe_us: None,
             stats: Stats::default(),
         };
         if let Some(e) = start_err {
@@ -707,6 +711,7 @@ impl<C: Controller> Connection<C> {
             blocked_at: None,
             dg_max_wait_us: 0,
             recv_may_migrate: false,
+            last_liveness_probe_us: None,
             stats: Stats::default(),
         })
     }
@@ -1489,6 +1494,22 @@ impl<C: Controller> Connection<C> {
                     sp.ack_deadline = Some(now + ACK_DELAY_US);
                 }
             }
+            // Post-blackout liveness probe: an authentic 1-RTT packet arriving while we are in
+            // PTO backoff with unacked data in flight proves the path is live again. Arm one
+            // probe (rate-limited to once per PTO period) instead of replying with only a pure
+            // ACK and waiting out a backed-off PTO timer.
+            if space == Space::App
+                && self.rec.handshake_confirmed
+                && self.rec.pto_count > 0
+                && self.rec.has_ack_eliciting_in_flight(Space::App)
+                && sp.probes == 0
+                && self
+                    .last_liveness_probe_us
+                    .is_none_or(|t| now.saturating_sub(t) >= self.rec.pto_period())
+            {
+                self.last_liveness_probe_us = Some(now);
+                sp.probes = 1;
+            }
         }
 
         if crypto_arrived {
@@ -2170,32 +2191,57 @@ impl<C: Controller> Connection<C> {
             .any(|s| s.send.has_data() || s.send_max_stream_data || s.send_reset)
             || self.send_max_data
             || self.send_handshake_done;
-        if probe
-            && !has_app_work
-            && let Some(old) = self.rec.oldest_in_flight(Space::App).copied()
-        {
-            for c in old.chunks() {
-                if let Some(s) = self.streams.iter_mut().find(|s| s.id == c.stream) {
-                    s.send.on_lost(c.offset, c.len as u64, c.fin);
+        if probe {
+            if !has_app_work
+                && let Some(old) = self.rec.oldest_in_flight(Space::App).copied()
+            {
+                for c in old.chunks() {
+                    if let Some(s) = self.streams.iter_mut().find(|s| s.id == c.stream) {
+                        s.send.on_lost(c.offset, c.len as u64, c.fin);
+                    }
                 }
-            }
-            if old.has_handshake_done && !self.handshake_done_acked {
-                self.send_handshake_done = true;
-            }
-            if old.max_data_sent > 0 && self.local_max_data > self.acked_max_data {
-                self.send_max_data = true;
-            }
-            if let Some((id, _)) = old.max_stream_data_sent
-                && let Some(s) = self.streams.iter_mut().find(|s| s.id == id)
-                && s.recv_max > s.acked_recv_max
-            {
-                s.send_max_stream_data = true;
-            }
-            if let Some(id) = old.reset_stream_id
-                && let Some(s) = self.streams.iter_mut().find(|s| s.id == id)
-                && !s.reset_acked
-            {
-                s.send_reset = true;
+                if old.has_handshake_done && !self.handshake_done_acked {
+                    self.send_handshake_done = true;
+                }
+                if old.max_data_sent > 0 && self.local_max_data > self.acked_max_data {
+                    self.send_max_data = true;
+                }
+                if let Some((id, _)) = old.max_stream_data_sent
+                    && let Some(s) = self.streams.iter_mut().find(|s| s.id == id)
+                    && s.recv_max > s.acked_recv_max
+                {
+                    s.send_max_stream_data = true;
+                }
+                if let Some(id) = old.reset_stream_id
+                    && let Some(s) = self.streams.iter_mut().find(|s| s.id == id)
+                    && !s.reset_acked
+                {
+                    s.send_reset = true;
+                }
+            } else if has_app_work {
+                // Continuous control writes (e.g. periodic heartbeats during a blackout) keep
+                // `has_app_work` true; still re-queue the oldest unacked Control-stream packet
+                // so a PTO/liveness probe fills the head-of-line hole instead of only sending
+                // new tail bytes.
+                let old_ctrl = self
+                    .rec
+                    .oldest_in_flight_stream(Space::App, |id| {
+                        self.streams
+                            .iter()
+                            .any(|s| s.id == id && s.priority == StreamPriority::Control)
+                    })
+                    .copied();
+                if let Some(old) = old_ctrl {
+                    for c in old.chunks() {
+                        if let Some(s) = self
+                            .streams
+                            .iter_mut()
+                            .find(|s| s.id == c.stream && s.priority == StreamPriority::Control)
+                        {
+                            s.send.on_lost(c.offset, c.len as u64, c.fin);
+                        }
+                    }
+                }
             }
         }
 
