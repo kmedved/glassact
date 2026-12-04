@@ -164,6 +164,10 @@ impl DgRing {
 
 struct SpaceState {
     rx_pns: RangeSet,
+    /// Packet numbers below this count as received: `rx_pns` keeps only the highest `ACK_RANGES`
+    /// ranges, and a number it forgot must not read as new again (a replayed old packet would be
+    /// processed twice and could move the peer's address, DESIGN §13).
+    rx_floor: u64,
     largest_rx: Option<u64>,
     largest_rx_time: u64,
     ack_pending: u32,
@@ -178,6 +182,7 @@ impl SpaceState {
     fn new(ack_cap: usize) -> Self {
         SpaceState {
             rx_pns: RangeSet::with_capacity(ack_cap),
+            rx_floor: 0,
             largest_rx: None,
             largest_rx_time: 0,
             ack_pending: 0,
@@ -300,6 +305,8 @@ pub struct Connection<C = NewReno> {
     blocked_at: Option<u64>,
     /// How long a queued datagram may wait for the window before it's dropped; 0 drops at once.
     pub dg_max_wait_us: u64,
+    /// Whether the last `recv` carried the highest-numbered non-probing 1-RTT packet so far.
+    recv_may_migrate: bool,
     pub stats: Stats,
 }
 
@@ -487,6 +494,7 @@ impl<C: Controller> Connection<C> {
             last_activity: None,
             blocked_at: None,
             dg_max_wait_us: 0,
+            recv_may_migrate: false,
             stats: Stats::default(),
         }
     }
@@ -594,6 +602,7 @@ impl<C: Controller> Connection<C> {
             last_activity: None,
             blocked_at: None,
             dg_max_wait_us: 0,
+            recv_may_migrate: false,
             stats: Stats::default(),
         };
         if let Some(e) = start_err {
@@ -697,6 +706,7 @@ impl<C: Controller> Connection<C> {
             last_activity: None,
             blocked_at: None,
             dg_max_wait_us: 0,
+            recv_may_migrate: false,
             stats: Stats::default(),
         })
     }
@@ -713,6 +723,14 @@ impl<C: Controller> Connection<C> {
 
     pub fn is_closed(&self) -> bool {
         self.closed || self.closing.is_some()
+    }
+
+    /// Whether the last `recv` carried a 1-RTT packet with the highest packet number received so
+    /// far that wasn't a probe (frames beyond PATH_CHALLENGE, PATH_RESPONSE, NEW_CONNECTION_ID and
+    /// PADDING): the only packet whose source may become the peer's address (RFC 9000 §9.3). A
+    /// reordered or replayed packet never qualifies.
+    pub fn recv_may_migrate(&self) -> bool {
+        self.recv_may_migrate
     }
 
     pub fn close_reason(&self) -> Option<&CloseReason> {
@@ -1090,6 +1108,7 @@ impl<C: Controller> Connection<C> {
 
     /// Processes one UDP datagram, which may contain coalesced QUIC packets (RFC 9000 §12.2).
     pub fn recv(&mut self, now: u64, dgram: &mut [u8]) {
+        self.recv_may_migrate = false;
         if self.closed {
             return;
         }
@@ -1294,8 +1313,8 @@ impl<C: Controller> Connection<C> {
 
     fn process_frames(&mut self, space: Space, now: u64, pn: u64, payload: &[u8]) -> Result<(), Malformed> {
         let sidx = space as usize;
-        if self.spaces[sidx].rx_pns.contains(pn) {
-            return Ok(()); // duplicate packet
+        if pn < self.spaces[sidx].rx_floor || self.spaces[sidx].rx_pns.contains(pn) {
+            return Ok(()); // duplicate packet, or too old to tell (counted as one)
         }
         if payload.is_empty() {
             // RFC 9000 §12.4: a packet MUST contain at least one frame.
@@ -1306,6 +1325,7 @@ impl<C: Controller> Connection<C> {
         let mut eliciting = false;
         let mut urgent = space != Space::App;
         let mut crypto_arrived = false;
+        let mut probing = true;
         let mut r = Reader::new(payload);
         while !r.is_empty() {
             let f = match frame::parse(&mut r) {
@@ -1320,6 +1340,10 @@ impl<C: Controller> Connection<C> {
                 return Err(Malformed);
             }
             eliciting |= f.is_ack_eliciting();
+            probing &= matches!(
+                f,
+                Frame::Padding | Frame::PathChallenge(_) | Frame::PathResponse(_) | Frame::NewConnectionId { .. }
+            );
             match f {
                 Frame::Padding | Frame::Ping => {}
                 Frame::Ack(a) => {
@@ -1444,10 +1468,18 @@ impl<C: Controller> Connection<C> {
             let sp = &mut self.spaces[sidx];
             let in_order = sp.largest_rx.is_none_or(|l| pn == l + 1);
             sp.rx_pns.insert(pn, pn + 1);
-            sp.rx_pns.keep_highest(ACK_RANGES);
+            if sp.rx_pns.len() > ACK_RANGES {
+                sp.rx_pns.keep_highest(ACK_RANGES);
+                if let Some((lo, _)) = sp.rx_pns.first() {
+                    sp.rx_floor = sp.rx_floor.max(lo);
+                }
+            }
             if sp.largest_rx.is_none_or(|l| pn > l) {
                 sp.largest_rx = Some(pn);
                 sp.largest_rx_time = now;
+                if space == Space::App && !probing {
+                    self.recv_may_migrate = true;
+                }
             }
             if eliciting {
                 sp.ack_pending += 1;

@@ -620,6 +620,11 @@ public final class HostEngine: @unchecked Sendable {
     /// Engine queue: return false to drop a stale/rejected input BEFORE `onInput` injects it
     /// (darko-display, DESIGN §15). Wire values: `kind` with its flags. Default nil allows all.
     public var onFilterInput: ((_ kind: UInt8, _ x: Int32, _ y: Int32, _ a: Int32, _ b: Int32) -> Bool)?
+    /// `onFilterInput` with the input's arrival (darko-display, DESIGN §15): `arrivedUS` is the
+    /// `nowUS` its `handleControl` got, the owner's stamp on the transport's queue, before the hop
+    /// to the engine queue (`MonotonicClock`). Asked instead of `onFilterInput` when set.
+    public var onFilterInputAt: ((_ kind: UInt8, _ x: Int32, _ y: Int32, _ a: Int32, _ b: Int32,
+                                  _ arrivedUS: UInt64) -> Bool)?
     /// Clipboard sync (bidirectional): fired on inbound; the app applies.
     public var onClipboard: ((_ format: UInt8, _ data: [UInt8]) -> Void)?
     public func sendClipboard(format: UInt8, data: [UInt8]) {
@@ -896,6 +901,9 @@ public final class HostEngine: @unchecked Sendable {
     /// sends its mode ahead of HELLO_OK, so it applies before the first
     /// encode tick.
     public var onDarkoExtension: ((_ sub: UInt8, _ body: [UInt8]) -> Void)?
+    /// `onDarkoExtension` with the message's arrival, `arrivedUS` (as `onFilterInputAt`'s).
+    /// Called instead of `onDarkoExtension` when set.
+    public var onDarkoExtensionAt: ((_ sub: UInt8, _ body: [UInt8], _ arrivedUS: UInt64) -> Void)?
     /// DARKO_EXT to the viewer, once this engine's HELLO went out. A stock
     /// viewer skips the type by its length.
     public func sendDarkoExtension(sub: UInt8, body: [UInt8]) {
@@ -1031,7 +1039,9 @@ public final class HostEngine: @unchecked Sendable {
                 onResizeRequested?(Int(mode), Int(width), Int(height), Int(scale))
             case let .input(kind, x, y, a, b):
                 // A dropped input opens no input → update measurement.
-                if let filter = onFilterInput, !filter(kind, Int32(x), Int32(y), a, b) { break }
+                if let filter = onFilterInputAt {
+                    if !filter(kind, Int32(x), Int32(y), a, b, nowUS) { break }
+                } else if let filter = onFilterInput, !filter(kind, Int32(x), Int32(y), a, b) { break }
                 // Moves don't count: the viewer draws the pointer itself.
                 // Downs, scrolls and key-downs are what change the screen.
                 switch kind & 0x7F {
@@ -1076,7 +1086,11 @@ public final class HostEngine: @unchecked Sendable {
             case let .syncRequest(region, generation):
                 noteSyncRequest(region: region, generation: generation)
             case let .darkoExtension(sub, body):
-                onDarkoExtension?(sub, body)
+                if let handler = onDarkoExtensionAt {
+                    handler(sub, body, nowUS)
+                } else {
+                    onDarkoExtension?(sub, body)
+                }
             case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice, .hostDisplay, .displayList, .displaySelected:
                 break // host-originated / not addressed to the host
             }

@@ -145,6 +145,10 @@ protocol HostControls: AnyObject, Sendable {
     /// Main thread: an extension moved or resized the shared window. The Host
     /// re-reads its frame: capture follows a new size, and input maps through
     /// its new origin (a move alone included). Single-window sessions only.
+    /// From then until the next pick the extension owns the window's frame:
+    /// the Host never puts back the frame it snapshotted at the pick over it
+    /// (nor takes the extension's for the original); the extension puts the
+    /// window back itself.
     @MainActor func sharedWindowGeometryChanged()
 
     // Capture exclusion and the lock.
@@ -170,6 +174,29 @@ protocol HostControls: AnyObject, Sendable {
     @MainActor func setCaptureExcludedWindows(_ ids: Set<CGWindowID>, done: @escaping @MainActor (Bool) -> Void)
     /// Main thread: lock this Mac now, as the Host's own lock after a
     /// session does (login.framework's `SACLockScreenImmediate`, ⌃⌘Q as the
-    /// fallback). `done` (main) gets whether the screen locked within 3 s.
+    /// fallback). `done` (main) gets whether the screen locked within 3 s, by
+    /// the session's own state (`CGSessionCopyCurrentDictionary`), never by a
+    /// `com.apple.screenIsLocked` notification alone (any process can post one).
     @MainActor func lockScreenNow(_ done: @escaping @MainActor (Bool) -> Void)
+    /// Main thread: set once; runs on main when a reconcile of the Host's own
+    /// (no `setCaptureExcludedWindows` call waiting on it: a recovered stream,
+    /// a display filter restored or rebuilt, any capture change) finds the
+    /// running capture can't leave out every window set: the system picker's
+    /// filter, a window ScreenCaptureKit doesn't list, an update and restart
+    /// that both failed. Those windows show in the stream until a later
+    /// reconcile succeeds; the extension decides what to do instead (lift the
+    /// windows, report it). Every display filter the Host builds, a recovered
+    /// stream's included, leaves the windows out from its first frame; this is
+    /// for when it can't.
+    @MainActor var onCaptureExclusionLost: (@MainActor () -> Void)? { get set }
+
+    // Input at the lock screen.
+
+    /// Main thread: set once; runs on main (coalesced) as the Viewer's input
+    /// (a click, a scroll, a key down, typed text; never a move or a release)
+    /// goes to this Mac while its screen is locked. At the password prompt
+    /// loginwindow turns on Secure Event Input, which hides those keystrokes
+    /// from every other process's event monitors: this is how an extension
+    /// learns that a password was typed from the Viewer, not at the Mac.
+    @MainActor var onRemoteInputWhileLocked: (@MainActor () -> Void)? { get set }
 }

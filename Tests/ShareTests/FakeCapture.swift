@@ -23,13 +23,26 @@ final class FakeBackend: CaptureBackend {
     private(set) var targets: [CaptureTarget] = []
     var log: [String] = []
 
+    /// The windows each `content(for:excludingWindows:)` asked to leave out, in order.
+    private(set) var exclusions: [Set<CGWindowID>] = []
+
     nonisolated func content(for target: CaptureTarget) async throws -> CaptureContent<String> {
         try await answer(target)
     }
 
-    private func answer(_ target: CaptureTarget) throws -> CaptureContent<String> {
+    /// A display's filter names the windows it leaves out: "display 1 excluding [7, 9]".
+    nonisolated func content(for target: CaptureTarget, excludingWindows windowIDs: Set<CGWindowID>) async throws
+        -> CaptureContent<String> {
+        try await answer(target, excluding: windowIDs)
+    }
+
+    private func answer(_ target: CaptureTarget, excluding windowIDs: Set<CGWindowID>? = nil) throws
+        -> CaptureContent<String> {
         targets.append(target)
-        return try content(target)
+        if let windowIDs { exclusions.append(windowIDs) }
+        let found = try content(target)
+        guard let windowIDs, !windowIDs.isEmpty, found.displayID != nil else { return found }
+        return CaptureContent(filter: "\(found.filter) excluding \(windowIDs.sorted())", displayID: found.displayID)
     }
 
     nonisolated func makeStream(filter: String, settings: CaptureSettings, frames: LatestFrameSlot,

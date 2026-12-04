@@ -10,6 +10,11 @@ public struct ScreenCaptureKitBackend: CaptureBackend {
     public init() {}
 
     public func content(for target: CaptureTarget) async throws -> CaptureContent<SCContentFilter> {
+        try await content(for: target, excludingWindows: [])
+    }
+
+    public func content(for target: CaptureTarget, excludingWindows windowIDs: Set<CGWindowID>) async throws
+        -> CaptureContent<SCContentFilter> {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         switch target {
         case let .window(windowID):
@@ -20,7 +25,8 @@ public struct ScreenCaptureKitBackend: CaptureBackend {
         case let .display(wanted):
             guard let display = CaptureTarget.pick(content.displays, wanted: wanted, id: \.displayID)
             else { throw CaptureError.noDisplay }
-            return CaptureContent(filter: SCContentFilter(display: display, excludingWindows: []),
+            let excluded = windowIDs.isEmpty ? [] : content.windows.filter { windowIDs.contains($0.windowID) }
+            return CaptureContent(filter: SCContentFilter(display: display, excludingWindows: excluded),
                                   displayID: display.displayID)
         }
     }

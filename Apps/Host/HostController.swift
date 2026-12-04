@@ -93,6 +93,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             return self.singleWindowID != 0 ? .window(self.singleWindowID)
                 : .display(self.virtualDisplay?.displayID ?? self.physicalDisplay)
         }
+        // A recovered stream leaves them out from its first frame (darko-display, DESIGN §15).
+        capture.excludedWindows = { [weak self] in self?.captureExcludedWindowIDs ?? [] }
         return capture
     }()
     private var identity: SecIdentity?
@@ -169,6 +171,15 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var exclusionGeneration = 0
     private var exclusionWaiters: [@MainActor (Bool) -> Void] = []
     private var exclusionReconcilePending = false
+    /// Main thread: bumped by every `restartCapture`, so one waiting on a listing to rebuild its
+    /// display filter against the excluded windows gives way to any newer one.
+    private var restartRequests = 0
+    /// Main thread (`HostControls.onCaptureExclusionLost`).
+    var onCaptureExclusionLost: (@MainActor () -> Void)?
+    /// Main thread (`HostControls.onRemoteInputWhileLocked`).
+    var onRemoteInputWhileLocked: (@MainActor () -> Void)?
+    /// encodeQueue: an `onRemoteInputWhileLocked` hop to main is queued.
+    private var lockedInputNotePending = false
     /// The session half of each `HostExtension` (HostExtensionPoint.swift).
     /// Set once on main at launch, before listening; read-only after (the
     /// encode queue reads it too).
@@ -224,6 +235,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     // SCWindow.frame after resizes would misfire, hence the cached element.
     private var sharedAXWindow: AXUIElement?
     private var originalWindowFrame: CGRect?
+    /// An extension resized or moved the shared window (`sharedWindowGeometryChanged`: per-window
+    /// Aa) and puts it back itself: the Host doesn't restore `originalWindowFrame` over it, nor
+    /// snapshot the extension's frame as the original, until the next pick (main thread).
+    private var sharedWindowFrameOwnedByExtension = false
+    /// How long an Accessibility call to the shared window's app may block the main thread: a
+    /// hung app answers nothing, and the default timeout is 6 s.
+    static let windowAXTimeoutSeconds: Float = 0.5
     // Clipboard sync
     private var clipboardTimer: Timer?
     private var lastClipboardHash = 0
@@ -362,6 +380,22 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         if authorizedViewers.contains(peer.fingerprint) { return true }
         let policy = newViewerPolicy
         if policy == .ask || (peer.isAgent && policy != .closed) {
+            DispatchQueue.main.async { [weak self] in self?.requestApproval(peer) }
+        }
+        return false
+    }
+
+    /// Listener queue (TLS verify block). A nearby link's path (`attachLocalPath`:
+    /// peer-to-peer Wi-Fi while the pairing window is open, or USB) under the local
+    /// policy, but an unknown key gets the approval prompt whenever new viewers
+    /// aren't closed, under "Sign In" too (darko-display, §13): the sign-in exchange
+    /// is a dial of the Host's address, which a viewer can't make over a peer-to-peer
+    /// or USB link, so "Sign In" alone would leave it no way in. Answers at once
+    /// (refused now; approval takes effect on the redial), as `authorize` does.
+    private func authorizeLocalPath(peer: QUICTransport.PeerCertificate, path: PacketPathInfo) -> Bool {
+        guard path.kind == .peerToPeer || path.kind == .usb else { return authorize(peer: peer) }
+        if authorizedViewers.contains(peer.fingerprint) { return true }
+        if newViewerPolicy != .closed {
             DispatchQueue.main.async { [weak self] in self?.requestApproval(peer) }
         }
         return false
@@ -517,7 +551,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     }
 
     /// Main thread. Switch an approved key between control and view only;
-    /// a connected one changes at once (an agent hears AGENT_SCOPE).
+    /// a connected one changes at once (an agent hears AGENT_SCOPE). Made
+    /// view only mid-press, it lets go of what it holds here: from now on
+    /// its key-ups and mouse-ups are refused like the rest of its input, so a
+    /// key or drag held at that moment would otherwise stay down.
     func setViewerViewOnly(_ fingerprint: String, _ viewOnly: Bool) {
         do {
             try authorizedViewers.setViewOnly(fingerprint, viewOnly)
@@ -526,7 +563,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             return
         }
         agentAudit.log("key \(QUICIdentity.abbreviatedKeyString(fingerprint)) set to \(viewOnly ? "view only" : "control") at this Mac")
-        if connectedViewerFingerprint == fingerprint { agentAccess.setViewOnly(viewOnly) }
+        if connectedViewerFingerprint == fingerprint {
+            agentAccess.setViewOnly(viewOnly) // refuses its input from here on
+            if viewOnly {
+                encodeQueue.async { [weak self] in self?.releaseHeldInput(because: "the viewer was made view only") }
+            }
+        }
         approvalsChanged()
     }
 
@@ -1338,6 +1380,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                            + (kind == 2 ? " button \(b) count \(max(1, a))" : "") + (kind == 4 || kind == 7 ? " by \(a),\(b)" : ""))
         }
         guard ensureAccessibility() else { return }
+        if kind == 2 || kind == 4 || kind == 5 || kind == 7 { noteRemoteInputIfLocked() }
         if !loggedFirstInject {
             loggedFirstInject = true
             onStatus("remote input active (first event kind \(kind))")
@@ -1459,6 +1502,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// typing does.
     private func injectText(_ text: String) {
         guard ensureAccessibility() else { return }
+        noteRemoteInputIfLocked()
         func press(_ code: CGKeyCode) {
             for down in [true, false] {
                 CGEvent(keyboardEventSource: keySource, virtualKey: code, keyDown: down)?.post(tap: .cghidEventTap)
@@ -1489,10 +1533,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         type(run)
     }
 
-    /// Encode queue. The session ended: let go of every key and button it
-    /// still held (a dropped connection never sends the ups), so nothing,
-    /// a ⌘ above all, stays down for the person here or the next session.
-    private func releaseHeldInput() {
+    /// Encode queue. The session ended (a dropped connection never sends the
+    /// ups), or its key was made view only (its ups are refused): let go of
+    /// every key and button it still held, so nothing, a ⌘ above all, stays
+    /// down for the person here or the next session.
+    private func releaseHeldInput(because reason: String = "session ended") {
+        dispatchPrecondition(condition: .onQueue(encodeQueue))
         defer {
             keysDown.removeAll()
             mouseButtonsDown = 0
@@ -1509,7 +1555,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         where mouseButtonsDown & (1 << bit) != 0 {
             post(mouse: type, at: at, button: button)
         }
-        onStatus("session ended with input held — released \(keysDown.count) key(s)"
+        onStatus("\(reason) with input held — released \(keysDown.count) key(s)"
                  + (mouseButtonsDown != 0 ? " and the mouse" : ""))
     }
 
@@ -1683,10 +1729,40 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// Main thread. Rebuild the SCK stream at a new output size and reset
     /// the session so the next HELLO carries the new dimensions.
     /// `atRung`: this is auto-scale's own halving (the size is already half).
+    ///
+    /// darko-display (DESIGN §15): a full-display filter not built against the windows capture
+    /// leaves out — one kept from before them across a window pick or a virtual display
+    /// (`savedDisplayFilter`, `physicalFilter`) — never goes back into a stream: it's rebuilt
+    /// through `displayFilter` from a fresh listing first, and the restart follows (true: under
+    /// way), unless a newer restart or a capture change overtook it meanwhile. A listing that
+    /// fails (or doesn't list the display) restarts with the filter as it is; the reconcile its
+    /// `lastFilter` starts retries, and reports a failure (`onCaptureExclusionLost`).
     @discardableResult
     private func restartCapture(pixelWidth: Int, pixelHeight: Int, pointScale: CGFloat,
-                                origin: CGPoint? = nil, inSession: Bool = false, atRung: Bool = false) -> Bool {
+                                origin: CGPoint? = nil, inSession: Bool = false, atRung: Bool = false,
+                                exclusionChecked: Bool = false) -> Bool {
         guard isRunning, let filter = lastFilter else { return false }
+        restartRequests &+= 1
+        if !exclusionChecked, needsExclusionRebuild(filter) {
+            let request = restartRequests, epoch = captureEpoch, displayID = filteredDisplayID
+            let stale = UnsafeSendableBox(filter)
+            Task { @MainActor in
+                let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                // A newer restart, a window pick or a stop overtook this one: it rules.
+                guard request == self.restartRequests, self.isRunning, self.captureEpoch == epoch,
+                      self.singleWindowID == 0 else { return }
+                if self.lastFilter === stale.value {
+                    if let display = content?.displays.first(where: { $0.displayID == displayID }) {
+                        self.lastFilter = self.displayFilter(display, content: content)
+                    } else {
+                        self.onStatus("capture exclusion: display \(displayID) isn't listed — restarting as it was")
+                    }
+                }
+                self.restartCapture(pixelWidth: pixelWidth, pixelHeight: pixelHeight, pointScale: pointScale,
+                                    origin: origin, inSession: inSession, atRung: atRung, exclusionChecked: true)
+            }
+            return true
+        }
         var (pixelWidth, pixelHeight, pointScale) = (pixelWidth, pixelHeight, pointScale)
         // Auto-scale's rung holds through the Viewer's geometry changes: a resize while the
         // capture is halved is captured halved too, and the size the rung comes back to
@@ -1720,8 +1796,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 // grid guard.
                 self.reconfigureEngineInSession(width: pixelWidth, height: pixelHeight)
             } else {
+                // The reset is fenced to this session's transport: a takeover (§6.10) may have
+                // handed the server its successor already.
+                let ended = self.sessionTransport
                 self.engine = nil
-                DispatchQueue.main.async { self.server?.resetSession() }
+                if let ended { DispatchQueue.main.async { self.server?.resetSession(matching: ended) } }
             }
         }
         return true
@@ -2076,6 +2155,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let filter = SCContentFilter(desktopIndependentWindow: window)
         if savedDisplayFilter == nil { savedDisplayFilter = lastFilter }
         singleWindowID = window.windowID
+        sharedWindowFrameOwnedByExtension = false // a new pick: the Host snapshots its frame
         // A hidden/minimized pick must surface the real window first: input
         // maps through SCREEN coordinates, so an off-screen window would
         // stream pixels while routing clicks to whatever sits under its
@@ -2201,7 +2281,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private func sharedAX(for window: SCWindow) -> AXUIElement? {
         if sharedAXWindow == nil {
             sharedAXWindow = axWindow(for: window)
-            if originalWindowFrame == nil, let ax = sharedAXWindow { originalWindowFrame = axFrame(ax) }
+            // Not once an extension sized it: that frame isn't the window's own.
+            if originalWindowFrame == nil, !sharedWindowFrameOwnedByExtension, let ax = sharedAXWindow {
+                originalWindowFrame = axFrame(ax)
+            }
         }
         return sharedAXWindow
     }
@@ -2209,6 +2292,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// Restore the shared window to the size/position it had before we
     /// resized it, on disconnect/endSession (mirrors the display-mode restore).
     private func restoreSharedWindowFrame() {
+        sharedWindowFrameOwnedByExtension = false
         guard let ax = sharedAXWindow, let frame = originalWindowFrame else { return }
         var pos = frame.origin
         var size = frame.size
@@ -2229,6 +2313,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private func axWindow(for window: SCWindow) -> AXUIElement? {
         guard let pid = window.owningApplication?.processID else { return nil }
         let app = AXUIElementCreateApplication(pid)
+        // A hung app must not stall main: every later call on the element it gives back
+        // (the cached shared window's) keeps its own timeout too.
+        AXUIElementSetMessagingTimeout(app, Self.windowAXTimeoutSeconds)
         var value: AnyObject?
         guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
               let axWindows = value as? [AXUIElement] else { return nil }
@@ -2236,6 +2323,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         var best: AXUIElement?
         var bestDist = CGFloat.greatestFiniteMagnitude
         for candidate in axWindows {
+            AXUIElementSetMessagingTimeout(candidate, Self.windowAXTimeoutSeconds)
             guard let frame = axFrame(candidate) else { continue }
             let d = abs(frame.origin.x - target.origin.x) + abs(frame.origin.y - target.origin.y)
                   + abs(frame.size.width - target.size.width) + abs(frame.size.height - target.size.height)
@@ -2943,6 +3031,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                                      authorizeRemotePeer: { [weak self] peer in
                                          self?.authorizeRemote(peer: peer) ?? false
                                      },
+                                     authorizeLocalPathPeer: { [weak self] peer, path in
+                                         self?.authorizeLocalPath(peer: peer, path: path) ?? false
+                                     },
                                      signIn: { request, peer, address, reply in
                                          gate.handle(request, peer: peer, address: address, reply: reply)
                                      })
@@ -3037,15 +3128,21 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// missing, or hasn't locked within a second. A shortcut alone was fragile: it
     /// can be remapped in App Shortcuts, a remapper can take it, the key posted is
     /// Q's position (A on AZERTY), and on a macOS 14.8 Host it didn't lock (#166).
-    /// `done` gets whether the screen actually locked, from the system's
-    /// `screenIsLocked` notification or the session's state within 3 s.
+    /// `done` gets whether the screen actually locked: the session's state
+    /// (`screenIsLocked`) within 3 s, looked at on the system's
+    /// `com.apple.screenIsLocked` notification too, never the notification alone.
     @MainActor private func lockScreen(then done: @escaping @MainActor (Bool) -> Void) {
         if Self.screenIsLocked { done(true); return }
         let center = DistributedNotificationCenter.default()
         let state = LockAttempt()
         state.observer = center.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"),
                                             object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { state.finish(true, done) }
+            // Any process can post a distributed notification: it only prompts a look at the
+            // session's own state, which may lag it by a moment.
+            MainActor.assumeIsolated {
+                state.notified = true
+                if Self.screenIsLocked { state.finish(true, done) }
+            }
         }
         let postShortcut = {
             let q: CGKeyCode = 12
@@ -3074,7 +3171,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                         self?.onStatus("login.framework's lock didn't lock within 1 s — posting ⌃⌘Q")
                         postShortcut()
                     } else if tick == 12 {
-                        state.finish(false, done)
+                        guard state.notified, !state.answered else { return state.finish(false, done) }
+                        // Notified, and the state hasn't caught up: one last look.
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                            MainActor.assumeIsolated { state.finish(Self.screenIsLocked, done) }
+                        }
                     }
                 }
             }
@@ -3092,6 +3193,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// One lock attempt: answers once, then stops listening (main thread).
     @MainActor private final class LockAttempt {
         var observer: (any NSObjectProtocol)?
+        /// `com.apple.screenIsLocked` came (unverified until `screenIsLocked` says so).
+        var notified = false
         private(set) var answered = false
         func finish(_ locked: Bool, _ done: @MainActor (Bool) -> Void) {
             guard !answered else { return }
@@ -3630,7 +3733,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // The server resets its current session: not one a takeover (§6.10) already gave
         // to this one's successor.
         onMain(forSessionOn: transport) { [weak self] in
-            self?.server?.resetSession()
+            self?.server?.resetSession(matching: transport)
             self?.onStatus(status)
         }
     }
@@ -3714,8 +3817,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             agentAccess.endSession()
             if isListening { phase = .listening }
             holdDisplayAwake(false)
+            let ended = transport
             endSession()
-            server?.resetSession()
+            // Fenced: by the time this hop reached main, the server may have adopted this
+            // session's successor (a same-key takeover, §6.10), handshake done.
+            if let ended { server?.resetSession(matching: ended) }
             onStatus("viewer disconnected" + (reason.isEmpty ? "" : " — \(reason)"))
             // Decide after the engine has read everything that arrived: its
             // VIEWER_BYE travels transport → encodeQueue → main, while this
@@ -3984,6 +4090,22 @@ extension HostController: HostControls {
 
     // MARK: Input
 
+    /// encodeQueue: the Viewer's input (a click, a scroll, a key down, typed text) is going to
+    /// this Mac while its screen is locked. `onRemoteInputWhileLocked` hears of it on main, one
+    /// hop at a time: at the password prompt loginwindow turns on Secure Event Input, which hides
+    /// these keystrokes from every other process's event monitors (darko-display: the Privacy
+    /// Curtain's, which must know the unlock that follows was the Viewer's).
+    private func noteRemoteInputIfLocked() {
+        guard !lockedInputNotePending, lockStateLock.withLock({ screenLock.isLocked }) else { return }
+        lockedInputNotePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.encodeQueue.async { self.lockedInputNotePending = false }
+            guard let note = self.onRemoteInputWhileLocked else { return }
+            MainActor.assumeIsolated { note() }
+        }
+    }
+
     func injectSyntheticRelease(kind: UInt8, x: Int32, y: Int32, a: Int32, b: Int32) {
         dispatchPrecondition(condition: .onQueue(encodeQueue))
         let k = kind & InputFlags.kindMask
@@ -4042,6 +4164,11 @@ extension HostController: HostControls {
     }
 
     @MainActor func sharedWindowGeometryChanged() {
+        if singleWindowID != 0 {
+            // The extension owns the frame from here: the Host's restore stands down.
+            sharedWindowFrameOwnedByExtension = true
+            originalWindowFrame = nil
+        }
         guard isRunning, singleWindowID != 0, !isScreenLockedNow, let ax = sharedAXWindow,
               let window = enumeratedWindows.first(where: { $0.windowID == singleWindowID }),
               let frame = axFrame(ax) else { return }
@@ -4071,6 +4198,13 @@ extension HostController: HostControls {
         exclusionFilter = filter
         exclusionComplete = excluded.count == captureExcludedWindowIDs.count
         return filter
+    }
+
+    /// Main thread: `filter`, about to go into a full-display stream, isn't the one built
+    /// against the windows capture leaves out (nor the system picker's, which can't take them).
+    private func needsExclusionRebuild(_ filter: SCContentFilter) -> Bool {
+        !captureExcludedWindowIDs.isEmpty && singleWindowID == 0 && filter !== exclusionFilter
+            && filter !== preferredFilter
     }
 
     /// The windows `content` lists among `ids`.
@@ -4164,9 +4298,17 @@ extension HostController: HostControls {
         }
     }
 
-    /// Main thread: every waiting `setCaptureExcludedWindows` gets `ok`.
+    /// Main thread: every waiting `setCaptureExcludedWindows` gets `ok`. With none waiting (a
+    /// reconcile of the Host's own: a recovered stream, a restored or rebuilt filter, any capture
+    /// change), a running capture that can't leave out every window set is reported to
+    /// `onCaptureExclusionLost`.
     private func answerExclusion(_ ok: Bool) {
-        guard !exclusionWaiters.isEmpty else { return }
+        guard !exclusionWaiters.isEmpty else {
+            if !ok, isRunning, !captureExcludedWindowIDs.isEmpty, let lost = onCaptureExclusionLost {
+                MainActor.assumeIsolated { lost() }
+            }
+            return
+        }
         let waiters = exclusionWaiters
         exclusionWaiters = []
         MainActor.assumeIsolated { for done in waiters { done(ok) } }

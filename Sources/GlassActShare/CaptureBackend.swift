@@ -17,6 +17,14 @@ public protocol CaptureBackend: Sendable {
     /// throws `CaptureError.windowClosed` or `.noDisplay` when it's gone.
     func content(for target: CaptureTarget) async throws -> CaptureContent<Filter>
 
+    /// darko-display (DESIGN §15): `content(for:)`, a display's filter
+    /// leaving out the windows among `windowIDs` that the system lists, so
+    /// a stream rebuilt from it (recovery) never shows them, not even for
+    /// its first frames. A window's filter shows that window alone. The
+    /// default leaves nothing out (`content(for:)`).
+    func content(for target: CaptureTarget, excludingWindows windowIDs: Set<CGWindowID>) async throws
+        -> CaptureContent<Filter>
+
     /// A stream of `filter`, not yet started. Each frame goes into `frames`
     /// and is then announced with `onFrame` (on the capture queue);
     /// `onStop` reports the system stopping the stream (any thread).
@@ -38,6 +46,11 @@ public protocol CaptureBackend: Sendable {
 
 extension CaptureBackend {
     public func update(_ stream: Stream, filter: Filter) async -> Bool { false }
+
+    public func content(for target: CaptureTarget, excludingWindows windowIDs: Set<CGWindowID>) async throws
+        -> CaptureContent<Filter> {
+        try await content(for: target)
+    }
 }
 
 /// One capture stream. Main-thread calls, or main-actor tasks.

@@ -8,10 +8,13 @@ import GlassActSync
 /// internet: any other source is admitted as `PacketAdmission.remotePinnedOnly`
 /// (approved keys only; never a prompt or a password).
 ///
-/// Local: IPv4 loopback, RFC 1918, link-local and, only while this Mac has a
-/// point-to-point interface up with an address in it (Tailscale's `utun`),
-/// `100.64/10`: that range is also ISPs' carrier-grade NAT, whose other
-/// subscribers are strangers. IPv6 loopback, link-local, `fc00::/7` (ULA,
+/// Local: IPv4 loopback, RFC 1918, link-local and `100.64/10` only on a
+/// packet that ARRIVED on an up point-to-point interface holding an address
+/// in it (Tailscale's `utun`) or on loopback: that range is also ISPs'
+/// carrier-grade NAT, whose other subscribers are strangers, and a CGNAT
+/// neighbour's packet arrives on Wi-Fi or Ethernet even while Tailscale is
+/// up. An unknown arrival interface (0) is not a tunnel: fail closed. IPv6
+/// loopback, link-local, `fc00::/7` (ULA,
 /// Tailscale's `fd7a:115c:a1e0::/48` included) and any global prefix on-link
 /// at one of this Mac's interfaces, so a dual-stack LAN viewer keeps sign-in.
 /// IPv4-mapped IPv6 (the dual-stack listener's IPv4 peers) is judged as IPv4.
@@ -39,43 +42,60 @@ enum LocalScope {
     struct Interfaces: Equatable, Sendable {
         /// Global IPv6 prefixes on-link here.
         var onLink: [Prefix] = []
-        /// An interface that is up and point-to-point (a tunnel: Tailscale's
-        /// `utun`) has an IPv4 address in `100.64/10`. Only then is that range
-        /// local: without one, a source there is a carrier-grade NAT neighbour.
-        var hasPointToPointCGNAT = false
+        /// Indices of the interfaces that are up and point-to-point (a
+        /// tunnel: Tailscale's `utun`) with an IPv4 address in `100.64/10`.
+        /// A source in that range is local only on a packet that arrived on
+        /// one of them: on any other it's a carrier-grade NAT neighbour.
+        var pointToPointCGNAT: Set<UInt32> = []
+        /// Indices of the loopback interfaces: what arrives there is this
+        /// Mac's own (a viewer here dialing its Tailscale address).
+        var loopback: Set<UInt32> = []
+
+        /// Some tunnel holds a `100.64/10` address (Tailscale is up).
+        var hasPointToPointCGNAT: Bool { !pointToPointCGNAT.isEmpty }
+
+        /// Whether a `100.64/10` source whose packet arrived on interface
+        /// `index` is local: a tunnel of `pointToPointCGNAT`, or loopback.
+        /// 0 (unknown) never is.
+        func cgnatIsLocal(arrivingOn index: UInt32) -> Bool {
+            index != 0 && (pointToPointCGNAT.contains(index) || loopback.contains(index))
+        }
     }
 
     /// Server queue, once per new connection (not per packet).
-    static func contains(_ address: UDPAddress) -> Bool {
-        contains(address, interfaces: nil)
+    /// `arrivalInterface`: the index of the interface the packet arrived on
+    /// (`UDPSocket.arrivalInterface`); 0 if unknown.
+    static func contains(_ address: UDPAddress, arrivalInterface: UInt32 = 0) -> Bool {
+        contains(address, arrivalInterface: arrivalInterface, interfaces: nil)
     }
 
     /// `interfaces`: nil reads this Mac's, from a snapshot at most
     /// `refreshUS` old (an IPv4 source only when it's in `100.64/10`).
-    static func contains(_ address: UDPAddress, interfaces: Interfaces?) -> Bool {
+    static func contains(_ address: UDPAddress, arrivalInterface: UInt32 = 0, interfaces: Interfaces?) -> Bool {
         var storage = address.storage
         switch Int32(storage.ss_family) {
         case AF_INET:
             let sin = withUnsafeBytes(of: &storage) { $0.load(as: sockaddr_in.self) }
             return isLocal(v4: UInt32(bigEndian: sin.sin_addr.s_addr),
-                           pointToPointCGNAT: (interfaces ?? current()).hasPointToPointCGNAT)
+                           pointToPointCGNAT: (interfaces ?? current()).cgnatIsLocal(arrivingOn: arrivalInterface))
         case AF_INET6:
             let addr = withUnsafeBytes(of: &storage) { $0.load(as: sockaddr_in6.self).sin6_addr }
             let bytes = withUnsafeBytes(of: addr) { Array($0) }
-            return isLocal(v6: bytes, interfaces: interfaces ?? current())
+            return isLocal(v6: bytes, arrivalInterface: arrivalInterface, interfaces: interfaces ?? current())
         default:
             return false
         }
     }
 
     /// An address literal ("192.168.1.7", "fe80::1"); not a name.
-    static func contains(host: String, interfaces: Interfaces? = nil) -> Bool {
+    static func contains(host: String, arrivalInterface: UInt32 = 0, interfaces: Interfaces? = nil) -> Bool {
         guard let address = UDPAddress.parseLiteral(host: host, port: 0) else { return false }
-        return contains(address, interfaces: interfaces)
+        return contains(address, arrivalInterface: arrivalInterface, interfaces: interfaces)
     }
 
-    /// `v4` in host byte order. `pointToPointCGNAT` is asked only for an
-    /// address in `100.64/10`.
+    /// `v4` in host byte order. `pointToPointCGNAT` (the packet arrived on a
+    /// tunnel holding a `100.64/10` address, or on loopback) is asked only
+    /// for an address in `100.64/10`.
     static func isLocal(v4: UInt32, pointToPointCGNAT: @autoclosure () -> Bool) -> Bool {
         let a = v4 >> 24
         let b = (v4 >> 16) & 0xFF
@@ -84,7 +104,7 @@ enum LocalScope {
             || (a == 172 && b & 0xF0 == 16)     // RFC 1918 172.16/12
             || (a == 192 && b == 168)           // RFC 1918
             || (a == 169 && b == 254)           // link-local
-            || (isCGNAT(v4: v4) && pointToPointCGNAT()) // 100.64/10: Tailscale's, not the ISP's
+            || (isCGNAT(v4: v4) && pointToPointCGNAT()) // 100.64/10: Tailscale's tunnel, not the ISP's
     }
 
     /// `100.64/10` (RFC 6598 shared address space: ISPs' CGNAT and Tailscale).
@@ -92,11 +112,11 @@ enum LocalScope {
         v4 >> 24 == 100 && (v4 >> 16) & 0xC0 == 64
     }
 
-    static func isLocal(v6 bytes: [UInt8], interfaces: Interfaces) -> Bool {
+    static func isLocal(v6 bytes: [UInt8], arrivalInterface: UInt32 = 0, interfaces: Interfaces) -> Bool {
         guard bytes.count == 16 else { return false }
         if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
             let v4 = UInt32(bytes[12]) << 24 | UInt32(bytes[13]) << 16 | UInt32(bytes[14]) << 8 | UInt32(bytes[15])
-            return isLocal(v4: v4, pointToPointCGNAT: interfaces.hasPointToPointCGNAT)
+            return isLocal(v4: v4, pointToPointCGNAT: interfaces.cgnatIsLocal(arrivingOn: arrivalInterface))
         }
         if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 { return true } // ::1
         if bytes[0] == 0xFE && bytes[1] & 0xC0 == 0x80 { return true }             // fe80::/10
@@ -126,8 +146,8 @@ enum LocalScope {
     /// One `getifaddrs` pass over interfaces that are up. `onLink`:
     /// global-unicast (`2000::/3`) prefixes of 48–128 bits on interfaces
     /// neither loopback nor point-to-point (a tunnel's peers are not this
-    /// Mac's link). `hasPointToPointCGNAT`: a point-to-point one holds a
-    /// `100.64/10` IPv4 address.
+    /// Mac's link). `pointToPointCGNAT`: the point-to-point ones holding a
+    /// `100.64/10` IPv4 address. `loopback`: the loopback ones.
     static func readInterfaces() -> Interfaces {
         var head: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&head) == 0 else { return Interfaces() }
@@ -137,12 +157,20 @@ enum LocalScope {
         while let ifa = cursor {
             cursor = ifa.pointee.ifa_next
             let flags = Int32(bitPattern: ifa.pointee.ifa_flags)
-            guard flags & IFF_UP != 0, flags & IFF_LOOPBACK == 0, let addr = ifa.pointee.ifa_addr else { continue }
+            guard flags & IFF_UP != 0, let addr = ifa.pointee.ifa_addr else { continue }
+            if flags & IFF_LOOPBACK != 0 {
+                let index = if_nametoindex(ifa.pointee.ifa_name)
+                if index != 0 { out.loopback.insert(index) }
+                continue
+            }
             let pointToPoint = flags & IFF_POINTOPOINT != 0
             switch Int32(addr.pointee.sa_family) {
             case AF_INET where pointToPoint && Int(addr.pointee.sa_len) >= MemoryLayout<sockaddr_in>.size:
                 let s_addr = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
-                if isCGNAT(v4: UInt32(bigEndian: s_addr)) { out.hasPointToPointCGNAT = true }
+                if isCGNAT(v4: UInt32(bigEndian: s_addr)) {
+                    let index = if_nametoindex(ifa.pointee.ifa_name)
+                    if index != 0 { out.pointToPointCGNAT.insert(index) }
+                }
             case AF_INET6 where !pointToPoint:
                 guard let mask = ifa.pointee.ifa_netmask else { continue }
                 let a = in6Bytes(addr)

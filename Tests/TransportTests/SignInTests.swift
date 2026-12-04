@@ -261,6 +261,75 @@ import GlassActTestSupport
         #expect(!h.approvals.keys.withLock { $0.contains(viewerFP) })
     }
 
+    /// darko-display: an impostor presenting the host's certificate, whose
+    /// key it doesn't hold (a replay: certificates are public), gets past the
+    /// pin check, which runs on the Certificate message, but can't sign the
+    /// handshake for that key (TLS 1.3 CertificateVerify), so it never
+    /// finishes. The outcome reports no host key: `hostFingerprint` is only
+    /// what a finished handshake proved, so `ConnectionPathSelector`'s probe
+    /// (reached = no mismatch and the pinned key) isn't won by a replay. The
+    /// real host's answer still carries it (`unapprovedViewerSignsInThenConnects`).
+    @Test func aReplayedHostCertificateIsNoProofOfTheHostKey() throws {
+        let (hostID, hostFP) = try QUICLoopbackTests.makeTestIdentity()
+        let (impostorID, _) = try QUICLoopbackTests.makeTestIdentity()
+        let impostor = try ImpostorHost(presenting: QUICCryptoContext.certificateDER(of: hostID),
+                                        signingWith: impostorID)
+        defer { impostor.cancel() }
+        let h = Harness(server: try QUICServer(port: 0, identity: hostID), port: impostor.port, datagramPort: 0,
+                        hostFingerprint: hostFP, approvals: Approvals())
+        let (viewerID, _) = try QUICLoopbackTests.makeTestIdentity()
+        let outcome = exchange(SignInRequest(op: .query, device: "Air"), h, identity: viewerID)
+        #expect(impostor.handshakes.load(ordering: .relaxed) == 1, "the impostor got the dial")
+        #expect(outcome != nil, "the exchange ends")
+        #expect(outcome?.response == nil, "no answer from a peer that can't finish the handshake")
+        #expect(outcome?.hostKeyMismatch == false, "the key it presented is the pinned one")
+        #expect(outcome?.hostFingerprint == nil, "but presenting it proves nothing")
+        let reached = outcome.map { !$0.hostKeyMismatch && $0.hostFingerprint.map(QUICIdentity.normalize) == hostFP }
+        #expect(reached == false)
+    }
+
+    /// One listener connection at a time on the sign-in ALPN, presenting
+    /// `certificate` while it signs the handshake with `identity`'s key.
+    final class ImpostorHost: @unchecked Sendable {
+        let queue = DispatchQueue(label: "test.signin.impostor")
+        let socket: UDPSocket
+        let handshakes = Atomic<Int>(0)
+        private var conn: RustQUICConnection? // queue
+
+        var port: UInt16 { socket.boundPort }
+
+        init(presenting certificate: Data, signingWith identity: SecIdentity) throws {
+            socket = try UDPSocket.listen(port: 0, queue: queue)
+            let socket = socket
+            let handshakes = handshakes
+            socket.onServerPacket = { [weak self] ptr, count, from, fromLen, nowUS in
+                guard let self else { return }
+                if let conn = self.conn {
+                    conn.receiveOnly(ptr, count: count, nowUS: nowUS, from: from, fromLen: fromLen)
+                    return
+                }
+                guard let conn = RustQUICConnection.makeServer(
+                    alpns: [QUICTransport.signInALPN], identity: identity, requireClientAuth: false,
+                    egress: .listener(socket, UDPAddress(storage: from.pointee, length: fromLen)),
+                    queue: self.queue, presenting: certificate, verifyPeer: { _, _, _ in true }
+                ) else { return }
+                handshakes.add(1, ordering: .relaxed)
+                self.conn = conn
+                conn.receive(ptr, count: count, nowUS: nowUS)
+            }
+            socket.onDrainComplete = { [weak self] nowUS in self?.conn?.finishReceiveBatch(nowUS: nowUS) }
+            queue.sync { socket.start() }
+        }
+
+        func cancel() {
+            queue.sync {
+                conn?.invalidate()
+                conn = nil
+                socket.cancel()
+            }
+        }
+    }
+
     @Test func hostWithoutSignInRefusesTheALPN() throws {
         let (h, _) = try makeServer(signIn: false)
         defer { h.server.cancel() }

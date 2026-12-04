@@ -982,7 +982,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         // dropped connection from here. Ask it (once per Connect) how new
         // viewers get in: a sign-in with its Mac's account, its user's
         // approval, or not at all.
-        if !wasInSession, !askedHowToJoin, model.phase == .connecting {
+        // darko-display: a pinned dial that never saw a key (`pinnedSilence`) didn't reach the Mac at all, so
+        // don't burn a slow `askHowToJoin` SignInClient probe against an unreachable address (matches iOS).
+        let pinnedSilence = !dialPin.isEmpty && presentedKey == nil
+        if !wasInSession, !askedHowToJoin, !pinnedSilence, model.phase == .connecting {
             askedHowToJoin = true
             askHowToJoin(code: code, presentedKey: presentedKey, reason: reason)
             return

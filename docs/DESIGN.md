@@ -1423,7 +1423,12 @@ Network.framework peer-to-peer or USB link will (M3). QUIC doesn't change.
   ahead of its teardown reach no callback), and the Host fences every hop a
   session's callbacks queue to that session's transport (`sessionTransport`
   on the encode queue, `transport` on main), so nothing the replaced session
-  sent reaches its successor's engine or session state.
+  sent reaches its successor's engine or session state. The owner's own
+  reset is fenced the same way: its teardown of a session runs on main, which
+  can be after the server adopted the successor, so it ends that session with
+  `QUICServer.resetSession(matching:)`, a no-op for `current` unless it is
+  still that transport (`resetSession()`, unfenced, would cancel the
+  successor).
 
 ---
 
@@ -1729,6 +1734,13 @@ What an observer still sees:
   - per address: free, then 5 s, 30 s and 2 min between tries;
   - for everyone: 5 failures per 15 minutes, then sign-in waits;
   - checks run one at a time, and every wrong answer takes at least 1 s.
+- **A sign-in answer's host key is proven** (`SignInClient.Outcome.hostFingerprint`,
+  darko-display): it is the key presented only once the connection got to
+  ready, i.e. the host signed the handshake with it (TLS 1.3
+  CertificateVerify). The verify block sees the certificate before that, and
+  a certificate is public: a peer replaying the host's would otherwise read
+  as the host reached at its address (`ConnectionPathSelector`'s probe). A
+  `hostKeyMismatch` still reports the key presented instead.
 - **The password only goes to the key the viewer trusts**: the pinned or
   known one, or on a first connection the key the refused dial just
   presented. A mismatch stops the exchange before anything is sent. A
@@ -1759,24 +1771,34 @@ Viewers says:
   Tailscale's `fd7a:115c:a1e0::/48` with it) and any global prefix on-link at
   one of the Mac's interfaces (up, neither loopback nor point-to-point,
   48–128 bits), so a dual-stack LAN viewer keeps sign-in. IPv4-mapped IPv6 is
-  judged as IPv4. **`100.64/10`** is local only while the Mac has an
-  interface up and point-to-point (`IFF_UP | IFF_POINTOPOINT`: Tailscale's
-  `utun`) holding an IPv4 address in it (`Interfaces.hasPointToPointCGNAT`).
-  The range is also ISPs' carrier-grade NAT (Starlink, 5G home, fibre), and
-  without that tunnel a source there is another subscriber: remote, so no
-  prompt and no sign-in. With it, the whole range is local (Tailscale's
-  `utun` is a /32, naming no peers), so a CGNAT neighbour reaching a port
-  forward on a Mac that also runs Tailscale is still local. Both rules read
-  one interface snapshot (`getifaddrs`) at most 2 s old; an IPv4 source reads
-  it only when it is in `100.64/10`. Everything else — a global IPv6 address
-  or a port forward reached from the internet — is remote.
+  judged as IPv4. **`100.64/10`** is local only on a packet that *arrived*
+  on an interface up and point-to-point (`IFF_UP | IFF_POINTOPOINT`:
+  Tailscale's `utun`) holding an IPv4 address in it
+  (`Interfaces.pointToPointCGNAT`, interface indices), or on loopback (this
+  Mac's own). The range is also ISPs' carrier-grade NAT (Starlink, 5G home,
+  fibre), whose other subscribers' packets arrive on Wi-Fi or Ethernet even
+  while Tailscale is up: remote, so no prompt and no sign-in. The listener
+  socket asks for each packet's arrival interface (`IPV6_RECVPKTINFO`,
+  which covers its IPv4-mapped packets too; `UDPSocket.arrivalInterface`),
+  and the first Initial's decides; an unknown one (0) is no tunnel, so the
+  range fails closed. Both rules read one interface snapshot (`getifaddrs`)
+  at most 2 s old; an IPv4 source reads it only when it is in `100.64/10`.
+  Everything else — a global IPv6 address or a port forward reached from the
+  internet — is remote.
 
 **Source addresses** (listener). A listener session's address moves (NAT
-rebinding) only on a packet rust/quic authenticated — `gq_recv` is true only
-once AEAD opened a packet number it hadn't seen — once the handshake is
-confirmed (`RustQUICConnection.adoptsSource`; Initial keys derive from the
-client's DCID, so anyone who saw it can forge one). Until then the address
-stays the first Initial's. `peerAddress` is `private(set)`, moved only by
+rebinding) only on a packet rust/quic authenticated — AEAD opened a packet
+number it hadn't seen — that carried the highest packet number so far and
+wasn't a probe (`gq_recv_ex`'s `GQ_RECV_MAY_MIGRATE`, RFC 9000 §9.3), once
+the handshake is confirmed (`RustQUICConnection.adoptsSource`; Initial keys
+derive from the client's DCID, so anyone who saw it can forge one). A
+reordered or replayed packet never moves it. "Hadn't seen" includes
+forgotten: the received set keeps only the highest 32 ranges (the ACK
+frame's), and everything below the lowest it keeps counts as received
+(`rx_floor`), so an old genuine packet replayed after loss pushed it out is
+still a duplicate (`ReplayAddressTests`; before, one copied packet re-sent
+after 33 loss gaps moved the session to the sender). Until confirmation the
+address stays the first Initial's. `peerAddress` is `private(set)`, moved only by
 `receiveOnly(…from:fromLen:)`, before anything is flushed. (Upstream moved it
 on any packet carrying the session's connection ID, before decrypting: one
 forged short header from anywhere steered the next flush to the forger;
@@ -2135,7 +2157,10 @@ and nil by default, which is upstream's behaviour):
 - `HostEngine.onFilterInput` (engine queue): each INPUT, once the handshake
   gate (§13) passed it, with its wire values (`kind` with its flags); false
   drops it before `onInput` injects it, and it doesn't open an input →
-  update latency measurement.
+  update latency measurement. `onFilterInputAt` and `onDarkoExtensionAt` are
+  the same hooks with the message's arrival, `arrivedUS`: the `nowUS` its
+  `handleControl` got, which the Host stamps on the transport's queue before
+  the hop to the engine queue. Set, each is asked instead of its plain hook.
 - `HostControls.injectSyntheticRelease(kind:x:y:a:b:)`, below.
 
 **Apps.** The apps stay upstream's sources; a fork adds behaviour through
@@ -2215,7 +2240,11 @@ conforms):
   (peer-to-peer Wi-Fi while the Host's pairing window is open), admitted as
   `.local`: the Host's own policy, so approved keys, the approval prompt and
   sign-in, on `glassact-2` only (a path has no legacy tunnel). It shares
-  `maxPaths` with ICE. Without a server it's cancelled.
+  `maxPaths` with ICE. Without a server it's cancelled. Sign-in is a dial of
+  the Host's address, which a viewer can't make over a peer-to-peer or USB
+  link, so on those paths an unknown key gets the approval prompt whenever
+  New Viewers isn't Don't Allow, under Sign In too (`QUICServer`'s
+  `authorizeLocalPathPeer`, asked with the path's `pathInfo`).
 - `setCaptureExcludedWindows(_:done:)` (main, fork addition): windows a
   full-display capture leaves out (`SCContentFilter(display:excludingWindows:)`
   of the windows still listed), kept for every later display filter the Host
@@ -2235,10 +2264,26 @@ conforms):
   exclusion, for a window ScreenCaptureKit doesn't list yet, or when the
   update and restart both failed. A call superseded by a newer one, or by a
   capture change mid-update, gets the newer outcome. An extension re-checks
-  after `captureTargetChanged`.
+  after `captureTargetChanged`. Fail closed: no stream starts on a display
+  filter that shows them. Recovery builds the rebuilt stream's filter with
+  them (`ScreenCapture.excludedWindows`,
+  `CaptureBackend.content(for:excludingWindows:)`), and a full-display filter
+  from before them (kept across a window pick or a virtual display) is
+  rebuilt through a fresh listing before `restartCapture` uses it.
+  `onCaptureExclusionLost` (main, set once) hears when a reconcile of the
+  Host's own, with no call waiting on it, finds the running capture can't
+  leave them all out.
 - `lockScreenNow(_:)` (main, fork addition): locks this Mac now, as the
   post-session lock does (`SACLockScreenImmediate`, ⌃⌘Q as the fallback);
-  the closure (main) gets whether the screen locked within 3 s.
+  the closure (main) gets whether the screen locked within 3 s, by the
+  session's state (`CGSessionCopyCurrentDictionary`); a `com.apple.screenIsLocked`
+  notification, which any process can post, only prompts a look at it.
+- `onRemoteInputWhileLocked` (main, set once, fork addition): runs on main,
+  coalesced, as the Viewer's input (a click, scroll, key down or typed text)
+  goes to this Mac while its screen is locked. At the password prompt
+  loginwindow's Secure Event Input hides those keystrokes from other
+  processes' event monitors, so this is how an extension learns a password
+  was typed from the Viewer.
 - `signWithHostKey(_:)` (any thread): an ECDSA P-256 / SHA-256 signature
   (X9.62 DER) by the Host's identity key, which never leaves the Host (a
   Secure Enclave key included); nil without an identity. `hostPublicKeyX963`
@@ -2255,7 +2300,11 @@ conforms):
   Accessibility. `sharedWindowGeometryChanged()` (main): an extension moved or
   resized it; the Host re-reads its frame, so input maps through the new
   origin (a move alone too: the recapture returns early at an unchanged
-  size) and capture follows a new size. Single-window sessions only.
+  size) and capture follows a new size. Single-window sessions only. From
+  then until the next pick the extension owns the frame: the Host never puts
+  its pick-time snapshot back over it, nor snapshots the extension's frame as
+  the original. The Host's Accessibility calls to the window's app time out
+  after 0.5 s, so a hung app can't stall main.
 
 *Viewer* (`Apps/Viewer/ViewerExtensionPoint.swift`). `ViewerExtension`,
 main thread:

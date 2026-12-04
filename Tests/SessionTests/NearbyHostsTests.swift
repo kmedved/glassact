@@ -1,9 +1,30 @@
 // Copyright © 2026 Glass Act. All rights reserved.
 
 @testable import GlassActSession
+import Network
 import Testing
 
 @Suite struct NearbyHostsTests {
+    /// A started browse belongs to Network.framework until cancelled: a
+    /// released `NearbyHosts` (the Viewer's connect screen gone) cancels it
+    /// rather than leaking the browser and its socket.
+    @MainActor @Test func releasingNearbyHostsCancelsItsBrowser() async throws {
+        var nearby: NearbyHosts? = NearbyHosts()
+        nearby?.start()
+        let browser = try #require(nearby?.testBrowser)
+        nearby?.start()
+        #expect(nearby?.testBrowser === browser, "start is idempotent")
+        nearby = nil
+        for _ in 0..<200 {
+            if case .cancelled = browser.state { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard case .cancelled = browser.state else {
+            Issue.record("the browser outlived its NearbyHosts: \(browser.state)")
+            return
+        }
+    }
+
     private func host(_ name: String, _ address: String) -> NearbyHost {
         NearbyHost(name: name, host: address, port: 5900, isLaptop: false)
     }

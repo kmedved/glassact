@@ -1,3 +1,4 @@
+import CoreGraphics
 import Testing
 import GlassActShare
 
@@ -51,6 +52,32 @@ import GlassActShare
         #expect(rig.backend.streams[1].settings == CaptureSettings(width: 200, height: 100))
         #expect(rig.capture.isCapturing)
         await rig.finish()
+    }
+
+    /// darko-display (DESIGN §15): a display's rebuilt stream leaves out the
+    /// windows `excludedWindows` names from its first frame (the Privacy
+    /// Curtain's), asked afresh on every attempt; a window's never needs to.
+    @Test func recoveryLeavesOutTheExcludedWindowsFromItsFirstFrame() async {
+        let rig = await Rig().started()
+        var excluded: Set<CGWindowID> = [9, 7]
+        rig.capture.excludedWindows = { excluded }
+        rig.backend.streams[0].systemStops(.system("display asleep"))
+        await rig.settle()
+        #expect(rig.events.last == "recovered 1 display 1 excluding [7, 9] 1")
+        #expect(rig.backend.running.map(\.filter) == ["display 1 excluding [7, 9]"])
+        excluded = []
+        rig.backend.streams[1].systemStops(.system("display asleep"))
+        await rig.settle()
+        #expect(rig.backend.exclusions == [[7, 9], []])
+        #expect(rig.backend.running.map(\.filter) == ["display 1"])
+        await rig.finish()
+
+        let window = await Rig(target: .window(5)).started()
+        window.capture.excludedWindows = { [7] }
+        window.backend.streams[0].systemStops(.system("display asleep"))
+        await window.settle()
+        #expect(window.events.last == "recovered 1 window 5 -")
+        await window.finish()
     }
 
     @Test func theMenuBarStopIsReportedNotRecovered() async {

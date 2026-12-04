@@ -1410,6 +1410,7 @@ public final class QUICServer: @unchecked Sendable {
     private let queue: DispatchQueue
     private let authorize: (@Sendable (QUICTransport.PeerCertificate) -> Bool)?
     private let authorizeRemote: (@Sendable (QUICTransport.PeerCertificate) -> Bool)?
+    private let authorizeLocalPath: (@Sendable (QUICTransport.PeerCertificate, PacketPathInfo) -> Bool)?
     private let signIn: SignInHandler?
 
     private let boundControlPort = Atomic<Int>(0)
@@ -1448,12 +1449,17 @@ public final class QUICServer: @unchecked Sendable {
     /// ingresses (§13: an attached `.remotePinnedOnly` path, or a public
     /// source address on the listener): it must answer at once, from approved
     /// keys only, and **nil refuses every remote connection**.
+    /// `authorizeLocalPathPeer` (darko-display, §13), when set with a local
+    /// policy, is asked instead of it for a connection on an attached `.local`
+    /// path, with the path's `pathInfo` (a nearby link: peer-to-peer Wi-Fi, USB),
+    /// where a viewer can't reach the sign-in exchange the listener offers.
     public init(
         port: UInt16, identity: SecIdentity,
         queue: DispatchQueue = DispatchQueue(label: "glassact.quic.server", qos: .userInteractive),
         authorizeViewer: (@Sendable (String) -> Bool)? = nil,
         authorizePeer: (@Sendable (QUICTransport.PeerCertificate) -> Bool)? = nil,
         authorizeRemotePeer: (@Sendable (QUICTransport.PeerCertificate) -> Bool)? = nil,
+        authorizeLocalPathPeer: (@Sendable (QUICTransport.PeerCertificate, PacketPathInfo) -> Bool)? = nil,
         signIn: SignInHandler? = nil
     ) throws {
         guard port < UInt16.max else { throw QUICError.invalidPort }
@@ -1467,6 +1473,7 @@ public final class QUICServer: @unchecked Sendable {
         self.queue = queue
         self.authorize = authorize
         self.authorizeRemote = authorizeRemotePeer
+        self.authorizeLocalPath = authorize == nil ? nil : authorizeLocalPathPeer
         self.signIn = authorize == nil ? nil : signIn
     }
 
@@ -1515,16 +1522,38 @@ public final class QUICServer: @unchecked Sendable {
         }
     }
 
+    /// Ends the current session (and a legacy datagram tunnel waiting for
+    /// its pair), whichever it is by the time this runs on the server's queue.
+    /// An owner ending one session it knows uses `resetSession(matching:)`.
     public func resetSession() {
+        queue.async { [self] in resetCurrentSession() }
+    }
+
+    /// darko-display (DESIGN §6.10): `resetSession()` fenced to `transport`'s
+    /// session. The owner tears a session down on its own queue (main), which
+    /// can run after a same-key takeover already adopted its successor here,
+    /// handshake done: an unfenced reset would cancel that successor. This
+    /// resets only while `transport` is still `current`; otherwise it cancels
+    /// `transport` alone (a no-op once it ended), and the successor carries on.
+    public func resetSession(matching transport: QUICTransport) {
         queue.async { [self] in
-            current?.cancel()
-            current = nil
-            if let pending = pendingDatagram {
-                pendingDatagram = nil
-                removeDatagramEntry(pending)
-                pending.conn.closeAndFlush(app: true, error: 0)
-                pending.conn.invalidate()
+            guard current === transport else {
+                transport.cancel()
+                return
             }
+            resetCurrentSession()
+        }
+    }
+
+    /// `queue` only.
+    private func resetCurrentSession() {
+        current?.cancel()
+        current = nil
+        if let pending = pendingDatagram {
+            pendingDatagram = nil
+            removeDatagramEntry(pending)
+            pending.conn.closeAndFlush(app: true, error: 0)
+            pending.conn.invalidate()
         }
     }
 
@@ -1713,7 +1742,7 @@ public final class QUICServer: @unchecked Sendable {
             guard isInitial, count >= 1200, dcid.count >= 8 else { return }
             let address = UDPAddress(storage: from.pointee, length: fromLen)
             // The legacy two-tunnel ALPN is local only (§13): a public source never gets one.
-            guard LocalScope.contains(address) else { return }
+            guard LocalScope.contains(address, arrivalInterface: datagramSocket?.arrivalInterface ?? 0) else { return }
             acceptNewDatagramConnection(
                 initialPacket: ptr, count: count, clientDCID: dcid,
                 from: address, nowUS: nowUS
@@ -1738,7 +1767,7 @@ public final class QUICServer: @unchecked Sendable {
             acceptNewControlConnection(
                 initialPacket: ptr, count: count, clientDCID: dcid,
                 egress: .listener(socket, address), ingress: .listener,
-                admission: LocalScope.contains(address) ? .local : .remotePinnedOnly,
+                admission: LocalScope.contains(address, arrivalInterface: socket.arrivalInterface) ? .local : .remotePinnedOnly,
                 maxPacket: RustQUICConnection.defaultMaxPacket, nowUS: nowUS
             )
         }
@@ -1767,7 +1796,13 @@ public final class QUICServer: @unchecked Sendable {
             }
         case .local:
             let acceptsSignIn = signIn != nil
-            let authorize = self.authorize
+            // An attached nearby link asks its own policy, told which link it is.
+            let authorize: (@Sendable (QUICTransport.PeerCertificate) -> Bool)?
+            if case let .path(pid) = ingress, let authorizeLocalPath, let info = paths[pid]?.path.pathInfo {
+                authorize = { @Sendable peer in authorizeLocalPath(peer, info) }
+            } else {
+                authorize = self.authorize
+            }
             // A path has no `port + 1`, so no legacy two-tunnel session.
             let legacy = ingress == .listener ? [QUICTransport.alpn] : []
             alpns = [QUICTransport.oneConnALPN] + legacy + (acceptsSignIn ? [QUICTransport.signInALPN] : [])

@@ -53,15 +53,56 @@ final class HostPermissions {
 
     @ObservationIgnored private var browser: NWBrowser?
 
+    /// Each `AXIsProcessTrusted` is a TCC request (tccd logs a
+    /// `TCCAccessRequest()` for it), and the app checks every second. While
+    /// Accessibility is denied that would be one a second for as long as the
+    /// Host runs, so then it asks at most every `deniedAccessibilityRecheckS`,
+    /// and at once when the system says an app's Accessibility changed
+    /// (`com.apple.accessibility.api`), when the Host comes to the front (back
+    /// from System Settings) and after its own prompt. Granted, it checks on
+    /// every refresh, so a switch turned off is caught at once.
+    nonisolated static let deniedAccessibilityRecheckS: TimeInterval = 10
+    @ObservationIgnored private var accessibilityCheckedAt: TimeInterval = ProcessInfo.processInfo.systemUptime
+    @ObservationIgnored private var accessibilityStale = false
+    /// The Host's one `HostPermissions` lives as long as the app; these hold it weakly.
+    @ObservationIgnored private var observers: [any NSObjectProtocol] = []
+
+    init() {
+        let recheck: @Sendable (Notification) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated { // queue: .main
+                guard let self else { return }
+                self.accessibilityStale = true
+                self.refresh()
+            }
+        }
+        observers = [
+            DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name("com.apple.accessibility.api"), object: nil, queue: .main, using: recheck),
+            NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main, using: recheck),
+        ]
+    }
+
     func refresh() {
         let screen = CGPreflightScreenCaptureAccess()
         if screen != screenRecording { screenRecording = screen }
         let available = Self.screenRecordingAllowedByPolicy()
         if available != screenRecordingAvailable { screenRecordingAvailable = available }
-        let ax = AXIsProcessTrusted()
-        if ax != accessibility { accessibility = ax }
+        let now = ProcessInfo.processInfo.systemUptime
+        if Self.shouldCheckAccessibility(granted: accessibility, stale: accessibilityStale,
+                                         sinceLastCheckS: now - accessibilityCheckedAt) {
+            accessibilityCheckedAt = now
+            accessibilityStale = false
+            let ax = AXIsProcessTrusted()
+            if ax != accessibility { accessibility = ax }
+        }
         let paste = PasteAccess.current
         if paste != clipboard { clipboard = paste }
+    }
+
+    /// Whether `refresh` asks TCC about Accessibility now (see `deniedAccessibilityRecheckS`).
+    nonisolated static func shouldCheckAccessibility(granted: Bool, stale: Bool, sinceLastCheckS: TimeInterval) -> Bool {
+        granted || stale || sinceLastCheckS >= deniedAccessibilityRecheckS
     }
 
     // MARK: - Requests: the system prompt the first time, Settings after
@@ -87,9 +128,11 @@ final class HostPermissions {
             // Shows "would like to control this computer" and lists the app,
             // switched off, under Device Control and Data Access.
             let prompt = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+            accessibilityStale = true // the answer, whenever it comes, is checked at once
             if AXIsProcessTrustedWithOptions(prompt) { refresh() }
             return
         }
+        accessibilityStale = true
         Self.openPrivacyPane("Privacy_Accessibility")
     }
 

@@ -316,6 +316,26 @@ pub unsafe extern "C" fn gq_recv(conn: *mut GqConn, now_us: u64, dgram: *mut u8,
     c.stats.packets_received > before || (!was_closed && c.is_closed())
 }
 
+/// `gq_recv_ex`: `gq_recv`'s result.
+pub const GQ_RECV_ACCEPTED: u32 = 1;
+/// `gq_recv_ex`: the datagram carried the highest-numbered non-probing 1-RTT packet received so far,
+/// the only one whose source may become the peer's address (RFC 9000 §9.3): a reordered or replayed
+/// packet never moves it.
+pub const GQ_RECV_MAY_MIGRATE: u32 = 2;
+
+/// `gq_recv`, returning `GQ_RECV_*` bits.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_recv_ex(conn: *mut GqConn, now_us: u64, dgram: *mut u8, dgram_len: usize) -> u32 {
+    // SAFETY: as `gq_recv`'s.
+    let accepted = unsafe { gq_recv(conn, now_us, dgram, dgram_len) };
+    if !accepted {
+        return 0;
+    }
+    // SAFETY: `gq_recv` accepted, so `conn` is non-null and the caller's.
+    let c = unsafe { &(*conn).0 };
+    GQ_RECV_ACCEPTED | if c.recv_may_migrate() { GQ_RECV_MAY_MIGRATE } else { 0 }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gq_poll_transmit(conn: *mut GqConn, now_us: u64, out: *mut u8, out_cap: usize) -> usize {
     if conn.is_null() || out.is_null() || out_cap == 0 {

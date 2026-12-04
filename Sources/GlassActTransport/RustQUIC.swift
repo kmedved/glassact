@@ -297,6 +297,12 @@ struct UDPAddress: Sendable {
 final class UDPSocket: @unchecked Sendable {
     private static let rxBufferSize = 4096
     private static let maxPacketsPerDrain = 64
+    /// RFC 3542's `IPV6_RECVPKTINFO` and `IPV6_PKTINFO` (Darwin's headers
+    /// show them to C only under `__APPLE_USE_RFC_3542`), and room for one
+    /// `in6_pktinfo` control message (`CMSG_SPACE(20)` is 32) with slack.
+    private static let ipv6RecvPktInfo: Int32 = 61
+    private static let ipv6PktInfo: Int32 = 46
+    private static let controlBufferSize = 64
 
     let boundPort: UInt16
     /// The dialed peer ("192.168.1.7:4433"); "" for a listener.
@@ -304,6 +310,8 @@ final class UDPSocket: @unchecked Sendable {
     private let fd: Int32
     private let queue: DispatchQueue
     private let rxBuf: UnsafeMutablePointer<UInt8>
+    /// A listener's control-message buffer (`recvmsg`); nil for a dialed socket.
+    private let controlBuf: UnsafeMutableRawPointer?
     private var readSource: (any DispatchSourceRead)?
     private var started = false
     private var closed = false
@@ -313,6 +321,10 @@ final class UDPSocket: @unchecked Sendable {
     var onPacket: ((UnsafeMutablePointer<UInt8>, Int, UInt64) -> Void)?
     /// Unconnected listener sockets pass the source sockaddr by pointer (valid for the call).
     var onServerPacket: ((UnsafeMutablePointer<UInt8>, Int, UnsafePointer<sockaddr_storage>, socklen_t, UInt64) -> Void)?
+    /// A listener: the index of the interface the packet `onServerPacket`
+    /// is delivering arrived on (`IPV6_PKTINFO`, IPv4-mapped packets too),
+    /// valid during that call; 0 when unknown. `LocalScope` reads it (§13).
+    private(set) var arrivalInterface: UInt32 = 0
     /// Fires once at the end of a `drainReadable()` batch when at least one packet was read.
     var onDrainComplete: ((UInt64) -> Void)?
     /// `PacketTransport`: a socket's path never changes or fails on its own.
@@ -326,6 +338,8 @@ final class UDPSocket: @unchecked Sendable {
         self.connected = connected
         self.queue = queue
         self.rxBuf = .allocate(capacity: Self.rxBufferSize)
+        self.controlBuf = connected
+            ? nil : .allocate(byteCount: Self.controlBufferSize, alignment: MemoryLayout<UInt32>.alignment)
     }
 
     deinit {
@@ -337,6 +351,7 @@ final class UDPSocket: @unchecked Sendable {
             }
         }
         rxBuf.deallocate()
+        controlBuf?.deallocate()
     }
 
     private static func configureCommon(_ fd: Int32) {
@@ -364,6 +379,8 @@ final class UDPSocket: @unchecked Sendable {
         _ = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, socklen_t(MemoryLayout<Int32>.size))
         var one: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        // Each packet's arrival interface (`arrivalInterface`); without it, none is known.
+        _ = setsockopt(fd, IPPROTO_IPV6, ipv6RecvPktInfo, &one, socklen_t(MemoryLayout<Int32>.size))
         configureCommon(fd)
 
         var addr = sockaddr_in6()
@@ -481,11 +498,21 @@ final class UDPSocket: @unchecked Sendable {
             }
         } else {
             var from = sockaddr_storage()
+            var iov = iovec(iov_base: UnsafeMutableRawPointer(rxBuf), iov_len: Self.rxBufferSize)
             for _ in 0..<Self.maxPacketsPerDrain {
                 var fromLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
-                let n = withUnsafeMutablePointer(to: &from) { ptr in
-                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                        Darwin.recvfrom(fd, rxBuf, Self.rxBufferSize, 0, sa, &fromLen)
+                let n = withUnsafeMutablePointer(to: &from) { fromPtr in
+                    withUnsafeMutablePointer(to: &iov) { iovPtr in
+                        var msg = msghdr(
+                            msg_name: UnsafeMutableRawPointer(fromPtr), msg_namelen: fromLen,
+                            msg_iov: iovPtr, msg_iovlen: 1,
+                            msg_control: controlBuf, msg_controllen: socklen_t(controlBuf == nil ? 0 : Self.controlBufferSize),
+                            msg_flags: 0
+                        )
+                        let n = Darwin.recvmsg(fd, &msg, 0)
+                        fromLen = msg.msg_namelen
+                        arrivalInterface = n > 0 ? Self.arrivalInterface(control: controlBuf, length: Int(msg.msg_controllen)) : 0
+                        return n
                     }
                 }
                 if n <= 0 {
@@ -502,6 +529,27 @@ final class UDPSocket: @unchecked Sendable {
         if readAny && !closed {
             onDrainComplete?(nowUS)
         }
+    }
+
+    /// The `ipi6_ifindex` of an `IPV6_PKTINFO` control message among
+    /// `length` bytes at `control` (`CMSG_FIRSTHDR`/`CMSG_NXTHDR` by hand:
+    /// a 12-byte `cmsghdr`, data and headers 4-byte aligned); 0 if none.
+    static func arrivalInterface(control: UnsafeMutableRawPointer?, length: Int) -> UInt32 {
+        guard let control else { return 0 }
+        let header = MemoryLayout<cmsghdr>.size
+        let pktinfo = MemoryLayout<in6_pktinfo>.size
+        let indexOffset = MemoryLayout<in6_pktinfo>.offset(of: \.ipi6_ifindex) ?? 16
+        var offset = 0
+        while offset + header <= length {
+            let cmsg = control.loadUnaligned(fromByteOffset: offset, as: cmsghdr.self)
+            let cmsgLen = Int(cmsg.cmsg_len)
+            guard cmsgLen >= header, offset + cmsgLen <= length else { return 0 }
+            if cmsg.cmsg_level == IPPROTO_IPV6, cmsg.cmsg_type == ipv6PktInfo, cmsgLen >= header + pktinfo {
+                return control.loadUnaligned(fromByteOffset: offset + header + indexOffset, as: UInt32.self)
+            }
+            offset += (cmsgLen + 3) & ~3
+        }
+        return 0
     }
 }
 
@@ -667,6 +715,9 @@ final class RustQUICConnection: @unchecked Sendable {
         return RustQUICConnection(raw: ptr, queue: queue, egress: .path(path))
     }
 
+    /// `presenting`: tests only — a certificate sent in place of `identity`'s,
+    /// the handshake still signed with `identity`'s key (an impostor replaying
+    /// another key's public certificate). Nil sends `identity`'s.
     static func makeServer(
         alpns: [String],
         identity: SecIdentity,
@@ -675,10 +726,11 @@ final class RustQUICConnection: @unchecked Sendable {
         maxPacket: Int = defaultMaxPacket,
         egress: Egress,
         queue: DispatchQueue,
+        presenting certificate: Data? = nil,
         verifyPeer: @escaping (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool
     ) -> RustQUICConnection? {
         let alpnsWire = QUICCryptoContext.encodeALPNs(alpns)
-        let certDER = QUICCryptoContext.certificateDER(of: identity)
+        let certDER = certificate ?? QUICCryptoContext.certificateDER(of: identity)
         guard !certDER.isEmpty else { return nil }
         let cryptoCtx = QUICCryptoContext(identity: identity, verifyPeer: verifyPeer)
         let callbacks = cryptoCtx.makeCallbacks()
@@ -864,22 +916,30 @@ final class RustQUICConnection: @unchecked Sendable {
 
     /// Listener ingress (§13): whether a packet from a new source address
     /// moves `peerAddress` there. Only when rust/quic authenticated it
-    /// (`gq_recv` is true only once AEAD opened a packet number it hadn't
-    /// seen) AND the handshake is confirmed: Initial keys derive from the
+    /// (`accepted`: AEAD opened a packet number it hadn't seen, nor forgot —
+    /// numbers below the ACK ranges it keeps count as seen), it carried the
+    /// highest packet number so far and wasn't a probe (`highest`, RFC 9000
+    /// §9.3: a reordered or replayed old packet never moves the address
+    /// back), AND the handshake is confirmed: Initial keys derive from the
     /// client's DCID, so before confirmation anyone who saw it can forge one.
     @inline(__always)
-    static func adoptsSource(accepted: Bool, confirmed: Bool) -> Bool { accepted && confirmed }
+    static func adoptsSource(accepted: Bool, highest: Bool, confirmed: Bool) -> Bool {
+        accepted && highest && confirmed
+    }
 
     /// Listener ingress: `receiveOnly`, following the peer to `from` only as
     /// `adoptsSource` allows (NAT rebinding), before anything is flushed. A
-    /// spoofed or forged packet from another address never redirects the
-    /// session; until confirmation the address stays the first Initial's.
+    /// spoofed, forged, reordered or replayed packet from another address
+    /// never redirects the session; until confirmation the address stays the
+    /// first Initial's.
     @discardableResult
     func receiveOnly(_ bytes: UnsafeMutablePointer<UInt8>, count: Int, nowUS: UInt64,
                      from: UnsafePointer<sockaddr_storage>, fromLen: socklen_t) -> Bool {
         guard let raw else { return false }
-        let accepted = gq_recv(raw, nowUS, bytes, count)
-        if Self.adoptsSource(accepted: accepted, confirmed: accepted && gq_is_confirmed(raw)) {
+        let result = gq_recv_ex(raw, nowUS, bytes, count)
+        let accepted = result & GQ_RECV_ACCEPTED != 0
+        if Self.adoptsSource(accepted: accepted, highest: result & GQ_RECV_MAY_MIGRATE != 0,
+                             confirmed: accepted && gq_is_confirmed(raw)) {
             peerAddress.updateIfDifferent(from: from, length: fromLen)
         }
         if accepted { stepOrBatch(raw, nowUS: nowUS) }

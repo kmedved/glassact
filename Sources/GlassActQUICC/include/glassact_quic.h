@@ -14,6 +14,12 @@ extern "C" {
 #define GQ_CLOSE_PEER 2u
 #define GQ_CLOSE_IDLE_TIMEOUT 3u
 
+/// `gq_recv_ex` bits: `gq_recv`'s result; and the datagram carried the highest-numbered non-probing
+/// 1-RTT packet received so far, the only one whose source may become the peer's address (RFC 9000
+/// §9.3: a reordered or replayed packet never moves it).
+#define GQ_RECV_ACCEPTED 1u
+#define GQ_RECV_MAY_MIGRATE 2u
+
 typedef struct gq_conn gq_conn_t;
 
 typedef struct {
@@ -65,6 +71,8 @@ gq_conn_t *gq_server_new(const gq_config_t *cfg, gq_callbacks_t cb);
 void gq_conn_free(gq_conn_t *conn);
 
 bool gq_recv(gq_conn_t *conn, uint64_t now_us, uint8_t *dgram, size_t dgram_len);
+/// `gq_recv`, returning `GQ_RECV_*` bits.
+uint32_t gq_recv_ex(gq_conn_t *conn, uint64_t now_us, uint8_t *dgram, size_t dgram_len);
 size_t gq_poll_transmit(gq_conn_t *conn, uint64_t now_us, uint8_t *out, size_t out_cap);
 uint64_t gq_timeout(const gq_conn_t *conn);
 void gq_on_timeout(gq_conn_t *conn, uint64_t now_us);

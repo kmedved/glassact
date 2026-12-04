@@ -1,4 +1,5 @@
 import Foundation
+import GlassActSync
 import Network
 public import Observation
 import dnssd
@@ -38,12 +39,22 @@ public final class NearbyHosts {
     /// Security › Local Network) — or the user hasn't answered yet. Nearby
     /// can't list anything, and dialing a LAN address will fail.
     public private(set) var isBlocked = false
-    @ObservationIgnored private var browser: NWBrowser?
+    /// Nonisolated, so `deinit` (which a main-actor class can't make
+    /// isolated on the 14.4 floor) cancels it: a started browser lives on
+    /// in Network.framework, with its socket, until cancelled.
+    @ObservationIgnored private nonisolated let browserSlot = Mutex<NWBrowser?>(nil)
 
     public init() {}
 
+    deinit {
+        browserSlot.withLock { $0 }?.cancel()
+    }
+
+    /// Tests: the running browser.
+    var testBrowser: NWBrowser? { browserSlot.withLock { $0 } }
+
     public func start() {
-        guard browser == nil else { return }
+        guard browserSlot.withLock({ $0 }) == nil else { return }
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: Self.serviceType, domain: "local."),
                                 using: NWParameters())
         browser.stateUpdateHandler = { [weak self] state in
@@ -67,7 +78,7 @@ public final class NearbyHosts {
             MainActor.assumeIsolated { self?.update(found) } // started on .main
         }
         browser.start(queue: .main)
-        self.browser = browser
+        browserSlot.withLock { $0 = browser }
     }
 
     private func update(_ found: [NearbyHost]) {

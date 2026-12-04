@@ -70,4 +70,33 @@ import GlassActWire
         host.handleControl(Data(bytes), nowUS: 2_000)
         #expect(events == ["filter 2 lease 0", "ext 64", "filter 2 lease 9", "inject 2"])
     }
+
+    /// The `…At` hooks get each message's arrival (`handleControl`'s `nowUS`, the owner's stamp
+    /// on the transport queue), not the time the engine queue reached it. Set, they're asked
+    /// instead of the plain hooks; the plain ones are untouched when they're nil.
+    @Test func timestampedHooksSeeArrivalAndReplaceThePlainOnes() {
+        let host = openHost()
+        var events: [String] = []
+        host.onDarkoExtension = { sub, _ in events.append("plain ext \(sub)") }
+        host.onFilterInput = { kind, _, _, _, _ in events.append("plain filter \(kind)"); return true }
+        host.onDarkoExtensionAt = { sub, body, arrivedUS in events.append("ext \(sub) \(body) at \(arrivedUS)") }
+        host.onFilterInputAt = { kind, x, _, _, _, arrivedUS in
+            events.append("filter \(kind) x \(x) at \(arrivedUS)")
+            return kind != 2
+        }
+        host.onInput = { kind, _, _, _, _ in events.append("inject \(kind)") }
+        var bytes = ControlMessage.darkoExtension(sub: 0x40, body: [9]).encoded()
+        bytes += ControlMessage.input(kind: 2, x: 4, y: 1, a: 1, b: 0).encoded()
+        host.handleControl(Data(bytes), nowUS: 7_000)
+        host.handleControl(Data(ControlMessage.input(kind: 3, x: 5, y: 1, a: 1, b: 0).encoded()), nowUS: 9_000)
+        #expect(events == ["ext 64 [9] at 7000", "filter 2 x 4 at 7000", "filter 3 x 5 at 9000", "inject 3"])
+
+        host.onDarkoExtensionAt = nil
+        host.onFilterInputAt = nil
+        events = []
+        bytes = ControlMessage.darkoExtension(sub: 0x41, body: []).encoded()
+        bytes += ControlMessage.input(kind: 2, x: 4, y: 1, a: 1, b: 0).encoded()
+        host.handleControl(Data(bytes), nowUS: 11_000)
+        #expect(events == ["plain ext 65", "plain filter 2", "inject 2"], "nil falls back to the plain hooks")
+    }
 }

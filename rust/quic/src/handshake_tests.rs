@@ -657,3 +657,157 @@ fn handshake_and_bulk_at_max_packet_1200() {
         assert_eq!(p.largest_s2c, 1200, "bulk fills packets to the ceiling");
     }
 }
+
+/// A confirmed pair with the handshake's tail (HANDSHAKE_DONE, acks) settled.
+fn confirmed_pair() -> Pair {
+    let mut p = Pair::new(
+        TransportParams::glassact(1452),
+        TransportParams::glassact(1452),
+        vec![b"glassact-2".to_vec()],
+        vec![b"glassact-2".to_vec()],
+        true,
+        true,
+    );
+    p.drive(2_000_000, |p| p.client.is_confirmed() && p.server.is_confirmed());
+    assert!(p.client.is_confirmed() && p.server.is_confirmed());
+    p.drive(300_000, |_| false);
+    p
+}
+
+/// One client datagram (a DATAGRAM frame), as the wire carries it.
+fn client_packet(p: &mut Pair, payload: &[u8]) -> Vec<u8> {
+    let mut buf = [0u8; 2048];
+    assert!(p.client.send_datagram(p.now, payload));
+    let n = p.client.poll_transmit(p.now, &mut buf).expect("a packet");
+    let packet = buf[..n].to_vec();
+    assert!(p.client.poll_transmit(p.now, &mut buf).is_none(), "one packet");
+    packet
+}
+
+/// The client's next `count` packets with every other one lost on the way (`count / 2` gaps in the
+/// server's received packet numbers), the server's acks delivered.
+fn lossy_uplink(p: &mut Pair, count: usize) {
+    let mut buf = [0u8; 2048];
+    let mut dg = [0u8; 256];
+    for i in 0..count {
+        p.now += 2_000;
+        assert!(p.client.send_datagram(p.now, b"viewer-ack"));
+        while let Some(n) = p.client.poll_transmit(p.now, &mut buf) {
+            if i % 2 == 0 {
+                p.server.recv(p.now, &mut buf[..n].to_vec());
+            }
+        }
+        while let Some(n) = p.server.poll_transmit(p.now, &mut buf) {
+            p.client.recv(p.now, &mut buf[..n].to_vec());
+        }
+        while p.server.recv_datagram(&mut dg).is_some() {}
+    }
+    assert!(!p.server.is_closed() && !p.client.is_closed());
+}
+
+/// DESIGN §13: the received set keeps only the highest ACK_RANGES (32) ranges, and a packet number
+/// it forgot must stay received: after 40 loss gaps on the uplink, an old genuine packet replayed
+/// (from any address) is still a duplicate — never processed again, never a reason to move the peer.
+#[test]
+fn replayed_old_packet_stays_a_duplicate_after_ack_ranges_are_forgotten() {
+    let mut p = confirmed_pair();
+    let mut dg = [0u8; 256];
+
+    let captured = client_packet(&mut p, b"viewer-ack-captured");
+    let before = p.server.stats.packets_received;
+    p.server.recv(p.now, &mut captured.clone());
+    assert_eq!(p.server.stats.packets_received, before + 1, "the original is new");
+    assert!(p.server.recv_may_migrate(), "the original is the highest so far");
+    assert!(p.server.recv_datagram(&mut dg).is_some());
+
+    let before = p.server.stats.packets_received;
+    p.server.recv(p.now, &mut captured.clone());
+    assert_eq!(p.server.stats.packets_received, before, "an immediate replay is a duplicate");
+    assert!(!p.server.recv_may_migrate());
+
+    lossy_uplink(&mut p, 80);
+
+    for round in 0..3 {
+        let before = p.server.stats.packets_received;
+        p.server.recv(p.now, &mut captured.clone());
+        let redelivered = p.server.recv_datagram(&mut dg).map(|n| dg[..n].to_vec());
+        assert_eq!(
+            (p.server.stats.packets_received - before, redelivered),
+            (0, None),
+            "replay #{round}: the old packet was accepted as new and its DATAGRAM re-delivered"
+        );
+        assert!(!p.server.recv_may_migrate(), "replay #{round} may move the peer's address");
+    }
+}
+
+/// The same, with the genuine client talking in between: none of 1000 replays of one captured
+/// packet is ever accepted.
+#[test]
+fn one_captured_packet_is_never_accepted_again() {
+    let mut p = confirmed_pair();
+    let mut buf = [0u8; 2048];
+    let mut dg = [0u8; 256];
+    let captured = client_packet(&mut p, b"viewer-ack-captured");
+    p.server.recv(p.now, &mut captured.clone());
+    while p.server.recv_datagram(&mut dg).is_some() {}
+    lossy_uplink(&mut p, 80);
+    let mut accepted = 0;
+    let mut redelivered = 0;
+    let mut migrations = 0;
+    for _ in 0..1000 {
+        p.now += 1_000;
+        let before = p.server.stats.packets_received;
+        p.server.recv(p.now, &mut captured.clone());
+        accepted += p.server.stats.packets_received - before;
+        migrations += p.server.recv_may_migrate() as u32;
+        while p.server.recv_datagram(&mut dg).is_some() {
+            redelivered += 1;
+        }
+        assert!(p.client.send_datagram(p.now, b"viewer-ack"));
+        while let Some(n) = p.client.poll_transmit(p.now, &mut buf) {
+            p.server.recv(p.now, &mut buf[..n].to_vec());
+        }
+        while let Some(n) = p.server.poll_transmit(p.now, &mut buf) {
+            p.client.recv(p.now, &mut buf[..n].to_vec());
+        }
+        while p.server.recv_datagram(&mut dg).is_some() {}
+    }
+    assert_eq!((accepted, redelivered, migrations), (0, 0, 0));
+    assert!(!p.server.is_closed());
+}
+
+/// RFC 9000 §9.3: only the highest-numbered packet so far may move the peer's address. A reordered
+/// (older) packet is still processed — its data delivered — but never migrates; nor does a replay.
+#[test]
+fn only_the_highest_packet_number_may_migrate() {
+    let mut p = confirmed_pair();
+    let mut dg = [0u8; 256];
+    let older = client_packet(&mut p, b"first");
+    let newer = client_packet(&mut p, b"second");
+
+    p.server.recv(p.now, &mut newer.clone());
+    assert!(p.server.recv_may_migrate(), "the newest packet may migrate");
+    let before = p.server.stats.packets_received;
+    p.server.recv(p.now, &mut older.clone());
+    assert_eq!(p.server.stats.packets_received, before + 1, "a reordered packet is still new");
+    assert!(!p.server.recv_may_migrate(), "a reordered packet never migrates");
+    let mut got = Vec::new();
+    while let Some(n) = p.server.recv_datagram(&mut dg) {
+        got.push(dg[..n].to_vec());
+    }
+    assert_eq!(got, [b"second".to_vec(), b"first".to_vec()], "both delivered");
+
+    p.server.recv(p.now, &mut newer.clone());
+    assert!(!p.server.recv_may_migrate(), "a replay of the newest never migrates");
+
+    // A gap within the remembered ranges stays receivable: genuine reordering isn't the floor's.
+    let a = client_packet(&mut p, b"a");
+    let b = client_packet(&mut p, b"b");
+    let c = client_packet(&mut p, b"c");
+    p.server.recv(p.now, &mut a.clone());
+    p.server.recv(p.now, &mut c.clone());
+    let before = p.server.stats.packets_received;
+    p.server.recv(p.now, &mut b.clone());
+    assert_eq!(p.server.stats.packets_received, before + 1, "a late packet above the floor is new");
+    assert!(!p.server.recv_may_migrate());
+}

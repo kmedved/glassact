@@ -283,6 +283,86 @@ import Testing
         #expect(h.handed.count == 1 && !h.handed[0].ended && !hostA.isCancelled)
     }
 
+    /// darko-display: the owner tears a replaced session down on its own
+    /// queue (main), which can run after the server adopted the successor,
+    /// handshake done. `resetSession(matching:)` with the replaced transport
+    /// then leaves the successor alone (an unfenced `resetSession()` would
+    /// cancel it: `current` is the successor by then); with the successor, it
+    /// is that session's reset.
+    @Test func aFencedResetOfTheReplacedSessionSparesItsSuccessor() throws {
+        let viewer = try QUICLoopbackTests.makeTestIdentity()
+        let h = try TakeoverHarness(local: { _ in true })
+        defer { h.server.cancel() }
+        let (viewerA, hostA) = LoopbackPacketTransport.pair(info: Self.nearby)
+        h.server.attach(path: hostA, admission: .local)
+        let first = h.dial(over: viewerA, identity: viewer.0)
+        defer { first.transport.cancel() }
+        guard Wait.until(8, { first.isReady && h.handed.first?.isReady == true }) else {
+            Issue.record("the first session didn't come up: \(first.transport.lastFailReason)")
+            return
+        }
+        let control = Atomic<Int>(0)
+        let (viewerB, hostB) = LoopbackPacketTransport.pair(info: Self.nearby)
+        h.server.attach(path: hostB, admission: .local)
+        let second = h.dial(over: viewerB, identity: viewer.0) { client in
+            client.onControl = { control.add($0.count, ordering: .relaxed) }
+        }
+        defer { second.transport.cancel() }
+        guard Wait.until(8, { second.isReady && h.handed.count == 2 && h.handed[1].isReady }) else {
+            Issue.record("the redial didn't take over: \(second.transport.lastFailReason), \(h.handed.count) handed over")
+            return
+        }
+        let (replaced, successor) = (h.handed[0], h.handed[1])
+        #expect(Wait.until(5) { replaced.ended }, "the replaced session ends")
+
+        // The replaced session's teardown, arriving late.
+        h.server.resetSession(matching: replaced.transport)
+        h.serverQueue.sync {} // the reset ran
+        Thread.sleep(forTimeInterval: 0.3) // and anything it would have set off
+        #expect(!successor.ended && !hostB.isCancelled && !second.ended, "the successor carries on")
+        successor.transport.sendControl(Data(repeating: 4, count: 40))
+        #expect(Wait.until(5) { control.load(ordering: .relaxed) == 40 }, "and carries the traffic")
+        #expect(h.handed.count == 2)
+
+        // The successor's own reset ends it.
+        h.server.resetSession(matching: successor.transport)
+        #expect(Wait.until(5) { successor.ended && hostB.isCancelled }, "matching the session, it resets it")
+        #expect(Wait.until(5) { h.server.testAttachedPaths() == 0 })
+    }
+
+    /// darko-display (§13): with `authorizeLocalPathPeer`, a `.local` path
+    /// asks it, with the path's info (a nearby link, where the viewer can't
+    /// reach the listener's sign-in), instead of the local policy; the
+    /// listener still asks the local policy.
+    @Test func aLocalPathAsksItsOwnPolicyWithItsPathInfo() throws {
+        let viewer = try QUICLoopbackTests.makeTestIdentity()
+        let other = try QUICLoopbackTests.makeTestIdentity()
+        let seen = Mutex<[PacketPathInfo]>([])
+        let h = try TakeoverHarness(local: { _ in false }, localPath: { _, info in
+            seen.withLock { $0.append(info) }
+            return true
+        }, listen: true)
+        defer { h.server.cancel() }
+        guard let port = h.server.port, let datagramPort = h.server.datagramPort else {
+            Issue.record("the listener isn't up")
+            return
+        }
+        let (viewerEnd, hostEnd) = LoopbackPacketTransport.pair(info: Self.nearby)
+        h.server.attach(path: hostEnd, admission: .local)
+        let nearby = h.dial(over: viewerEnd, identity: viewer.0)
+        defer { nearby.transport.cancel() }
+        #expect(Wait.until(8) { nearby.isReady && h.handed.first?.isReady == true }, "the path's policy admits it")
+        #expect(seen.withLock { $0 } == [Self.nearby], "asked once, told the path")
+        #expect(h.localAsked.load(ordering: .relaxed) == 0)
+
+        let lan = h.dial(port: port, datagramPort: datagramPort, identity: other.0)
+        defer { lan.transport.cancel() }
+        #expect(Wait.until(8) { lan.ended }, "the local policy refuses it on the listener")
+        #expect(h.localAsked.load(ordering: .relaxed) >= 1)
+        #expect(seen.withLock { $0.count } == 1)
+        #expect(h.handed.count == 1)
+    }
+
     /// `.local` on a path (a nearby link) is the Host's own policy: an
     /// unknown key gets the approval prompt (`authorize`), asked exactly
     /// once, never the remote one.
@@ -342,7 +422,8 @@ final class TakeoverHarness: @unchecked Sendable {
 
     /// `local`: the local policy by key (nil: none, so no client auth and no
     /// viewer key); `remote`: the keys the remote policy approves (nil refuses all).
-    init(local: (@Sendable (String) -> Bool)?, remote: Set<String>? = nil, listen: Bool = false) throws {
+    init(local: (@Sendable (String) -> Bool)?, remote: Set<String>? = nil,
+         localPath: (@Sendable (String, PacketPathInfo) -> Bool)? = nil, listen: Bool = false) throws {
         let host = try QUICLoopbackTests.makeTestIdentity()
         hostFingerprint = host.1
         let localAsked = self.localAsked
@@ -360,8 +441,11 @@ final class TakeoverHarness: @unchecked Sendable {
                 return approved.contains(peer.fingerprint)
             }
         }
+        let authorizeLocalPath: (@Sendable (QUICTransport.PeerCertificate, PacketPathInfo) -> Bool)? =
+            localPath.map { policy in { @Sendable peer, info in policy(peer.fingerprint, info) } }
         server = try QUICServer(port: 0, identity: host.0, queue: serverQueue,
                                 authorizePeer: authorize, authorizeRemotePeer: authorizeRemote,
+                                authorizeLocalPathPeer: authorizeLocalPath,
                                 signIn: { _, _, _, _ in signInAsked.add(1, ordering: .relaxed) })
         let hosts = self.hosts
         let onHanded = self.onHanded

@@ -88,12 +88,17 @@ import Testing
         #expect(!relayed.serverQueue.sync { relayed.host.isFinished })
     }
 
-    /// The rule itself: only an authenticated packet after confirmation moves the address.
+    /// The rule itself: only an authenticated packet with the highest packet
+    /// number so far, after confirmation, moves the address.
     @Test func addressNeverAdoptedBeforeConfirmation() {
-        #expect(!RustQUICConnection.adoptsSource(accepted: false, confirmed: false))
-        #expect(!RustQUICConnection.adoptsSource(accepted: true, confirmed: false))
-        #expect(!RustQUICConnection.adoptsSource(accepted: false, confirmed: true))
-        #expect(RustQUICConnection.adoptsSource(accepted: true, confirmed: true))
+        for accepted in [false, true] {
+            for highest in [false, true] {
+                for confirmed in [false, true] {
+                    #expect(RustQUICConnection.adoptsSource(accepted: accepted, highest: highest, confirmed: confirmed)
+                                == (accepted && highest && confirmed))
+                }
+            }
+        }
     }
 
     /// The viewer's NAT re-binds (a new source port) mid-session: the host

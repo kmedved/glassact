@@ -233,7 +233,13 @@ public enum SignInClient {
         /// Nil when no answer came back (unreachable, timed out, the host
         /// refused the key, or the host doesn't offer sign-in).
         public let response: SignInResponse?
-        /// The key the host presented, if the handshake got that far.
+        /// The host's key once the handshake proved it: the connection got to
+        /// ready, so the host signed it (TLS 1.3 `CertificateVerify`) with that
+        /// key's private half. Nil when it didn't get that far: a certificate
+        /// alone is public, and anyone on the path can present the host's
+        /// (darko-display: `ConnectionPathSelector` takes a match as the host
+        /// reached at that address). With `hostKeyMismatch`, the key presented
+        /// instead, unproven.
         public let hostFingerprint: String?
         /// The pin was set and the host presented a different key: nothing
         /// was sent.
@@ -265,7 +271,11 @@ public enum SignInClient {
         private let queue: DispatchQueue
         private let completion: @Sendable (Outcome) -> Void
         private let connection: NWConnection
+        /// The leaf the verify block saw: presented, not yet proven (the
+        /// block runs on the Certificate message, before CertificateVerify).
         private let observed = ObservedKey()
+        /// `observed` once the connection was ready: proven. `queue` only.
+        private var verified: String?
         private var received: [UInt8] = []
         private var finished = false
 
@@ -295,6 +305,7 @@ public enum SignInClient {
             connection.stateUpdateHandler = { [self] state in
                 switch state {
                 case .ready:
+                    verified = observed.value.withLock { $0 }
                     connection.send(content: Data(request.encoded()), contentContext: .finalMessage,
                                     isComplete: true, completion: .contentProcessed { _ in })
                     receive()
@@ -327,9 +338,9 @@ public enum SignInClient {
             connection.stateUpdateHandler = nil
             connection.cancel()
             let presented = observed.value.withLock { $0 }
-            completion(Outcome(response: response, hostFingerprint: presented,
-                               hostKeyMismatch: !pin.isEmpty && presented != nil && presented != pin,
-                               error: error))
+            let mismatch = !pin.isEmpty && presented != nil && presented != pin
+            completion(Outcome(response: response, hostFingerprint: mismatch ? presented : verified,
+                               hostKeyMismatch: mismatch, error: error))
         }
     }
 }

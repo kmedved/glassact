@@ -48,6 +48,11 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
     public var onEvent: (Event) -> Void = { _ in }
     /// What recovery captures; asked on every attempt (main thread).
     public var target: () -> CaptureTarget = { .display(CGMainDisplayID()) }
+    /// darko-display (DESIGN §15): the windows a display that recovery
+    /// captures leaves out, built into the rebuilt stream's filter from its
+    /// first frame (`CaptureBackend.content(for:excludingWindows:)`); asked
+    /// on every attempt (main thread). None by default.
+    public var excludedWindows: () -> Set<CGWindowID> = { [] }
 
     /// Main thread: between `start` and `stop`, whether or not a stream is
     /// running right now.
@@ -269,7 +274,8 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
             if wait > 0 { await self.sleep(wait) }
             guard generation == self.generation, self.isActive, let settings = self.settings else { return }
             do {
-                let content = try await self.backend.content(for: self.target())
+                let content = try await self.backend.content(for: self.target(),
+                                                             excludingWindows: self.excludedWindows())
                 guard generation == self.generation, self.isActive else { return }
                 let (stream, token) = try self.makeStream(content.filter, settings)
                 try await stream.start()
