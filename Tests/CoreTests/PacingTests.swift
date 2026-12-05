@@ -59,6 +59,41 @@ import GlassActTestSupport
         #expect(pace.rate == start + start / 16)
     }
 
+    /// Under a stack that counts its own losses, only the unconfirmed
+    /// datagrams it declared lost count. A Wi-Fi stall (70–80 % unconfirmed,
+    /// none declared) holds the pace: no cut, and no probe either; six of
+    /// them leave it where it was (live, stall after stall took it from 50 to
+    /// 2–3 MB/s). Loss the stack corroborates cuts by what it corroborates;
+    /// with no count (nil: InProc, the legacy tunnel) every unconfirmed
+    /// datagram is loss, as before.
+    @Test func aStallHoldsThePaceRealLossStillCuts() {
+        func batch(_ pace: inout PaceController, lost: Int, stackLost: Int?) -> Bool {
+            pace.observe(generation: pace.generation, pacedAt: pace.rate, datagrams: 1000, bytes: big,
+                         lost: lost, stackLost: stackLost, governorRate: Self.lanGovernor)
+        }
+        var pace = PaceController()
+        let start = pace.rate
+        #expect(!batch(&pace, lost: 700, stackLost: 0))
+        for _ in 0..<5 { #expect(!batch(&pace, lost: 800, stackLost: 40)) } // 4 % corroborated
+        #expect(pace.rate == start && pace.stalls == 6 && pace.decreases == 0 && pace.increases == 0)
+
+        var real = PaceController()
+        #expect(batch(&real, lost: 600, stackLost: 600))
+        #expect(real.rate == start / 2, "60 % lost: halved, as before")
+        var partly = PaceController()
+        #expect(batch(&partly, lost: 600, stackLost: 200))
+        #expect(partly.rate == Int(Double(start) * 0.8 * 0.9), "only the 20 % the stack declared")
+        var uncounted = PaceController()
+        #expect(batch(&uncounted, lost: 700, stackLost: nil) && uncounted.rate == start / 2 && uncounted.stalls == 0)
+
+        // A clean batch still probes, whatever the stack's count.
+        var clean = PaceController()
+        #expect(batch(&clean, lost: 0, stackLost: 0) && clean.rate == start + start / 16)
+        #expect(PaceController.corroboratedLoss(unconfirmed: 50, stackLost: nil) == 50)
+        #expect(PaceController.corroboratedLoss(unconfirmed: 50, stackLost: 7) == 7)
+        #expect(PaceController.corroboratedLoss(unconfirmed: 50, stackLost: 90) == 50)
+    }
+
     @Test func unpacedBatchesSayNothing() {
         var pace = PaceController()
         let start = pace.rate

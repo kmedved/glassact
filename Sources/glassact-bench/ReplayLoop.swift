@@ -703,7 +703,9 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     if let model = link.modelSummary { print(model) }
     print("  app drain ticks \(opts.has("no-app-drain") ? "off" : "\(drainTicks)")  governor samples ignored as no queue evidence \(host.governorIdleSamplesIgnored)"
           + "  video regions formed on saturated ticks \(host.stats.videoSaturatedForms)"
-          + "  stamp-gap cap on \(host.stats.videoPTSGapCapOn)")
+          + "  stamp-gap cap on \(host.stats.videoPTSGapCapOn)"
+          + "  path stalls \(host.stats.pathStalls) (samples ignored \(host.stats.pathStallSamplesIgnored))"
+          + "  pace stalls held \(host.stats.paceStalls)  video stalled windows \(host.videoRate.stalledWindows)")
     let exact = exactAfterUS.sorted()
     let exactP50 = exact.isEmpty ? "-" : "\(exact[exact.count / 2] / 1000) ms"
     let exactMax = exact.isEmpty ? "-" : "\(exact.last! / 1000) ms"

@@ -14,7 +14,14 @@
 /// - Drain rate: bytes that left the transport per window, i.e. handed −
 ///   Δbacklog. Only a window that stayed backlogged measures the link (the
 ///   congestion controller was the limit); an app-limited window is a lower
-///   bound and can only raise the estimate.
+///   bound and can only raise the estimate. A backlogged window that drained
+///   less than `stallDrainBytes` measures nothing: the transport sent nothing
+///   for its whole length, its window full of packets no ACK has come back
+///   for (a Wi-Fi stall: a 6 GHz LAN went silent for 0.4–1.6 s at a time).
+///   Counted, each such window read the link as 0 bit/s: the estimate lost a
+///   quarter a window, and the resolution rung's thin-video rule halved a
+///   LAN's capture on "video drained 0.0 Mbit/s" (BENCHMARKS, Wave 3). A thin
+///   link drains every window (0.3 Mbit/s is ~9 KB of one).
 /// - Gate: submit a frame only while the backlog is under
 ///   `rate × targetQueueUS` (floor `minQueueBytes`, so a link estimated too
 ///   low still moves) — newest-wins skips the rest.
@@ -38,6 +45,8 @@
 /// Engine-queue confined; plain value type, deterministic for tests.
 public struct VideoRateController: Sendable {
     public static let windowUS: UInt64 = 250_000
+    /// Under two packets in a backlogged window: a stall, not a drain rate.
+    public static let stallDrainBytes = 2_400
     public static let targetQueueUS = 60_000
     public static let minQueueBytes = 16_384
     /// Before a first measurement. Small: it only decides whether the NEXT
@@ -98,6 +107,9 @@ public struct VideoRateController: Sendable {
     public private(set) var linkMeasurements = 0
     /// The last backlogged window's drain, bytes/s.
     public private(set) var lastLinkDrain = 0
+    /// Backlogged windows that drained under `stallDrainBytes` (not counted
+    /// as link measurements).
+    public private(set) var stalledWindows = 0
     public private(set) var backoffs = 0
     /// The rate the link last pushed back at (bytes/s, decaying).
     public private(set) var pushbackRate = 0.0
@@ -212,6 +224,9 @@ public struct VideoRateController: Sendable {
         let drained = max(0, windowHanded - (backlogBytes - windowStartBacklog))
         let sample = Int(UInt64(drained) &* 1_000_000 / max(elapsed, 1))
         let backlogged = windowAlwaysBacklogged && windowStartBacklog > 0 && backlogBytes > 0
+        // Backlogged and next to nothing left: the transport was stalled, not
+        // the link thin. It neither measures nor counts.
+        let stalled = backlogged && drained < Self.stallDrainBytes
         let old = rate
         let oldStartup = startupCap
         // Measured link: the raw reading — any filter delays the backoff
@@ -282,6 +297,8 @@ public struct VideoRateController: Sendable {
             rate = Int(Double(base) * max(Self.minBackoffFactor, Self.backoffFactor - excess * 2))
             if old == 0 { tokens = 0 }
             backoffs += 1
+        } else if stalled {
+            stalledWindows += 1
         } else if backlogged {
             linkMeasurements += 1
             lastLinkDrain = sample
@@ -324,7 +341,7 @@ public struct VideoRateController: Sendable {
             if Double(rate) < pushbackRate * Self.recoveryEnter && rate < old { recovering = true }
             if Double(rate) >= pushbackRate * Self.recoveryExit { recovering = false }
         }
-        if rate == 0 {
+        if rate == 0 && !stalled {
             lastSentRate = sample
             // Startup ramp: a clean path carrying at least half the cap.
             // Clean is the growth filter's reading (its minimum over 300 ms),

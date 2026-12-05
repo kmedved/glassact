@@ -1104,7 +1104,22 @@ paint. They blit without advancing `tileSeq` and are never ACKed.
     < 20 ms) rarely wins back. A menu then went out over many ticks,
     torn (#143). A queue our own bursts build still shows as severe.
   - A large batch that times out mostly unconfirmed halves the rate and holds
-    for 1 s.
+    for 1 s. Under a stack that counts the packets it declared lost
+    (rust/quic, `stackLostPackets`), only the unconfirmed datagrams it
+    declared lost while the batch was out count: a stall's batches are late,
+    not lost, and halving on each took a LAN to its floor.
+  - **Stalls.** The viewer re-ACKs its newest batch every 100 ms for 5 s
+    (§3.5), over an uplink a downlink queue doesn't touch. While those are
+    due (an ACKed batch sent in the last 4.5 s), 400 ms or more without a
+    word from the viewer is a stall of the path, not a queue: Wi-Fi holds
+    both ways and lets what it held through in one burst at its end (a
+    6 GHz LAN went silent 0.4–1.6 s at a time, 2026-12-05). A path sample
+    of a datagram in flight across one (it left before the stall ended and
+    is confirmed after) is ignored outright: every sample of the burst
+    reads the stall's whole length, past the 400 ms that counts as a queue
+    whatever its evidence, and on a sparse screen they were the only
+    samples in the windows, so each stall cut as a severe queue (a LAN
+    with one every few seconds sat at 0.03–0.2 MB/s).
   - Encode duty caps growth: none above 50 %, and ×0.85 above 75 %.
   - The floor is 32 KB/s.
   - The rate is an admission budget, not a capacity estimate: two open
@@ -1119,6 +1134,18 @@ is the lower of this and the stack's share, below):
 - loss ≤ 2 % on a batch of ≥ ~42 ms of the pace (2 MB from the 50 MB/s start
   up) probes up by 1/16. A fixed 2 MB was more than any WAN batch, so a cut
   there was never won back.
+- Loss is what the transport's stack corroborates, where it counts the
+  packets it declared lost (rust/quic's `gq_path_stats`, read at a batch's
+  send and at its resolution): unconfirmed datagrams count only up to what
+  it declared lost meanwhile. An overflowing receive buffer or bottleneck
+  drops packets the stack finds lost within a round trip or two, before
+  the batch times out; a Wi-Fi stall leaves 50–80 % of a batch unconfirmed
+  with nothing lost. A batch over 10 % unconfirmed and no more than that
+  corroborated is a stall: it holds, neither cutting nor probing. Stall
+  after stall had ratcheted the pace from 50 MB/s to its floor within
+  seconds of connecting, and with it the stack's ceiling for video too
+  (under 1 Mbit/s on a LAN). Without a stack count (InProc, the legacy
+  tunnel) every unconfirmed datagram counts, as before.
 - Its floor follows the tile governor: 2 × the governor's rate, capped at
   10 MB/s (a LAN's floor as before), never under 0.25 MB/s. The pace must
   never become the sustained bottleneck, and the governor's slow start
@@ -1152,6 +1179,12 @@ is the lower of this and the stack's share, below):
   loss controller's rate and the stack's own rate, so the stack keeps the
   room it needs to measure. While video sends, the datagrams' share caps
   the governor's rate, not its estimate (`SendGovernor.shareCeiling`).
+  The ceiling stays on the whole connection, video included: it guards the
+  viewer's UDP receive buffer, which video's packets fill as datagrams do,
+  and the stack's own controller doesn't slow for loss. Once it moves only
+  on corroborated loss it no longer binds on a stalling LAN (the rig's
+  stall rows: the pace held at 50 MB/s), and lifting it for video changed
+  nothing measurable there or on the hotspot rows (BENCHMARKS, Wave 3).
   Clamped to video's quarter, the estimate regrew ×1.25 a step for the
   dissolve's repaint once video stopped; now the rate is the estimate again
   as soon as video's send rate falls (under 16 KB/s with nothing sent, it
@@ -1159,7 +1192,12 @@ is the lower of this and the stack's share, below):
   estimate, so it doesn't grow there; decreases act on the rate it caps.
 
 **`VideoRateController`:**
-- Measures drain rate in 250 ms windows.
+- Measures drain rate in 250 ms windows. A backlogged window that drained
+  under two packets measures nothing: the transport sent nothing for its
+  whole length, its window full of packets no ACK came back for (a stall).
+  Counted, a 1 s stall was four readings of 0 bit/s: the estimate lost a
+  quarter a window, and the rung's thin-video rule halved a LAN's capture
+  on "video drained 0.0 Mbit/s". A thin link drains every window.
 - The send gate opens while the backlog is < rate × 60 ms. The encoder cap is
   0.85 × the estimate.
 - It backs off when queueing delay is > 60 ms and probes when it is < 30 ms,
@@ -1217,9 +1255,13 @@ capture (`ScalePressure`) after any of:
   alone can take tens of seconds (45 s on plane Wi-Fi).
 - 5 s of the viewer-reported link capacity (`LinkEstimate`, queued spans
   in the last ~10 s) under the same two bars, counting only seconds with a
-  reading, and never under what the link delivered in the last ~10 s (a
-  stall queues data while almost nothing arrives, and alone reads as a
-  thin link). The video rule needs a window in which video stayed
+  fresh reading (a queued span reported since the last second,
+  `LinkEstimate.queuedSamples`, as the video rule counts only fresh
+  measurements), and never under what the link delivered in the last ~10 s
+  (a stall queues data while almost nothing arrives, and alone reads as a
+  thin link). The capacity is a maximum over ~10 s: counting every second
+  it stood counted one Wi-Fi stall's queued span 5 s in a row, and halved
+  a 6 GHz LAN's capture 6–8 s into 2 of 2 sessions. The video rule needs a window in which video stayed
   backlogged, and a send gate that skips frames keeps it from backing up:
   in an airport lounge at ~0.3 Mbit/s neither older rule fired.
 - The link-capacity rule counts no app-limited second (the capacity needs

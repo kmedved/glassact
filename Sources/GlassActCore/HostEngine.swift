@@ -23,8 +23,10 @@ public struct HostStats: Sendable {
     /// Of those, formed on a tick INV-4 dropped (both batches open), §4.6.
     public var videoSaturatedForms = 0
     /// Still periods under a live region judged costly to settle (§4.6):
-    /// handoff records from 1 s, the region held instead of dissolved.
+    /// handoff records from 1 s; of those, the ones whose region was also
+    /// held instead of dissolved (only with `HostEngine.settleHold`).
     public var videoSettlesCostly = 0
+    public var videoSettlesHeld = 0
     /// Tiles a dissolve sent again (its repaint; ~0 once records settled).
     public var videoDissolveRepaintTiles = 0
     public var videoRegionsDissolved = 0
@@ -124,6 +126,13 @@ public struct HostStats: Sendable {
     public var datagramPaceRate = PaceController.initialRate
     public var paceDecreases = 0
     public var paceIncreases = 0
+    /// Batches the pace held as a stall: mostly unconfirmed while the
+    /// transport's stack declared next to nothing lost (§4.9).
+    public var paceStalls = 0
+    /// Silences from the viewer while its re-ACKs were due (path stalls,
+    /// §4.9), and the path samples they held that the governor ignored.
+    public var pathStalls = 0
+    public var pathStallSamplesIgnored = 0
     /// Ticks skipped because the transport's pacer was backlogged (also
     /// counted in batchesDropped).
     public var pacerBacklogSkips = 0
@@ -182,6 +191,10 @@ public final class HostEngine: @unchecked Sendable {
         /// the controller's input on resolution.
         var paceRate = 0
         var paceGeneration = 0
+        /// The transport stack's declared-lost count when it was sent
+        /// (`stackLostPackets`; −1: it keeps none). What it declares while
+        /// the batch is out tells loss from a stall (`stackLostSinceSend`).
+        var stackLostAtSend = -1
         /// Its first datagram's index among all the transport was handed
         /// (`datagramHandoffUS`).
         var firstDatagramIndex: UInt64 = 0
@@ -475,6 +488,10 @@ public final class HostEngine: @unchecked Sendable {
     var regionQuietTicks = 0
     /// Post-motion settle of the live region (§4.6; HostEngine+Video.swift).
     var regionSettle = RegionSettle()
+    /// The last still period's judgement (`judgeSettle`), for the app's log:
+    /// the still tiles' repaint at the tile path's rate, a re-formation's
+    /// keyframe at video's (0: unknown), and that tile rate (bytes/s).
+    public internal(set) var lastSettleJudgement: (repaintUS: UInt64, reformUS: UInt64, tileRate: Int) = (0, 0, 0)
     /// Whether a costly still period holds its region, and re-sharpens it
     /// (§4.6 "Settling a still region"). Off: on the hotspot rig (BENCHMARKS,
     /// Wave 2b) the held region's re-sharpen and its records under live video
@@ -978,6 +995,7 @@ public final class HostEngine: @unchecked Sendable {
 
     public func handleControl(_ data: Data, nowUS: UInt64) {
         guard state != .failed else { return }
+        noteInbound(nowUS: nowUS)
         deframer.append(data)
         while let event = deframer.next() {
             guard case let .message(message) = event else { continue }
@@ -1195,6 +1213,9 @@ public final class HostEngine: @unchecked Sendable {
             stretchNext = previous.stretchNext
             countedStretch = previous.countedStretch
             countedStretchIndex = previous.countedStretchIndex
+            lastInboundUS = previous.lastInboundUS
+            reAcksDueUntilUS = previous.reAcksDueUntilUS
+            stallEndedUS = previous.stallEndedUS
         }
         // (an encoder that stopped answering stays given up: a resize doesn't revive it)
         stalledVideoCodecs = previous.stalledVideoCodecs
@@ -1456,7 +1477,8 @@ public final class HostEngine: @unchecked Sendable {
                                        videoLinkMeasurements: videoRate.linkMeasurements,
                                        videoRateBytesPerSecond: videoRate.rate,
                                        videoLastDrainBytesPerSecond: videoRate.lastLinkDrain,
-                                       linkCapacityBytesPerSecond: evidence, pixels: pixels,
+                                       linkCapacityBytesPerSecond: evidence,
+                                       linkCapacityReadings: linkEstimate.queuedSamples, pixels: pixels,
                                        measurable: measurable)
         else { return }
         let bar = Self.mbit(ScalePressure.thinBitsPerSecond(pixels: pixels) / 8)
@@ -1960,6 +1982,7 @@ public final class HostEngine: @unchecked Sendable {
             : 0
         batches[slot].paceRate = transport.pacesDatagrams ? transportPace : 0
         batches[slot].paceGeneration = pace.generation
+        batches[slot].stackLostAtSend = transport.stackLostPackets ?? -1
         batches[slot].firstDatagramIndex = firstDatagramIndex
         noteStretch(firstIndex: firstDatagramIndex, sendUS: batches[slot].sendTimeUS, nothingInFlight: nothingInFlight)
         batches[slot].byteSize = batchBytes
@@ -2091,6 +2114,38 @@ public final class HostEngine: @unchecked Sendable {
     var ackLogIndex = [UInt64](repeating: 0, count: 256)
     var ackLogUS = [UInt64](repeating: 0, count: 256)
     var ackLogNext = 0
+
+    /// Path stalls (§4.9). The viewer re-ACKs its newest batch every 100 ms
+    /// for 5 s after it arrived (§3.5), over an uplink a queue on the
+    /// downlink doesn't touch: while those re-ACKs are due, this long without
+    /// a word from it is the path (or the viewer) stalled, not a queue. A
+    /// Wi-Fi stall holds both ways and lets what it held through in one burst
+    /// at its end (a 6 GHz LAN: 0.4–1.6 s at a time, 2026-12-05). Longer than
+    /// a dozing radio's wake each way (`SendGovernor.idleQueueSevereUS`).
+    static let inboundSilenceUS: UInt64 = 400_000
+    /// An ACKed batch's re-ACKs are due this long after it was sent (the
+    /// viewer keeps them up for 5 s from its arrival).
+    static let reAckDueUS: UInt64 = 4_500_000
+    /// When the viewer was last heard from (`handleControl`), and until when
+    /// its re-ACKs are due (the newest ACKed batch's send + `reAckDueUS`).
+    var lastInboundUS: UInt64 = 0
+    var reAcksDueUntilUS: UInt64 = 0
+    /// When the last stall ended (the first word after it; 0: none). A path
+    /// sample of a datagram that left before then and was confirmed after it
+    /// carries the stall, not a queue (`samplePathDelay`).
+    var stallEndedUS: UInt64 = 0
+
+    /// Something arrived from the viewer at `nowUS`: a silence of
+    /// `inboundSilenceUS` or more, begun while its re-ACKs were due, was a
+    /// stall that ends now.
+    func noteInbound(nowUS: UInt64) {
+        if lastInboundUS != 0, nowUS > lastInboundUS, nowUS - lastInboundUS >= Self.inboundSilenceUS,
+           lastInboundUS &+ Self.inboundSilenceUS <= reAcksDueUntilUS {
+            stallEndedUS = nowUS
+            stats.pathStalls += 1
+        }
+        lastInboundUS = max(lastInboundUS, nowUS)
+    }
 
     func noteAckArrival(maxIndex: UInt64, nowUS: UInt64) {
         ackLogIndex[ackLogNext] = maxIndex

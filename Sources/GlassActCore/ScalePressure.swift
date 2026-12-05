@@ -20,7 +20,12 @@
 /// - The link's capacity as the viewer reports it (`LinkEstimate`: what
 ///   arrived while the path was queued and the host had more to send, the
 ///   last ~10 s) under the same bars for `thinVideoSeconds` in a row,
-///   counting only seconds with a reading. Only a span in which the host
+///   counting only seconds with a fresh reading: a queued span reported
+///   since the last second (`LinkEstimate.queuedSamples`), as the video
+///   rule counts only fresh link measurements. The capacity is a maximum
+///   over ~10 s, so counting every second it stood counted one Wi-Fi
+///   stall's queued span 5 s in a row: on a 6 GHz LAN the rung halved the
+///   capture 6–8 s into 2 of 2 sessions (2026-12-05). Only a span in which the host
 ///   was holding back what it had to send is a reading: on a jittery Wi-Fi
 ///   path an idle screen's own rate read as queued (#144). The
 ///   video rule's evidence needs a window that stayed backlogged, and a
@@ -73,6 +78,7 @@ struct ScalePressure {
     private var thinLinkStreakS = 0
     private var prevAckSampleUS: UInt64 = 0
     private var prevVideoMeasurements = 0
+    private var prevLinkReadings = 0
     /// Seconds held as unmeasurable so far (`measurable`), session-long.
     private(set) var heldSeconds = 0
     static let maxHeldSeconds = 10
@@ -89,12 +95,14 @@ struct ScalePressure {
     /// constrained. `ackSampleUS` changes whenever a new ACK delay was
     /// measured, and `videoLinkMeasurements` whenever a backlogged video
     /// window measured the link. `linkCapacityBytesPerSecond`: the viewer's
-    /// reading (0: none). `measurable`: false while the host's own startup
-    /// limits, not the link, bound what it sent (the capacity rules hold).
+    /// reading (0: none), and `linkCapacityReadings` changes whenever a new
+    /// queued span added to it. `measurable`: false while the host's own
+    /// startup limits, not the link, bound what it sent (the capacity rules
+    /// hold).
     mutating func noteSecond(ackSampleUS: UInt64, ackDelayUS: UInt64, severeAckDelayUS: UInt64,
                              videoLinkMeasurements: Int, videoRateBytesPerSecond: Int,
                              videoLastDrainBytesPerSecond: Int, linkCapacityBytesPerSecond: Int = 0,
-                             pixels: Int, measurable: Bool = true) -> Bool {
+                             linkCapacityReadings: Int = 0, pixels: Int, measurable: Bool = true) -> Bool {
         guard !constrained else { return false }
         var measurable = measurable
         if !measurable {
@@ -115,9 +123,12 @@ struct ScalePressure {
                 thinVideoStreakS = Self.isThin(bitsPerSecond: bits, pixels: pixels) ? thinVideoStreakS + 1 : 0
             }
         }
-        if linkCapacityBytesPerSecond > 0, measurable {
-            let thin = Self.isThin(bitsPerSecond: linkCapacityBytesPerSecond * 8, pixels: pixels)
-            thinLinkStreakS = thin ? thinLinkStreakS + 1 : 0
+        if linkCapacityReadings != prevLinkReadings {
+            prevLinkReadings = linkCapacityReadings
+            if linkCapacityBytesPerSecond > 0, measurable {
+                let thin = Self.isThin(bitsPerSecond: linkCapacityBytesPerSecond * 8, pixels: pixels)
+                thinLinkStreakS = thin ? thinLinkStreakS + 1 : 0
+            }
         }
         if thinLinkStreakS >= Self.thinVideoSeconds {
             firedBy = .thinLink

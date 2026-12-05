@@ -2893,9 +2893,17 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             onStatus("■ video region DISSOLVED — \(repaint) tile\(repaint == 1 ? "" : "s") repainted")
         }
         if s.videoSettlesCostly != p.videoSettlesCostly {
-            // A still region on a link where settling costs ≥ 0.5 s (§4.6):
-            // its tiles go exact by paced handoff records and it's held.
-            onStatus("◆ video region still — settling by records, held (costly link)")
+            // A still region whose settle costs ≥ 0.5 s at the rates the host
+            // reads now (§4.6): its tiles go exact by paced handoff records
+            // instead of waiting for the dissolve's repaint. The region is
+            // held only with `settleHold` (off by default); the cost is the
+            // governor's and video's rate, not the link's, so a governor cut
+            // on a LAN reads as costly too.
+            let j = engine.lastSettleJudgement
+            let held = s.videoSettlesHeld != p.videoSettlesHeld ? "; region held" : ""
+            let reform = j.reformUS > 0 ? String(format: ", re-forming %.1f s", Double(j.reformUS) / 1e6) : ""
+            onStatus(String(format: "◆ video region still — handing tiles back by records (repaint %.1f s at the tile rate %.2f MB/s%@)%@",
+                            Double(j.repaintUS) / 1e6, Double(j.tileRate) / 1e6, reform, held))
         }
         if s.videoRefreshes != p.videoRefreshes {
             // Soft text that never sharpens while this never shows = the
@@ -2958,6 +2966,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             if nacks > 0 { line += " · nack-repairs \(nacks)" }
             if digests > 0 { line += " · digest-repairs \(digests)" }
             if deferred > 0 { line += " · gov-deferred \(deferred)" }
+            // Stalls (§4.9): silences from the viewer while its re-ACKs were
+            // due, and batches the pace held because the stack lost nothing.
+            let stalls = s.pathStalls - p.pathStalls
+            let paceStalls = s.paceStalls - p.paceStalls
+            if stalls > 0 || paceStalls > 0 { line += " · stalls \(stalls) (pace held \(paceStalls))" }
             line += String(format: " · srtt %.1f ms · path %.0f ms · pace %.0f MB/s · rate %.1f MB/s · encode %d%%",
                            Double(engine.srttUS) / 1000, Double(engine.ackDelayUS) / 1000,
                            Double(s.datagramPaceRate) / 1e6, Double(s.governorRate) / 1e6, s.encodeDutyPercent)
@@ -3014,6 +3027,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             telePrevStats.videoRegionsDissolved = s.videoRegionsDissolved
             telePrevStats.videoDissolveRepaintTiles = s.videoDissolveRepaintTiles
             telePrevStats.videoSettlesCostly = s.videoSettlesCostly
+            telePrevStats.videoSettlesHeld = s.videoSettlesHeld
             telePrevStats.videoRefreshes = s.videoRefreshes
         }
     }

@@ -22,6 +22,7 @@ extension HostEngine {
         // than a timeout's worth, every ACK is late; ignoring them would
         // leave the governor with only the few datagrams that skipped the
         // queue (it would read no queue at all) while the link sits 2 s deep.
+        reAcksDueUntilUS = max(reAcksDueUntilUS, batches[batchIdx].sendTimeUS &+ Self.reAckDueUS)
         guard batches[batchIdx].active else {
             measureLateAck(batchIndex: batchIdx, bitmap: bitmap)
             return
@@ -77,7 +78,7 @@ extension HostEngine {
         }
         if batches[batchIdx].confirmedCnt == batches[batchIdx].dgramCnt {
             batches[batchIdx].active = false
-            observePace(batchIndex: batchIdx, lost: 0)
+            observePace(batchIndex: batchIdx, lost: 0, stackLost: nil)
         }
     }
 
@@ -113,8 +114,12 @@ extension HostEngine {
         if pathSample < 60_000_000 {
             let (stretch, proven) = pathSampleEvidence(index: index, departUS: departUS)
             let trailing = stretch == countedStretch && index > countedStretchIndex
+            // In flight across a stall (it left before the stall ended and is
+            // confirmed after): its delay is the stall's, not a queue's.
+            let stalled = stallEndedUS != 0 && departUS < stallEndedUS && lastControlNowUS >= stallEndedUS
+            if stalled { stats.pathStallSamplesIgnored += 1 }
             let counted = governor.notePathDelay(pathSample, nowUS: lastControlNowUS,
-                                                 evidence: proven, trailing: trailing)
+                                                 evidence: proven, trailing: trailing, stalled: stalled)
             if counted, !proven, stretch != countedStretch {
                 countedStretch = stretch
                 countedStretchIndex = index
@@ -161,9 +166,13 @@ extension HostEngine {
         for i in 0..<batches.count where batches[i].active {
             guard Self.elapsedUS(nowUS, since: batches[i].sendTimeUS)
                     >= timeoutUS(serializationUS: batches[i].serializationUS) else { continue }
-            observePace(batchIndex: i, lost: batches[i].dgramCnt - batches[i].confirmedCnt)
+            let unconfirmed = batches[i].dgramCnt - batches[i].confirmedCnt
+            let stackLost = stackLostSinceSend(batchIndex: i)
+            observePace(batchIndex: i, lost: unconfirmed, stackLost: stackLost)
+            // The governor's loss event too: a stall's batches are late, not
+            // lost (§4.9), and halving on each took a LAN to its floor.
             governor.noteTimeout(datagrams: batches[i].dgramCnt,
-                                 lost: batches[i].dgramCnt - batches[i].confirmedCnt,
+                                 lost: PaceController.corroboratedLoss(unconfirmed: unconfirmed, stackLost: stackLost),
                                  sentUS: batches[i].sendTimeUS, nowUS: nowUS)
             // INV-5: lost pixels are never retransmitted; affected tiles are
             // re-encoded from the current capture.
@@ -217,14 +226,25 @@ extension HostEngine {
         max(timeoutUS &+ serializationUS, min(2 &* ackDelayUS, 3_000_000))
     }
 
+    /// Packets the transport's stack declared lost since batch `i` was sent
+    /// (nil: it keeps no count). A Wi-Fi stall leaves a batch unconfirmed
+    /// with none declared; real loss is declared within a round trip or two.
+    func stackLostSinceSend(batchIndex i: Int) -> Int? {
+        guard batches[i].stackLostAtSend >= 0, let now = transport.stackLostPackets else { return nil }
+        return max(0, now - batches[i].stackLostAtSend)
+    }
+
     /// Adaptive pacing (`PaceController`): a resolved batch's loss steers
-    /// the transport's datagram pace. Batches sent before the last change
-    /// are ignored by the controller (they describe the old rate).
-    func observePace(batchIndex i: Int, lost: Int) {
-        guard batches[i].paceRate > 0,
-              pace.observe(generation: batches[i].paceGeneration, pacedAt: batches[i].paceRate,
-                           datagrams: batches[i].dgramCnt, bytes: batches[i].byteSize, lost: lost,
-                           governorRate: governor.rate(rateLimit)) else { return }
+    /// the transport's datagram pace — what of it the stack corroborates,
+    /// where it keeps a count (`stackLost`). Batches sent before the last
+    /// change are ignored by the controller (they describe the old rate).
+    func observePace(batchIndex i: Int, lost: Int, stackLost: Int?) {
+        guard batches[i].paceRate > 0 else { return }
+        let moved = pace.observe(generation: batches[i].paceGeneration, pacedAt: batches[i].paceRate,
+                                 datagrams: batches[i].dgramCnt, bytes: batches[i].byteSize, lost: lost,
+                                 stackLost: stackLost, governorRate: governor.rate(rateLimit))
+        stats.paceStalls = pace.stalls
+        guard moved else { return }
         stats.paceDecreases = pace.decreases
         stats.paceIncreases = pace.increases
         applyPace(nowUS: lastControlNowUS)

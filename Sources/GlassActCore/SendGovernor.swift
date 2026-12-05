@@ -312,14 +312,20 @@ struct SendGovernor {
     /// jitter: 20–80 ms per datagram reads the same awake or not). Above
     /// that, in between, it is ignored: a wake stands out. `trailing`: its
     /// datagram left behind one of the same busy stretch whose sample
-    /// counted; ignored, it holds slow start (`recentUnproven`). Returns
-    /// whether it counted.
+    /// counted; ignored, it holds slow start (`recentUnproven`). `stalled`:
+    /// its datagram was in flight across a stall of the path (`HostEngine`'s
+    /// `stallEndedUS`), so its delay is the stall's: ignored outright. Every
+    /// sample of a stall's burst reads its whole length (0.4–1.6 s, past
+    /// `idleQueueSevereUS`), and on a sparse screen they were the only ones
+    /// in the windows: each stall a severe queue, and a LAN with one every
+    /// few seconds sat at 0.03–0.2 MB/s (BENCHMARKS, Wave 3). Returns whether
+    /// it counted.
     @discardableResult
     mutating func notePathDelay(_ sampleUS: UInt64, nowUS: UInt64, evidence: Bool = true,
-                                trailing: Bool = true) -> Bool {
-        var counts = true
+                                trailing: Bool = true, stalled: Bool = false) -> Bool {
+        var counts = !stalled
         let base = min(baselineMinUS, previousBaselineMinUS)
-        if evidence, base != .max {
+        if evidence, !stalled, base != .max {
             // The awake path's spread: the most a proven sample read over the
             // baseline in the last 2–4 s (jitter, or a queue that stands).
             if awakeWindowStartUS == 0 || nowUS &- awakeWindowStartUS > Self.awakeSpreadWindowUS {
@@ -330,7 +336,7 @@ struct SendGovernor {
             }
             awakeSpreadUS = max(awakeSpreadUS, sampleUS > base ? sampleUS - base : 0)
         }
-        if !evidence, base != .max {
+        if !evidence, !stalled, base != .max {
             let excess = sampleUS > base ? sampleUS - base : 0
             // Unremarkable next to what the path reads awake (per-datagram
             // jitter, a standing queue): it counts. A wake stands out. The
@@ -383,7 +389,7 @@ struct SendGovernor {
             recentFirstUS = max(nowUS, 1)
         }
         guard counts else {
-            if trailing { recentUnproven = true }
+            if trailing && !stalled { recentUnproven = true }
             return false
         }
         recentMinUS = min(recentMinUS, sampleUS)

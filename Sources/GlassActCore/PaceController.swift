@@ -41,6 +41,20 @@ import GlassActTransport
 ///   could never be won back.
 /// - In between: hold. Random loss in this band says nothing about pacing.
 ///
+/// Unconfirmed isn't lost, though: a Wi-Fi stall (a 6 GHz LAN went silent
+/// for 0.4–1.6 s at a time, 2026-12-05) resolves a batch by timeout with
+/// 50–80 % of it unconfirmed while nothing was dropped, and stall after
+/// stall ratcheted the pace from 50 MB/s to its floor, which under the
+/// stack's pacer is the whole connection's ceiling, video's too. Where the
+/// transport's stack counts the packets it declared lost (`stackLost`: how
+/// many while the batch was out; nil: no stack, as before), only the
+/// unconfirmed datagrams it corroborates count (`corroboratedLoss`); a
+/// receive buffer or a bottleneck that overflows drops packets the stack
+/// finds lost within a round trip or two, before the batch times out. A
+/// batch with more than `decreaseLossFraction` unconfirmed but no more than
+/// that corroborated is a stall: it holds (`stalls`), neither cutting nor
+/// probing.
+///
 /// Only batches that were actually paced count (larger than the pacer's
 /// instant burst at their pace, enough datagrams for a fraction to mean
 /// something), and only batches sent since `rate` last moved (`generation`):
@@ -70,6 +84,9 @@ public struct PaceController: Sendable {
     public private(set) var generation = 0
     public private(set) var decreases = 0
     public private(set) var increases = 0
+    /// Batches held as a stall: mostly unconfirmed, the stack's loss count
+    /// short of `decreaseLossFraction`.
+    public private(set) var stalls = 0
 
     public init() {}
 
@@ -95,21 +112,37 @@ public struct PaceController: Sendable {
         rate = max(rate, Self.floor(governorRate: governorRate))
     }
 
+    /// Of a batch's `lost` unconfirmed datagrams, those the stack's own loss
+    /// count corroborates: no more than it declared lost while the batch was
+    /// out (`stackLost`; nil: the transport can't tell, so all of them).
+    public static func corroboratedLoss(unconfirmed lost: Int, stackLost: Int?) -> Int {
+        let lost = max(lost, 0)
+        guard let stackLost else { return lost }
+        return min(lost, max(stackLost, 0))
+    }
+
     /// A batch resolved (fully ACKed, or timed out with `lost` datagrams
     /// unconfirmed). `generation`: the controller's when it was sent;
-    /// `pacedAt`: the pace it left at. Returns true if `rate` changed.
+    /// `pacedAt`: the pace it left at; `stackLost`: packets the transport's
+    /// stack declared lost while it was out (nil: it can't say). Returns true
+    /// if `rate` changed.
     @discardableResult
     public mutating func observe(generation sent: Int, pacedAt: Int, datagrams: Int, bytes: Int, lost: Int,
-                                 governorRate: Int) -> Bool {
+                                 stackLost: Int? = nil, governorRate: Int) -> Bool {
         guard sent == generation, pacedAt > 0, datagrams >= Self.minDatagrams,
               bytes > DatagramPacing.burstBytes(bytesPerSecond: pacedAt) else { return false }
-        let lossFraction = Double(min(max(lost, 0), datagrams)) / Double(datagrams)
+        let unconfirmed = min(max(lost, 0), datagrams)
+        let unconfirmedFraction = Double(unconfirmed) / Double(datagrams)
+        let lossFraction = Double(Self.corroboratedLoss(unconfirmed: unconfirmed, stackLost: stackLost))
+            / Double(datagrams)
         let old = rate
         if lossFraction > Self.decreaseLossFraction {
             let factor = max(0.5, (1 - lossFraction) * 0.9)
             rate = max(Self.floor(governorRate: governorRate), min(rate, Int(Double(pacedAt) * factor)))
             if rate != old { decreases += 1 }
-        } else if lossFraction <= Self.cleanLossFraction && bytes >= Self.probeMinBytes(pace: pacedAt) {
+        } else if unconfirmedFraction > Self.decreaseLossFraction {
+            stalls += 1 // late, not lost: says nothing about the pace
+        } else if unconfirmedFraction <= Self.cleanLossFraction && bytes >= Self.probeMinBytes(pace: pacedAt) {
             rate = max(rate, min(Self.maxRate, pacedAt + pacedAt / 16))
             if rate != old { increases += 1 }
         }

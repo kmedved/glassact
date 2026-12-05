@@ -207,11 +207,13 @@ extension HostEngine {
         let held = cost.costly && settleHold && allowedVideoCodecs.contains(activeVideoCodec)
         regionSettle.costly = cost.costly
         regionSettle.resharpen = cost.resharpen && held
+        lastSettleJudgement = (settleUS, reformUS, rate)
         if regionSettle.costly {
             stats.videoSettlesCostly += 1
             regionSettle.progressUS = nowUS
         }
         if held {
+            stats.videoSettlesHeld += 1
             if regionSettle.heldFromLimit == 0 { regionSettle.heldFromLimit = regionQuietLimit }
             regionQuietLimit = max(regionQuietLimit, Self.settleHoldTicks)
         } else {

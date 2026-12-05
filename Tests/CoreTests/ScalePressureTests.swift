@@ -57,10 +57,13 @@ import GlassActTestSupport
     /// no video backlog measurement at all; seconds without a reading hold
     /// the streak, and a roomy reading resets it.
     @Test func aThinReportedLinkFires() {
+        var readings = 0
         func second(_ p: inout ScalePressure, capacity: Int) -> Bool {
-            p.noteSecond(ackSampleUS: 0, ackDelayUS: 0, severeAckDelayUS: Self.severe,
-                         videoLinkMeasurements: 0, videoRateBytesPerSecond: 0, videoLastDrainBytesPerSecond: 0,
-                         linkCapacityBytesPerSecond: capacity, pixels: Self.capture)
+            readings += 1 // a fresh queued span every second
+            return p.noteSecond(ackSampleUS: 0, ackDelayUS: 0, severeAckDelayUS: Self.severe,
+                                videoLinkMeasurements: 0, videoRateBytesPerSecond: 0, videoLastDrainBytesPerSecond: 0,
+                                linkCapacityBytesPerSecond: capacity, linkCapacityReadings: readings,
+                                pixels: Self.capture)
         }
         let thin = 300_000 / 8, roomy = 20_000_000 / 8
         var p = ScalePressure()
@@ -78,6 +81,51 @@ import GlassActTestSupport
         _ = second(&r, capacity: roomy) // resets
         let afterReset = second(&r, capacity: thin)
         #expect(!afterReset)
+    }
+
+    /// The capacity is a maximum over ~10 s, so it stands for seconds after
+    /// the one queued span that set it: only a second with a fresh queued
+    /// span counts (live, one Wi-Fi stall's span counted 5 s in a row and
+    /// halved a LAN's capture 6–8 s in). Seconds without one hold the streak,
+    /// as the video rule's do; a link that keeps reading thin still fires.
+    @Test func aThinLinkCountsOnlyFreshReadings() {
+        var p = ScalePressure()
+        var fired = false
+        for _ in 0..<12 { // one queued span, read for the 10 s it stands
+            fired = p.noteSecond(ackSampleUS: 0, ackDelayUS: 0, severeAckDelayUS: Self.severe,
+                                 videoLinkMeasurements: 0, videoRateBytesPerSecond: 0,
+                                 videoLastDrainBytesPerSecond: 0, linkCapacityBytesPerSecond: 2_600_000 / 8,
+                                 linkCapacityReadings: 1, pixels: Self.capture) || fired
+        }
+        #expect(!fired, "one queued span counted for every second it stood")
+        var readings = 1
+        var at: Int?
+        for s in 1...10 where at == nil {
+            readings += 1
+            if p.noteSecond(ackSampleUS: 0, ackDelayUS: 0, severeAckDelayUS: Self.severe,
+                            videoLinkMeasurements: 0, videoRateBytesPerSecond: 0, videoLastDrainBytesPerSecond: 0,
+                            linkCapacityBytesPerSecond: 2_600_000 / 8, linkCapacityReadings: readings,
+                            pixels: Self.capture) { at = s }
+        }
+        #expect(at == ScalePressure.thinVideoSeconds - 1, "fresh thin readings: fired at \(at.map { "\($0) s" } ?? "never") (the first one counted already)")
+    }
+
+    /// The engine, with one queued span (a stall's: data waited, little
+    /// arrived) and then a quiet path for 10 s: the span's reading stands in
+    /// `recentCapacity` all that time, but it is one reading.
+    @Test func oneQueuedSpanIsOneReading() {
+        let (host, _) = makeRunningHost(width: 256, height: 192) // bar: 37 kbit/s
+        var fired = false
+        host.onScalePressureConstrained = { fired = true }
+        var bytes: UInt64 = 0, t: UInt64 = 1_000_000
+        for i in 0..<(12 * 4) {
+            t += 250_000
+            bytes += 10_000 / 8 / 4 // 10 kbit/s, under the bar
+            host.linkEstimate.noteReceived(bytes: bytes, viewerTUS: t, nowUS: t, queued: i < 5)
+            host.tick(nowUS: t)
+        }
+        #expect(host.linkEstimate.queuedSamples <= 2)
+        #expect(!fired, "\(host.scaleReason)")
     }
 
     /// What the engine hands the rule: a stall right after a fast stretch
@@ -170,7 +218,7 @@ import GlassActTestSupport
             return p.noteSecond(ackSampleUS: sample, ackDelayUS: 900_000, severeAckDelayUS: Self.severe,
                                 videoLinkMeasurements: video, videoRateBytesPerSecond: 30_000,
                                 videoLastDrainBytesPerSecond: 30_000, linkCapacityBytesPerSecond: 300_000 / 8,
-                                pixels: Self.capture)
+                                linkCapacityReadings: video, pixels: Self.capture)
         }
         var p = ScalePressure()
         for _ in 0..<(ScalePressure.thinVideoSeconds - 1) { #expect(!second(&p)) }
@@ -212,10 +260,10 @@ import GlassActTestSupport
     /// The log says which evidence moved the rung.
     @Test func itSaysWhichRuleFired() {
         var p = ScalePressure()
-        for _ in 0..<ScalePressure.thinVideoSeconds {
+        for s in 0..<ScalePressure.thinVideoSeconds {
             _ = p.noteSecond(ackSampleUS: 0, ackDelayUS: 0, severeAckDelayUS: Self.severe,
                              videoLinkMeasurements: 0, videoRateBytesPerSecond: 0, videoLastDrainBytesPerSecond: 0,
-                             linkCapacityBytesPerSecond: 300_000 / 8, pixels: Self.capture)
+                             linkCapacityBytesPerSecond: 300_000 / 8, linkCapacityReadings: s + 1, pixels: Self.capture)
         }
         #expect(p.constrained && p.firedBy == .thinLink)
     }
@@ -381,7 +429,7 @@ import GlassActTestSupport
                 if p.noteSecond(ackSampleUS: 0, ackDelayUS: 0, severeAckDelayUS: ScalePressureTests.severe,
                                 videoLinkMeasurements: c.linkMeasurements, videoRateBytesPerSecond: c.rate,
                                 videoLastDrainBytesPerSecond: c.lastLinkDrain, linkCapacityBytesPerSecond: evidence,
-                                pixels: capture, measurable: measurable) {
+                                linkCapacityReadings: estimate.queuedSamples, pixels: capture, measurable: measurable) {
                     fired = tick / 60 + 1
                 }
             }
@@ -399,12 +447,20 @@ import GlassActTestSupport
         #expect(r.overBarAtS.map { $0 < 3 } == true, "video past 4 Mbit/s at \(r.overBarAtS.map { "\($0) s" } ?? "never")")
     }
 
-    /// The true positive: a 1 Mbit/s link (the same jitter on top, or none)
-    /// still fires at 7–8 s, as before (BENCHMARKS' 1 Mbit/s rows: 7.2–8.2 s).
+    /// The true positive: a 1 Mbit/s link with the radio dozing still fires
+    /// at 6–8 s, as before (BENCHMARKS' 1 Mbit/s rows: 7.2–8.2 s). With no
+    /// jitter at all this model's video gate keeps its queue under the 30 ms
+    /// that marks a span queued after the first second: one queued span all
+    /// run, which fired the thin-link rule at 6 s only by counting that one
+    /// reading for 5 s (the stale counting a Wi-Fi stall's span fired on,
+    /// Wave 3). Counting fresh readings, the video rule fires on its own by
+    /// 10 s. The rig's 1 Mbit/s rows, which model the bottleneck's queue
+    /// (`truepos`, `truepos-quic`), still fire at 5.2–8.2 s.
     @Test(arguments: [0.0, 0.7])
     func aOneMegabitLinkStillFires(dozing: Double) {
         let r = Self.run(seconds: 20, link: 125_000, dozing: dozing)
-        #expect(r.firedAtS.map { $0 >= 6 && $0 <= 8 } == true, "fired at \(r.firedAtS.map { "\($0) s" } ?? "never")")
+        let latest = dozing > 0 ? 8 : 10
+        #expect(r.firedAtS.map { $0 >= 6 && $0 <= latest } == true, "fired at \(r.firedAtS.map { "\($0) s" } ?? "never")")
     }
 
     /// Readings bounded by the host's own startup limits aren't evidence; a
@@ -445,7 +501,7 @@ import GlassActTestSupport
             return p.noteSecond(ackSampleUS: 0, ackDelayUS: 0, severeAckDelayUS: ScalePressureTests.severe,
                                 videoLinkMeasurements: video, videoRateBytesPerSecond: 30_000,
                                 videoLastDrainBytesPerSecond: 30_000, linkCapacityBytesPerSecond: 300_000 / 8,
-                                pixels: ScalePressureTests.capture, measurable: measurable)
+                                linkCapacityReadings: video, pixels: ScalePressureTests.capture, measurable: measurable)
         }
         for _ in 0..<(ScalePressure.thinVideoSeconds - 1) { #expect(!second(measurable: true)) }
         for _ in 0..<(ScalePressure.maxHeldSeconds - 1) { #expect(!second(measurable: false), "held, not counted") }
