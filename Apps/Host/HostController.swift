@@ -1593,7 +1593,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         if AXIsProcessTrusted() { return true }
         if !warnedNoAccessibility {
             warnedNoAccessibility = true
-            onStatus("remote input needs \(HostPermissions.PaneName.deviceControl) — allow Glass Act Host in System Settings › Privacy & Security")
+            onStatus("remote input needs \(HostPermissions.PaneName.deviceControl) — allow \(HostPermissions.PaneName.thisApp) in System Settings › Privacy & Security")
             DispatchQueue.main.async { [weak self] in self?.onPermissionProblem() }
         }
         return false
@@ -2250,7 +2250,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private func resizeHostWindow(_ window: SCWindow, toPoints size: CGSize) {
         guard size.width >= 1, size.height >= 1 else { return }
         guard ensureAccessibility() else {
-            onStatus("resize needs \(HostPermissions.PaneName.deviceControl) — allow Glass Act Host in System Settings › Privacy & Security"); return
+            onStatus("resize needs \(HostPermissions.PaneName.deviceControl) — allow \(HostPermissions.PaneName.thisApp) in System Settings › Privacy & Security"); return
         }
         guard let ax = sharedAX(for: window) else {
             onStatus("resize: couldn't locate the window via Accessibility"); return
@@ -3131,7 +3131,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     self.onStatus("screen locked (viewer disconnected)")
                 } else {
                     self.onStatus("couldn't lock the screen — neither login.framework's lock nor ⌃⌘Q locked it "
-                                  + "within 3 s (does Glass Act Host have \(HostPermissions.PaneName.deviceControl)?)")
+                                  + "within 3 s (does \(HostPermissions.PaneName.thisApp) have \(HostPermissions.PaneName.deviceControl)?)")
                 }
             } }
         }

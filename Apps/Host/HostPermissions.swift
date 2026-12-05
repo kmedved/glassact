@@ -22,6 +22,11 @@ final class HostPermissions {
     /// screen readers and the like).
     enum PaneName {
         static let screenRecording = "Screen & System Audio Recording"
+        /// This app as System Settings lists it (a fork's bundle renames it).
+        static let thisApp: String = {
+            let info = Bundle.main.infoDictionary
+            return (info?["CFBundleDisplayName"] as? String) ?? (info?["CFBundleName"] as? String) ?? "Glass Act Host"
+        }()
         static let deviceControl: String = {
             if #available(macOS 27.3, *) { return "System & App Protection Override" }
             if #available(macOS 27, *) { return "Device Control and Data Access" }
