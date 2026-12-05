@@ -530,6 +530,25 @@ turns the allowance off. The estimate's peak on the steady path is 2.04–2.53 �
 (link 1.875). Datagrams' share while a frame drains 23 → 15 % at the same delay (p95 201 → 194 ms,
 10 seeds). Loopback flood and stream unchanged.
 
+**The loss guard, after review (31ac2c6).** As first built it fired on any loss while an
+allowance existed, judged as losses arrived against the larger of this round's and the last
+round's deliveries: after a quiet round a burst's first losses (interference, nothing to do with
+the allowance) could latch it off and bring the LAN collapse back until reconnect. Now each packet
+records whether it left on the allowance (`SentPacket::above_base`: in flight above the base
+window), only those count, and a round is judged once complete, against the larger of what it and
+the round before resolved (a round a stall's ACK train splits off can be tiny and hold the loss
+timer's whole catch: judged alone, 2 % random loss read 17 % on 4 of 5 seeds). Bandwidth × time
+is u128 (`bytes_in`): u64 overflowed after ~30 min idle at 10 GB/s (a 10 h gap read 0.49 TB of
+aggregation). Against the first build: steady, 1.5 s stall and the jittery LAN identical (LAN time
+series byte-identical, also at 1–3 % random loss); half-rate step and step + stall 85 → 98 drops
+(the spill judged at its round's end); ±50 % rows 199/258/225/224 → 214/271/248/247 over 20 seeds
+(Wave 1: 234/296/261/262). Every stall and step spill still latches it (5/5 seeds); the steady path
+never does. Short interference on the jittery LAN (2 ms of total loss every 3–6 s): latched 1/5 →
+0/5, 7.9 → 9.0 MB/s. Known: tens of ms of total loss read as a spill and latch it (a 30 ms burst
+every 12 s: 4 of 5 seeds collapse, as before); halving the allowance on an isolated lossy round and
+switching it off only on a second within 50 rounds held 6.9–8.6 MB/s there, but re-arms on a timer
+(not built).
+
 Measured and rejected: the allowance in startup (cellular window 240–300 KB, 28–100 drops at
 startup); the allowance with constant 1.25 × pacing (cellular drops 14 → 588); 1.0 × above base
 without probing (LAN stuck at 4 MB/s); overestimate avoidance that lowers samples (a stall anchors
