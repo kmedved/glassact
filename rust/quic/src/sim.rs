@@ -387,6 +387,8 @@ pub struct WanConfig {
     pub series_us: u64,
     /// Independent random loss Host → Viewer, after the bottleneck (Wi-Fi), as a fraction.
     pub random_loss: f64,
+    /// Interference: every U(gap) µs, everything Host → Viewer is lost for U(len) µs.
+    pub loss_bursts: Option<((u64, u64), (u64, u64))>,
 }
 
 impl Default for WanConfig {
@@ -429,6 +431,7 @@ impl Default for WanConfig {
             stall_ceiling: None,
             series_us: 0,
             random_loss: 0.0,
+            loss_bursts: None,
         }
     }
 }
@@ -701,6 +704,8 @@ struct WanLink {
     rng: Rng,
     /// Random loss: its generator, and the threshold a draw drops a packet under.
     loss: Option<(Rng, u64)>,
+    /// Interference bursts, [start, end) in time order: what leaves the bottleneck then is lost.
+    loss_bursts: Vec<(u64, u64)>,
     last_at: u64,
     from: u64,
     drops: u64,
@@ -728,6 +733,13 @@ impl WanLink {
                 self.peak = self.peak.max(backlog);
             }
             t = at;
+        }
+        let i = self.loss_bursts.partition_point(|&(s, _)| s <= t);
+        if i > 0 && t < self.loss_bursts[i - 1].1 {
+            if now >= self.from {
+                self.random_drops += 1;
+            }
+            return;
         }
         if let Some((rng, threshold)) = &mut self.loss
             && rng.next() < *threshold
@@ -836,6 +848,22 @@ fn stall_schedule(cfg: &WanConfig) -> (Spans, Spans) {
     (up, down)
 }
 
+/// Interference bursts over the run (`WanConfig::loss_bursts`).
+fn burst_schedule(cfg: &WanConfig) -> Spans {
+    let mut out = Vec::new();
+    let Some((gap, len)) = cfg.loss_bursts else {
+        return out;
+    };
+    let mut rng = Rng(cfg.seed ^ 0xb125_7000);
+    let mut t = WanLink::uniform(&mut rng, gap);
+    while t < cfg.duration_us {
+        let end = t + WanLink::uniform(&mut rng, len);
+        out.push((t, end));
+        t = end + WanLink::uniform(&mut rng, gap);
+    }
+    out
+}
+
 /// The application's ceiling at `t`: `ceiling`'s, or a lower one after a stall (`stall_ceiling`).
 fn ceiling_at(cfg: &WanConfig, stalls: &[(u64, u64)], t: u64) -> u64 {
     let base = cfg
@@ -931,6 +959,7 @@ pub fn run_wan(cfg: &WanConfig) -> WanReport {
         route_change: cfg.route_change,
         doze: doze(cfg.viewer_doze),
         stalls: down_stalls,
+        loss_bursts: burst_schedule(cfg),
         train_gap: 0,
         train_rate: cfg.bottleneck.0,
         rng: Rng(cfg.seed ^ 0x5eed),
@@ -952,6 +981,7 @@ pub fn run_wan(cfg: &WanConfig) -> WanReport {
         train_rate: 0,
         rng: Rng(cfg.seed ^ 0xd02e),
         loss: None,
+        loss_bursts: Vec::new(),
         last_at: 0,
         from: u64::MAX,
         drops: 0,
@@ -1654,21 +1684,41 @@ mod tests {
         }
     }
 
+    /// Short interference bursts (2 ms of total loss every 3–6 s) on the jittery LAN aren't an
+    /// overfilled buffer: only the allowance's own packets count, against the whole round, so it
+    /// stays on (judged as losses arrived against the last round's deliveries, 1 of these 5 seeds
+    /// turned it off and fell to the floor).
+    #[test]
+    fn jittery_wifi_lan_keeps_the_allowance_through_short_interference() {
+        for seed in 1..=5 {
+            let r = run_wan(&WanConfig {
+                seed,
+                duration_us: 40_000_000,
+                loss_bursts: Some(((3_000_000, 6_000_000), (2_000, 2_000))),
+                ..WanConfig::jittery_lan()
+            });
+            assert!(r.random_drops > 50, "{}", r.random_drops);
+            assert!(!r.cc_state.contains(", off"), "seed {seed}: {}", r.cc_state);
+            assert!(r.total_goodput() >= 8_000_000, "seed {seed}: {}", r.total_goodput());
+        }
+    }
+
     /// Wave 2c on the measured cellular path: the ACK-aggregation allowance keeps the link fed
     /// through power-save ACK holds without more bottleneck drops than Wave 1's window of 2 × BDP
-    /// (14 and 232 a run over these 5 seeds, steady and with ±50 % capacity epochs): steady,
-    /// +14 % goodput and frames' p95 −20 % (control p50 +6 ms, its queue); with ±50 % epochs the
-    /// first lossy round turns it off and the path runs as Wave 1's.
+    /// (12 and 234 a run over these 10 seeds, steady and with ±50 % capacity epochs): steady,
+    /// +13 % goodput and frames' p95 −20 % (control p50 +4 ms, its queue); with ±50 % epochs a
+    /// round that loses the allowance's packets turns it off and the path runs as Wave 1's.
     #[test]
     fn measured_cellular_path_aggregation_keeps_wave1_drops() {
+        const SEEDS: u64 = 10;
         let var = Some(((10_000, 50_000), (50, 150)));
         // (variability, Wave 1's drops and goodput (B/s) a run, goodput %, control p50 µs, frame p95 µs)
         for (variability, drops1, goodput1, gain, ctl50, frame95) in [
-            (None, 14, 1_314_000, 110, 70_000, 330_000),
-            (var, 232, 1_386_000, 98, 75_000, 420_000),
+            (None, 12, 1_322_000, 110, 70_000, 330_000),
+            (var, 234, 1_397_000, 98, 75_000, 420_000),
         ] {
             let (mut drops, mut goodput, mut c50, mut f95) = (0, 0, 0, 0);
-            for seed in 1..=5 {
+            for seed in 1..=SEEDS {
                 let r = run_wan(&WanConfig {
                     seed,
                     variability,
@@ -1681,10 +1731,14 @@ mod tests {
                 f95 += r.frame_p(0.95);
             }
             let tag = if variability.is_some() { "±50 %" } else { "steady" };
-            assert!(drops <= 5 * drops1, "{tag}: {drops} drops");
-            assert!(goodput * 100 >= 5 * goodput1 * gain, "{tag}: goodput {}", goodput / 5);
-            assert!(c50 <= 5 * ctl50, "{tag}: control p50 {} µs", c50 / 5);
-            assert!(f95 <= 5 * frame95, "{tag}: frame p95 {} µs", f95 / 5);
+            assert!(drops <= SEEDS * drops1, "{tag}: {drops} drops");
+            assert!(
+                goodput * 100 >= SEEDS * goodput1 * gain,
+                "{tag}: goodput {}",
+                goodput / SEEDS
+            );
+            assert!(c50 <= SEEDS * ctl50, "{tag}: control p50 {} µs", c50 / SEEDS);
+            assert!(f95 <= SEEDS * frame95, "{tag}: frame p95 {} µs", f95 / SEEDS);
         }
     }
 
@@ -1707,13 +1761,13 @@ mod tests {
 
     /// The allowance's cost, pinned: on a steady link, what it has in flight when the rate drops
     /// (a 1.5 s stall at 8 s, or half rate at 6–12 s) spills from the 128 KB buffer once (Wave 1:
-    /// 36 and 14 drops a run; here 100–121 and 72–106), and the lossy round turns the allowance off
-    /// for the rest of the connection.
+    /// 36 and 14 drops a run; here 100–121 and 78–121). The packets it carried are most of what
+    /// that round loses, and once it completes the allowance is off for the rest of the connection.
     #[test]
     fn measured_cellular_path_a_rate_drop_turns_the_allowance_off() {
         const STALL: &[(u64, u64)] = &[(8_000_000, 0), (9_500_000, 1_875_000)];
         const STEP: &[(u64, u64)] = &[(6_000_000, 937_500), (12_000_000, 1_875_000)];
-        for (profile, max) in [(STALL, 130), (STEP, 115)] {
+        for (profile, max) in [(STALL, 130), (STEP, 130)] {
             for seed in 1..=5 {
                 let r = run_wan(&WanConfig {
                     seed,
