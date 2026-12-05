@@ -9,7 +9,8 @@ private let loopOnlyFlags = ["drop", "dup", "reorder", "latency", "seed", "video
                              "link-mbit", "link-buffer-ms", "hybrid-q", "hybrid-colour", "hybrid-key-ms", "hybrid-key-link-ms", "hybrid-min-qindex", "hybrid-fast-cdef", "no-key-complexity", "frames", "score-every",
                              "fault-decode", "fault-reset", "fault-dissolve", "check-pictures",
                              "no-check-pictures", "fault-reset-untold", "decoder", "chroma", "score-rgb-every",
-                             "power-save", "power-save-idle-ms", "pause-at", "pause-s", "repeat"]
+                             "power-save", "power-save-idle-ms", "pause-at", "pause-s", "repeat",
+                             "quic-sender", "quic-cwnd-kb", "power-save-host", "quic-pacer"]
 
 let replayCommand = Command(
     name: "replay",
@@ -26,6 +27,10 @@ let replayCommand = Command(
         .int("link-buffer-ms", "<n>", 1...60_000, "loop: the bottleneck's buffer, as time at its rate (default 2000, airline Wi-Fi depth)"),
         .span("power-save", "<lo-hi>", "loop: Wi-Fi power save on the Viewer's downlink — after --power-save-idle-ms with nothing arriving, the next packet waits lo-hi ms for the radio to wake (a jittery path with no bottleneck; the modeled RTT sees it)"),
         .int("power-save-idle-ms", "<n>", 1...10_000, "loop, --power-save: how long the radio stays awake after a packet (default 50)"),
+        .bool("quic-sender", "loop, --link-mbit: the Host's sends shaped as the shipping QUIC stack shapes them — one DeliveryRate window for control, video and paced datagrams, packets out unpaced as it opens, every packet drop-tail at the bottleneck and stream packets sent again; video in flight isn't backlog (default: InProcLink, where video waits for room and never drops)"),
+        .bool("quic-pacer", "loop, --quic-sender: the stack paces its packets too, as rust/quic's Pacer does from Wave 1 (1.25 × its bandwidth estimate, a 4 ms burst within 16–256 KB; control may borrow a burst)"),
+        .int("quic-cwnd-kb", "<n>", 4...1_000_000, "loop, --quic-sender: a fixed congestion window of n KB in place of DeliveryRate's"),
+        .span("power-save-host", "<lo-hi>", "loop, --quic-sender: Wi-Fi power save on the Host's downlink — once it has sent and received nothing for --power-save-idle-ms, what reaches it (ACKs, the Viewer's control) waits lo-hi ms for its radio"),
         .int("pause-at", "<s>", 0...86_400, "loop: the Viewer's window hides at this second of the trace (PAUSE_HINT, §4.10), for --pause-s, then shows again"),
         .int("pause-s", "<n>", 1...86_400, "loop, --pause-at: how long the Viewer stays paused, virtual seconds (default 120)"),
         .int("repeat", "<n>", 1...100, "loop: play the trace n times over, end to end, as one longer session (default 1)"),
@@ -85,6 +90,12 @@ let replayCommand = Command(
         guard opts.string("mode") != "loop" else {
             if opts.has("count-allocs") {
                 throw UsageError(message: "--count-allocs only applies to --mode encode", command: opts.command)
+            }
+            if opts.has("quic-sender") && !opts.has("link-mbit") {
+                throw UsageError(message: "--quic-sender needs --link-mbit (its bottleneck)", command: opts.command)
+            }
+            if let flag = ["quic-cwnd-kb", "power-save-host", "quic-pacer"].first(where: { opts.has($0) }), !opts.has("quic-sender") {
+                throw UsageError(message: "--\(flag) only applies with --quic-sender", command: opts.command)
             }
             return
         }

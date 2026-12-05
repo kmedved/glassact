@@ -1,0 +1,895 @@
+// replay --mode loop's links: what the engines talk through. `InProcLink` (GlassActTransport's
+// rig, the default) and `QUICSenderLink` (--quic-sender), the Host's sends shaped as the shipping
+// QUIC stack shapes them.
+import Foundation
+import GlassActTransport
+
+/// What the loop needs of a link.
+protocol ReplayLink: AnyObject {
+    var nowUS: UInt64 { get }
+    func advance(toUS: UInt64)
+    var hostTransport: any GlassActTransport { get }
+    var viewerTransport: any GlassActTransport { get }
+    func setHandlers(hostControl: @escaping (Data) -> Void, viewerControl: @escaping (Data) -> Void,
+                     viewerDatagram: @escaping (Data) -> Void, viewerVideo: @escaping (Data) -> Void)
+    /// The modeled bottleneck (bytes/s, buffer bytes); nil without one.
+    var bottleneckShape: (bytesPerSecond: Int, bufferBytes: Int)? { get }
+    var bottleneckBacklogUS: UInt64 { get }
+    var droppedDatagrams: Int { get }
+    var duplicatedDatagrams: Int { get }
+    var pendingDatagramCount: Int { get }
+    var bottleneckDroppedDatagrams: Int { get }
+    var powerSaveWakes: Int { get }
+    @discardableResult func dropVideoInFlight() -> Int
+    /// The datagram pace the Host last set (bytes/s).
+    var datagramPaceRate: Int { get }
+    /// The model's own summary lines (nil: none).
+    var modelSummary: String? { get }
+}
+
+extension InProcLink: ReplayLink {
+    var hostTransport: any GlassActTransport { a }
+    var viewerTransport: any GlassActTransport { b }
+    func setHandlers(hostControl: @escaping (Data) -> Void, viewerControl: @escaping (Data) -> Void,
+                     viewerDatagram: @escaping (Data) -> Void, viewerVideo: @escaping (Data) -> Void) {
+        a.onControl = hostControl
+        b.onControl = viewerControl
+        b.onDatagram = viewerDatagram
+        b.onVideo = viewerVideo
+    }
+    var bottleneckShape: (bytesPerSecond: Int, bufferBytes: Int)? {
+        bottleneck.map { ($0.bytesPerSecond, $0.bufferBytes) }
+    }
+    var datagramPaceRate: Int { paceRate }
+    var modelSummary: String? { nil }
+}
+
+/// `--quic-sender`: the Host's sends as the shipping stack makes them — rust/quic's
+/// `Connection<DeliveryRate>` behind QUICTransport's datagram pacer — into `--link-mbit`'s
+/// bottleneck. `InProcLink` lets reliable video wait in a send buffer until the bottleneck has
+/// room (so it never drops, and the waiting reads as `videoBacklogBytes`), and gives datagrams
+/// no congestion window at all. Live on a phone hotspot (2026-12-04) the stack's unpaced video
+/// burst into a ~128 KB buffer, and video in flight never read as backlog. Here:
+///
+/// - One congestion window for everything the Host sends: rust/quic's `DeliveryRate`, ported
+///   (2.89 × max_bw × min_rtt in startup, 2 × once the rate stopped growing; max_bw the largest
+///   delivery-rate sample over 10 window-limited rounds; loss doesn't shrink it), or a fixed one
+///   (`--quic-cwnd-kb`). Control goes first and may use the whole window; video, then
+///   datagrams, keep the control reserve (min(2 packets, window / 4)) free.
+/// - No pacing in the stack: a packet leaves the moment the window has room, so a video frame,
+///   or the window a run of ACKs frees, enters the bottleneck as one burst.
+/// - Datagrams reach the stack through QUICTransport's pacer: a token bucket at the engine's
+///   pace rate with its burst (`TransportPacer`, as this tree's QUICTransport has it), released
+///   only while the window has room.
+/// - `--quic-pacer`: the stack paces too, as rust/quic's `Pacer` does in Wave 1 (2026-12-04):
+///   a token bucket at 1.25 × max_bw (2.89 × in startup; before a reading, 2 or 1.25 × window /
+///   srtt; never under window / 2 srtt), a burst of 4 ms of it within 16–256 KB; video and
+///   datagrams wait for tokens, control may run a burst into debt.
+/// - The bottleneck is drop-tail in bytes for every packet. Stream packets it drops are lost too:
+///   found lost as RFC 9002 finds them (3 packets later, or 9/8 RTT; a PTO for a lost tail) and
+///   sent again. A stream's messages reach the Viewer whole and in order (head-of-line blocking).
+/// - `videoBacklogBytes` is the video the stack hasn't sent (new, or waiting to be sent again),
+///   as QUICTransport counts it: video in flight isn't backlog.
+/// - `transportRTT` is QUIC's smoothed and minimum RTT, from per-packet ACKs.
+/// - ACKs (one per packet, no delay) and the Viewer's control cross back at the mean one-way
+///   latency with no bottleneck; `--power-save` delays what reaches the Viewer as in
+///   `InProcLink`; `--power-save-host` holds what reaches the Host for its radio (Wi-Fi power
+///   save on the Host's downlink: after `--power-save-idle-ms` with nothing sent or received,
+///   the next packet in waits lo-hi ms).
+/// - The path after the bottleneck is FIFO: `--latency`'s spread delays a datagram but keeps
+///   its order (`InProcLink` draws each datagram's latency on its own, which at 15 Mbit/s
+///   reorders them by several packets and would set off QUIC's 3-packet loss threshold);
+///   `--reorder` still reorders, and `--drop` and `--dup` apply to datagrams as in `InProcLink`.
+///   Streams cross at the mean latency.
+///
+/// Not modeled: QUIC's per-packet overhead, ACK frequency (every packet is acknowledged at
+/// once), PTO probes (a PTO declares what it waited for lost instead of probing), the Viewer's
+/// uplink, flow control. Virtual time, single-threaded, deterministic.
+final class QUICSenderLink: ReplayLink, @unchecked Sendable {
+    final class Side: GlassActTransport, @unchecked Sendable {
+        weak var link: QUICSenderLink?
+        let isHost: Bool
+        var onControl: (Data) -> Void = { _ in }
+        var onDatagram: (Data) -> Void = { _ in }
+        var onVideo: (Data) -> Void = { _ in }
+
+        init(isHost: Bool) { self.isHost = isHost }
+
+        var maxDatagramSize: Int { 1452 } // as InProcTransport, so tile bytes compare
+        func sendControl(_ data: Data) { link?.send(.control, fromHost: isHost, data) }
+        func sendDatagram(_ data: Data) { link?.send(.datagram, fromHost: isHost, data) }
+        func sendVideo(_ data: Data) { link?.send(.video, fromHost: isHost, data) }
+        var videoBacklogBytes: Int { isHost ? link?.video.unsentBytes ?? 0 : 0 }
+        var queuedDatagramBytes: Int { isHost ? link?.pacerQueuedBytes ?? 0 : 0 }
+        var pacesDatagrams: Bool { isHost }
+        func setDatagramPaceRate(bytesPerSecond: Int) {
+            if isHost { link?.setPaceRate(bytesPerSecond) }
+        }
+        var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? { isHost ? link?.rttView : nil }
+    }
+
+    enum Kind: UInt8 { case datagram, control, video }
+
+    /// rust/quic's `DeliveryRate` (recovery.rs), bytes and µs.
+    struct DeliveryRate {
+        let mds: Int
+        var cwnd: Int
+        let initial: Int
+        var bw = [(round: UInt64, bps: Int)](repeating: (0, 0), count: 10)
+        var bwRound: UInt64 = 0
+        var nextRoundDelivered = 0
+        var delivered = 0
+        var fullBW = 0, fullBWRounds = 0
+        var filled = false
+        var minRTT: UInt64 = 0
+
+        init(mds: Int) {
+            self.mds = mds
+            initial = min(10 * mds, max(14_720, 2 * mds))
+            cwnd = initial
+        }
+
+        var maxBW: Int { bw.filter { $0.round + 10 > bwRound }.map(\.bps).max() ?? 0 }
+
+        var target: Int {
+            let (num, den) = filled ? (2, 1) : (289, 100)
+            return max(maxBW * Int(minRTT) / 1_000_000 * num / den, 4 * mds)
+        }
+
+        mutating func onAcked(_ size: Int) {
+            guard size > 0 else { return }
+            delivered += size
+            let t = target
+            if filled {
+                cwnd = min(cwnd + size, t)
+            } else if cwnd < t || delivered < initial {
+                cwnd += size
+            }
+            cwnd = max(cwnd, 4 * mds)
+        }
+
+        mutating func onRateSample(bps: Int, minRTTUS: UInt64, appLimited: Bool, delivered: Int, priorDelivered: Int) {
+            minRTT = minRTT == 0 ? minRTTUS : min(minRTT, minRTTUS)
+            let newRound = priorDelivered >= nextRoundDelivered
+            if newRound {
+                nextRoundDelivered = delivered
+                if !appLimited { bwRound += 1 }
+            }
+            if !appLimited || bps > maxBW {
+                let i = Int(bwRound % 10)
+                if bw[i].round != bwRound { bw[i] = (bwRound, 0) }
+                bw[i].bps = max(bw[i].bps, bps)
+            }
+            if newRound && !filled && !appLimited {
+                let b = maxBW
+                if b >= fullBW + fullBW / 4 {
+                    fullBW = b
+                    fullBWRounds = 0
+                } else {
+                    fullBWRounds += 1
+                    filled = fullBWRounds >= 3
+                }
+            }
+        }
+    }
+
+    /// One Host → Viewer stream (control or video): its messages, and the chunks it cut them into.
+    final class Stream {
+        var data: [Data] = []
+        var size: [Int] = []
+        var enqueuedUS: [UInt64] = []
+        var received: [Int] = []
+        /// The next message with bytes never sent, and how many of its bytes have gone.
+        var nextUnsent = 0, sentOfNext = 0
+        /// Chunks found lost, to send again (oldest first).
+        var retransmit: [Int] = []
+        var retransmitHead = 0
+        /// Per chunk: its message and size, whether it arrived, whether the Host saw it acknowledged.
+        var chunkMessage: [Int] = [], chunkBytes: [Int] = []
+        var chunkArrived: [Bool] = [], chunkAcked: [Bool] = []
+        var nextDeliver = 0
+        /// New bytes plus bytes waiting to be sent again (QUICTransport's unsent count).
+        var unsentBytes = 0
+
+        var hasData: Bool { retransmitHead < retransmit.count || nextUnsent < size.count }
+
+        func enqueue(_ d: Data, nowUS: UInt64) {
+            data.append(d)
+            size.append(d.count)
+            enqueuedUS.append(nowUS)
+            received.append(0)
+            unsentBytes += d.count
+            // (an empty message is whole at once)
+        }
+
+        /// The next chunk to send (at most `payload` bytes): a lost one first.
+        func nextChunk(payload: Int) -> Int? {
+            while retransmitHead < retransmit.count {
+                let c = retransmit[retransmitHead]
+                retransmitHead += 1
+                if retransmitHead > 4096 && retransmitHead * 2 > retransmit.count {
+                    retransmit.removeFirst(retransmitHead)
+                    retransmitHead = 0
+                }
+                unsentBytes -= chunkBytes[c]
+                if chunkAcked[c] { continue } // (acknowledged after all: a spurious loss)
+                return c
+            }
+            guard nextUnsent < size.count else { return nil }
+            let take = min(payload, size[nextUnsent] - sentOfNext)
+            let c = chunkMessage.count
+            chunkMessage.append(nextUnsent)
+            chunkBytes.append(take)
+            chunkArrived.append(false)
+            chunkAcked.append(false)
+            unsentBytes -= take
+            sentOfNext += take
+            if sentOfNext >= size[nextUnsent] {
+                nextUnsent += 1
+                sentOfNext = 0
+            }
+            return c
+        }
+
+        func lost(_ chunk: Int) {
+            retransmit.append(chunk)
+            unsentBytes += chunkBytes[chunk]
+        }
+    }
+
+    /// rust/quic's `Pacer` (recovery.rs, Wave 1): bytes × 10⁶ tokens.
+    struct StackPacer {
+        static let burstUS = 4_000, minBurst = 16 * 1024, maxBurst = 256 * 1024
+        static let micro: Int64 = 1_000_000
+        var tokens = Int64(minBurst) * micro
+        var last: UInt64 = 0
+        var rate = 0
+        var burst = minBurst
+
+        mutating func update(nowUS: UInt64, rate newRate: Int) {
+            if rate > 0 && nowUS > last { tokens += Int64(min(nowUS - last, 10_000_000)) * Int64(rate) }
+            last = max(last, nowUS)
+            rate = min(max(newRate, 1), 10_000_000_000)
+            burst = min(max(rate * Self.burstUS / 1_000_000, Self.minBurst), Self.maxBurst)
+            tokens = min(tokens, Int64(burst) * Self.micro)
+        }
+        var ready: Bool { tokens > 0 }
+        var controlReady: Bool { tokens > -Int64(burst) * Self.micro }
+        mutating func onSent(_ bytes: Int) {
+            tokens = max(tokens - Int64(bytes) * Self.micro, -2 * Int64(burst) * Self.micro)
+        }
+        /// When it next holds half a burst, while it holds less.
+        var releaseAtUS: UInt64? {
+            let half = Int64(burst / 2) * Self.micro
+            guard tokens < half else { return nil }
+            let r = UInt64(max(rate, 1))
+            return last + (UInt64(half - tokens) + r - 1) / r
+        }
+    }
+
+    struct Packet {
+        var size: Int
+        var sentUS: UInt64
+        var kind: Kind
+        /// Stream packets: the chunk; datagrams: index into `datagramPayloads`.
+        var item: Int
+        var epoch: Int
+        var delivered: Int
+        var deliveredTimeUS: UInt64
+        var firstSentUS: UInt64
+        var cwndLimited: Bool
+        /// 0 in flight, 1 acknowledged, 2 declared lost.
+        var state: UInt8 = 0
+    }
+
+    private enum EventKind { case arrive, arriveCopy, ack, toHost, pacer, timer }
+    private struct Event {
+        var t: UInt64
+        var seq: UInt64
+        var kind: EventKind
+        var pn: Int
+        var data: Data?
+        var channel: Kind
+    }
+
+    // MARK: Configuration
+
+    let host = Side(isHost: true)
+    let viewer = Side(isHost: false)
+    let faults: FaultConfig
+    let rate: Int
+    let bufferBytes: Int
+    let fixedCwnd: Int?
+    let hostPowerSave: (minUS: UInt64, maxUS: UInt64)?
+    static let mds = 1452
+    static let streamPayload = 1200
+    static let maxAckDelayUS: UInt64 = 25_000
+    static let maxQueuedDatagrams = 32_768
+
+    // MARK: State
+
+    private(set) var nowUS: UInt64 = 0
+    private var heap: [Event] = []
+    private var seq: UInt64 = 0
+    private var rng: BenchRNG
+    private var powerSaveRNG: BenchRNG
+    private var hostPowerSaveRNG: BenchRNG
+
+    private var cc: DeliveryRate
+    private var packets: [Packet] = []
+    private var firstOutstanding = 0
+    private var inFlight = 0
+    private var delivered = 0
+    private var deliveredTimeUS: UInt64 = 0
+    private var firstSentUS: UInt64 = 0
+    private var largestAcked: Int?
+    private var blockedAtUS: UInt64?
+    private var lastAckElicitingUS: UInt64 = 0
+    private var lossTimeUS: UInt64?
+    private var ptoCount = 0
+    private var timerDueUS: UInt64?
+    private var pacerDueUS: UInt64?
+
+    private(set) var hasRTT = false
+    private var latestRTT: UInt64 = 0, smoothedRTT: UInt64 = 0, rttVar: UInt64 = 0, minRTT: UInt64 = 0
+    var rttView: (smoothedUS: UInt64, minUS: UInt64)? { hasRTT ? (smoothedRTT, minRTT) : nil }
+
+    let control = Stream()
+    private(set) var video = Stream()
+    private var videoEpoch = 0
+
+    // QUICTransport's pacer: a token bucket over a FIFO of datagrams.
+    private var paceRate = DatagramPacing.bytesPerSecond
+    private var tokens = DatagramPacing.burstBytes
+    private var tokenCredit = 0
+    private var tokensAtUS: UInt64 = 0
+    private var stackPacer: StackPacer?
+    private var datagramRing: [Data] = []
+    private var datagramRingHead = 0
+    private(set) var pacerQueuedBytes = 0
+    /// Datagrams sent and not yet landed: payload, and copies still to land.
+    private var datagramPayloads: [Int: (data: Data, copies: Int)] = [:]
+    private var nextDatagramID = 0
+
+    private var bottleneckFreeUS: UInt64 = 0
+    private var lastAckToHostUS: UInt64 = 0
+    private var lastControlToHostUS: UInt64 = 0
+    /// The path is FIFO: when the last packet reached the Viewer's side (before power save).
+    private var lastPathArrivalUS: UInt64 = 0
+    // Wi-Fi power save, the Viewer's station (InProcLink's model) and the Host's.
+    private var viewerAwakeUntilUS: UInt64 = 0, viewerWakeUS: UInt64 = 0
+    private var hostAwakeUntilUS: UInt64 = 0, hostWakeUS: UInt64 = 0
+
+    // MARK: Statistics
+
+    private(set) var droppedDatagrams = 0
+    private(set) var duplicatedDatagrams = 0
+    private(set) var bottleneckDroppedDatagrams = 0
+    private(set) var powerSaveWakes = 0
+    private(set) var hostPowerSaveWakes = 0
+    private var datagramPacketsSent = 0
+    private var streamPacketsSent = 0, streamBytesSent = 0
+    private var bottleneckDroppedStreamPackets = 0
+    private var streamPacketsLost = 0, streamRetransmitted = 0, spuriousLosses = 0, ptos = 0
+    private var pacingDroppedDatagrams = 0
+    private var maxCwnd = 0, maxBurst = 0, burstAtUS: UInt64 = .max, burst = 0
+    private var maxSmoothedRTT: UInt64 = 0
+    private var oneWayMS: [Int] = []
+    private var videoDelayMS: [Int] = []
+    private var pendingDatagramArrivals = 0
+
+    init(faults: FaultConfig, bytesPerSecond: Int, bufferBytes: Int, fixedCwnd: Int?,
+         hostPowerSave: (minUS: UInt64, maxUS: UInt64)?, stackPaces: Bool = false) {
+        self.faults = faults
+        rate = bytesPerSecond
+        self.bufferBytes = bufferBytes
+        self.fixedCwnd = fixedCwnd
+        self.hostPowerSave = hostPowerSave
+        rng = BenchRNG(seed: faults.seed)
+        powerSaveRNG = BenchRNG(seed: faults.seed ^ 0x5057_5253_4156_4531)
+        hostPowerSaveRNG = BenchRNG(seed: faults.seed ^ 0x4850_5253_4156_4531)
+        cc = DeliveryRate(mds: Self.mds)
+        if let fixedCwnd { cc.cwnd = fixedCwnd }
+        if stackPaces { stackPacer = StackPacer() }
+        host.link = self
+        viewer.link = self
+    }
+
+    private var cwnd: Int { fixedCwnd ?? cc.cwnd }
+    private var meanLatencyUS: UInt64 { (faults.latencyMinUS + faults.latencyMaxUS) / 2 }
+
+    // MARK: ReplayLink
+
+    var hostTransport: any GlassActTransport { host }
+    var viewerTransport: any GlassActTransport { viewer }
+    func setHandlers(hostControl: @escaping (Data) -> Void, viewerControl: @escaping (Data) -> Void,
+                     viewerDatagram: @escaping (Data) -> Void, viewerVideo: @escaping (Data) -> Void) {
+        host.onControl = hostControl
+        viewer.onControl = viewerControl
+        viewer.onDatagram = viewerDatagram
+        viewer.onVideo = viewerVideo
+    }
+    var bottleneckShape: (bytesPerSecond: Int, bufferBytes: Int)? { (rate, bufferBytes) }
+    var bottleneckBacklogUS: UInt64 { bottleneckFreeUS > nowUS ? bottleneckFreeUS - nowUS : 0 }
+    var pendingDatagramCount: Int { pendingDatagramArrivals + (datagramRing.count - datagramRingHead) }
+    var datagramPaceRate: Int { paceRate }
+
+    @discardableResult
+    func dropVideoInFlight() -> Int {
+        let lost = video.size.count - video.nextDeliver
+        video = Stream()
+        videoEpoch += 1
+        return lost
+    }
+
+    func advance(toUS: UInt64) {
+        while let top = heap.first, top.t <= toUS {
+            let e = popEvent()
+            nowUS = max(nowUS, e.t)
+            handle(e)
+        }
+        nowUS = max(nowUS, toUS)
+    }
+
+    // MARK: Sending
+
+    func setPaceRate(_ bytesPerSecond: Int) {
+        refillTokens()
+        paceRate = max(TransportPacer.minRate, bytesPerSecond) // (as QUICTransport)
+        pump()
+    }
+
+    fileprivate func send(_ kind: Kind, fromHost: Bool, _ data: Data) {
+        guard fromHost else {
+            // The Viewer's control (and anything else it sends) crosses back unthrottled.
+            var t = hostArrival(nowUS &+ meanLatencyUS)
+            t = max(t, lastControlToHostUS)
+            lastControlToHostUS = t
+            schedule(Event(t: t, seq: 0, kind: .toHost, pn: -1, data: data, channel: kind))
+            return
+        }
+        switch kind {
+        case .control: control.enqueue(data, nowUS: nowUS)
+        case .video: video.enqueue(data, nowUS: nowUS)
+        case .datagram:
+            if datagramRing.count - datagramRingHead == Self.maxQueuedDatagrams {
+                pacerQueuedBytes -= datagramRing[datagramRingHead].count // full: drop the oldest (INV-5)
+                datagramRingHead += 1
+                pacingDroppedDatagrams += 1
+            }
+            datagramRing.append(data)
+            pacerQueuedBytes += data.count
+        }
+        pump()
+    }
+
+    private func refillTokens() {
+        TransportPacer.refill(tokens: &tokens, credit: &tokenCredit, elapsedUS: nowUS &- tokensAtUS, rate: paceRate)
+        tokensAtUS = nowUS
+    }
+
+    /// rust/quic's `pace_update`: the stack pacer's rate from the controller, refilled to now.
+    private func stackPacerUpdate() {
+        guard stackPacer != nil else { return }
+        let srtt = Int(max(hasRTT ? smoothedRTT : 333_000, 1000))
+        let w = cwnd
+        let floor = w * 1_000_000 / (2 * srtt)
+        let bw = cc.maxBW
+        let rate = bw > 0 ? (cc.filled ? bw * 5 / 4 : bw * 289 / 100)
+            : (cc.filled ? w * 1_000_000 * 5 / 4 / srtt : w * 1_000_000 * 2 / srtt)
+        stackPacer!.update(nowUS: nowUS, rate: max(rate, floor))
+    }
+
+    private var paceReady: Bool { stackPacer?.ready ?? true }
+
+    /// A `.pacer` wake at `due` (the earliest one pending wins).
+    private func wake(at due: UInt64) {
+        if pacerDueUS.map({ due < $0 || $0 < nowUS }) ?? true {
+            pacerDueUS = due
+            schedule(Event(t: max(due, nowUS), seq: 0, kind: .pacer, pn: -1, data: nil, channel: .datagram))
+        }
+    }
+
+    /// Sends whatever the window has room for: control, then video, then paced datagrams.
+    private func pump() {
+        refillTokens()
+        stackPacerUpdate()
+        while true {
+            let room = cwnd - inFlight
+            let reserve = min(2 * Self.mds, cwnd / 4)
+            if room > 0, control.hasData, stackPacer?.controlReady ?? true,
+               let c = control.nextChunk(payload: Self.streamPayload) {
+                sendPacket(.control, item: c, size: control.chunkBytes[c])
+                continue
+            }
+            guard room > reserve, paceReady else { break }
+            if video.hasData, let c = video.nextChunk(payload: Self.streamPayload) {
+                sendPacket(.video, item: c, size: video.chunkBytes[c])
+                continue
+            }
+            if datagramRingHead < datagramRing.count, tokens > 0 {
+                let d = datagramRing[datagramRingHead]
+                datagramRingHead += 1
+                if datagramRingHead > 4096 && datagramRingHead * 2 > datagramRing.count {
+                    datagramRing.removeFirst(datagramRingHead)
+                    datagramRingHead = 0
+                }
+                pacerQueuedBytes -= d.count
+                tokens -= d.count
+                let id = nextDatagramID
+                nextDatagramID += 1
+                datagramPayloads[id] = (d, 1)
+                sendPacket(.datagram, item: id, size: d.count)
+                continue
+            }
+            break
+        }
+        let room = cwnd - inFlight, reserve = min(2 * Self.mds, cwnd / 4)
+        let datagramsWaiting = datagramRingHead < datagramRing.count
+        if (control.hasData && room <= 0) || ((video.hasData || (datagramsWaiting && tokens > 0)) && room <= reserve) {
+            blockedAtUS = nowUS
+        }
+        if datagramsWaiting && tokens <= 0 {
+            wake(at: nowUS &+ max(1, UInt64(1 - tokens) * 1_000_000 / UInt64(paceRate)))
+        }
+        if let p = stackPacer, let due = p.releaseAtUS,
+           (control.hasData && room > 0 && !p.controlReady)
+            || ((video.hasData || (datagramsWaiting && tokens > 0)) && room > reserve && !p.ready) {
+            wake(at: due)
+        }
+        armTimer()
+    }
+
+    private func sendPacket(_ kind: Kind, item: Int, size: Int) {
+        if inFlight == 0 {
+            firstSentUS = nowUS
+            deliveredTimeUS = nowUS
+        }
+        inFlight += size
+        stackPacer?.onSent(size)
+        let limited = 2 * inFlight >= cwnd || (blockedAtUS.map { nowUS &- $0 <= smoothedRTT } ?? false)
+        let pn = packets.count
+        packets.append(Packet(size: size, sentUS: nowUS, kind: kind, item: item, epoch: videoEpoch,
+                              delivered: delivered, deliveredTimeUS: deliveredTimeUS, firstSentUS: firstSentUS,
+                              cwndLimited: limited))
+        lastAckElicitingUS = nowUS
+        noteHostRadio(active: nowUS)
+        if burstAtUS == nowUS { burst += size } else { burstAtUS = nowUS; burst = size }
+        maxBurst = max(maxBurst, burst)
+        if kind == .datagram { datagramPacketsSent += 1 } else {
+            streamPacketsSent += 1
+            streamBytesSent += size
+        }
+        // The bottleneck: drop-tail in bytes.
+        let backlogUS = bottleneckFreeUS > nowUS ? bottleneckFreeUS - nowUS : 0
+        let backlogBytes = Int(backlogUS * UInt64(rate) / 1_000_000)
+        guard backlogBytes + size <= bufferBytes else {
+            if kind == .datagram {
+                bottleneckDroppedDatagrams += 1
+                datagramPayloads[item] = nil
+            } else {
+                bottleneckDroppedStreamPackets += 1
+            }
+            return
+        }
+        bottleneckFreeUS = max(nowUS, bottleneckFreeUS) &+ UInt64(size) * 1_000_000 / UInt64(rate)
+        if kind != .datagram {
+            let t = max(bottleneckFreeUS &+ meanLatencyUS, lastPathArrivalUS)
+            lastPathArrivalUS = t
+            let arrive = viewerArrival(t)
+            schedule(Event(t: arrive, seq: 0, kind: .arrive, pn: pn, data: nil, channel: kind))
+            return
+        }
+        // Datagram faults, as InProcLink draws them.
+        if faults.dropPermille > 0 && Int(rng.next() % 1000) < faults.dropPermille {
+            droppedDatagrams += 1
+            datagramPayloads[item] = nil
+            return
+        }
+        var copies = 1
+        if faults.dupPermille > 0 && Int(rng.next() % 1000) < faults.dupPermille {
+            copies = 2
+            duplicatedDatagrams += 1
+            datagramPayloads[item]?.copies = 2
+        }
+        for copy in 0..<copies {
+            var t = max(bottleneckFreeUS &+ uniform(&rng, faults.latencyMinUS, faults.latencyMaxUS), lastPathArrivalUS)
+            lastPathArrivalUS = t
+            if faults.reorderPermille > 0 && Int(rng.next() % 1000) < faults.reorderPermille {
+                t &+= uniform(&rng, 0, faults.reorderExtraMaxUS)
+            }
+            t = viewerArrival(t)
+            pendingDatagramArrivals += 1
+            schedule(Event(t: t, seq: 0, kind: copy == 0 ? .arrive : .arriveCopy, pn: pn, data: nil, channel: .datagram))
+        }
+    }
+
+    private func uniform(_ r: inout BenchRNG, _ lo: UInt64, _ hi: UInt64) -> UInt64 {
+        hi > lo ? lo &+ r.next() % (hi &- lo &+ 1) : lo
+    }
+
+    // MARK: Power save
+
+    /// The Viewer's station (`FaultConfig.powerSaveWakeMinUS`, as InProcLink models it).
+    private func viewerArrival(_ arriveUS: UInt64) -> UInt64 {
+        guard faults.powerSaveWakeMaxUS > 0 else { return arriveUS }
+        var deliver = arriveUS
+        if viewerWakeUS > arriveUS {
+            deliver = viewerWakeUS
+        } else if arriveUS > viewerAwakeUntilUS {
+            viewerWakeUS = arriveUS &+ uniform(&powerSaveRNG, faults.powerSaveWakeMinUS, faults.powerSaveWakeMaxUS)
+            powerSaveWakes += 1
+            deliver = viewerWakeUS
+        }
+        viewerAwakeUntilUS = max(viewerAwakeUntilUS, deliver &+ faults.powerSaveIdleUS)
+        return deliver
+    }
+
+    /// The Host's station (`--power-save-host`): what reaches it waits for a wake once it has
+    /// neither sent nor received for the idle time.
+    private func hostArrival(_ arriveUS: UInt64) -> UInt64 {
+        guard let ps = hostPowerSave else { return arriveUS }
+        var deliver = arriveUS
+        if hostWakeUS > arriveUS {
+            deliver = hostWakeUS
+        } else if arriveUS > hostAwakeUntilUS {
+            hostWakeUS = arriveUS &+ uniform(&hostPowerSaveRNG, ps.minUS, ps.maxUS)
+            hostPowerSaveWakes += 1
+            deliver = hostWakeUS
+        }
+        hostAwakeUntilUS = max(hostAwakeUntilUS, deliver &+ faults.powerSaveIdleUS)
+        return deliver
+    }
+
+    private func noteHostRadio(active t: UInt64) {
+        guard hostPowerSave != nil, t >= hostWakeUS else { return }
+        hostAwakeUntilUS = max(hostAwakeUntilUS, t &+ faults.powerSaveIdleUS)
+    }
+
+    // MARK: Events
+
+    private func handle(_ e: Event) {
+        switch e.kind {
+        case .arrive, .arriveCopy: arrive(e)
+        case .ack: acked(e.pn)
+        case .toHost:
+            switch e.channel {
+            case .control: host.onControl(e.data!)
+            case .datagram: host.onDatagram(e.data!)
+            case .video: host.onVideo(e.data!)
+            }
+        case .pacer:
+            if pacerDueUS == e.t { pacerDueUS = nil }
+            pump()
+        case .timer:
+            if timerDueUS == e.t { timerDueUS = nil }
+            onTimer()
+        }
+    }
+
+    private func arrive(_ e: Event) {
+        let p = packets[e.pn]
+        oneWayMS.append(Int((nowUS &- p.sentUS) / 1000))
+        switch p.kind {
+        case .datagram:
+            pendingDatagramArrivals -= 1
+            if var entry = datagramPayloads[p.item] {
+                entry.copies -= 1
+                datagramPayloads[p.item] = entry.copies > 0 ? entry : nil
+                viewer.onDatagram(entry.data)
+            }
+            if e.kind == .arriveCopy { return } // (a duplicate isn't acknowledged twice)
+        case .control, .video:
+            let s = p.kind == .control ? control : video
+            if p.kind == .control || p.epoch == videoEpoch {
+                if !s.chunkArrived[p.item] {
+                    s.chunkArrived[p.item] = true
+                    s.received[s.chunkMessage[p.item]] += s.chunkBytes[p.item]
+                }
+                deliverInOrder(p.kind)
+            }
+        }
+        var t = hostArrival(nowUS &+ meanLatencyUS)
+        t = max(t, lastAckToHostUS)
+        lastAckToHostUS = t
+        schedule(Event(t: t, seq: 0, kind: .ack, pn: e.pn, data: nil, channel: p.kind))
+    }
+
+    private func deliverInOrder(_ kind: Kind) {
+        let s = kind == .control ? control : video
+        let epoch = videoEpoch
+        while s.nextDeliver < s.size.count, s.received[s.nextDeliver] >= s.size[s.nextDeliver] {
+            let i = s.nextDeliver
+            let d = s.data[i]
+            s.data[i] = Data()
+            s.nextDeliver += 1
+            if kind == .control {
+                viewer.onControl(d)
+            } else {
+                videoDelayMS.append(Int((nowUS &- s.enqueuedUS[i]) / 1000))
+                viewer.onVideo(d)
+                if videoEpoch != epoch { return } // (a callback reset the stream)
+            }
+        }
+    }
+
+    private func acked(_ pn: Int) {
+        let p = packets[pn]
+        if p.kind == .control || (p.kind == .video && p.epoch == videoEpoch) {
+            (p.kind == .control ? control : video).chunkAcked[p.item] = true
+        }
+        guard p.state == 0 else {
+            if p.state == 2 { spuriousLosses += 1 }
+            return
+        }
+        packets[pn].state = 1
+        inFlight -= p.size
+        delivered += p.size
+        deliveredTimeUS = nowUS
+        cc.onAcked(p.size)
+        if fixedCwnd == nil { maxCwnd = max(maxCwnd, cc.cwnd) }
+        if largestAcked.map({ pn > $0 }) ?? true {
+            largestAcked = pn
+            updateRTT(nowUS &- p.sentUS)
+        }
+        firstSentUS = p.sentUS
+        let sendElapsed = p.sentUS &- p.firstSentUS
+        let ackElapsed = deliveredTimeUS &- p.deliveredTimeUS
+        let interval = max(sendElapsed, ackElapsed)
+        if interval > 0 && hasRTT {
+            cc.onRateSample(bps: Int(UInt64(delivered - p.delivered) * 1_000_000 / interval), minRTTUS: minRTT,
+                            appLimited: !p.cwndLimited, delivered: delivered, priorDelivered: p.delivered)
+        }
+        ptoCount = 0
+        detectLost()
+        pump()
+    }
+
+    private func updateRTT(_ latest: UInt64) {
+        latestRTT = latest
+        if !hasRTT {
+            hasRTT = true
+            minRTT = latest
+            smoothedRTT = latest
+            rttVar = latest / 2
+        } else {
+            minRTT = min(minRTT, latest)
+            rttVar = (3 * rttVar + (smoothedRTT > latest ? smoothedRTT - latest : latest - smoothedRTT)) / 4
+            smoothedRTT = (7 * smoothedRTT + latest) / 8
+        }
+        maxSmoothedRTT = max(maxSmoothedRTT, smoothedRTT)
+    }
+
+    private func detectLost() {
+        lossTimeUS = nil
+        guard let largest = largestAcked else { return }
+        let delay = max(9 * max(latestRTT, smoothedRTT) / 8, 1000)
+        let lostBefore = nowUS > delay ? nowUS - delay : 0
+        while firstOutstanding < packets.count && packets[firstOutstanding].state != 0 { firstOutstanding += 1 }
+        var i = firstOutstanding
+        while i < largest {
+            if packets[i].state == 0 {
+                if packets[i].sentUS <= lostBefore || largest >= i + 3 {
+                    declareLost(i)
+                } else {
+                    let t = packets[i].sentUS &+ delay
+                    lossTimeUS = min(lossTimeUS ?? t, t)
+                }
+            }
+            i += 1
+        }
+    }
+
+    private func declareLost(_ pn: Int) {
+        let p = packets[pn]
+        packets[pn].state = 2
+        inFlight -= p.size
+        guard p.kind != .datagram else { return } // (not sent again, RFC 9221; it may still land)
+        streamPacketsLost += 1
+        guard p.kind == .control || p.epoch == videoEpoch else { return }
+        let s = p.kind == .control ? control : video
+        if !s.chunkAcked[p.item] {
+            s.lost(p.item)
+            streamRetransmitted += 1
+        }
+    }
+
+    private var ptoUS: UInt64 {
+        let base = (hasRTT ? smoothedRTT + max(4 * rttVar, 1000) : 333_000) + Self.maxAckDelayUS
+        return min(base << UInt64(min(ptoCount, 16)), max(base, 500_000))
+    }
+
+    private func armTimer() {
+        var due = lossTimeUS
+        if inFlight > 0 {
+            let pto = lastAckElicitingUS &+ ptoUS
+            due = min(due ?? pto, pto)
+        }
+        guard let due else { return }
+        if timerDueUS.map({ due < $0 }) ?? true {
+            timerDueUS = due
+            schedule(Event(t: max(due, nowUS), seq: 0, kind: .timer, pn: -1, data: nil, channel: .control))
+        }
+    }
+
+    private func onTimer() {
+        if let t = lossTimeUS, nowUS >= t {
+            detectLost()
+        } else if inFlight > 0, nowUS >= lastAckElicitingUS &+ ptoUS {
+            // PTO: what it waited for is declared lost and goes again (rust/quic probes instead).
+            ptos += 1
+            let cutoff = nowUS &- ptoUS
+            var i = firstOutstanding
+            while i < packets.count && packets[i].sentUS <= cutoff {
+                if packets[i].state == 0 { declareLost(i) }
+                i += 1
+            }
+            ptoCount += 1
+        }
+        pump()
+    }
+
+    // MARK: Event heap (by time, then scheduling order)
+
+    private func schedule(_ e: Event) {
+        var e = e
+        seq &+= 1
+        e.seq = seq
+        heap.append(e)
+        var i = heap.count - 1
+        while i > 0 {
+            let parent = (i - 1) / 2
+            guard before(heap[i], heap[parent]) else { break }
+            heap.swapAt(i, parent)
+            i = parent
+        }
+    }
+
+    private func popEvent() -> Event {
+        let top = heap[0]
+        let last = heap.removeLast()
+        if !heap.isEmpty {
+            heap[0] = last
+            var i = 0
+            while true {
+                let l = 2 * i + 1, r = l + 1
+                var m = i
+                if l < heap.count && before(heap[l], heap[m]) { m = l }
+                if r < heap.count && before(heap[r], heap[m]) { m = r }
+                guard m != i else { break }
+                heap.swapAt(i, m)
+                i = m
+            }
+        }
+        return top
+    }
+
+    private func before(_ a: Event, _ b: Event) -> Bool { (a.t, a.seq) < (b.t, b.seq) }
+
+    // MARK: Summary
+
+    var modelSummary: String? {
+        func pct(_ xs: [Int], _ p: Double) -> String {
+            guard !xs.isEmpty else { return "-" }
+            let s = xs.sorted()
+            return "\(s[min(s.count - 1, Int(Double(s.count) * p))])"
+        }
+        let packetsSent = datagramPacketsSent + streamPacketsSent
+        let drops = bottleneckDroppedDatagrams + bottleneckDroppedStreamPackets
+        let lossPct = packetsSent == 0 ? 0 : 100 * Double(drops) / Double(packetsSent)
+        return "  quic sender: \(packetsSent) packets (\(streamPacketsSent) stream, \(formatBytes(streamBytesSent)); "
+            + "\(datagramPacketsSent) datagram), bottleneck dropped \(drops) "
+            + String(format: "(%.1f %%: ", lossPct)
+            + "\(bottleneckDroppedStreamPackets) stream, \(bottleneckDroppedDatagrams) datagram)  "
+            + "stream packets lost \(streamPacketsLost), sent again \(streamRetransmitted), spurious \(spuriousLosses), PTOs \(ptos)  "
+            + "pacer dropped \(pacingDroppedDatagrams)\n"
+            + "  quic window: " + (fixedCwnd.map { "fixed \(formatBytes($0))" }
+                ?? "DeliveryRate end \(formatBytes(cc.cwnd)) max \(formatBytes(maxCwnd)), max_bw "
+                + String(format: "%.1f Mbit/s", Double(cc.maxBW * 8) / 1e6) + ", \(cc.filled ? "filled" : "startup")")
+            + "  largest burst \(formatBytes(maxBurst))  srtt end \(smoothedRTT / 1000) ms max \(maxSmoothedRTT / 1000) ms, min rtt \(minRTT / 1000) ms"
+            + (hostPowerSave != nil ? "  host power-save wakes \(hostPowerSaveWakes)" : "")
+            + (stackPacer.map { String(format: "  stack pacer: rate end %.1f Mbit/s, burst ", Double($0.rate * 8) / 1e6) + formatBytes($0.burst) } ?? "")
+            + "\n  one-way packet delay (ms): p50 \(pct(oneWayMS, 0.5)) p95 \(pct(oneWayMS, 0.95)) max \(pct(oneWayMS, 1))  "
+            + "video message delay, handed to delivered (ms): p50 \(pct(videoDelayMS, 0.5)) p95 \(pct(videoDelayMS, 0.95)) max \(pct(videoDelayMS, 1)) (\(videoDelayMS.count) messages)"
+    }
+}

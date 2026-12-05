@@ -29,13 +29,28 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
 
     let width = reader.header.width
     let height = reader.header.height
-    let link = InProcLink(faults: faults)
+    let link: any ReplayLink
     // --link-mbit: one bottleneck for everything the host sends (tile
     // datagrams, video, control), with a deep buffer, as on airline Wi-Fi.
-    if opts.has("link-mbit") {
+    // --quic-sender: the Host's sends into it shaped as the shipping QUIC
+    // stack shapes them (ReplayLink.swift).
+    if opts.has("quic-sender") {
         let rate = opts.int("link-mbit", 2) * 1_000_000 / 8
         let bufferMS = opts.int("link-buffer-ms", 2000)
-        link.bottleneck = .init(bytesPerSecond: rate, bufferBytes: rate * bufferMS / 1000)
+        let hostWake = opts.span("power-save-host")
+        if hostWake != nil { faults.powerSaveIdleUS = UInt64(opts.int("power-save-idle-ms", 50)) * 1000 }
+        link = QUICSenderLink(faults: faults, bytesPerSecond: rate, bufferBytes: rate * bufferMS / 1000,
+                              fixedCwnd: opts.has("quic-cwnd-kb") ? opts.int("quic-cwnd-kb", 128) * 1024 : nil,
+                              hostPowerSave: hostWake.map { (UInt64($0.lo) * 1000, UInt64($0.hi) * 1000) },
+                              stackPaces: opts.has("quic-pacer"))
+    } else {
+        let inProc = InProcLink(faults: faults)
+        if opts.has("link-mbit") {
+            let rate = opts.int("link-mbit", 2) * 1_000_000 / 8
+            let bufferMS = opts.int("link-buffer-ms", 2000)
+            inProc.bottleneck = .init(bytesPerSecond: rate, bufferBytes: rate * bufferMS / 1000)
+        }
+        link = inProc
     }
     // --video mock (deterministic rig codec), vt (hardware HEVC) or av1
     // (libaom, decoded in hardware as the Viewer does, else with libaom) —
@@ -231,7 +246,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         let own = viewerDecoder == "own" || c444
         decoderFactory = { FaultingDecoder(real(), videoFaults, checking: own ? ownDecoders.last : nil) }
     }
-    let host = HostEngine(width: width, height: height, transport: link.a,
+    let host = HostEngine(width: width, height: height, transport: link.hostTransport,
                           videoEncoderFactory: encoderFactory,
                           videoCodecPreference: hostCodecs,
                           videoAV1FromGlassAct: videoMode == "hybrid" || videoMode == "hybrid-hevc")
@@ -251,7 +266,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     if opts.has("limit-mbit") { host.rateLimit = .megabits(opts.int("limit-mbit", 25)) }
     if opts.has("vp8l-effort") { host.vp8lEffort = Int32(opts.int("vp8l-effort", 4)) }
     if opts.has("keyframe-effort") { host.keyframeEffort = Int32(opts.int("keyframe-effort", 4)) }
-    let viewer = ViewerEngine(transport: link.b, videoDecoderFactory: decoderFactory,
+    let viewer = ViewerEngine(transport: link.viewerTransport, videoDecoderFactory: decoderFactory,
                               supportedVideoCodecs: viewerCodecs)
     var viewerFailure: String?
     viewer.onFailed = { reason in
@@ -272,10 +287,11 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         body()
         bucket &+= DispatchTime.now().uptimeNanoseconds &- t0
     }
-    link.a.onControl = { data in timed(&timings.hostControl) { host.handleControl(data, nowUS: link.nowUS) } }
-    link.b.onControl = { data in timed(&timings.viewerControl) { viewer.handleControl(data, nowUS: link.nowUS) } }
-    link.b.onDatagram = { data in timed(&timings.viewerDatagram) { viewer.handleDatagram(data, nowUS: link.nowUS) } }
-    link.b.onVideo = { data in timed(&timings.viewerVideo) { viewer.handleVideo(data, nowUS: link.nowUS) } }
+    link.setHandlers(
+        hostControl: { data in timed(&timings.hostControl) { host.handleControl(data, nowUS: link.nowUS) } },
+        viewerControl: { data in timed(&timings.viewerControl) { viewer.handleControl(data, nowUS: link.nowUS) } },
+        viewerDatagram: { data in timed(&timings.viewerDatagram) { viewer.handleDatagram(data, nowUS: link.nowUS) } },
+        viewerVideo: { data in timed(&timings.viewerVideo) { viewer.handleVideo(data, nowUS: link.nowUS) } })
     // Mock delivers inside encode(); VT delivers later, from its own threads,
     // onto the main queue (this rig's engine queue). Every submitted frame is
     // delivered before virtual time moves on (BenchVTPipeline).
@@ -296,6 +312,9 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     // The governor's rate every 100 ms of virtual time while frames play.
     var governorSamples: [Int] = []
     var nextGovernorSampleUS: UInt64 = 0
+    // The datagram pace rate (PaceController) every 100 ms while frames play.
+    var paceSamples: [Int] = []
+    var nextPaceSampleUS: UInt64 = 0
     // the video faults that come by the Host's frame count
     var hostResetDueUS: UInt64?
     func videoFaultsTick() {
@@ -355,7 +374,11 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                 nextGovernorSampleUS = t + 100_000
                 governorSamples.append(host.stats.governorRate)
             }
-            if link.bottleneck != nil && t >= nextBacklogSampleUS {
+            if sampling && !host.contentPaused && t >= nextPaceSampleUS {
+                nextPaceSampleUS = t + 100_000
+                paceSamples.append(link.datagramPaceRate)
+            }
+            if link.bottleneckShape != nil && t >= nextBacklogSampleUS {
                 nextBacklogSampleUS = t + 10_000
                 backlogSamplesUS.append(link.bottleneckBacklogUS)
             }
@@ -600,7 +623,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     print("  bytes: tiles \(formatBytes(host.stats.tileBytesOut))  video \(formatBytes(videoDeltaBytes))  "
           + "video sync frames \(formatBytes(host.stats.videoSyncBytesSent))  "
           + "striped keyframes \(formatBytes(host.stats.keyframeBytesSent))")
-    if let bottleneck = link.bottleneck {
+    if let bottleneck = link.bottleneckShape {
         let sorted = backlogSamplesUS.sorted()
         let p95 = sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, sorted.count * 95 / 100)]
         print("  link: \(String(format: "%.1f", Double(bottleneck.bytesPerSecond) * 8 / 1e6)) Mbit/s, "
@@ -618,6 +641,19 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
           + "(held \(host.stats.governorQueueHolds))"
           + (faults.powerSaveWakeMaxUS > 0 ? "  power-save wakes \(link.powerSaveWakes)" : "")
           + (resumedAtUS.map { r in "  auto-scale after the resume: " + (autoScaleUS.map { $0 >= r ? String(format: "%.1f s", Double($0 - r) / 1e6) : "before it" } ?? "never") } ?? ""))
+    // The datagram pacer and the bottleneck's loss (the cellular rig, BENCHMARKS 2026-12-04).
+    let paceSorted = paceSamples.sorted()
+    func paceAt(_ p: Double) -> String {
+        paceSorted.isEmpty ? "-" : String(format: "%.2f", Double(paceSorted[min(paceSorted.count - 1, Int(Double(paceSorted.count) * p))]) / 1e6)
+    }
+    let sentDatagrams = host.stats.datagramsSent
+    print("  pace rate (MB/s): end \(String(format: "%.2f", Double(link.datagramPaceRate) / 1e6)) while frames played "
+          + "min \(paceAt(0)) p10 \(paceAt(0.1)) p50 \(paceAt(0.5))  "
+          + "bottleneck datagram loss \(link.bottleneckDroppedDatagrams)/\(sentDatagrams) "
+          + String(format: "(%.1f %%)", sentDatagrams == 0 ? 0 : 100 * Double(link.bottleneckDroppedDatagrams) / Double(sentDatagrams))
+          + "  video regions formed \(host.stats.videoRegionsFormed) dissolved \(host.stats.videoRegionsDissolved)"
+          + "  rung " + (autoScaleUS.map { String(format: "%.1f s (", Double($0) / 1e6) + host.scaleReason + ")" } ?? "never"))
+    if let model = link.modelSummary { print(model) }
     let exact = exactAfterUS.sorted()
     let exactP50 = exact.isEmpty ? "-" : "\(exact[exact.count / 2] / 1000) ms"
     let exactMax = exact.isEmpty ? "-" : "\(exact.last! / 1000) ms"

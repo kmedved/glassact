@@ -11,7 +11,7 @@ let synthCommand = Command(
         .int("height", "<px>", 32...16_384, "frame height (default 400)"),
         .int("frames", "<n>", 1...Int.max, "frame count (default 120)"),
         .int("seed", "<n>", 0...Int.max, "RNG seed (default 1)"),
-        .choice("kind", ["mixed", "noise", "ui", "fullscan", "video", "panel", "spinner"], "content model (default mixed)"),
+        .choice("kind", ["mixed", "noise", "ui", "fullscan", "video", "panel", "spinner", "typing", "desk"], "content model (default mixed)"),
     ],
     notes: """
       kinds:
@@ -26,6 +26,14 @@ let synthCommand = Command(
         spinner   a text page scrolls for 1.5 s, then only a 3-tile spinner changes,
                   10 times a second (a terminal's status line after the output
                   stops): a live region with nothing but small changes left
+        typing    a terminal session: keystrokes at 10 a second for 4.5 s (a glyph
+                  cell and the caret each, wrapping at 80 columns), then a streamed
+                  reply scrolls the page a line a frame for 1.5 s, and again; frames
+                  only on change (~135 frames per 6 s)
+        desk      a still desktop (sidebar, document, terminal) where something
+                  changes once a second — a menu opens, then closes; the document's
+                  tab switches; the sidebar's selection moves; a dialog opens, then
+                  closes — and a caret blinks; a frame every 0.5 s
     """,
     run: cmdSynth
 )
@@ -155,6 +163,19 @@ func cmdSynth(_ opts: Options) throws {
         return rects
     }
 
+    if kind == "typing" || kind == "desk" {
+        let scene = SynthScene(kind: kind, width: width, height: height, frame: frame, rng: rng)
+        for i in 0..<frames {
+            let (rects, stepUS) = scene.next(i)
+            try scene.frame.withUnsafeBytes { raw in
+                try writer.appendFrame(timestampUS: ts, dirtyRects: rects, frame: raw)
+            }
+            ts += stepUS
+        }
+        try writer.finish()
+        print("synth: wrote \(frames) frames (\(width)x\(height), kind \(kind), seed \(seed)) to \(out)")
+        return
+    }
     if kind == "panel" || kind == "spinner" { paintText(x: 0, y: 0, w: width, h: height) }
     for i in 0..<frames {
         var rects = i == 0 ? [DirtyRect(x: 0, y: 0, width: width, height: height)] : mutate(i)
@@ -166,4 +187,214 @@ func cmdSynth(_ opts: Options) throws {
     }
     try writer.finish()
     print("synth: wrote \(frames) frames (\(width)x\(height), kind \(kind), seed \(seed)) to \(out)")
+}
+
+/// The event-paced kinds (`typing`, `desk`): frames come only on change, as a capture delivers
+/// them, each with its own gap to the next.
+private final class SynthScene {
+    let kind: String
+    let width: Int, height: Int
+    var frame: [UInt8]
+    var rng: BenchRNG
+    // typing
+    let cellW: Int, cellH: Int
+    var caretX = 0, caretY = 0, column = 0
+    static let keysPerCycle = 45, scrollFrames = 90
+    // desk
+    var saved: [UInt8] = []
+    var savedRect = DirtyRect(x: 0, y: 0, width: 0, height: 0)
+    var selection = 0, caretOn = false
+
+    init(kind: String, width: Int, height: Int, frame: [UInt8], rng: BenchRNG) {
+        self.kind = kind
+        self.width = width
+        self.height = height
+        self.frame = frame
+        self.rng = rng
+        cellW = max(4, width / 240) // 16 x 32 px glyphs at 3840
+        cellH = 2 * cellW
+    }
+
+    func fill(_ r: DirtyRect, _ b: UInt8, _ g: UInt8, _ red: UInt8) {
+        for row in r.y..<(r.y + r.height) {
+            var o = (row * width + r.x) * 4
+            for _ in 0..<r.width {
+                frame[o] = b; frame[o + 1] = g; frame[o + 2] = red; frame[o + 3] = 0xFF
+                o += 4
+            }
+        }
+    }
+
+    /// A light page with dark word-strokes on 16 px lines (as `synth`'s text).
+    func text(_ r: DirtyRect) {
+        fill(r, 0xF4, 0xF2, 0xF0)
+        var line = r.y + 4
+        while line + 10 <= r.y + r.height {
+            var col = r.x + 8 + rng.int(0..<16)
+            while col < r.x + r.width - 8 {
+                let word = min(rng.int(12..<72), r.x + r.width - 8 - col)
+                for gy in line..<(line + 10) where rng.int(0..<3) > 0 {
+                    for gx in col..<(col + word) where rng.int(0..<4) > 0 {
+                        let o = (gy * width + gx) * 4
+                        frame[o] = 0x30; frame[o + 1] = 0x30; frame[o + 2] = 0x34
+                    }
+                }
+                col += word + rng.int(6..<14)
+            }
+            line += 16
+        }
+    }
+
+    func glyph(_ x: Int, _ y: Int) {
+        fill(DirtyRect(x: x, y: y, width: cellW, height: cellH), 0xF4, 0xF2, 0xF0)
+        for gy in (y + cellH / 4)..<(y + cellH * 3 / 4) where rng.int(0..<3) > 0 {
+            for gx in (x + 2)..<(x + cellW - 2) where rng.int(0..<3) > 0 {
+                let o = (gy * width + gx) * 4
+                frame[o] = 0x30; frame[o + 1] = 0x30; frame[o + 2] = 0x34
+            }
+        }
+    }
+
+    func scrollUp(_ px: Int) {
+        let shift = px * width * 4
+        frame.withUnsafeMutableBytes { raw in
+            let base = raw.baseAddress!
+            memmove(base, base + shift, raw.count - shift)
+        }
+    }
+
+    func save(_ r: DirtyRect) {
+        savedRect = r
+        saved = []
+        saved.reserveCapacity(r.width * r.height * 4)
+        for row in r.y..<(r.y + r.height) {
+            let o = (row * width + r.x) * 4
+            saved.append(contentsOf: frame[o..<(o + r.width * 4)])
+        }
+    }
+
+    func restore() -> DirtyRect {
+        let r = savedRect
+        for (k, row) in (r.y..<(r.y + r.height)).enumerated() {
+            let o = (row * width + r.x) * 4
+            frame.replaceSubrange(o..<(o + r.width * 4), with: saved[(k * r.width * 4)..<((k + 1) * r.width * 4)])
+        }
+        return r
+    }
+
+    func rect(_ x: Double, _ y: Double, _ w: Double, _ h: Double) -> DirtyRect {
+        let rx = Int(Double(width) * x), ry = Int(Double(height) * y)
+        return DirtyRect(x: rx, y: ry, width: min(Int(Double(width) * w), width - rx),
+                         height: min(Int(Double(height) * h), height - ry))
+    }
+
+    /// Frame `i`'s dirty rects, and the gap to the next frame (µs).
+    func next(_ i: Int) -> ([DirtyRect], UInt64) {
+        kind == "typing" ? typing(i) : desk(i)
+    }
+
+    private func typing(_ i: Int) -> ([DirtyRect], UInt64) {
+        let full = DirtyRect(x: 0, y: 0, width: width, height: height)
+        if i == 0 {
+            text(full)
+            caretX = 8
+            caretY = height - 3 * cellH
+            fill(DirtyRect(x: caretX, y: caretY, width: cellW * 80 + cellW, height: cellH), 0xF4, 0xF2, 0xF0)
+            return ([full], 100_000)
+        }
+        let k = (i - 1) % (Self.keysPerCycle + Self.scrollFrames)
+        if k < Self.keysPerCycle {
+            // A keystroke: the glyph where the caret was, the caret one cell on.
+            var rects: [DirtyRect] = []
+            if column >= 80 || caretX + 2 * cellW > width {
+                fill(DirtyRect(x: caretX, y: caretY, width: cellW, height: cellH), 0xF4, 0xF2, 0xF0)
+                rects.append(DirtyRect(x: caretX, y: caretY, width: cellW, height: cellH))
+                column = 0
+                caretX = 8
+                if caretY + 2 * cellH > height {
+                    scrollUp(cellH)
+                    fill(DirtyRect(x: 0, y: height - cellH, width: width, height: cellH), 0xF4, 0xF2, 0xF0)
+                    rects = [full]
+                } else {
+                    caretY += cellH
+                }
+            }
+            glyph(caretX, caretY)
+            caretX += cellW
+            column += 1
+            fill(DirtyRect(x: caretX, y: caretY, width: cellW, height: cellH), 0x30, 0x30, 0x34)
+            if rects.first?.width != width {
+                rects.append(DirtyRect(x: caretX - cellW, y: caretY, width: 2 * cellW, height: cellH))
+            }
+            return (rects, k == Self.keysPerCycle - 1 ? 16_667 : 100_000)
+        }
+        // A streamed reply: the page scrolls a 16 px line a frame, a new line at the bottom.
+        scrollUp(16)
+        text(DirtyRect(x: 0, y: height - 16, width: width, height: 16))
+        if k == Self.keysPerCycle + Self.scrollFrames - 1 {
+            // the reply ends: a fresh prompt line, the caret at its start
+            caretX = 8
+            column = 0
+            caretY = height - 2 * cellH
+            fill(DirtyRect(x: 0, y: caretY, width: width, height: cellH), 0xF4, 0xF2, 0xF0)
+            fill(DirtyRect(x: caretX, y: caretY, width: cellW, height: cellH), 0x30, 0x30, 0x34)
+            return ([full], 100_000)
+        }
+        return ([full], 16_667)
+    }
+
+    private func desk(_ i: Int) -> ([DirtyRect], UInt64) {
+        let full = DirtyRect(x: 0, y: 0, width: width, height: height)
+        let sidebar = rect(0, 0.02, 0.15, 0.98)
+        let document = rect(0.18, 0.08, 0.55, 0.80)
+        let caret = DirtyRect(x: document.x + 24, y: document.y + 40, width: max(2, width / 1920), height: cellH)
+        func item(_ n: Int) -> DirtyRect {
+            DirtyRect(x: sidebar.x + 8, y: sidebar.y + 24 + n * 2 * cellH, width: sidebar.width - 16, height: cellH + 8)
+        }
+        if i == 0 {
+            fill(full, 0x40, 0x30, 0x28) // the desktop
+            fill(rect(0, 0, 1, 0.02), 0xEC, 0xEC, 0xEC) // the menu bar
+            fill(sidebar, 0x34, 0x30, 0x2E)
+            for n in 0..<12 { fill(item(n), 0x44, 0x40, 0x3C) }
+            fill(item(0), 0xD0, 0x70, 0x20) // the selection
+            text(document)
+            text(rect(0.75, 0.30, 0.23, 0.50)) // a terminal
+            return ([full], 500_000)
+        }
+        caretOn.toggle()
+        if caretOn { fill(caret, 0x30, 0x30, 0x34) } else { fill(caret, 0xF4, 0xF2, 0xF0) }
+        var rects = [caret]
+        if i % 2 == 0 {
+            switch (i / 2 - 1) % 6 {
+            case 0: // a menu opens
+                let menu = rect(0.20, 0.02, 0.14, 0.40)
+                save(menu)
+                text(menu)
+                rects.append(menu)
+            case 2: // the document's tab switches
+                text(document)
+                fill(caret, 0xF4, 0xF2, 0xF0)
+                caretOn = false
+                rects = [document]
+            case 3: // the sidebar's selection moves
+                fill(item(selection), 0x44, 0x40, 0x3C)
+                rects.append(item(selection))
+                selection = (selection + 1) % 12
+                fill(item(selection), 0xD0, 0x70, 0x20)
+                rects.append(item(selection))
+            case 4: // a dialog opens
+                let dialog = rect(0.35, 0.35, 0.30, 0.25)
+                save(dialog)
+                fill(dialog, 0xE0, 0xE0, 0xE0)
+                text(DirtyRect(x: dialog.x + 16, y: dialog.y + 16, width: dialog.width - 32, height: dialog.height / 2))
+                let button = min(280, dialog.width / 3), buttonH = min(48, dialog.height / 6)
+                fill(DirtyRect(x: dialog.x + dialog.width - button - 16, y: dialog.y + dialog.height - buttonH - 16,
+                               width: button, height: buttonH), 0xD0, 0x70, 0x20)
+                rects.append(dialog)
+            default: // (1, 5) the menu or the dialog closes
+                rects.append(restore())
+            }
+        }
+        return (rects, 500_000)
+    }
 }
