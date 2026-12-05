@@ -31,8 +31,9 @@ import GlassActTestSupport
         durationS: Double = 6,
         rateBytesPerSecond: Int = 375_000,
         queueBytes: Int = 64_000,
+        datagramBytesPerSecond: Int = 0,
         gate: (_ backlog: Int, _ host: QUICTransport, _ nowUS: UInt64, _ handed: Int) -> Int
-    ) throws -> (delays: [Double], deliveredBytes: Int) {
+    ) throws -> (delays: [Double], deliveredBytes: Int, datagramBytes: Int) {
         let (identity, fingerprint) = try QUICLoopbackTests.makeTestIdentity()
         let serverQueue = DispatchQueue(label: "g.server"), clientQueue = DispatchQueue(label: "g.client")
         let server = try QUICServer(port: 0, identity: identity, queue: serverQueue)
@@ -47,7 +48,7 @@ import GlassActTestSupport
             t.start()
         }
         server.start()
-        guard listening.wait(timeout: .now() + 5) == .success, let port = server.port, let dport = server.datagramPort else { return ([], 0) }
+        guard listening.wait(timeout: .now() + 5) == .success, let port = server.port, let dport = server.datagramPort else { return ([], 0, 0) }
         let r1 = try LossyRelay(targetPort: port, dropPermille: 0, oneWayDelayMS: 40, seed: 1,
                                 rateBytesPerSecond: rateBytesPerSecond, queueBytes: queueBytes)
         let r2 = try LossyRelay(targetPort: dport, dropPermille: 0, oneWayDelayMS: 40, seed: 2)
@@ -58,6 +59,7 @@ import GlassActTestSupport
         // arbitrary chunks, so reassemble by length.
         let delays = Mutex<[Double]>([])
         let delivered = Atomic<Int>(0)
+        let datagramsDelivered = Atomic<Int>(0)
         let settleUS = Atomic<UInt64>(.max)
         nonisolated(unsafe) var pending = [UInt8]()
         client.onVideo = { data in
@@ -74,9 +76,17 @@ import GlassActTestSupport
                 pending.removeFirst(len)
             }
         }
+        client.onDatagram = { data in
+            if MonotonicClock.nowUS >= settleUS.load(ordering: .relaxed) { datagramsDelivered.add(data.count, ordering: .relaxed) }
+        }
         client.start()
         defer { client.cancel() }
-        guard hostReady.wait(timeout: .now() + 15) == .success, let host else { Issue.record("no session"); return ([], 0) }
+        guard hostReady.wait(timeout: .now() + 15) == .success, let host else { Issue.record("no session"); return ([], 0, 0) }
+        // Tiles alongside (`datagramBytesPerSecond`): 1,200-byte datagrams each tick, the
+        // transport paced at the loss controller's 50 MB/s as HostEngine hands it over (under
+        // rust/quic's pacer, its ceiling), sharing the bottleneck with video.
+        if datagramBytesPerSecond > 0 { host.setDatagramPaceRate(bytesPerSecond: 50_000_000) }
+        var datagramCredit = 0
         var handed = 0
         let t0 = Date()
         settleUS.store(MonotonicClock.nowUS + UInt64(settleS * 1_000_000), ordering: .relaxed)
@@ -92,10 +102,19 @@ import GlassActTestSupport
                 host.sendVideo(Data(frame))
                 handed += size
             }
+            if datagramBytesPerSecond > 0 {
+                datagramCredit += datagramBytesPerSecond / 60
+                var batch: [Data] = []
+                while datagramCredit >= 1_200 {
+                    batch.append(Data(repeating: 9, count: 1_200))
+                    datagramCredit -= 1_200
+                }
+                host.sendDatagrams(batch)
+            }
             Thread.sleep(forTimeInterval: 1.0 / 60) // 20 KB × 60 Hz ≈ 9.6 Mbps offered
         }
         Thread.sleep(forTimeInterval: 1.0) // let the tail land (it still counts)
-        return (delays.withLock { $0 }.sorted(), delivered.load(ordering: .relaxed))
+        return (delays.withLock { $0 }.sorted(), delivered.load(ordering: .relaxed), datagramsDelivered.load(ordering: .relaxed))
     }
 
     private func p(_ sorted: [Double], _ q: Int) -> Double {
@@ -128,6 +147,30 @@ import GlassActTestSupport
         // Throughput is the link's, not starved: ≥ 55 % of 3 Mbps in actual delivered bytes
         // over the scored 3 s (catches a false backlog signal ratcheting bitrateCap down).
         #expect(timeGateRun.deliveredBytes > 375_000 * 3 * 55 / 100, "delivered only \(timeGateRun.deliveredBytes) B across \(timeGate.count) frames")
+    }
+
+    /// The same thin link with tiles alongside: a quarter of it in datagrams (the share
+    /// `HostEngine.datagramPace` leaves them under a stack that paces, rust/quic alternating
+    /// video and datagram packets while both wait). Video keeps its time bound.
+    @Test func timeGateBoundsVideoLatencyWithTilesOnTheLink() throws {
+        nonisolated(unsafe) var c = VideoRateController()
+        nonisolated(unsafe) var lastHanded = 0
+        let tiles = 375_000 / 4
+        let res = try run(settleS: Double(ProcessInfo.processInfo.environment["GLASSACT_RIG_SETTLE"] ?? "") ?? 3,
+                          datagramBytesPerSecond: tiles) { backlog, host, now, handed in
+            c.noteHanded(handed - lastHanded)
+            lastHanded = handed
+            let q = host.transportRTT.map { $0.smoothedUS > $0.minUS ? $0.smoothedUS - $0.minUS : 0 }
+            _ = c.observe(nowUS: now, backlogBytes: backlog, networkQueueUS: q)
+            guard c.allowsFrame(backlogBytes: backlog) else { return 0 }
+            return c.bitrateCap.map { min(Self.frameBytes, max(2_000, $0 / 8 / 60)) } ?? Self.frameBytes
+        }
+        let scoredS = 6.0 - (Double(ProcessInfo.processInfo.environment["GLASSACT_RIG_SETTLE"] ?? "") ?? 3)
+        print("time gate with tiles: n=\(res.delays.count) video bytes=\(res.deliveredBytes) p50=\(p(res.delays, 50)) p95=\(p(res.delays, 95)) ms "
+              + "rate=\(c.rate) B/s; tiles offered \(tiles) B/s, delivered \(Int(Double(res.datagramBytes) / scoredS)) B/s")
+        #expect(p(res.delays, 95) < 500, "p95 one-way video delay \(p(res.delays, 95)) ms with tiles on the link")
+        // Tiles get through too: at least half what they offered over the scored span.
+        #expect(Double(res.datagramBytes) / scoredS > Double(tiles) / 2, "tiles delivered \(res.datagramBytes) B")
     }
 
     /// Regression: `videoBacklogBytes` must report only unsent/queued bytes, NOT bytes

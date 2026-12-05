@@ -148,6 +148,41 @@ import GlassActTestSupport
         #expect(h.canvasMatchesFrame())
     }
 
+    /// A rebuilt engine reads its own datagrams' departures. The transport
+    /// numbers every datagram the connection is handed and stamps when each
+    /// left (`datagramHandoffUS`); an engine rebuilt at 0 looked its first
+    /// batches up against the session's first datagrams, seconds old, and
+    /// those severe readings halved the governor toward its floor just as the
+    /// resized canvas needed its repaint.
+    @Test func aRebuiltEngineReadsItsOwnDepartures() {
+        var rng = SplitMix64(seed: 4_242)
+        var faults = FaultConfig.none
+        (faults.latencyMinUS, faults.latencyMaxUS) = (20_000, 20_000)
+        let h = Harness(width: 640, height: 384, faults: faults)
+        h.link.bottleneck = .init(bytesPerSecond: 20_000_000, bufferBytes: 8 << 20) // the transport paces and stamps
+        for _ in 0..<6 { // ~6 s of session: thousands of datagrams numbered and stamped
+            h.frame.fillRandom(&rng)
+            for _ in 0..<60 {
+                h.encodeFrame()
+                h.run(untilUS: h.now + 16_000)
+            }
+        }
+        #expect(h.settle())
+        let severe = h.host.stats.governorSevereCuts
+
+        h.reconfigure(width: 640, height: 360)
+        h.frame.fillRandom(&rng)
+        for _ in 0..<90 { // the repaint at the new size
+            h.encodeFrame()
+            h.run(untilUS: h.now + 16_000)
+        }
+        // (A stale stamp reads seconds of queue: a severe cut.)
+        #expect(h.host.stats.governorSevereCuts == severe,
+                "severe cuts after the rebuild: \(h.host.stats.governorSevereCuts - severe)")
+        #expect(h.settle())
+        #expect(h.canvasMatchesFrame())
+    }
+
     @Test func thePlaceholderIncludesTheVideoThatWasShowing() {
         let h = Harness(width: 512, height: 384, video: true)
         for i in stride(from: 0, to: h.frame.bytes.count, by: 4) {

@@ -458,6 +458,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         drive(untilUS: untilUS)
     }
     var lastFeedUS = link.nowUS
+    /// Captures fed while a video region was live (virtual), for frame → shown.
+    var fedWhileRegionUS: [UInt64] = []
     var lastDrainTickUS: UInt64 = 0
     var drainTicks = 0
     if !opts.has("no-app-drain") {
@@ -521,6 +523,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         lastFrame.withUnsafeMutableBytes { dst in
             dst.copyMemory(from: UnsafeRawBufferPointer(frameBuf))
         }
+        if host.activeVideoRegionCount > 0 { fedWhileRegionUS.append(link.nowUS) }
         let e0 = DispatchTime.now().uptimeNanoseconds
         host.encodeTick(frame: UnsafeRawBufferPointer(frameBuf), bytesPerRow: width * 4,
                         dirtyRects: rects.isEmpty ? nil : rects,
@@ -690,7 +693,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
           + "  video regions formed \(host.stats.videoRegionsFormed) dissolved \(host.stats.videoRegionsDissolved)"
           + "  rung " + (autoScaleUS.map { String(format: "%.1f s (", Double($0) / 1e6) + host.scaleReason + ")" } ?? "never"))
     if let model = link.modelSummary { print(model) }
-    print("  app drain ticks \(opts.has("no-app-drain") ? "off" : "\(drainTicks)")  governor samples ignored as no queue evidence \(host.governorIdleSamplesIgnored)")
+    print("  app drain ticks \(opts.has("no-app-drain") ? "off" : "\(drainTicks)")  governor samples ignored as no queue evidence \(host.governorIdleSamplesIgnored)"
+          + "  video regions formed on saturated ticks \(host.stats.videoSaturatedForms)")
     let exact = exactAfterUS.sorted()
     let exactP50 = exact.isEmpty ? "-" : "\(exact[exact.count / 2] / 1000) ms"
     let exactMax = exact.isEmpty ? "-" : "\(exact.last! / 1000) ms"
@@ -714,6 +718,11 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     """)
     if videoMode == "vt" || videoMode == "av1" || videoMode == "av1-hevc" || videoMode == "hybrid" || videoMode == "hybrid-hevc" {
         print(score.summary(videoBytes: host.stats.videoBytesSent))
+        let update = score.updateLatencies(fedUS: fedWhileRegionUS)
+        let seen = update.compactMap { $0 }.sorted()
+        func pct(_ p: Double) -> String { seen.isEmpty ? "-" : String(format: "%.0f ms", seen[min(seen.count - 1, Int(Double(seen.count) * p))]) }
+        print("  frame → shown (captures fed while a region was live, to the decode of the next frame the encoder got): "
+              + "p50 \(pct(0.5)) p95 \(pct(0.95)) (n \(update.count), never \(update.count - seen.count))")
         if score.rgbEvery > 0 { print(score.rgbSummary()) }
         print(score.decodeTimeSummary)
         if !ownDecoders.isEmpty {

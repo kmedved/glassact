@@ -76,6 +76,24 @@ final class ReplayVideoScore {
         if !pendingSubmits.isEmpty { pendingSubmits.removeFirst() }
     }
 
+    /// Each frame the Viewer decoded: when it was submitted and when decoded (virtual).
+    private var shown: [(submitUS: UInt64, decodeUS: UInt64)] = []
+
+    /// Frame → shown: for each capture fed while a region was live (`fedUS`, virtual), how long
+    /// until the Viewer decoded a frame submitted at or after it — the next one the encoder got,
+    /// whichever frames the send gate skipped in between. The g2g covers submitted frames only.
+    /// Nil where none followed.
+    func updateLatencies(fedUS: [UInt64]) -> [Double?] {
+        let byShown = shown.sorted { $0.submitUS < $1.submitUS }
+        var earliest = [UInt64](repeating: .max, count: byShown.count + 1)
+        for i in stride(from: byShown.count - 1, through: 0, by: -1) { earliest[i] = min(earliest[i + 1], byShown[i].decodeUS) }
+        return fedUS.map { t in
+            var lo = 0, hi = byShown.count
+            while lo < hi { let m = (lo + hi) / 2; if byShown[m].submitUS < t { lo = m + 1 } else { hi = m } }
+            return earliest[lo] == .max ? nil : Double(earliest[lo] &- t) / 1000
+        }
+    }
+
     /// Each frame the Viewer's decoder showed: its time in the decoder (real, ns; without the blit
     /// and the scoring its pixels go to), and whether it was a sync frame.
     private(set) var decodeTimes: [(ns: UInt64, sync: Bool)] = []
@@ -99,6 +117,7 @@ final class ReplayVideoScore {
         let h = Self.hash(data)
         guard let s = byHash.removeValue(forKey: h) else { return }
         g2g.append(Double(now() &- s.virtualUS) / 1000)
+        shown.append((s.virtualUS, now()))
         if var ref = s.bgra, let pixels { rgbScore(&ref, pixels, width: 2 * s.w, height: 2 * s.h, bytesPerRow: bytesPerRow) }
         guard let luma = s.luma, let pixels else { return }
         let got = Self.halfLuma(pixels, width: s.w * 2, height: s.h * 2, bytesPerRow: bytesPerRow)

@@ -95,13 +95,20 @@ extension HostEngine {
         // (A transport that doesn't pace releases everything at once.)
         // The transport's own stamp of when it left for the wire, where it
         // keeps one: a model of its pacer can't see stream bytes ahead of it
-        // on the stack's pacer, and that wait read as path delay.
+        // on the stack's pacer, and that wait read as path delay. Never one
+        // from before the batch was sent (`sendTimeUS` is stamped before the
+        // handoff): that's another datagram's, the count out of step.
         let index = batches[batchIdx].firstDatagramIndex &+ UInt64(d)
         let ownShareUS = UInt64(d + 1) &* batches[batchIdx].ownUS / UInt64(batches[batchIdx].dgramCnt)
-        let departUS = batches[batchIdx].paceRate == 0 ? batches[batchIdx].sendTimeUS
-            : transport.datagramHandoffUS(index: index)
-                ?? batches[batchIdx].sendTimeUS &+ batches[batchIdx].aheadUS
-                    &+ (ownShareUS > batches[batchIdx].burstCreditUS ? ownShareUS - batches[batchIdx].burstCreditUS : 0)
+        let departUS: UInt64
+        if batches[batchIdx].paceRate == 0 {
+            departUS = batches[batchIdx].sendTimeUS
+        } else if let stamp = transport.datagramHandoffUS(index: index), stamp >= batches[batchIdx].sendTimeUS {
+            departUS = stamp
+        } else {
+            departUS = batches[batchIdx].sendTimeUS &+ batches[batchIdx].aheadUS
+                &+ (ownShareUS > batches[batchIdx].burstCreditUS ? ownShareUS - batches[batchIdx].burstCreditUS : 0)
+        }
         let pathSample = Self.elapsedUS(lastControlNowUS, since: departUS)
         if pathSample < 60_000_000 {
             let (stretch, proven) = pathSampleEvidence(index: index, departUS: departUS)

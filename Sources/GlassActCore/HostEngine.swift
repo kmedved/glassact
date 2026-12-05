@@ -1142,8 +1142,19 @@ public final class HostEngine: @unchecked Sendable {
     /// canvas before it answers. Seeded from that exchange (205 ms live on a LAN
     /// at ~10 ms, #165), SRTT took ~20 s to decay, and the governor started over
     /// at a rate set by it (2.0 → 0.2 MB/s), so a resize's repaint took ~10 s.
+    ///
+    /// And where its datagrams stand in the transport's count: the transport
+    /// numbers every datagram the connection is handed (`datagramHandoffUS`),
+    /// and only engines hand it any, one at a time, so its count is this
+    /// engine's `datagramsHanded` only if this engine continues the last
+    /// one's. Restarted at 0, a rebuilt engine's first batches read the
+    /// departures of the session's first datagrams, 5–59 s old: severe
+    /// readings that halved the governor to its floor just as the resized
+    /// canvas needed its repaint. The busy-stretch and ACK history (§4.9)
+    /// is in that numbering, so it carries over with the governor.
     public func continueSession(from previous: HostEngine) {
         sessionOpen = previous.sessionOpen
+        datagramsHanded = previous.datagramsHanded
         if previous.sessionOpen {
             srttUS = previous.srttUS
             pingRTTLatestUS = previous.pingRTTLatestUS
@@ -1154,6 +1165,15 @@ public final class HostEngine: @unchecked Sendable {
             linkEstimate = previous.linkEstimate
             linkRoom = previous.linkRoom
             linkCarriedOver = true
+            lastDepartureUS = previous.lastDepartureUS
+            ackLogIndex = previous.ackLogIndex
+            ackLogUS = previous.ackLogUS
+            ackLogNext = previous.ackLogNext
+            stretchStartIndex = previous.stretchStartIndex
+            stretchStartUS = previous.stretchStartUS
+            stretchNext = previous.stretchNext
+            countedStretch = previous.countedStretch
+            countedStretchIndex = previous.countedStretchIndex
         }
         // (an encoder that stopped answering stays given up: a resize doesn't revive it)
         stalledVideoCodecs = previous.stalledVideoCodecs

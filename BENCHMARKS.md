@@ -502,6 +502,42 @@ is byte-identical; the mixed golden sends 87 more datagrams (+1 %), the
 start-up hold on 7 samples trailing a clean head under 20–80 ms jitter,
 canvas byte-identical.
 
+**Typing over video, and the rig's video delivery.** On 1b's first rig, typing
+with VideoToolbox on the 15 Mbit/s QUIC rows fell to ~25 frames in 25 s (400
+gate skips, g2g p95 1.6–2.3 s) where Wave 1 alone had 250–300 (hotspot-quic:
+the branch point 39 frames, p95 1.9 s; Wave 1 261, p95 171 ms). Bisected with
+switches, the rows recovered only with the QUIC model's video/datagram turns
+off; a packet trace showed three datagrams among a 650 KB frame's last
+packets ending it 2 ms after the viewer's RECEIVED report, while the model
+handed video over only as whole messages, so the first queued span read
+the 15 Mbit/s link as 9.3 Mbit/s, video's ceiling (0.9 × capacity) held it at
+8.4, and VideoToolbox, stamped with capture time, turned the skipped
+stretches into 1–4 MB frames about once a second. QUICTransport hands the
+Viewer stream bytes as they arrive; now the model does too (capacity reads
+15.0). Interleaved, 3 seeds × 3, against Wave 1 on the same model: ethernet-
+quic 266 vs 257 frames (g2g p95 158 vs 142 ms), hotspot-quic 286 vs 254 (154
+vs 243 ms). The trap itself predates this work: a capacity reading taken
+before the link filled caps video until the link fills again, which it
+then never does; with 6–8 4K VideoToolbox encodes at once every build falls
+into it on a third to two-thirds of runs (a follow-up: video should probe
+past a ceiling it isn't filling).
+
+**In-session rebuilds.** An engine rebuilt on the same transport
+(`continueSession`: per-window Aa, All Screens, a resize, the rung) now
+continues the transport's datagram count and the busy-stretch history;
+restarted at 0 it read the session's first departures, 5–59 s old, as a
+severe queue and halved the governor to its floor as the resized canvas
+needed its repaint. A handoff stamp older than its batch is ignored too.
+`InSessionResizeTests.aRebuiltEngineReadsItsOwnDepartures` (1 severe cut
+without either half of the fix).
+
+**Known regression, accepted for this fork's deploy (not upstream):**
+`GovernorTests.autoFollowsAHighLatencyLink` (175 ms, 250 KB/s): late mean
+rate 245 → 190 KB/s (−22 %), first flight 529 → 852 ms (its bar 1,000) — the
+one round trip of blindness per busy period the evidence rule allows.
+Follow-up: on a path whose round trip exceeds the 150 ms proof timeout, a
+continuous sender shouldn't go blind again once its stretch has started.
+
 **Known:** `hotspot typing mock` (InProcLink) seed 3 now collapses as seed 1
 does at the baseline (deferrals from the owed-pass cap count as "the
 limit"; a stretch can stay proven across gaps longer than the awake hold);

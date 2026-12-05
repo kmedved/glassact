@@ -71,7 +71,11 @@ extension InProcLink: ReplayLink {
 ///   stack's ceiling (`gq_set_max_pacing_rate`).
 /// - The bottleneck is drop-tail in bytes for every packet. Stream packets it drops are lost too:
 ///   found lost as RFC 9002 finds them (3 packets later, or 9/8 RTT; a PTO for a lost tail) and
-///   sent again. A stream's messages reach the Viewer whole and in order (head-of-line blocking).
+///   sent again. Stream bytes reach the Viewer in order (head-of-line blocking): control a whole
+///   message at a time, video packet by packet as QUICTransport hands rust/quic's stream reads
+///   over (`viewerReceiveStreamData`), so the Viewer's RECEIVED count moves as bytes arrive. Whole
+///   messages, a 650 KB frame landed in one RECEIVED report or the next on a 2 ms shift, and one
+///   1 s span read the 15 Mbit/s link as 9.3: video capped at 8.4 Mbit/s for the session.
 /// - `videoBacklogBytes` is the video the stack hasn't sent (new, or waiting to be sent again),
 ///   as QUICTransport counts it: video in flight isn't backlog.
 /// - `transportRTT` is QUIC's smoothed and minimum RTT, from per-packet ACKs.
@@ -192,10 +196,13 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
         /// Chunks found lost, to send again (oldest first).
         var retransmit: [Int] = []
         var retransmitHead = 0
-        /// Per chunk: its message and size, whether it arrived, whether the Host saw it acknowledged.
-        var chunkMessage: [Int] = [], chunkBytes: [Int] = []
+        /// Per chunk: its message, size and offset in it, whether it arrived, whether the Host saw
+        /// it acknowledged.
+        var chunkMessage: [Int] = [], chunkBytes: [Int] = [], chunkOffset: [Int] = []
         var chunkArrived: [Bool] = [], chunkAcked: [Bool] = []
         var nextDeliver = 0
+        /// Video: the next chunk to hand the Viewer (chunks are cut in stream order).
+        var nextDeliverChunk = 0
         /// New bytes plus bytes waiting to be sent again (QUICTransport's unsent count).
         var unsentBytes = 0
 
@@ -228,6 +235,7 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
             let c = chunkMessage.count
             chunkMessage.append(nextUnsent)
             chunkBytes.append(take)
+            chunkOffset.append(sentOfNext)
             chunkArrived.append(false)
             chunkAcked.append(false)
             unsentBytes -= take
@@ -734,6 +742,10 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     }
 
     private func deliverInOrder(_ kind: Kind) {
+        if kind == .video {
+            deliverVideoInOrder()
+            return
+        }
         let s = kind == .control ? control : video
         let epoch = videoEpoch
         while s.nextDeliver < s.size.count, s.received[s.nextDeliver] >= s.size[s.nextDeliver] {
@@ -746,6 +758,29 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
             } else {
                 videoDelayMS.append(Int((nowUS &- s.enqueuedUS[i]) / 1000))
                 viewer.onVideo(d)
+                if videoEpoch != epoch { return } // (a callback reset the stream)
+            }
+        }
+    }
+
+    /// Video bytes to the Viewer as they arrive in order, a chunk at a time; a message's delay
+    /// is taken when its last byte lands.
+    private func deliverVideoInOrder() {
+        let s = video
+        let epoch = videoEpoch
+        while s.nextDeliverChunk < s.chunkArrived.count, s.chunkArrived[s.nextDeliverChunk] {
+            let c = s.nextDeliverChunk
+            s.nextDeliverChunk += 1
+            let m = s.chunkMessage[c], off = s.chunkOffset[c], n = s.chunkBytes[c]
+            let d = s.data[m]
+            let whole = off + n >= s.size[m]
+            if whole {
+                s.data[m] = Data()
+                s.nextDeliver = m + 1
+                videoDelayMS.append(Int((nowUS &- s.enqueuedUS[m]) / 1000))
+            }
+            if n > 0 {
+                viewer.onVideo(d.subdata(in: (d.startIndex + off)..<(d.startIndex + off + n)))
                 if videoEpoch != epoch { return } // (a callback reset the stream)
             }
         }

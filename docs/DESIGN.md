@@ -1203,6 +1203,14 @@ session never redials.
   viewer rebuilds its canvas before it answers. Seeded from it (205 ms on a
   LAN at ~10 ms), SRTT took ~20 s to decay and the governor restarted at a
   rate set by it (2.0 → 0.2 MB/s), so a resize's repaint took ~10 s (#165).
+- And its place in the transport's datagram count: the transport numbers
+  every datagram the connection is handed and stamps when each left
+  (`datagramHandoffUS`, §4.9), so the rebuilt engine continues the last
+  one's count, with the busy-stretch and ACK history kept in it. Restarted at
+  0, its first batches read the session's first datagrams' departures,
+  seconds old, and cut the governor toward its floor right as the resized
+  canvas needed its repaint. A stamp from before a batch was sent is never
+  used: it's another datagram's.
 - **Virtual display** (mode 4):
   - Uses the CGVirtualDisplay SPI: HiDPI 2×, up to 3840×2400 pt, mirrored
     `.forAppOnly`, so macOS undoes it when the Host exits.
@@ -1583,7 +1591,11 @@ the same inputs give the same outputs.
   sets a link under 1 Mbit/s. The summary lists the first 12 still periods'
   times to exact in order, and when the final settle went quiet: its
   "exact after the last frame" is checked every 50 ms, and reads "never"
-  when the settle went quiet in between.
+  when the settle went quiet in between. `--quic-sender` models the QUIC
+  stack's sender instead of InProc's link (`ReplayLink.swift`): video
+  reaches the viewer packet by packet in order, as QUICTransport hands over
+  stream reads, so its RECEIVED count (§4.9) moves as bytes land. (InProc
+  hands over whole video messages.)
 - `synth`: synthetic traces. `--kind switch` is sparse typing, then a
   full-screen change (an app switch) and 3 s still, repeated: its still
   periods time each switch.
