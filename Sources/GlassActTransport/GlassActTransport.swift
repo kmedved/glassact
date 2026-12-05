@@ -52,6 +52,13 @@ public protocol GlassActTransport: AnyObject {
     /// it still waits, if it was dropped, if it's too old, or if the
     /// transport doesn't say. The engine's clock. Readable from any queue.
     func datagramHandoffUS(index: UInt64) -> UInt64?
+    /// Packets the transport's stack has declared lost on the connection
+    /// that carries the datagrams, so far (any packet: datagrams, streams,
+    /// control), or nil if it has no loss detection of its own. A datagram
+    /// the viewer never confirmed either was lost (the stack finds it so,
+    /// within a round trip or two) or is late (a stall), which the stack
+    /// doesn't count. Readable from any queue.
+    var stackLostPackets: Int? { get }
 }
 
 public extension GlassActTransport {
@@ -65,6 +72,7 @@ public extension GlassActTransport {
     var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? { nil }
     var stackPacingRate: Int? { nil }
     func datagramHandoffUS(index: UInt64) -> UInt64? { nil }
+    var stackLostPackets: Int? { nil }
 }
 
 /// When datagrams left a transport for the wire (`datagramHandoffUS`), as

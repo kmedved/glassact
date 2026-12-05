@@ -89,10 +89,20 @@ extension InProcLink: ReplayLink {
 ///   reorders them by several packets and would set off QUIC's 3-packet loss threshold);
 ///   `--reorder` still reorders, and `--drop` and `--dup` apply to datagrams as in `InProcLink`.
 ///   Streams cross at the mean latency.
+/// - `--stall-ms lo-hi` (with `--stall-every-ms lo-hi`): Wi-Fi stalls, both ways at once. What
+///   would reach either side during one waits for its end and arrives then, in order; nothing is
+///   lost (a 6 GHz LAN, 2026-12-05: the Host heard nothing from the Viewer for 0.4–1.6 s at a
+///   time, often in a session's first seconds, while the stack lost no packets).
+/// - A PTO declares lost only the packets the path dropped, at once (rust/quic's probes' ACK
+///   would show them missing a round trip later); what a stall or a queue holds stays in flight.
+///   Until Wave 3 a PTO declared everything it waited for lost, which freed the window and sent
+///   it again into every stall.
+/// - `stackLostPackets` counts what rust/quic would declare lost (`gq_path_stats`): what its loss
+///   detection (3 packets later, or 9/8 RTT) and a PTO find.
 ///
 /// Not modeled: QUIC's per-packet overhead, ACK frequency (every packet is acknowledged at
-/// once), PTO probes (a PTO declares what it waited for lost instead of probing), the Viewer's
-/// uplink, flow control. Virtual time, single-threaded, deterministic.
+/// once), the PTO's probe packets themselves, the Viewer's uplink, flow control. Virtual time,
+/// single-threaded, deterministic.
 final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     final class Side: GlassActTransport, @unchecked Sendable {
         weak var link: QUICSenderLink?
@@ -118,6 +128,54 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
         var stackPacingRate: Int? { isHost ? link?.stackPacingRate : nil }
         /// When the datagram left QUICTransport's ring for the stack, as QUICTransport stamps it.
         func datagramHandoffUS(index: UInt64) -> UInt64? { isHost ? link?.handoffLog.handoffUS(index: index) : nil }
+        /// Packets the stack has declared lost so far, as QUICTransport reports rust/quic's.
+        var stackLostPackets: Int? { isHost ? link?.stackLostPackets : nil }
+    }
+
+    /// `--stall-ms` / `--stall-every-ms`: when the path stalls (host time, µs). Stalls follow
+    /// each other `gap` apart, end to start (the first that far from 0), each lasting `length`;
+    /// drawn from their own seeded stream, so the other faults' sequences don't change.
+    struct Stalls {
+        let lengthUS: (lo: UInt64, hi: UInt64), gapUS: (lo: UInt64, hi: UInt64)
+        var rng: BenchRNG
+        private(set) var starts: [UInt64] = [], ends: [UInt64] = []
+        /// Stalls that held something back, and how many arrivals they held.
+        private(set) var hit: [Bool] = []
+        private(set) var held = 0
+
+        init(lengthUS: (lo: UInt64, hi: UInt64), gapUS: (lo: UInt64, hi: UInt64), seed: UInt64) {
+            self.lengthUS = lengthUS
+            self.gapUS = gapUS
+            rng = BenchRNG(seed: seed ^ 0x5354_414C_4C53_3031)
+        }
+
+        private mutating func draw(_ r: (lo: UInt64, hi: UInt64)) -> UInt64 {
+            r.hi > r.lo ? r.lo &+ rng.next() % (r.hi &- r.lo &+ 1) : r.lo
+        }
+
+        /// When something due at `t` gets through: the end of the stall `t` falls in, else `t`.
+        mutating func release(_ t: UInt64) -> UInt64 {
+            while ends.last.map({ $0 <= t }) ?? true {
+                let start = (ends.last ?? 0) &+ draw(gapUS)
+                starts.append(start)
+                ends.append(start &+ draw(lengthUS))
+                hit.append(false)
+            }
+            var i = starts.count - 1
+            while i >= 0 && starts[i] > t { i -= 1 }
+            guard i >= 0, t < ends[i] else { return t }
+            hit[i] = true
+            held += 1
+            return ends[i]
+        }
+
+        /// The stalls that held something back: count and lengths (ms).
+        var summary: String {
+            let lengths = zip(starts, ends).enumerated().filter { hit[$0.offset] }.map { Int(($0.element.1 - $0.element.0) / 1000) }
+            guard !lengths.isEmpty else { return "stalls 0" }
+            return "stalls \(lengths.count) (\(lengths.min()!)–\(lengths.max()!) ms; first at "
+                + String(format: "%.1f s", Double(starts[hit.firstIndex(of: true)!]) / 1e6) + ", \(held) arrivals held)"
+        }
     }
 
     enum Kind: UInt8 { case datagram, control, video }
@@ -296,6 +354,8 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
         var cwndLimited: Bool
         /// 0 in flight, 1 acknowledged, 2 declared lost.
         var state: UInt8 = 0
+        /// The path dropped it (the bottleneck, or `--drop`).
+        var dropped = false
     }
 
     private enum EventKind { case arrive, arriveCopy, ack, toHost, pacer, timer }
@@ -317,6 +377,7 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     let bufferBytes: Int
     let fixedCwnd: Int?
     let hostPowerSave: (minUS: UInt64, maxUS: UInt64)?
+    private var stalls: Stalls?
     static let mds = 1452
     static let streamPayload = 1200
     static let maxAckDelayUS: UInt64 = 25_000
@@ -396,6 +457,8 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     private var bottleneckDroppedStreamPackets = 0
     private var streamPacketsLost = 0, streamRetransmitted = 0, spuriousLosses = 0, ptos = 0
     private var pacingDroppedDatagrams = 0
+    /// What rust/quic would have declared lost (`gq_path_stats`' `lost_packets`).
+    private(set) var stackLostPackets = 0
     private var maxCwnd = 0, maxBurst = 0, burstAtUS: UInt64 = .max, burst = 0
     private var maxSmoothedRTT: UInt64 = 0
     private var oneWayMS: [Int] = []
@@ -403,8 +466,9 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     private var pendingDatagramArrivals = 0
 
     init(faults: FaultConfig, bytesPerSecond: Int, bufferBytes: Int, fixedCwnd: Int?,
-         hostPowerSave: (minUS: UInt64, maxUS: UInt64)?, stackPaces: Bool = false) {
+         hostPowerSave: (minUS: UInt64, maxUS: UInt64)?, stackPaces: Bool = false, stalls: Stalls? = nil) {
         self.faults = faults
+        self.stalls = stalls
         rate = bytesPerSecond
         self.bufferBytes = bufferBytes
         self.fixedCwnd = fixedCwnd
@@ -466,7 +530,7 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     fileprivate func send(_ kind: Kind, fromHost: Bool, _ data: Data) {
         guard fromHost else {
             // The Viewer's control (and anything else it sends) crosses back unthrottled.
-            var t = hostArrival(nowUS &+ meanLatencyUS)
+            var t = stalled(hostArrival(nowUS &+ meanLatencyUS))
             t = max(t, lastControlToHostUS)
             lastControlToHostUS = t
             schedule(Event(t: t, seq: 0, kind: .toHost, pn: -1, data: data, channel: kind))
@@ -616,13 +680,14 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
             } else {
                 bottleneckDroppedStreamPackets += 1
             }
+            packets[pn].dropped = true
             return
         }
         bottleneckFreeUS = max(nowUS, bottleneckFreeUS) &+ UInt64(size) * 1_000_000 / UInt64(rate)
         if kind != .datagram {
             let t = max(bottleneckFreeUS &+ meanLatencyUS, lastPathArrivalUS)
             lastPathArrivalUS = t
-            let arrive = viewerArrival(t)
+            let arrive = stalled(viewerArrival(t))
             schedule(Event(t: arrive, seq: 0, kind: .arrive, pn: pn, data: nil, channel: kind))
             return
         }
@@ -630,6 +695,7 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
         if faults.dropPermille > 0 && Int(rng.next() % 1000) < faults.dropPermille {
             droppedDatagrams += 1
             datagramPayloads[item] = nil
+            packets[pn].dropped = true
             return
         }
         var copies = 1
@@ -644,7 +710,7 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
             if faults.reorderPermille > 0 && Int(rng.next() % 1000) < faults.reorderPermille {
                 t &+= uniform(&rng, 0, faults.reorderExtraMaxUS)
             }
-            t = viewerArrival(t)
+            t = stalled(viewerArrival(t))
             pendingDatagramArrivals += 1
             schedule(Event(t: t, seq: 0, kind: copy == 0 ? .arrive : .arriveCopy, pn: pn, data: nil, channel: .datagram))
         }
@@ -652,6 +718,11 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
 
     private func uniform(_ r: inout BenchRNG, _ lo: UInt64, _ hi: UInt64) -> UInt64 {
         hi > lo ? lo &+ r.next() % (hi &- lo &+ 1) : lo
+    }
+
+    /// `--stall-ms`: what is due at either side during a stall arrives at its end.
+    private func stalled(_ t: UInt64) -> UInt64 {
+        stalls == nil ? t : stalls!.release(t)
     }
 
     // MARK: Power save
@@ -735,7 +806,7 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
                 deliverInOrder(p.kind)
             }
         }
-        var t = hostArrival(nowUS &+ meanLatencyUS)
+        var t = stalled(hostArrival(nowUS &+ meanLatencyUS))
         t = max(t, lastAckToHostUS)
         lastAckToHostUS = t
         schedule(Event(t: t, seq: 0, kind: .ack, pn: e.pn, data: nil, channel: p.kind))
@@ -843,6 +914,7 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
         while i < largest {
             if packets[i].state == 0 {
                 if packets[i].sentUS <= lostBefore || largest >= i + 3 {
+                    stackLostPackets += 1
                     declareLost(i)
                 } else {
                     let t = packets[i].sentUS &+ delay
@@ -889,15 +961,23 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
         if let t = lossTimeUS, nowUS >= t {
             detectLost()
         } else if inFlight > 0, nowUS >= lastAckElicitingUS &+ ptoUS {
-            // PTO: what it waited for is declared lost and goes again (rust/quic probes instead).
+            // PTO: rust/quic sends two probes past the window and declares nothing lost; their
+            // ACK then shows what the path dropped, declared lost here at once (and sent again).
+            // What a stall or a queue holds stays in flight, the window full: declared lost too, a
+            // 1 s stall freed the window every PTO and the model sent ~2 windows into each stall
+            // (the pre-Wave 3 model; its spurious losses).
             ptos += 1
             let cutoff = nowUS &- ptoUS
             var i = firstOutstanding
             while i < packets.count && packets[i].sentUS <= cutoff {
-                if packets[i].state == 0 { declareLost(i) }
+                if packets[i].state == 0 && packets[i].dropped {
+                    stackLostPackets += 1
+                    declareLost(i)
+                }
                 i += 1
             }
             ptoCount += 1
+            lastAckElicitingUS = nowUS // (the probes went now: the next PTO counts from them)
         }
         pump()
     }
@@ -955,7 +1035,7 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
             + String(format: "(%.1f %%: ", lossPct)
             + "\(bottleneckDroppedStreamPackets) stream, \(bottleneckDroppedDatagrams) datagram)  "
             + "stream packets lost \(streamPacketsLost), sent again \(streamRetransmitted), spurious \(spuriousLosses), PTOs \(ptos)  "
-            + "pacer dropped \(pacingDroppedDatagrams)\n"
+            + "pacer dropped \(pacingDroppedDatagrams)  stack declared lost \(stackLostPackets)\n"
             + "  quic window: " + (fixedCwnd.map { "fixed \(formatBytes($0))" }
                 ?? "DeliveryRate end \(formatBytes(cc.cwnd)) max \(formatBytes(maxCwnd)), max_bw "
                 + String(format: "%.1f Mbit/s", Double(cc.maxBW * 8) / 1e6) + ", \(cc.filled ? "filled" : "startup")")
@@ -964,5 +1044,6 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
             + (stackPacer.map { String(format: "  stack pacer: rate end %.1f Mbit/s, burst ", Double($0.rate * 8) / 1e6) + formatBytes($0.burst) } ?? "")
             + "\n  one-way packet delay (ms): p50 \(pct(oneWayMS, 0.5)) p95 \(pct(oneWayMS, 0.95)) max \(pct(oneWayMS, 1))  "
             + "video message delay, handed to delivered (ms): p50 \(pct(videoDelayMS, 0.5)) p95 \(pct(videoDelayMS, 0.95)) max \(pct(videoDelayMS, 1)) (\(videoDelayMS.count) messages)"
+            + (stalls.map { "\n  path " + $0.summary } ?? "")
     }
 }

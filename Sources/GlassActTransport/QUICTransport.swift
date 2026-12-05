@@ -192,6 +192,8 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     private let rttSmoothedUS = Atomic<UInt64>(0)
     private let rttMinUS = Atomic<UInt64>(0)
     private let pathStatsState = Mutex<QUICPathStats?>(nil)
+    /// `stackLostPackets` (−1: none to report).
+    private let stackLostAtomic = Atomic<Int>(-1)
 
     // Video stream (§3.7): opened lazily by the host on first sendVideo; the
     // viewer adopts the inbound stream whose first byte is the preamble.
@@ -656,6 +658,13 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     /// rust/quic's pacer rate (`gq_path_stats`), as of the last step.
     public var stackPacingRate: Int? { pathStats.flatMap { $0.pacingRate > 0 ? $0.pacingRate : nil } }
     public func datagramHandoffUS(index: UInt64) -> UInt64? { handoffLog.withLock { $0.handoffUS(index: index) } }
+    /// rust/quic's declared-lost count (`gq_path_stats`), as of the last
+    /// step: on one connection only, where it is the datagrams' own (the
+    /// legacy tunnel's stats are its control connection's).
+    public var stackLostPackets: Int? {
+        let lost = stackLostAtomic.load(ordering: .relaxed)
+        return lost >= 0 ? lost : nil
+    }
 
     public var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? {
         let smoothed = rttSmoothedUS.load(ordering: .relaxed)
@@ -1250,6 +1259,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
                                       cwnd: Int(p.cwnd), bytesInFlight: Int(p.bytes_in_flight),
                                       lostPackets: Int(p.lost_packets), packetsSent: Int(p.packets_sent))
             pathStatsState.withLock { $0 = stats }
+            stackLostAtomic.store(oneConnection ? stats.lostPackets : -1, ordering: .relaxed)
         }
         if let vidID = videoStreamID {
             streamUnsentVideoAtomic.store(Int(conn.streamUnsent(vidID)), ordering: .relaxed)

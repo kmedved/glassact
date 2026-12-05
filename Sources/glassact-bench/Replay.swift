@@ -10,7 +10,8 @@ private let loopOnlyFlags = ["drop", "dup", "reorder", "latency", "seed", "video
                              "fault-decode", "fault-reset", "fault-dissolve", "check-pictures",
                              "no-check-pictures", "fault-reset-untold", "decoder", "chroma", "score-rgb-every",
                              "power-save", "power-save-idle-ms", "pause-at", "pause-s", "repeat",
-                             "quic-sender", "quic-cwnd-kb", "power-save-host", "quic-pacer", "link-kbit", "no-app-drain"]
+                             "quic-sender", "quic-cwnd-kb", "power-save-host", "quic-pacer", "link-kbit", "no-app-drain",
+                             "stall-ms", "stall-every-ms"]
 
 let replayCommand = Command(
     name: "replay",
@@ -33,6 +34,8 @@ let replayCommand = Command(
         .bool("quic-pacer", "loop, --quic-sender: the stack paces its packets too, as rust/quic's Pacer does from Wave 1 (1.25 × its bandwidth estimate, a 4 ms burst within 16–256 KB; control may borrow a burst)"),
         .int("quic-cwnd-kb", "<n>", 4...1_000_000, "loop, --quic-sender: a fixed congestion window of n KB in place of DeliveryRate's"),
         .span("power-save-host", "<lo-hi>", "loop, --quic-sender: Wi-Fi power save on the Host's downlink — once it has sent and received nothing for --power-save-idle-ms, what reaches it (ACKs, the Viewer's control) waits lo-hi ms for its radio"),
+        .span("stall-ms", "<lo-hi>", "loop, --quic-sender: Wi-Fi stalls of lo-hi ms, both ways at once — what would reach either side meanwhile waits for the stall's end and arrives then, in order, nothing lost (a 6 GHz LAN's 0.4–1.6 s silences)"),
+        .span("stall-every-ms", "<lo-hi>", "loop, --stall-ms: lo-hi ms from one stall's end to the next one's start, the first that far into the session (default 1500-6000)"),
         .int("pause-at", "<s>", 0...86_400, "loop: the Viewer's window hides at this second of the trace (PAUSE_HINT, §4.10), for --pause-s, then shows again"),
         .int("pause-s", "<n>", 1...86_400, "loop, --pause-at: how long the Viewer stays paused, virtual seconds (default 120)"),
         .int("repeat", "<n>", 1...100, "loop: play the trace n times over, end to end, as one longer session (default 1)"),
@@ -99,8 +102,11 @@ let replayCommand = Command(
             if opts.has("link-mbit") && opts.has("link-kbit") {
                 throw UsageError(message: "--link-mbit or --link-kbit, not both", command: opts.command)
             }
-            if let flag = ["quic-cwnd-kb", "power-save-host", "quic-pacer"].first(where: { opts.has($0) }), !opts.has("quic-sender") {
+            if let flag = ["quic-cwnd-kb", "power-save-host", "quic-pacer", "stall-ms"].first(where: { opts.has($0) }), !opts.has("quic-sender") {
                 throw UsageError(message: "--\(flag) only applies with --quic-sender", command: opts.command)
+            }
+            if opts.has("stall-every-ms") && !opts.has("stall-ms") {
+                throw UsageError(message: "--stall-every-ms only applies with --stall-ms", command: opts.command)
             }
             return
         }

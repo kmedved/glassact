@@ -45,7 +45,13 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         link = QUICSenderLink(faults: faults, bytesPerSecond: rate, bufferBytes: rate * bufferMS / 1000,
                               fixedCwnd: opts.has("quic-cwnd-kb") ? opts.int("quic-cwnd-kb", 128) * 1024 : nil,
                               hostPowerSave: hostWake.map { (UInt64($0.lo) * 1000, UInt64($0.hi) * 1000) },
-                              stackPaces: opts.has("quic-pacer"))
+                              stackPaces: opts.has("quic-pacer"),
+                              stalls: opts.span("stall-ms").map { stall in
+                                  let every = opts.span("stall-every-ms") ?? (1500, 6000)
+                                  return QUICSenderLink.Stalls(
+                                      lengthUS: (UInt64(stall.lo) * 1000, UInt64(stall.hi) * 1000),
+                                      gapUS: (UInt64(every.lo) * 1000, UInt64(every.hi) * 1000), seed: faults.seed)
+                              })
     } else {
         let inProc = InProcLink(faults: faults)
         if hasLink {
