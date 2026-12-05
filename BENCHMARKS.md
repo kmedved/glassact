@@ -353,6 +353,8 @@ the numbers and the reasoning.
 | A still region held 30 s with one re-sharpen (`settleHold`) | built, off | hotspot InProc panel vt exact 3.05 → 5.55 s, desk vt rung 2/3, panel mock rung 1/3 (off: 2.90 s, 0/3, 0/3); without the re-sharpen panel mock still fired 1/3 | [entry](#still-region-settle-a-record-gate-that-reads-the-path-now-the-hold-off-darko-display-fork-wave-2b-2026-12-05) |
 | Video stamps a gap of at most 70 ms past the last frame while the link has room (`VideoPTSClock`) | kept | typing vt degraded runs 10/36 → 0/36, worst g2g p95 1347 → 253 ms; per-frame hq p95 +38 ms vs Wave 1's good runs; thin links unchanged | [entry](#video-stamps-a-capped-gap-on-a-roomy-link-the-datagram-share-caps-the-rate-not-the-estimate-darko-display-fork-wave-2-2026-12-05) |
 | VideoToolbox: QP ceiling off; DataRateLimits 0.1 / 0.25 s; a 250 ms stamp cap; clamped (catch-up) stamps | rejected | degraded runs 9 [7], 9 [5], 4 [5], 7 [7]; clamped stamps gave catch-up frames ~3× their bits | [entry](#video-stamps-a-capped-gap-on-a-roomy-link-the-datagram-share-caps-the-rate-not-the-estimate-darko-display-fork-wave-2-2026-12-05) |
+| rust/quic DeliveryRate: ACK-aggregation allowance after startup, estimate-rate pacing above the base window, overestimate avoidance, an overflow loss guard | kept | jittery LAN 0.13 → 8.7 MB/s (10.8–11.1 between stalls); cellular steady drops 14 → 11, goodput +14 %, frame p95 372 → 304 ms; a hard rate drop on a steady link spills once (36 → 112, 14 → 85) | [entry](#jittery-wi-fi-lan-deliveryrate-covers-ack-aggregation-darko-display-fork-wave-3-2026-12-05) |
+| A Wi-Fi stall is neither loss nor a queue nor a thin link: the pace and the governor's timeout count only loss the stack declared; ≥ 400 ms of viewer silence with re-ACKs due is a stall; the thin-link rung counts only fresh queued spans (revisits the row below); a window that drained nothing measures nothing | kept | lan-quic-stall rung 7/20 → 0/20; 72-run sweep rung 22/72 → 1/72, governor p50 1.62 → 14.06 MB/s; InProc tiles-only thin rows fire later (9–14 → 16–43 s), QUIC rows unchanged | [entry](#wi-fi-stalls-neither-loss-nor-a-queue-nor-a-thin-link-darko-display-fork-wave-3-2026-12-05) |
 | Rung counts only seconds with a new link reading | rejected | the same fixes cover #144; on the 1 Mbit cursor-drag true positive it fired 7.2 → 9.2 s (the rig's reports come in bursts) | [entry](#a-jittery-lan-the-tile-governors-ratchet-and-the-rungs-false-scale-down-143-144-2026-11-20) |
 | No span across a gap of > 1 s between the viewer's reports | rejected | the 1 Mbit cursor-drag true positive went 7.2 → 17.2 s: on a thin link bytes can land in bursts more than a second apart | [entry](#a-jittery-lan-the-tile-governors-ratchet-and-the-rungs-false-scale-down-143-144-2026-11-20) |
 | Datagram pacing, then adaptive pace | kept | 6 loopback rounds ~28 s → ~11 s with 0 lost | [pacing](#datagram-pacing-burst-loss-at-the-viewers-receive-buffer-2026-09-27), [adaptive](#adaptive-datagram-pacing-2026-09-27), [cold start](#cold-start-phantom-loss-stale-send-stamps--pacer-overflow-2026-09-27) |
@@ -412,6 +414,130 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Wi-Fi stalls: neither loss, nor a queue, nor a thin link (darko-display fork, Wave 3) (2026-12-05)
+
+Live, Mac Studio → MacBook Air, both on 6 GHz Wi-Fi over Tailscale (direct): ping min 8–9 ms,
+p95 35–400 ms, and 0.4–1.6 s stalls ("after 450–1500 ms of Viewer silence"), while rust/quic
+lost nothing (`qloss 0/N`). Within seconds of connecting the datagram pace fell from 50 to
+2–3 MB/s (each stall resolved a batch 50–80 % unconfirmed, read as loss), and under the stack
+that pace is the whole connection's ceiling: video under 1 Mbit/s on a LAN. The tile governor
+went 3.2 → 0.3 → 0.0 MB/s, and the rung's thin-link rule halved the capture 6–8 s in (2 of 2
+sessions) on one stall's queued span, counted 5 s in a row from the 10 s capacity maximum.
+Chrome Remote Desktop runs on the same Wi-Fi at full resolution.
+
+**The changes:**
+- `PaceController`: where the transport's stack counts the packets it declared lost
+  (`stackLostPackets`, rust/quic's `gq_path_stats`, read at a batch's send and resolution),
+  only the unconfirmed datagrams it corroborates count. Over 10 % unconfirmed and no more than
+  that corroborated is a stall: it holds, neither cutting nor probing. No stack count: as before.
+- `SendGovernor`: the timeout loss event counts the same corroborated loss. A stall is
+  detected as ≥ 400 ms without a word from the viewer while its 100 ms re-ACKs are due (an
+  ACKed batch sent in the last 4.5 s; a downlink queue doesn't silence the uplink); a path
+  sample in flight across it is ignored. Its burst read the stall's length as a severe queue.
+- `ScalePressure`: the thin-link rule counts a second only with a new queued span
+  (`LinkEstimate.queuedSamples`), as the video rule counts only fresh measurements. This
+  revisits "Rung counts only seconds with a new link reading" (rejected 2026-11-20: "the same
+  fixes cover #144", a true positive 7.2 → 9.2 s): live, they didn't cover it.
+- `VideoRateController`: a backlogged window that drained under two packets measures nothing
+  (counted, a stall read the link as 0 bit/s and fired the thin-video rule).
+- The pace stays the stack's ceiling for video too (the viewer's receive buffer); with the
+  ceiling lifted, 43/43 -quic tiles/mock row groups read the same.
+
+**Rig** (`bench-hotspot.sh`, `QUIC_EXTRA=--quic-pacer`, M5 Max; before = 40d76c2's engine on the
+same model). New: `replay --stall-ms lo-hi --stall-every-ms lo-hi` (both ways, nothing lost), and
+the QUIC model's PTO declares lost only what the path dropped (it had declared everything in
+flight lost, refilling the window into every stall). New row `lan-quic-stall`: `--latency 4-40
+--link-mbit 1000 --link-buffer-ms 16 --quic-sender --power-save 10-120 --power-save-host 10-120
+--stall-ms 400-1600 --stall-every-ms 800-3000` (medians across seeds):
+
+| lan-quic-stall | rung | governor p10/p50 MB/s | pace p50 MB/s | exact after last (ms) |
+|---|---|---|---|---|
+| desk tiles | 2/3 → 0/3 | 0.16/0.84 → 0.84/1.68 | 50 | 150 (max 3250) → 150 (max 250) |
+| desk vt | 1/1 → 0/1 | 0.68/4.0 → 0.34/4.0 | 40.7 → 50 | 1750 → 1744 |
+| panel tiles | 1/3 → 0/3 | 0.21/3.14 → 6.28/17.0 | 10 → 50 | 550 (max 10200) → 100 (max 150) |
+| typing tiles | 3/3 → 0/3 | 0.03/0.19 → 0.40/0.98 | 50 | 10050 → 96 |
+| typing mock | 0/3 | 0.37/4.0 → 12.5/49.7 | 25 → 49.9 | 1950 → 2050 |
+| typing vt | 0/1 | 0.04/0.10 → 0.03/0.12 | 49.9 | 12900 → 1950 |
+
+Desk and panel mock: rung 0/3 both, exact equal (desk s1 never → 1744 ms). A 72-run sweep (2–30
+and 4–40 ms, desk/typing/panel, tiles/mock, 6 seeds): rung 22/72 → 1/72, governor p50 median
+1.62 → 14.06 MB/s (min 0.03 → 0.26), pace p10 median 41 → 49 MB/s, exact after last p90 10.6 →
+2.0 s. VT on stalls (typing/desk, 18 runs): rung 5/18 → 0/18, exact after last > 8 s 4/18 →
+0/18; frames (typing median 148 → 142) and g2g p50 (58 → 59 ms) about even.
+
+Every deterministic standard row is identical before and after. Over 10 % worse, with reasons:
+the InProc tiles-only thin rows fire later (thinrtt-1m desk 9.2 → 16.2 s, typing 11.2 → 29.2 s;
+thinrtt-300k desk 11.2 → 23.2 s, typing 14.2 → 43.2 s), on slow ACKs, because their thin-link
+evidence was one near-zero queued span counted 5 s; the QUIC model's versions are unchanged
+(6.2–7.2 s). truepos video-4k (InProc) 6.2 → 7.2 s via the video rule. `PowerSaveRungTests`'
+jitter-free 1 Mbit/s case fires at 10 s, not 6 (one queued span all run; dozing 0.7 still
+6–8 s). Against Wave 2b's numbers (`bench-w2b-nohold`) the -quic rows that moved did so on the
+model's PTO fix alone (hotspot-quic switch exact 150 → 50 ms, desk mock +7 % MB, lan-quic-ps desk
+mock exact 1488 → 1100 ms); the rest is VT noise.
+
+Rejected: spans with a delivery gap aren't capacity (fewer stall readings, but on the stall rows
+capacity fell 32 → 3.7 Mbit/s median, a lower video ceiling); governor delay cuts only on ≥ 4
+samples over 150 ms (the same rig result, but it drops the single-sample cuts 14
+SendGovernorTests pin). Known: video still backs off on the post-stall SRTT spike (5–18
+backoffs a VT stall run); on some VT stall runs the governor sits at 0.03–0.19 MB/s after
+building-queue cuts and its ×1.25 regrowth. Tests: `PathStallTests` (4),
+`PaceControllerTests.aStallHoldsThePaceRealLossStillCuts`, `ScalePressureTests` (fresh readings,
+one queued span).
+
+### Jittery Wi-Fi LAN: DeliveryRate covers ACK aggregation (darko-display fork, Wave 3) (2026-12-05)
+
+Live on home Wi-Fi (Mac Studio → MacBook Air over Tailscale, both radios on 6 GHz; ping min 8 ms,
+median 13–50 ms, 0.4–1.6 s stalls) a tile burst took the stack's estimate from 3–5 MB/s to 0.48 MB/s
+in 2 s, then 0.12–0.35 MB/s with cwnd 4–5 KB (the floor) for the rest of the run, 0 lost. Cause: the
+window, 2 × bw × min RTT, delivers window / RTT a round; with srtt 2.5–5 × min RTT (power-save ACK
+holds) every window-limited sample is under the estimate, the max filter ages the high ones out,
+and it spirals; startup latches low the same way. It needs a link well above the estimate (where
+samples read the bottleneck, it holds). The Host's ceiling doesn't ratchet it: ceiling-held sends
+stay under half the window, so they're app-limited (8 s at 1 MB/s across a stall: estimate held,
+back at the link 1 s after the lift).
+
+**The changes** (rust/quic): after startup the window adds BBR's `extra_acked` (10-round max, ≤ 50 ms
+at the estimate, ≤ the window it was measured with); above the base window the pacer sends at the
+estimate (1.25 × one round in 8, every round while the estimate grows ≥ 10 % a cycle); the pacing
+floor ignores the allowance; QUICHE's overestimate avoidance caps samples above the estimate at the
+ACK rate since their aggregation epoch began (epochs end after a round); a round losing > 10 % and
+≥ 8 packets with the allowance in use turns it off for the connection; the window shrinks no faster
+than ACKs free it, and `datagram_room` counts 16 B more per queued datagram.
+
+`sim::run_wan` gains `WanConfig::jittery_lan()` (8 ms RTT, 12.5 MB/s, 4 MB buffer, both radios
+dozing 10–40 ms between 2–10 ms awake, a 0.4–1.6 s stall every 3–8 s, backlogged), stalls, a
+Viewer-side doze, a pacing ceiling, random loss and a time series. Jittery LAN, 5 seeds × 20 s:
+0.13 → 8.7 MB/s overall (unpaced before: 0.17–0.34), 10.8–11.1 MB/s between stalls (87–89 % of
+the link), estimate ≥ 11.3 MB/s after 3 s (before: at the floor from 1.1 s); control p50 33 → 56
+ms. With 1–3 % random loss it keeps 7.9–9.1 MB/s.
+
+Measured cellular path (`wan pace 5`, before → after):
+
+| scenario | drops | goodput kB/s | control p50/p95 ms | frame p95 ms |
+|---|---|---|---|---|
+| steady | 14 → 11 | 1314 → 1495 | 61/144 → 67/146 | 372 → 304 |
+| ±50 % | 232 → 215 | 1386 → 1373 | 72/160 → 71/159 | 397 → 392 |
+| 1.5 s stall | 36 → 112 | 1235 → 1297 | 64/748 → 66/740 | 442 → 417 |
+| stall, ±50 % | 273 → 252 | 1302 → 1298 | 78/773 → 77/769 | 447 → 453 |
+| half-rate step | 14 → 85 | 1164 → 1208 | 67/155 → 69/159 | 716 → 744 |
+| step, ±50 % | 247 → 248 | 1210 → 1210 | 78/176 → 78/175 | 735 → 750 |
+| step + stall | 14 → 85 | 1130 → 1171 | 71/680 → 73/682 | 714 → 779 |
+| both, ±50 % | 264 → 256 | 1176 → 1178 | 84/701 → 85/687 | 814 → 802 |
+
+The stall/step rows on a steady link are the cost: one spill when the rate drops, then the guard
+turns the allowance off. The estimate's peak on the steady path is 2.04–2.53 → 1.87–1.88 MB/s
+(link 1.875). Datagrams' share while a frame drains 23 → 15 % at the same delay (p95 201 → 194 ms,
+10 seeds). Loopback flood and stream unchanged.
+
+Measured and rejected: the allowance in startup (cellular window 240–300 KB, 28–100 drops at
+startup); the allowance with constant 1.25 × pacing (cellular drops 14 → 588); 1.0 × above base
+without probing (LAN stuck at 4 MB/s); overestimate avoidance that lowers samples (a stall anchors
+the estimate at 0.43 MB/s); a 2 % loss guard (0.5 % random loss collapses the LAN); 10 % without the
+8-packet minimum (2 of 5 LAN seeds at 2 % loss); back-off re-enabling after 16–1024 rounds
+(cellular drops 1.4–2.8×); a 100 ms cap (more spill, no LAN gain); an allowance of
+bw × (srtt − 2 × min RTT) (LAN stalls at 1.4–4.7 MB/s); a drain round after probes (no effect);
+gating ceiling-held samples as app-limited (no effect).
 
 ### Still-region settle: a record gate that reads the path now; the hold off (darko-display fork, Wave 2b) (2026-12-05)
 
