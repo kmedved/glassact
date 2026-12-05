@@ -475,6 +475,14 @@ public final class HostEngine: @unchecked Sendable {
     var regionQuietTicks = 0
     /// Post-motion settle of the live region (§4.6; HostEngine+Video.swift).
     var regionSettle = RegionSettle()
+    /// Whether a costly still period holds its region, and re-sharpens it
+    /// (§4.6 "Settling a still region"). Off: on the hotspot rig (BENCHMARKS,
+    /// Wave 2b) the held region's re-sharpen and its records under live video
+    /// settled the InProc rows later than a dissolve's repaint (panel vt
+    /// 1.55 s → 5.9 s held, 3.2 s not; after4 1.55 s), and the held region
+    /// fired the thin-link rung on 15 Mbit/s (desk vt 2/3 runs, 0/3 not).
+    /// Its records, gate and backoff cap run either way. Tests turn it on.
+    var settleHold = false
     /// A full-screen region is media browsing until proven otherwise: it
     /// starts with gap-surviving patience (measured: starting at a 30-tick
     /// limit leaves ~800 MB of uncovered transitions on the photos trace
@@ -1406,7 +1414,7 @@ public final class HostEngine: @unchecked Sendable {
     /// smoothed RTT stood at 100–150 ms, and the thin-link rule waited
     /// 19 s instead of 9 for a queued span.
     func pathStandingQueueUS(nowUS: UInt64) -> UInt64? {
-        (regionActive ? videoRate.standingQueueUS(nowUS: lastEncodeNowUS) : nil) ?? videoSmoothedQueueUS
+        (regionActive ? videoRate.standingQueueUS(nowUS: nowUS) : nil) ?? videoSmoothedQueueUS
     }
 
     /// Is the path queued, for a RECEIVED report (§4.9)? A queue that stands

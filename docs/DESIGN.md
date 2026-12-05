@@ -762,9 +762,10 @@ first negotiated codec whose encoder starts; START carries its id.
     counts as quiet, so typing returns to tiles — at once when every tile
     is already back on its exact copy (the dissolve then costs only that
     frame's tiles);
-  - a still region whose settle is costly is held instead (below), up to
-    30 s after its last motion; a frame touching fewer than 32 tiles ends the
-    hold;
+  - with the hold on (`settleHold`; off by default, below), a still region
+    whose settle is costly is held instead, up to 30 s (wall time) after its
+    last motion, or until it stops converging; a frame touching fewer than
+    32 tiles ends the hold;
   - after 30 empty encodes, frames before START without the config START
     needs (the first frame, which carries it, failed) counting as empty: each
     predicts from a frame the viewer never gets;
@@ -892,27 +893,52 @@ latency only while the encoder is behind.
 - If a tile is re-claimed within 10 s of its record, its backoff doubles
   (within 3 s after a costly still period: a held region carries scroll,
   read, scroll, and a record that kept its tile exact for seconds wasn't
-  thrown away; a slideshow's 2 s pages still back off).
+  thrown away; a slideshow's 2 s pages still back off). A costly still
+  period's record waits out the backoff only up to the region's quiet limit
+  (2.1 s, or 6.3 s; held, the one the hold replaced): the dissolve would
+  have repainted the tile by then.
 
 **Settling a still region** (`settleStillRegion`): once the region has had
 no change of ≥ 32 tiles for 1 s, a pass runs from `tick` while no capture
 comes (`serviceStillRegion`, ~30 Hz, after 100 ms without an encode tick; a
 still screen sends no captures, and the app's drain ticks run only while
 tile work waits). It reveals what the canvas holds, and once per still
-period judges the settle's cost at the tile path's rate: the still tiles'
-repaint (tiles left × the session's mean bytes a tile ÷ the governor's
-rate) and a re-formation's keyframe (the session's mean sync frame ÷ that
-rate). If either takes ≥ 0.5 s the settle is costly (a WAN; measured cost,
-not RTT):
+period judges the settle's cost: the still tiles' repaint (tiles left × the
+session's mean bytes a tile ÷ the governor's rate, as the transport paces it
+now) and a re-formation's keyframe (the session's mean sync frame ÷ the
+video stream's rate: the link estimate, else the video gate's; unknown, it
+doesn't count). If either takes ≥ 0.5 s the settle is costly (a WAN;
+measured cost, not RTT):
 - its still tiles go back by lossless records from 1 s on — owed tile work,
-  paced by the governor, none scheduled while the path holds a standing
-  queue ≥ 60 ms — which also wakes the app's drain;
-- one re-sharpening keyframe goes first when the records take ≥ 1 s and
+  paced by the governor, which also wakes the app's drain. None are
+  scheduled while the path holds a standing queue ≥ 60 ms, read when they
+  would be scheduled: with nothing of the session's queued (no open batch,
+  no datagram or video waiting to send) there is nothing to wait for;
+  otherwise the governor's current reading, else video's, else none. (A
+  reading frozen at the last capture once held every record back for the
+  whole hold.);
+- the region dissolves at its quiet limit as before; its repaint finishes
+  what the records started, and records in flight then land instead of
+  going again (Overlay). The `region settle` trace carries the records
+  scheduled and blocked and the gate's reading.
+
+The hold (`settleHold`) is off by default: on the hotspot rig it settled
+later than the dissolve's repaint (its re-sharpen and its records competing
+with live video) and fired the thin-link rung on a 15 Mbit/s link
+(BENCHMARKS, Wave 2b). With it on, a costly still period also:
+- sends one re-sharpening keyframe first when the records take ≥ 1 s and
   longer than that keyframe (not before the session has measured its tile
-  sizes);
-- the region is held: its quiet limit becomes 30 s, so the next motion
-  continues it (no re-formation, no keyframe), and its eventual dissolve
-  finds every tile exact.
+  sizes; the video rate unknown, the keyframe is costed at the tile path's);
+- holds the region (on a codec the link still allows: a loss of room waits
+  for the next region, and the hold would put that off; nor is it
+  re-sharpened then): its quiet limit is out of reach for 30 s of wall time
+  after its last motion (`settleHoldUS`), so the next motion continues it
+  (no re-formation, no keyframe), and its eventual dissolve finds every
+  tile exact. A hold that stops converging ends early: not exact, and
+  nothing scheduled, revealed or confirmed since the region last changed for
+  as long as the quiet limit it replaced (records the gate never lets go, a
+  link that confirms nothing). The region then dissolves as it would have
+  without the hold.
 
 On a cheap link (a LAN: both well under 0.2 s) the region dissolves at its
 quiet limit as before, its revealable tiles back at 1 s; any link ends a
@@ -927,8 +953,9 @@ and the last sync is ≥ 5 s old, provided either:
 ≥ 32 tiles within the last 1 s, the record handoff's own test). A region
 that nothing keeps alive is counting down to its dissolve, whose lossless
 repaint makes it exact anyway; a keyframe then would be a full-screen
-burst for a second or two of sharper video. The exception is a costly still
-period's one re-sharpen (above): that region is held, not counting down.
+burst for a second or two of sharper video. The exception is a held costly
+still period's one re-sharpen (above, `settleHold`): that region is held,
+not counting down.
 
 **Sync requests:** a SYNC_REQUEST (§3.5) from the viewer means its decoder
 lost the stream (§5). The host answers with a forced sync frame on the next

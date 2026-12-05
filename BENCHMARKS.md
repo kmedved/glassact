@@ -349,7 +349,8 @@ the numbers and the reasoning.
 | Tile governor: a path sample is queue evidence only once its busy stretch proved the path awake; an ignored one holds slow start only behind a counted head; no cut while delivery kept up | kept | power-save desk and switch rows: governor 0.03–0.16 → 2.0–16 MB/s, rung 16–17 s → never; lan-ps typing unchanged; 175 ms GovernorTests −22 % late rate (first flight 852 ms, bar 1,000) | [entry](#wan-pacing-on-the-host-bursts-that-scale-with-the-pace-one-pacer-departure-stamps-and-which-path-samples-are-queue-evidence-darko-display-fork-wave-1-2026-12-05) |
 | Rung and video evidence: hold the capacity rules while only the host's startup limits bound it (≤ 10 s a session); video growth on a 300 ms minimum or the tile path's standing queue; RECEIVED queued only on a standing queue | kept | hotspot-quic video rung 6.2 s (3/3) → never; `PowerSaveRungTests` 6 s → never; true positives 5.2–8.2 s unchanged, high-RTT thin rows fire 6.2–14.2 s | [entry](#wan-pacing-on-the-host-bursts-that-scale-with-the-pace-one-pacer-departure-stamps-and-which-path-samples-are-queue-evidence-darko-display-fork-wave-1-2026-12-05) |
 | A real-time stream priority for the audio lane (`StreamPriority::RealTime`: after control, one packet of pacer borrow, half of control's reserve) | kept | power-save sim: audio p95 58 → 69 ms, control unchanged; audio no longer takes control's whole reserve after a stall (up to 150 ms of control delay in 2/10 seeds) | [entry](#a-real-time-priority-for-the-audio-lane-darko-display-fork-wave-2-2026-12-05) |
-| Still text under a live region: a pass from `tick` judges the settle's cost; costly links get paced handoff records from 1 s, one re-sharpen when worth it, and a 30 s hold; dissolves keep in-flight records | kept | hotspot-quic VT: still periods exact 6/8 → 8/8 (bursts), 0/12 → 12/12 (switch); to exact p50 6.5 → 1.25 s; dissolve repaint 16,384 → 64 tiles; reading forms 8 → 2 | [entry](#still-text-under-a-live-region-records-one-re-sharpen-a-hold-darko-display-fork-wave-2-2026-12-05) |
+| Still text under a live region: a pass from `tick` judges the settle's cost; costly links get paced handoff records from 1 s; dissolves keep in-flight records (the re-sharpen and 30 s hold are built but off, Wave 2b) | kept | hotspot-quic VT: still periods exact 6/8 → 8/8 (bursts), 0/12 → 12/12 (switch); to exact p50 6.5 → 1.25 s; dissolve repaint 16,384 → 64 tiles; reading forms 8 → 2 | [entry](#still-text-under-a-live-region-records-one-re-sharpen-a-hold-darko-display-fork-wave-2-2026-12-05) |
+| A still region held 30 s with one re-sharpen (`settleHold`) | built, off | hotspot InProc panel vt exact 3.05 → 5.55 s, desk vt rung 2/3, panel mock rung 1/3 (off: 2.90 s, 0/3, 0/3); without the re-sharpen panel mock still fired 1/3 | [entry](#still-region-settle-a-record-gate-that-reads-the-path-now-the-hold-off-darko-display-fork-wave-2b-2026-12-05) |
 | Video stamps a gap of at most 70 ms past the last frame while the link has room (`VideoPTSClock`) | kept | typing vt degraded runs 10/36 → 0/36, worst g2g p95 1347 → 253 ms; per-frame hq p95 +38 ms vs Wave 1's good runs; thin links unchanged | [entry](#video-stamps-a-capped-gap-on-a-roomy-link-the-datagram-share-caps-the-rate-not-the-estimate-darko-display-fork-wave-2-2026-12-05) |
 | VideoToolbox: QP ceiling off; DataRateLimits 0.1 / 0.25 s; a 250 ms stamp cap; clamped (catch-up) stamps | rejected | degraded runs 9 [7], 9 [5], 4 [5], 7 [7]; clamped stamps gave catch-up frames ~3× their bits | [entry](#video-stamps-a-capped-gap-on-a-roomy-link-the-datagram-share-caps-the-rate-not-the-estimate-darko-display-fork-wave-2-2026-12-05) |
 | Rung counts only seconds with a new link reading | rejected | the same fixes cover #144; on the 1 Mbit cursor-drag true positive it fired 7.2 → 9.2 s (the rig's reports come in bursts) | [entry](#a-jittery-lan-the-tile-governors-ratchet-and-the-rungs-false-scale-down-143-144-2026-11-20) |
@@ -411,6 +412,62 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Still-region settle: a record gate that reads the path now; the hold off (darko-display fork, Wave 2b) (2026-12-05)
+
+Review of the Wave 2 entry below (53b47fd): a held still region could stay
+non-exact for the whole hold. The record gate read video's standing-queue
+ring as of the last capture, or a smoothed-RTT excess that power save
+inflates (1 Hz pings catch a dozing radio); on a still screen neither moved,
+so every record was held back, no tile work was owed and no drain tick came.
+The tick-counted hold also ran ~20 s in the rig's settle loop, not 30.
+Rig, hotspot desk/panel mock + vt exact after the last frame 1.5–3.3 →
+20.7 s; the desk vt rung 1/3 → 3/3.
+
+Now: records go when nothing of the session's is queued or in flight;
+otherwise the gate reads the governor's standing queue at the time, else
+video's, and holds back at ≥ 60 ms (`pathStandingQueueUS` reads at now).
+The reform arm costs a keyframe at video's rate (the link estimate, else
+the video gate's), not the tile governor's, with the pace applied first.
+The hold runs on wall time, is released when it stalls (not exact, nothing
+scheduled, revealed or confirmed) for the quiet limit it replaced, and
+isn't used on a codec the link no longer allows; a record's backoff is
+capped at the quiet limit. The hold, and with it the re-sharpen, is **off
+by default** (`HostEngine.settleHold`): the rig ran three ways.
+
+Rig (`--quic-pacer`, medians across seeds, exact after the last frame in s;
+after4 = 9f61e86 → hold on / hold without re-sharpen / off, shipped):
+
+| row | after4 | on | on, no re-sharpen | off |
+|---|---|---|---|---|
+| hotspot desk mock / vt | 3.25 / 2.05 | 5.50 / 1.20 | 4.05 / 1.20 | 4.05 / 1.20 |
+| hotspot panel vt | 3.05 | 5.55 | 2.80 | 2.90 |
+| hotspot-quic desk mock / vt | never / 1.55 | 1.10 / 1.15 | 1.10 / 1.10 | 1.10 / 1.15 |
+| hotspot-quic panel mock / vt | 1.55 / 1.60 | 1.15 / 1.15 | 1.15 / 1.15 | 1.15 / 1.15 |
+| hotspot-quic typing mock / vt | 3.30 / never | 2.00 / 2.05 | 2.00 / 2.00 | 2.00 / 2.05 |
+| ethernet panel mock / vt | 9.10 / 3.90 | 8.15 / 5.50 | 6.00 / 2.50 | 5.98 / 2.48 |
+| ethernet typing mock | 2.70 | 4.30 | 4.30 | 4.30 |
+| rung, hotspot desk vt / panel mock | 1/3 / 0/3 | 2/3 / 1/3 | 1/3 / 1/3 | **0/3 / 0/3** |
+
+Every -quic row is equal or better than after4; LAN tile rows and goldens
+are byte-identical; truepos, truepos-quic and the thinrtt rows fire as
+before. Still over 10 % worse, all InProcLink rows with mock or VT video
+(the same rows through the QUIC model improve): ethernet typing mock 2.70 →
+4.30 s and hotspot typing mock s2 2.30 → 3.20 s (s1 and s3 improve 4.8 → 2.0
+and 5.0 → 1.8); hotspot desk mock 3.25 → 4.05 s; hotspot video mock 12.25 →
+13.95 s. The cause is one: the reform cost now makes these settles costly,
+so records go at 1 s, and InProcLink paces them at the governor's own
+unlearned rate (16 MB/s on a 1.9 MB/s link) while video streams, so they
+fill the 70 ms buffer and take loss cuts (ethernet typing mock: loss cuts
+2 → 11). Follow-up: pace settle records at the share video leaves. With
+the hold off the Wave 2 reading rows re-form again (forms 1–2 → 4;
+hotspot-quic reading vt 10.94 → 12.62 MB against the pre-Wave-2 base, +15 %:
+records plus the keyframes the hold had saved) while still going exact in
+~1.3 s (base 6.35–6.7 s). Rejected: the hold on (InProc panel vt 3.05 → 5.55
+s, desk vt rung 2/3, panel mock rung 1/3); the hold without its re-sharpen
+(times close to off, panel mock rung 1/3). Tests: `StillRegionSettleTests`
+(14; a stale RTT view, a hold whose records never land, tiles re-claimed
+every second, records with the hold off).
 
 ### Still text under a live region: records, one re-sharpen, a hold (darko-display fork, Wave 2) (2026-12-05)
 

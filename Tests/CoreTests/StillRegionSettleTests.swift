@@ -8,11 +8,13 @@ import GlassActTestSupport
 
 /// A live region whose motion stops (§4.6, `settleStillRegion`): on a link
 /// where settling is costly its still tiles go back to exact by paced handoff
-/// records from 1 s of stillness while the region is held, so its eventual
-/// dissolve costs nothing; on a cheap link it dissolves as before. Every test
-/// drives explicit dirty rects; the still screen sends no captures, only the
-/// app's drain ticks — here with no rects at all, stricter than the app's
-/// full scan (only owed tiles are candidates; see StrandedTileTests).
+/// records from 1 s of stillness, and the region dissolves at its quiet limit
+/// — or, with the hold on (`settleHold`, off by default; the tests that name
+/// a hold turn it on), is held, so its eventual dissolve costs nothing; on a
+/// cheap link it dissolves as before. Every test drives explicit dirty rects;
+/// the still screen sends no captures, only the app's drain ticks — here with
+/// no rects at all, stricter than the app's full scan (only owed tiles are
+/// candidates; see StrandedTileTests).
 @Suite struct StillRegionSettleTests {
     /// 512×512: 64 tiles; the box (tiles 1–6 × 1–6) is 36 of them.
     static let side = 512
@@ -54,6 +56,7 @@ import GlassActTestSupport
         var rng = SplitMix64(seed: 7201)
         let h = Harness(width: Self.side, height: Self.side, video: true)
         h.host.rateLimit = .capped(bytesPerSecond: 250_000)
+        h.host.settleHold = true
         h.frame.fillRandom(&rng)
         h.encodeFrame() // cold start: the region carries the first picture
         h.run(untilUS: h.now + 100_000)
@@ -88,6 +91,34 @@ import GlassActTestSupport
         #expect(h.canvasMatchesFrame())
     }
 
+    /// The default (`settleHold` off): the same costly still period's records
+    /// go from 1 s, there's no re-sharpen, and the region dissolves at its
+    /// quiet limit (2.1 s) as before, its repaint finishing what the records
+    /// started — exact.
+    @Test func costlyStillRegionGoesBackByRecordsThenDissolves() {
+        var rng = SplitMix64(seed: 7212)
+        let h = Harness(width: Self.side, height: Self.side, video: true)
+        h.host.rateLimit = .capped(bytesPerSecond: 250_000)
+        #expect(!h.host.settleHold, "off by default")
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()
+        h.run(untilUS: h.now + 100_000)
+        moving(h, &rng)
+        #expect(h.host.activeVideoRegionCount == 1, "setup: the region is live")
+        let dissolved = h.host.stats.videoRegionsDissolved
+        let refreshes = h.host.stats.videoRefreshes
+        driveStill(h, ms: 1_300)
+        #expect(h.host.stats.videoSettlesCostly >= 1, "setup: a costly still period")
+        #expect(h.host.stats.overlayHandoffRecords > 0 || h.host.pendingRepaintTiles > 0
+                || h.host.openBatchCount > 0, "records start at ~1 s of stillness")
+        #expect(h.host.activeVideoRegionCount == 1, "not yet: the quiet limit is 2.1 s")
+        driveStill(h, ms: 1_500)
+        #expect(h.host.stats.videoRegionsDissolved == dissolved + 1, "not held: dissolves at its quiet limit")
+        #expect(h.host.stats.videoRefreshes == refreshes, "no re-sharpen for a region counting down")
+        driveStill(h, ms: 6_000)
+        #expect(h.canvasMatchesFrame())
+    }
+
     /// The anti-thrash: motion again inside the hold continues the same
     /// region (no re-formation, no keyframe), and its next still period goes
     /// exact the same way.
@@ -95,6 +126,7 @@ import GlassActTestSupport
         var rng = SplitMix64(seed: 7202)
         let h = Harness(width: Self.side, height: Self.side, video: true)
         h.host.rateLimit = .capped(bytesPerSecond: 250_000)
+        h.host.settleHold = true
         h.frame.fillRandom(&rng)
         h.encodeFrame()
         h.run(untilUS: h.now + 100_000)
@@ -116,16 +148,19 @@ import GlassActTestSupport
     @Test func readingPausesDoNotBackOffTheHandoff() {
         var rng = SplitMix64(seed: 7208)
         let h = Harness(width: Self.side, height: Self.side, video: true)
-        h.host.rateLimit = .capped(bytesPerSecond: 600_000)
+        h.host.rateLimit = .capped(bytesPerSecond: 300_000)
+        h.host.settleHold = true
         h.frame.fillRandom(&rng)
         h.encodeFrame()
         h.run(untilUS: h.now + 100_000)
+        moving(h, &rng)
+        driveStill(h, ms: 9_000) // the cold start's tiles land
         let formed = h.host.stats.videoRegionsFormed
-        for round in 0..<3 {
+        for round in 0..<3 { // the box's 36 RAW tiles take ~2 s at 300 KB/s
             moving(h, &rng)
-            driveStill(h, ms: 3_000)
-            #expect(h.canvasMatchesFrame(), "round \(round): exact 3 s after the motion")
-            driveStill(h, ms: 4_000)
+            driveStill(h, ms: 3_600)
+            #expect(h.canvasMatchesFrame(), "round \(round): exact 3.6 s after the motion")
+            driveStill(h, ms: 3_400)
         }
         #expect(h.host.stats.videoRegionsFormed == formed, "one held region throughout")
     }
@@ -177,32 +212,39 @@ import GlassActTestSupport
         #expect(h.canvasMatchesFrame())
     }
 
-    /// The judgement (`judgeSettle`): costly when the still tiles' repaint or
-    /// a re-formation's keyframe takes ≥ 0.5 s at the governor's rate; a
-    /// re-sharpen only when the records take ≥ 1 s and longer than a keyframe.
+    /// The judgement (`settleCost`): costly when the still tiles' repaint at
+    /// the tile path's rate, or a re-formation's keyframe at the video
+    /// stream's, takes ≥ 0.5 s; a re-sharpen only when the records take
+    /// ≥ 1 s and longer than a keyframe, on measured tile sizes.
     @Test func settleJudgementKeysOnMeasuredCost() {
-        let (host, _) = makeRunningHost(width: 256, height: 256)
-        func judge(rate: Int, tileBytes: Int, keyframeBytes: Int, pending: Int) -> (Bool, Bool) {
-            host.rateLimit = .capped(bytesPerSecond: rate)
-            host.stats.tilesSent = 1_000
-            host.stats.tileBytesOut = 1_000 * tileBytes
-            host.stats.videoRegionsFormed = 1
-            host.stats.videoRefreshes = 0
-            host.stats.videoSyncBytesSent = keyframeBytes
-            host.judgeSettle(pendingTiles: pending)
-            host.releaseSettleHold()
-            return (host.regionSettle.costly, host.regionSettle.resharpen)
+        func judge(_ pending: Int, tileBytes: Int, keyframe: Int, tileRate: Int, videoRate: Int,
+                   measured: Bool = true) -> (Bool, Bool) {
+            let c = HostEngine.settleCost(pendingTiles: pending, tileBytes: tileBytes, keyframeBytes: keyframe,
+                                          tileRate: tileRate, videoRate: videoRate, tilesMeasured: measured)
+            return (c.costly, c.resharpen)
         }
-        // A LAN (the fast-link governor, 8.4 MB/s): 500 text tiles in
-        // 0.24 s, a keyframe in 0.18 s.
-        #expect(judge(rate: 8_400_000, tileBytes: 4_000, keyframeBytes: 1_500_000, pending: 500) == (false, false))
+        // A LAN: 500 text tiles at 8.4 MB/s in 0.24 s; a 1.5 MB keyframe at
+        // 100 Mbit/s in 0.12 s, or at an unknown rate (not counted).
+        #expect(judge(500, tileBytes: 4_000, keyframe: 1_500_000, tileRate: 8_400_000, videoRate: 12_500_000) == (false, false))
+        #expect(judge(500, tileBytes: 4_000, keyframe: 1_500_000, tileRate: 8_400_000, videoRate: 0) == (false, false))
+        // A LAN whose governor is still in slow start (2 MB/s): a 2.25 MB
+        // keyframe rides the video stream, at the link's rate — not costly.
+        #expect(judge(200, tileBytes: 4_000, keyframe: 2_250_000, tileRate: 2_000_000, videoRate: 12_500_000) == (false, false))
         // A hotspot, compressible text: records 0.4 s, but a re-formation's
-        // keyframe 1 s — costly; the records beat a keyframe, no re-sharpen.
-        #expect(judge(rate: 2_000_000, tileBytes: 400, keyframeBytes: 2_000_000, pending: 2_000) == (true, false))
-        // A hotspot, real text: records 4 s, a keyframe 0.5 s — re-sharpen first.
-        #expect(judge(rate: 2_000_000, tileBytes: 4_000, keyframeBytes: 1_000_000, pending: 2_000) == (true, true))
+        // keyframe ~1 s at 15 Mbit/s — costly; the records beat a keyframe.
+        #expect(judge(2_000, tileBytes: 400, keyframe: 2_000_000, tileRate: 2_000_000, videoRate: 1_875_000) == (true, false))
+        // A hotspot, real text: records 4 s, a keyframe 0.5 s — re-sharpen first…
+        #expect(judge(2_000, tileBytes: 4_000, keyframe: 1_000_000, tileRate: 2_000_000, videoRate: 1_875_000) == (true, true))
+        // A video rate not known yet: no re-formation cost (not costly on that
+        // alone), and the re-sharpen weighs the keyframe at the tile rate.
+        #expect(judge(2_000, tileBytes: 400, keyframe: 2_000_000, tileRate: 2_000_000, videoRate: 0) == (false, false))
+        #expect(judge(2_000, tileBytes: 4_000, keyframe: 1_000_000, tileRate: 2_000_000, videoRate: 0) == (true, true))
+        #expect(judge(2_000, tileBytes: 4_000, keyframe: 9_000_000, tileRate: 2_000_000, videoRate: 0) == (true, false))
+        // …but not on a tile size the session hasn't measured.
+        #expect(judge(2_000, tileBytes: 4_000, keyframe: 1_000_000, tileRate: 2_000_000, videoRate: 1_875_000,
+                      measured: false) == (true, false))
         // A small change on the hotspot: cheap.
-        #expect(judge(rate: 2_000_000, tileBytes: 4_000, keyframeBytes: 200_000, pending: 100) == (false, false))
+        #expect(judge(100, tileBytes: 4_000, keyframe: 200_000, tileRate: 2_000_000, videoRate: 1_875_000) == (false, false))
     }
 
     /// Where the records take longer than a keyframe, one re-sharpening
@@ -212,6 +254,7 @@ import GlassActTestSupport
         var rng = SplitMix64(seed: 7204)
         let h = Harness(width: Self.side, height: Self.side, video: true)
         h.host.rateLimit = .capped(bytesPerSecond: 100_000)
+        h.host.settleHold = true
         h.frame.fillRandom(&rng)
         h.encodeFrame()
         h.run(untilUS: h.now + 100_000)
@@ -261,6 +304,7 @@ import GlassActTestSupport
         let h = Harness(width: Self.side, height: Self.side, video: true,
                         encoderFactory: { _ in FirstFrameOnlyEncoder() })
         h.host.rateLimit = .capped(bytesPerSecond: 250_000)
+        h.host.settleHold = true
         h.frame.fillRandom(&rng)
         h.encodeFrame() // cold start: the one frame that encodes claims every tile
         h.run(untilUS: h.now + 100_000)
@@ -273,6 +317,145 @@ import GlassActTestSupport
         driveStill(h, ms: 9_000)
         #expect(h.host.activeVideoRegionCount == 1, "held")
         #expect(h.canvasMatchesFrame(), "the stale box is handed off by records")
+    }
+
+    /// A transport whose RTT view stands 180 ms over its minimum — a
+    /// power-save path's smoothed reading on a still screen, with nothing
+    /// queued — and captures what's sent (ACKs by hand).
+    final class StuckRTTTransport: GlassActTransport {
+        var maxDatagramSize: Int = 1452
+        var videoBacklogBytes: Int { 0 }
+        var sentDatagrams: [Data] = []
+        var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? { (200_000, 20_000) }
+        func sendControl(_ data: Data) {}
+        func sendDatagram(_ data: Data) { sentDatagrams.append(data) }
+        func sendVideo(_ data: Data) {}
+    }
+
+    /// A host driven as the app drives it, over `transport` with ACKs by hand:
+    /// a slow handshake (a long SRTT: withheld ACKs don't time out), a thin
+    /// tile path (250 KB/s, so settling is costly), the cold start's region
+    /// churned in the box, then a still screen — `tick` every 10 ms, a drain
+    /// tick (no rects) only while tile work waits, every send ACKed at once
+    /// unless `ack` is false. Returns the host after `stillMS` of stillness.
+    private func stillRegion(_ transport: any GlassActTransport, sentDatagrams: @escaping () -> [Data],
+                             clearSent: @escaping () -> Void, seed: UInt64, ack: Bool, stillMS: Int,
+                             hold: Bool = true, onStill: ((HostEngine, Int) -> Void)? = nil) -> HostEngine {
+        var rng = SplitMix64(seed: seed)
+        let host = HostEngine(width: Self.side, height: Self.side, transport: transport,
+                              videoEncoderFactory: { MockVideoEncoder(codecID: $0) },
+                              videoCodecPreference: [MockVideoEncoder.mockCodecID])
+        host.rateLimit = .capped(bytesPerSecond: 250_000)
+        host.settleHold = hold
+        host.start(nowUS: 0)
+        var now: UInt64 = 1_000_000
+        host.handleControl(Data(ControlMessage.helloOK(
+            ver: WireVersion.current, caps: WireCaps.bit(forVideoCodec: MockVideoEncoder.mockCodecID),
+            geoMode: 0, geoWidth: 0, geoHeight: 0, geoScale: 0).encoded()), nowUS: now)
+        var frame = TestFrame(width: Self.side, height: Self.side)
+        now += 10_000
+        frame.fillRandom(&rng)
+        frame.encode(host: host, dirtyRects: nil, nowUS: now) // cold start: the region
+        for _ in 0..<10 {
+            now += 20_000
+            frame.fillRect(x: Self.box.x, y: Self.box.y, w: Self.box.width, h: Self.box.height, &rng)
+            frame.encode(host: host, dirtyRects: [Self.box], nowUS: now)
+        }
+        for step in 0..<(stillMS / 10) {
+            now += 10_000
+            host.tick(nowUS: now)
+            if host.pendingRepaintTiles > 0 || host.openBatchCount > 0 || host.stats.lastTickQualifiedTiles > 0 {
+                frame.encode(host: host, dirtyRects: [], nowUS: now)
+            }
+            if ack {
+                for a in fullAcks(for: sentDatagrams()) { host.handleControl(a, nowUS: now) }
+                clearSent()
+            }
+            onStill?(host, (step + 1) * 10)
+        }
+        return host
+    }
+
+    /// The record gate reads the path now, by filters a stale reading can't
+    /// fool: with an RTT view stuck 180 ms over its minimum and no capture
+    /// coming, the still region's records still go — nothing of ours is
+    /// queued — from 1 s, and it is exact once they land (64 RAW cold-start
+    /// tiles at 250 KB/s: ~4.2 s), long before the hold ends. (The old gate read video's
+    /// queue as of the last capture, held every record back, owed no tile
+    /// work, so no drain tick ever moved it: non-exact for the whole hold.)
+    @Test func aStaleRTTViewDoesNotHoldTheRecordsBack() {
+        let t = StuckRTTTransport()
+        let host = stillRegion(t, sentDatagrams: { t.sentDatagrams }, clearSent: { t.sentDatagrams.removeAll() },
+                               seed: 7209, ack: true, stillMS: 7_000)
+        #expect(host.stats.videoSettlesCostly >= 1, "setup: a costly still period")
+        #expect(host.activeVideoRegionCount == 1, "held")
+        #expect(host.regionExact(besidesChangesAt: .max), "exact within 7 s")
+    }
+
+    /// With the hold off (the default) the gate is the same: under the stuck
+    /// RTT view the still region's records go from 1 s, none held back, and
+    /// land while the region is live (before its dissolve's repaint).
+    @Test func withTheHoldOffTheRecordsStillGo() {
+        let t = StuckRTTTransport()
+        var recordsWhileLive = 0
+        var blockedWhileLive = 0
+        let host = stillRegion(t, sentDatagrams: { t.sentDatagrams }, clearSent: { t.sentDatagrams.removeAll() },
+                               seed: 7213, ack: true, stillMS: 3_000, hold: false) { host, _ in
+            guard host.activeVideoRegionCount == 1 else { return }
+            recordsWhileLive = host.stats.overlayHandoffRecords
+            blockedWhileLive = max(blockedWhileLive, host.regionSettle.blocked)
+        }
+        #expect(host.stats.videoSettlesCostly >= 1, "setup: a costly still period")
+        #expect(host.activeVideoRegionCount == 0, "not held: dissolved at its quiet limit")
+        #expect(blockedWhileLive == 0, "none held back by the gate")
+        #expect(recordsWhileLive > 0, "records landed while the region was live")
+    }
+
+    /// A hold whose records never land (nothing ever ACKed): it stops
+    /// converging, and is released within the quiet limit it replaced — the
+    /// region then dissolves as it would have without it, not 30 s later.
+    @Test func aHoldWhoseRecordsNeverLandIsReleased() {
+        let t = CaptureTransport()
+        var heldAt2s = false
+        let host = stillRegion(t, sentDatagrams: { t.sentDatagrams }, clearSent: { t.sentDatagrams.removeAll() },
+                               seed: 7210, ack: false, stillMS: 5_000) { host, ms in
+            if ms == 2_000 { heldAt2s = host.activeVideoRegionCount == 1 }
+        }
+        #expect(host.stats.videoSettlesCostly >= 1, "setup: a costly still period")
+        #expect(heldAt2s, "held while its records might still land")
+        #expect(host.activeVideoRegionCount == 0, "released and dissolved within ~1 s + 2.1 s of no progress")
+    }
+
+    /// Tiles re-claimed again and again soon after their records landed (so
+    /// their backoff doubles, to 16 s) and then left still go exact within
+    /// the quiet limit the hold replaced (here a quick re-form's 6.3 s: when
+    /// the dissolve would have repainted them) — not after their backoff,
+    /// nor the hold's 30 s.
+    @Test func reclaimedTilesGoExactWithinTheBound() {
+        var rng = SplitMix64(seed: 7211)
+        let h = Harness(width: Self.side, height: Self.side, video: true)
+        h.host.rateLimit = .capped(bytesPerSecond: 1_200_000)
+        h.host.settleHold = true
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()
+        h.run(untilUS: h.now + 100_000)
+        driveStill(h, ms: 3_500)
+        let full = DirtyRect(x: 0, y: 0, width: Self.side, height: Self.side)
+        // Records at 1 s, then at the backoff (≤ the bound), landed ~0.9 s
+        // later, re-claimed within 3 s of landing: 2, 4, 8, 16 s.
+        for ms in [3_500, 4_500, 6_000, 8_000] {
+            h.frame.fillRandom(&rng)
+            h.encodeFrame(dirtyRects: [full])
+            driveStill(h, ms: ms)
+        }
+        h.frame.fillRandom(&rng)
+        h.encodeFrame(dirtyRects: [full])
+        #expect(h.host.handoffBackoffUS.max() ?? 0 >= 16_000_000, "setup: the backoff has grown to its max")
+        #expect(h.host.regionSettle.heldFromLimit != 0, "setup: held")
+        let boundMS = Int(h.host.quietWallUS(limit: h.host.regionSettle.heldFromLimit) / 1000)
+        driveStill(h, ms: boundMS + 1_500)
+        #expect(h.canvasMatchesFrame(), "exact within the bound and the records' ~0.9 s")
+        #expect(h.host.activeVideoRegionCount == 1, "by its records, the hold kept: not the liveness release")
     }
 
     /// A dissolve while handoff records are in flight doesn't send them again:

@@ -21,14 +21,22 @@ extension HostEngine {
         var judgedStillSinceUS: UInt64?
         /// That still period is on a link where settling is costly
         /// (`settleCostlyUS`): its tiles go exact by paced handoff records
-        /// from `handoffStillUS` on, and the region is held instead of
-        /// dissolving.
+        /// from `handoffStillUS` on (and, with `settleHold`, the region is
+        /// held instead of dissolving).
         var costly = false
-        /// …and its records take long enough that one re-sharpening keyframe
-        /// first is worth its bytes (`settleResharpenDue`).
+        /// …held, and its records take long enough that one re-sharpening
+        /// keyframe first is worth its bytes (`settleResharpenDue`).
         var resharpen = false
         /// The quiet limit the hold replaced (0: not holding).
         var heldFromLimit = 0
+        /// The hold's last sign of converging (its start, a record scheduled
+        /// or confirmed, a reveal, or the region found exact): the liveness
+        /// bound (`checkSettleHold`) counts from it.
+        var progressUS: UInt64 = 0
+        /// Records the queue gate held back this still period, and its last
+        /// reading (µs; nil: nothing of ours queued, or no fresh reading).
+        var blocked = 0
+        var gateQueueUS: UInt64?
     }
 
     /// What one handoff pass found (`handOffStillTiles`).
@@ -53,11 +61,12 @@ extension HostEngine {
     /// A pass from `tick` hashes this many still tiles at most: the whole
     /// region once (5K: 3,600 tiles, ~4 ms), off the capture's path.
     static let stillServiceHashBudget = 4096
-    /// Settling is costly (WAN) when, at the tile path's rate, the still
-    /// tiles' repaint (pending tiles × the session's bytes a tile) or the
-    /// keyframe a re-formation would cost (the session's mean sync frame)
-    /// takes at least this long: records and the hold. Cheaper links wait
-    /// for the region's dissolve as before (LAN: both well under 0.2 s).
+    /// Settling is costly (WAN) when the still tiles' repaint (pending tiles ×
+    /// the session's bytes a tile, at the tile path's rate) or the keyframe a
+    /// re-formation would cost (the session's mean sync frame, at the video
+    /// stream's) takes at least this long: records (and, with `settleHold`,
+    /// the hold). Cheaper links wait for the region's dissolve as before
+    /// (LAN: both well under 0.2 s).
     static let settleCostlyUS: UInt64 = 500_000
     /// The re-sharpen is worth a keyframe when the records take at least this
     /// long, and longer than the keyframe itself.
@@ -74,10 +83,13 @@ extension HostEngine {
     /// A costly still period's re-sharpen: once, at least this long after the
     /// last keyframe.
     static let settleResharpenMinIntervalUS: UInt64 = 1_000_000
-    /// The hold: a costly still region's quiet limit becomes this long (its
-    /// wall-time limit, `tick`) — the region is exact long before.
+    /// The hold, in wall time from the region's last motion
+    /// (`checkSettleHold`; the region is exact long before). While it lasts
+    /// the quiet limit is out of reach (`settleHoldTicks`, an hour, the
+    /// bound `regionQuietFloor` keeps too): counted in ticks it would end at
+    /// a different time on every capture rate.
     static let settleHoldUS: UInt64 = 30_000_000
-    static let settleHoldTicks = Int(UInt64(videoQuietTicksLimit) * settleHoldUS / videoQuietUSLimit)
+    static let settleHoldTicks = 72_000
     /// After a costly still period, a tile re-claimed within this of its
     /// record handoff backs off (`claimTile`; 10 s otherwise): a 2 s
     /// slideshow page still does, a pause to read doesn't.
@@ -93,6 +105,7 @@ extension HostEngine {
     /// costly settle, schedules records — owed tile work, which wakes the
     /// app's drain, whose tick then sends them and the re-sharpen.
     func serviceStillRegion(nowUS: UInt64) {
+        checkSettleHold(nowUS: nowUS)
         guard regionActive, regionStartSent, handoffActive, !contentPaused, state == .running,
               nowUS >= regionSettle.nextServiceUS,
               Self.elapsedUS(nowUS, since: regionLastChangeUS) >= handoffStillUS,
@@ -104,14 +117,16 @@ extension HostEngine {
     /// The handoff pass (`handOffStillTiles`), and once per still period the
     /// judgement of its cost: still tiles left showing video × the session's
     /// bytes a tile ÷ the governor's rate — the time the dissolve's repaint
-    /// would take. Costly (WAN): records go now, paced, plus one re-sharpen
-    /// (`refreshDue`) and the hold. Not: as before. Measured cost, not RTT: a
-    /// long path with room settles fast, and a near one can be thin.
+    /// would take. Costly (WAN): records go now, paced (with `settleHold`,
+    /// plus one re-sharpen, `refreshDue`, and the hold). Not: as before.
+    /// Measured cost, not RTT: a long path with room settles fast, and a near
+    /// one can be thin.
     @discardableResult
     func settleStillRegion(nowUS: UInt64, hashBudget: Int) -> Bool {
         // Not before the region reached the viewer: until its START goes no
         // tile shows video, and an empty pass would judge nothing to settle.
         guard regionStartSent, handoffActive else { return false }
+        checkSettleHold(nowUS: nowUS)
         let stillUS = Self.elapsedUS(nowUS, since: regionLastChangeUS)
         let judged = regionSettle.judgedStillSinceUS == regionLastChangeUS
         let settling = stillUS >= handoffStillUS
@@ -119,39 +134,111 @@ extension HostEngine {
                                      settleRecords: settling && judged && regionSettle.costly)
         guard settling, regionActive, !judged,
               pass.unhashed == 0 || stillUS >= handoffStillUS + Self.settleJudgeWaitUS else { return pass.worked }
-        judgeSettle(pendingTiles: pass.shown)
+        let cost = judgeSettle(pendingTiles: pass.shown, nowUS: nowUS)
+        let pending = ledger.pendingRepaintCount
         if regionSettle.costly {
             pass.worked = handOffStillTiles(nowUS: nowUS, hashBudget: 0, settleRecords: true).worked || pass.worked
         }
+        traceDrag("region settle tick=\(videoTickCounter) now=\(nowUS) stillSince=\(regionLastChangeUS) "
+                  + "pending=\(pass.shown) \(cost) costly=\(regionSettle.costly) resharpen=\(regionSettle.resharpen) "
+                  + "scheduled=\(ledger.pendingRepaintCount - pending) blocked=\(regionSettle.blocked) "
+                  + "gateQueueMs=\(regionSettle.gateQueueUS.map { "\($0 / 1000)" } ?? "-")")
         return pass.worked
     }
 
-    /// Judges this still period's settle (`settleStillRegion`): what its
-    /// repaint and a re-formation's keyframe would take at the tile path's
-    /// rate, measured from what the session has sent.
-    func judgeSettle(pendingTiles: Int) {
+    /// The wall-time quiet limit `limit` ticks stand for (`tick`'s rule).
+    func quietWallUS(limit: Int) -> UInt64 {
+        Self.videoQuietUSLimit &* UInt64(max(limit, regionQuietFloor)) / UInt64(Self.videoQuietTicksLimit)
+    }
+
+    /// Ends a hold that has served its time, or that has stopped converging:
+    /// not exact and, since the region last changed, nothing scheduled,
+    /// revealed or confirmed for as long as the quiet limit it replaced
+    /// (records the gate never lets go, or a link that confirms nothing).
+    /// The region then dissolves as it would have without the hold — the
+    /// worst case is the old behaviour plus that wait.
+    func checkSettleHold(nowUS: UInt64) {
+        guard regionActive, regionSettle.heldFromLimit != 0 else { return }
+        let replacedUS = quietWallUS(limit: regionSettle.heldFromLimit)
+        let reason: String
+        if Self.elapsedUS(nowUS, since: regionLastChangeUS) >= max(Self.settleHoldUS, replacedUS) {
+            reason = "served"
+        } else if Self.elapsedUS(nowUS, since: max(regionSettle.progressUS, regionLastChangeUS)) >= replacedUS {
+            if regionExact(besidesChangesAt: .max) {
+                regionSettle.progressUS = nowUS // (exact: holding costs nothing)
+                return
+            }
+            reason = "stalled"
+        } else {
+            return
+        }
+        releaseSettleHold()
+        traceDrag("region hold released reason=\(reason) tick=\(videoTickCounter) now=\(nowUS) "
+                  + "blocked=\(regionSettle.blocked) gateQueueMs=\(regionSettle.gateQueueUS.map { "\($0 / 1000)" } ?? "-")")
+    }
+
+    /// Judges this still period's settle (`settleStillRegion`), measured
+    /// from what the session has sent: its repaint at the tile path's rate,
+    /// and a re-formation's keyframe at the video stream's (the link
+    /// estimate, else the video gate's rate; unknown: it doesn't count).
+    @discardableResult
+    func judgeSettle(pendingTiles: Int, nowUS: UInt64) -> String {
         regionSettle.judgedStillSinceUS = regionLastChangeUS
+        regionSettle.blocked = 0
+        // The governor's rate as the transport now paces it: with no encode
+        // tick or ACK since the motion stopped, its share of the stack would
+        // still be the one video left it (down to a quarter).
+        applyPace(nowUS: nowUS)
         let tileBytes = stats.tilesSent >= Self.settleTileSampleMin
             ? stats.tileBytesOut / stats.tilesSent : Self.settleDefaultTileBytes
         let syncFrames = stats.videoRegionsFormed + stats.videoRefreshes + stats.videoSyncRequestSyncs
             + stats.videoCodecUpgrades
         let keyframeBytes = syncFrames > 0 ? stats.videoSyncBytesSent / syncFrames : 0
-        let rate = UInt64(max(1, governor.rate(rateLimit)))
-        let settleUS = UInt64(pendingTiles) &* UInt64(max(1, tileBytes)) &* 1_000_000 / rate
-        let reformUS = UInt64(keyframeBytes) &* 1_000_000 / rate
-        regionSettle.costly = max(settleUS, reformUS) >= Self.settleCostlyUS
-        regionSettle.resharpen = regionSettle.costly && stats.tilesSent >= Self.settleTileSampleMin
-            && settleUS >= max(Self.settleResharpenMinUS, reformUS)
+        let rate = max(1, governor.rate(rateLimit))
+        let videoRateBps = max(linkCapacityBytesPerSecond, videoRate.rate)
+        let cost = Self.settleCost(pendingTiles: pendingTiles, tileBytes: tileBytes, keyframeBytes: keyframeBytes,
+                                   tileRate: rate, videoRate: videoRateBps,
+                                   tilesMeasured: stats.tilesSent >= Self.settleTileSampleMin)
+        let (settleUS, reformUS) = (cost.settleUS, cost.reformUS)
+        // Held, and re-sharpened, only on a codec the link still allows: a
+        // loss of room waits for the next region (`allowedVideoCodecs`), which
+        // a hold would put off, and a keyframe for a region counting down to
+        // its dissolve is wasted.
+        let held = cost.costly && settleHold && allowedVideoCodecs.contains(activeVideoCodec)
+        regionSettle.costly = cost.costly
+        regionSettle.resharpen = cost.resharpen && held
         if regionSettle.costly {
             stats.videoSettlesCostly += 1
+            regionSettle.progressUS = nowUS
+        }
+        if held {
             if regionSettle.heldFromLimit == 0 { regionSettle.heldFromLimit = regionQuietLimit }
             regionQuietLimit = max(regionQuietLimit, Self.settleHoldTicks)
         } else {
             releaseSettleHold()
         }
-        traceDrag("region settle tick=\(videoTickCounter) stillSince=\(regionLastChangeUS) pending=\(pendingTiles) "
-                  + "tileBytes=\(tileBytes) keyframeBytes=\(keyframeBytes) rate=\(rate) settleMs=\(settleUS / 1000) "
-                  + "reformMs=\(reformUS / 1000) costly=\(regionSettle.costly) resharpen=\(regionSettle.resharpen)")
+        return glassactDragDebug ? "tileBytes=\(tileBytes) keyframeBytes=\(keyframeBytes) rate=\(rate) videoRate=\(videoRateBps) "
+            + "settleMs=\(settleUS / 1000) reformMs=\(reformUS / 1000)" : ""
+    }
+
+    /// The settle's cost (`judgeSettle`): the still tiles' repaint at the tile
+    /// path's rate (`tileRate`), and a re-formation's keyframe at the video
+    /// stream's (`videoRate`; 0: unknown, it doesn't count — dividing it by
+    /// the tile governor's share-capped rate read any slow-started LAN as a
+    /// WAN). Costly when either takes ≥ `settleCostlyUS`; a re-sharpen when
+    /// the records take ≥ `settleResharpenMinUS` and longer than a keyframe
+    /// (at the tile path's rate when video's is unknown), on a measured tile
+    /// size only. Rates in bytes/s.
+    static func settleCost(pendingTiles: Int, tileBytes: Int, keyframeBytes: Int, tileRate: Int, videoRate: Int,
+                           tilesMeasured: Bool) -> (costly: Bool, resharpen: Bool, settleUS: UInt64, reformUS: UInt64) {
+        let tileRate = UInt64(max(1, tileRate))
+        let keyframe = UInt64(max(0, keyframeBytes)) &* 1_000_000
+        let settleUS = UInt64(max(0, pendingTiles)) &* UInt64(max(1, tileBytes)) &* 1_000_000 / tileRate
+        let reformUS = videoRate > 0 ? keyframe / UInt64(videoRate) : 0
+        let costly = max(settleUS, reformUS) >= settleCostlyUS
+        let keyframeUS = videoRate > 0 ? reformUS : keyframe / tileRate
+        let resharpen = costly && tilesMeasured && settleUS >= max(settleResharpenMinUS, keyframeUS)
+        return (costly, resharpen, settleUS, reformUS)
     }
 
     /// Back to the quiet limit the hold replaced: a change too small to keep
@@ -617,19 +704,37 @@ extension HostEngine {
         // after a drag thousands go still at once, and one tick hashing them
         // all is a visible encode spike. The rest wait a tick or two.
         var hashBudget = budget
+        var progressed = false
         // Records while something keeps the region alive (a real change
         // within the last second): a region whose motion stopped used to be
         // about to dissolve, and its dissolve repaints the same tiles for
         // about half the bytes (photos' final settle: 9 MB vs 20 MB, the
         // records still in flight then sent again). A costly still period
-        // (`settleStillRegion`) is the exception: its region is held, the
-        // dissolve's repaint would take seconds, and records in flight at a
-        // dissolve now land instead of going again — so its records go from
-        // `handoffStillUS` on, as owed tile work the governor paces, none
-        // scheduled while the path holds a standing queue.
-        let recordsAllowed = refreshQuietSinceUS != 0 && nowUS &- refreshQuietSinceUS >= Self.handoffRecordQuietUS
+        // (`settleStillRegion`) is the exception: the dissolve's repaint
+        // would take seconds (or the region is held, `settleHold`), and
+        // records in flight at a dissolve now land instead of going again —
+        // so its records go from `handoffStillUS` on, as owed tile work the
+        // governor paces.
+        let gatedRecords = refreshQuietSinceUS != 0 && nowUS &- refreshQuietSinceUS >= Self.handoffRecordQuietUS
             && nowUS &- regionLastChangeUS < Self.handoffRecordActiveUS
-            || settleRecords && (pathStandingQueueUS(nowUS: nowUS) ?? 0) < Self.settleQueueMaxUS
+        // None scheduled while the path holds a standing queue — read now, by
+        // filters a power-save wake doesn't fool (the tile governor's
+        // per-datagram minimum, else video's): a reading frozen at the last
+        // capture's held them back for the whole hold, and nothing else woke
+        // the drain. Nothing of ours queued or in flight: nothing to wait for.
+        var settleGateOpen = false
+        if settleRecords {
+            let ownIdle = openBatchCount == 0 && transport.queuedDatagramBytes == 0 && transport.videoBacklogBytes == 0
+            let queueUS = ownIdle ? nil
+                : governor.standingQueue(nowUS: nowUS)?.queueUS ?? videoRate.standingQueueUS(nowUS: nowUS)
+            regionSettle.gateQueueUS = queueUS
+            settleGateOpen = (queueUS ?? 0) < Self.settleQueueMaxUS
+        }
+        // A settle record's per-tile backoff (`claimTile`) waits no longer than
+        // the quiet limit the hold replaced: a dissolve then would have
+        // repainted the tile anyway.
+        let settleBackoffCapUS = quietWallUS(limit: regionSettle.heldFromLimit != 0
+                                             ? regionSettle.heldFromLimit : regionQuietLimit)
         for row in r0...r1 {
             for col in c0...c1 {
                 let idx = row * grid.cols + col
@@ -666,20 +771,29 @@ extension HostEngine {
                     handoffDue[idx] = false
                     revealed += 1
                     pass.worked = true
+                    progressed = true
                     continue
                 }
                 pass.shown += 1
-                if recordsAllowed && !handoffDue[idx],
-                   nowUS &- regionTileChangedUS[idx] >= max(handoffStillUS, handoffBackoffUS[idx]) {
+                guard !handoffDue[idx] else { continue }
+                let stillForUS = nowUS &- regionTileChangedUS[idx]
+                if gatedRecords && stillForUS >= max(handoffStillUS, handoffBackoffUS[idx])
+                    || settleRecords && stillForUS >= max(handoffStillUS, min(handoffBackoffUS[idx], settleBackoffCapUS)) {
+                    guard gatedRecords || settleGateOpen else {
+                        regionSettle.blocked += 1
+                        continue
+                    }
                     handoffDue[idx] = true
                     ledger.scheduleRepaint(idx)
                     pass.worked = true
+                    progressed = true
                 }
             }
         }
         if revealed > 0, sendVideoMessage(.reveal(region: 0, generation: regionGeneration, tiles: reveal)) {
             stats.overlayHandoffReveals += revealed
         }
+        if progressed { regionSettle.progressUS = nowUS }
         return pass
     }
 
@@ -688,6 +802,10 @@ extension HostEngine {
     /// now shows that exact copy (LWW: records win ties with video).
     func noteExactCopyConfirmed(_ idx: Int, seq: UInt32) {
         guard idx < videoShown.count else { return }
+        // (A hold converging: any of its handoff records confirmed.)
+        if handoffDue[idx] && regionSettle.heldFromLimit != 0 {
+            regionSettle.progressUS = max(regionSettle.progressUS, lastControlNowUS)
+        }
         if videoShown[idx] && !Serial.newer(videoClaimSeq[idx], than: seq) {
             videoShown[idx] = false
             recordHandoffUS[idx] = max(lastEncodeNowUS, 1)
@@ -706,8 +824,8 @@ extension HostEngine {
         let cap = videoRate.bitrateCap ?? Int.max
         let budgetGrew = capAtLastSync > 0 && cap / Self.refreshCapGrowth >= capAtLastSync
         guard damaged || budgetGrew else { return false }
-        // A costly still period's: its records take seconds, and the region
-        // is held meanwhile, not counting down (`settleResharpenDue`).
+        // A held costly still period's: its records take seconds, and the
+        // region isn't counting down meanwhile (`settleResharpenDue`).
         if settleResharpenDue(nowUS: nowUS) { return true }
         return refreshQuietSinceUS != 0
             && nowUS &- refreshQuietSinceUS >= Self.refreshQuietUS
@@ -1368,8 +1486,8 @@ extension HostEngine {
     func claimTile(_ idx: Int, stamp: UInt32) {
         if recordHandoffUS[idx] != 0 {
             // (After a costly still period a record that kept its tile exact
-            // for seconds wasn't thrown away: the held region carries scroll,
-            // read, scroll — only a slideshow's quick re-claim backs off.)
+            // for seconds wasn't thrown away: a region carries scroll, read,
+            // scroll — only a slideshow's quick re-claim backs off.)
             let window = regionSettle.costly ? Self.settleRechurnWindowUS : Self.handoffRechurnWindowUS
             if lastEncodeNowUS &- recordHandoffUS[idx] < window {
                 handoffBackoffUS[idx] = min(Self.handoffMaxBackoffUS, max(handoffStillUS, handoffBackoffUS[idx]) * 2)
