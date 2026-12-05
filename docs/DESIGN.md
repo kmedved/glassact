@@ -530,7 +530,8 @@ tiles (repaint and carry). On the first tick after connect it is every tile.
 **6. Per-tile codec choice** (`PayloadEncodeJob`, parallel; smallest wins):
 - RAW, LZ4 and LZBITMAP are always tried.
 - **VP8L** is tried only:
-  - on ticks of ≤ 320 tiles (4096 while draining a settle);
+  - on ticks of ≤ 320 tiles (4096 while draining a settle: a dissolve's
+    repaint, or a still region's handoff records, §4.6);
   - and when the tile's position isn't in VP8L backoff. That backoff is a
     per-position memory of losses: 8 ticks, doubling up to 64.
   - Effort is 4 on ticks of ≤ 32 tiles and 1 above that.
@@ -758,7 +759,12 @@ first negotiated codec whose encoder starts; START carries its id.
   - after `regionQuietLimit` quiet ticks: 90, or 270 when it re-formed within
     120 ticks of the last dissolve (paging workloads). The wall-time limit
     scales the same way (2.1 s, 6.3 s). A frame touching fewer than 32 tiles
-    counts as quiet, so typing returns to tiles;
+    counts as quiet, so typing returns to tiles — at once when every tile
+    is already back on its exact copy (the dissolve then costs only that
+    frame's tiles);
+  - a still region whose settle is costly is held instead (below), up to
+    30 s after its last motion; a frame touching fewer than 32 tiles ends the
+    hold;
   - after 30 empty encodes, frames before START without the config START
     needs (the first frame, which carries it, failed) counting as empty: each
     predicts from a frame the viewer never gets;
@@ -807,7 +813,16 @@ submit. Against HEVC it was a sharpness and latency choice, not a bandwidth
 saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
 
 **HEVC encoder** (`VTHEVCRegionEncoder`):
-- Realtime, no B-frames, IDR only on demand, capture-time PTS.
+- Realtime, no B-frames, IDR only on demand, capture-time PTS. While the
+  link has room (`linkRoom`), a frame's stamp runs at most 70 ms past the
+  last one's (`videoPTSGapCapUS`, `setPTSGapCap`): VT spends its bitrate
+  over presentation time, and a frame after a second of gate skips spent a
+  second's bits (1.3–4 MB on a 15 Mbit/s path, each 1–3 s of the link, the
+  gate skipping that long again). Stamps then run behind capture time by
+  the capped gaps' excess, so the frames after a gap keep their spacing
+  (`VideoPTSClock`). A thin link keeps capture time: there
+  frames ≤ 5 fps need their time's bits (BENCHMARKS "Soft video for
+  minutes").
 - `MaxAllowedFrameQP = 34` is the quality floor.
 - Bitrate is set by `VideoRateController` (§4.9). Quality levels 0–3 step it
   by about 0.66× each.
@@ -856,7 +871,13 @@ latency only while the encoder is behind.
 - The viewer decodes into an overlay buffer, never into the canvas.
 - On dissolve, STOP carries a **reveal bitmap**: tiles whose last frame hash
   equals `ackedHash` return to the canvas for free. The rest are repainted
-  through the tile path.
+  through the tile path, except a handoff record still in flight with the
+  tile's current content: it is newer than every frame that claimed the
+  tile, so it lands instead of going again (a loss times out into the usual
+  cold repaint).
+- A region whose START never went (its first frame still behind the send
+  gate, or failed) never reached the viewer: its dissolve sends only the
+  tiles that changed, not the whole region.
 
 **Per-tile handoff:**
 - Frames carry claims (§3.7). A generation's first frame claims every tile.
@@ -864,8 +885,38 @@ latency only while the encoder is behind.
   - **REVEAL**, which is free when the canvas already holds its hash;
   - or a **lossless record** through the tile path, whose seq beats the claim
     stamp. This one is gated: no large update for 2 s, and a real change
-    within the last 1 s.
-- If a tile is re-claimed within 10 s, its backoff doubles.
+    within the last 1 s — or a costly still period (below).
+- So is a tile whose newest change no delivered frame carries (its claim
+  still pending: the frames behind the send gate when the motion stopped).
+  It shows its canvas copy, older than the screen.
+- If a tile is re-claimed within 10 s of its record, its backoff doubles
+  (within 3 s after a costly still period: a held region carries scroll,
+  read, scroll, and a record that kept its tile exact for seconds wasn't
+  thrown away; a slideshow's 2 s pages still back off).
+
+**Settling a still region** (`settleStillRegion`): once the region has had
+no change of ≥ 32 tiles for 1 s, a pass runs from `tick` while no capture
+comes (`serviceStillRegion`, ~30 Hz, after 100 ms without an encode tick; a
+still screen sends no captures, and the app's drain ticks run only while
+tile work waits). It reveals what the canvas holds, and once per still
+period judges the settle's cost at the tile path's rate: the still tiles'
+repaint (tiles left × the session's mean bytes a tile ÷ the governor's
+rate) and a re-formation's keyframe (the session's mean sync frame ÷ that
+rate). If either takes ≥ 0.5 s the settle is costly (a WAN; measured cost,
+not RTT):
+- its still tiles go back by lossless records from 1 s on — owed tile work,
+  paced by the governor, none scheduled while the path holds a standing
+  queue ≥ 60 ms — which also wakes the app's drain;
+- one re-sharpening keyframe goes first when the records take ≥ 1 s and
+  longer than that keyframe (not before the session has measured its tile
+  sizes);
+- the region is held: its quiet limit becomes 30 s, so the next motion
+  continues it (no re-formation, no keyframe), and its eventual dissolve
+  finds every tile exact.
+
+On a cheap link (a LAN: both well under 0.2 s) the region dissolves at its
+quiet limit as before, its revealable tiles back at 1 s; any link ends a
+region at its first small change once every tile is exact (Lifecycle).
 
 **Re-sharpen:** a forced sync frame is sent once the region has been quiet for ≥ 1 s
 and the last sync is ≥ 5 s old, provided either:
@@ -876,7 +927,8 @@ and the last sync is ≥ 5 s old, provided either:
 ≥ 32 tiles within the last 1 s, the record handoff's own test). A region
 that nothing keeps alive is counting down to its dissolve, whose lossless
 repaint makes it exact anyway; a keyframe then would be a full-screen
-burst for a second or two of sharper video.
+burst for a second or two of sharper video. The exception is a costly still
+period's one re-sharpen (above): that region is held, not counting down.
 
 **Sync requests:** a SYNC_REQUEST (§3.5) from the viewer means its decoder
 lost the stream (§5). The host answers with a forced sync frame on the next
@@ -1057,8 +1109,8 @@ is the lower of this and the stack's share, below):
   Encode ticks wait while the pacer holds more than 20 ms of the pace, and
   never for less than one burst.
 - **The stack's pacer.** rust/quic paces every 1-RTT packet at ~1.25× its
-  bandwidth estimate (2.89× in startup), video ahead of datagrams
-  (`stackPacingRate`). Datagrams get its rate less what video is taking
+  bandwidth estimate (2.89× in startup), video and datagrams taking turns a
+  packet each while both wait (`stackPacingRate`). Datagrams get its rate less what video is taking
   (handed in the last ~50–250 ms), never under a quarter of it, and the
   engine models departures, batch deadlines and the backlog gate at the
   lower of that and the loss controller's pace (`datagramPace`), refreshed
@@ -1070,7 +1122,14 @@ is the lower of this and the stack's share, below):
   handed each datagram to the stack (`datagramHandoffUS`, a log of runs),
   so neither its ring nor stream bytes ahead on the stack's pacer read as
   path; the model above is the fallback. The governor's ceiling stays the
-  loss controller's rate, so the stack keeps the room it needs to measure.
+  loss controller's rate and the stack's own rate, so the stack keeps the
+  room it needs to measure. While video sends, the datagrams' share caps
+  the governor's rate, not its estimate (`SendGovernor.shareCeiling`).
+  Clamped to video's quarter, the estimate regrew ×1.25 a step for the
+  dissolve's repaint once video stopped; now the rate is the estimate again
+  as soon as video's send rate falls (under 16 KB/s with nothing sent, it
+  has stopped). Under the share no deferral counts as a reading of the
+  estimate, so it doesn't grow there; decreases act on the rate it caps.
 
 **`VideoRateController`:**
 - Measures drain rate in 250 ms windows.
@@ -1589,9 +1648,9 @@ the same inputs give the same outputs.
   last frame at ~30 Hz once frames have stopped for 100 ms and work waits,
   as the Host app does (`--no-app-drain`: only on frames). `--link-kbit`
   sets a link under 1 Mbit/s. The summary lists the first 12 still periods'
-  times to exact in order, and when the final settle went quiet: its
-  "exact after the last frame" is checked every 50 ms, and reads "never"
-  when the settle went quiet in between. `--quic-sender` models the QUIC
+  times to exact in order, and when the final settle went quiet. "Exact
+  after the last frame" is checked every 50 ms and when the settle goes
+  quiet (then it's the quiet time, a bound). `--quic-sender` models the QUIC
   stack's sender instead of InProc's link (`ReplayLink.swift`): video
   reaches the viewer packet by packet in order, as QUICTransport hands over
   stream reads, so its RECEIVED count (§4.9) moves as bytes land. (InProc

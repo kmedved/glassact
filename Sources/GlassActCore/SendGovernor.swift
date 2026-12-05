@@ -268,10 +268,23 @@ struct SendGovernor {
     /// The rate the bucket refills at under `limit`.
     func rate(_ limit: RateLimit) -> Int {
         switch limit {
-        case .auto: autoRate
-        case let .capped(cap): min(autoRate, cap)
+        case .auto: min(autoRate, shareCap)
+        case let .capped(cap): min(autoRate, shareCap, cap)
         }
     }
+
+    /// Datagrams' share of a stack that paces its own packets
+    /// (`HostEngine.datagramPace`: what video, as it sends now, leaves of the
+    /// stack's rate); `Int.max` without one. It caps the rate, not the
+    /// governor's own estimate (`autoRate`): video comes and goes in
+    /// seconds, and the estimate clamped to its quarter left a dissolve's
+    /// repaint to regrow from it ×1.25 a step once video went quiet.
+    /// Decreases act on the rate it caps; growth only while the estimate is
+    /// what binds.
+    var shareCeiling = Int.max
+    /// `shareCeiling`, never under the floor: before its first estimate the
+    /// stack paces at a few tens of KB/s.
+    private var shareCap: Int { max(shareCeiling, Self.minAutoRate) }
 
     // MARK: Signals
 
@@ -484,18 +497,20 @@ struct SendGovernor {
                 lastDecreaseUS = nowUS
                 lossCuts += 1
                 slowStart = false
-                autoRate = max(Self.minAutoRate, autoRate / 2)
+                autoRate = max(Self.minAutoRate, min(autoRate, shareCap) / 2)
                 deferredSinceAdapt = false
                 return
             }
         }
         let queue = queueDelayUS
         let cap = max(Self.minAutoRate, min(Self.maxAutoRate, ceiling))
+        // What the governor admits now: its estimate under the share.
+        let effective = min(autoRate, shareCap)
         if overloaded {
             // The host can't encode what it admits: shrink, but never below
             // `encodeBoundFloor` (2.8 MB/s).
-            let floor = min(autoRate, Self.encodeBoundFloor)
-            autoRate = max(floor, Int(Double(autoRate) * Self.dutyShrinkFactor))
+            let floor = min(effective, Self.encodeBoundFloor)
+            autoRate = max(floor, Int(Double(effective) * Self.dutyShrinkFactor))
             deferredSinceAdapt = false
             return
         }
@@ -506,7 +521,7 @@ struct SendGovernor {
                 // Halve, or straight to what the link just delivered if
                 // that's lower (late ACKs keep it honest under a deep queue)
                 // — a reading only while the governor is the limit.
-                var next = autoRate / 2
+                var next = effective / 2
                 if let delivered = limitedDeliveryRate(nowUS: nowUS), delivered > 0 {
                     next = min(next, Int(Double(delivered) * Self.drainFactor))
                 }
@@ -520,7 +535,7 @@ struct SendGovernor {
                 slowStart = false
                 let delivered = deferredSinceAdapt ? limitedDeliveryRate(nowUS: nowUS) : nil
                 let recentLoss = lastLossEventUS != 0 && nowUS &- lastLossEventUS < Self.growthQuietAfterLossUS
-                if deferredSinceAdapt, let delivered, delivered >= autoRate, !recentLoss {
+                if deferredSinceAdapt, let delivered, delivered >= effective, !recentLoss {
                     // The link carried the whole rate while the governor was
                     // the limit: the queue isn't this rate's doing, and
                     // cutting to 0.9 × delivery took 10 % a reading anyway.
@@ -529,15 +544,15 @@ struct SendGovernor {
                     queueHolds += 1
                 } else if deferredSinceAdapt {
                     if let delivered {
-                        autoRate = min(autoRate, Int(Double(delivered) * Self.drainFactor))
+                        autoRate = min(effective, Int(Double(delivered) * Self.drainFactor))
                     } else {
-                        autoRate = Int(Double(autoRate) * Self.drainFactor)
+                        autoRate = Int(Double(effective) * Self.drainFactor)
                     }
                     lastDecreaseUS = nowUS
                     queueCuts += 1
-                } else if deliveredInLastSecond(nowUS: nowUS) * 2 >= autoRate {
+                } else if deliveredInLastSecond(nowUS: nowUS) * 2 >= effective {
                     // App-limited, but sending enough to fill the path.
-                    autoRate = Int(Double(autoRate) * Self.drainFactor)
+                    autoRate = Int(Double(effective) * Self.drainFactor)
                     lastDecreaseUS = nowUS
                     queueCuts += 1
                 } else {
@@ -554,6 +569,7 @@ struct SendGovernor {
                 }
             }
         } else if queue < Self.queueHealthyUS && deferredSinceAdapt && encodeHeadroom && !decreaseHeld
+                    && autoRate <= shareCap // (deferred under the share: no reading of the estimate)
                     && !(slowStart && (recentUnproven || previousRecentUnproven))
                     && (lastLossEventUS == 0 || nowUS &- lastLossEventUS >= Self.growthQuietAfterLossUS)
                     && (lastGrowthUS == 0 || nowUS &- lastGrowthUS >= max(Self.growthIntervalUS, pathDelayUS)) {

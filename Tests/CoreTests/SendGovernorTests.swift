@@ -493,6 +493,43 @@ import Testing
         #expect(g.standingQueue(nowUS: 1_200_000 + 2 * G.recentWindowUS + 1) == nil, "stale by the tick's clock")
     }
 
+    /// The stack's datagram share caps the rate, not the governor's own
+    /// estimate: while video sends, tiles get their quarter; once it goes
+    /// quiet, the rate is the estimate again at once, not regrown from the
+    /// quarter ×1.25 a step for the dissolve's repaint. Under the share no
+    /// deferral is a reading of the estimate, so it doesn't grow; a queue
+    /// still cuts what was being sent.
+    @Test func theStackShareCapsTheRateNotTheEstimate() {
+        var g = SendGovernor()
+        var t: UInt64 = 0
+        for _ in 0..<8 { t += 25_000; g.notePathDelay(10_000, nowUS: t) }
+        let estimate = g.autoRate
+        g.shareCeiling = estimate / 4
+        #expect(g.rate(.auto) == estimate / 4)
+        for _ in 0..<10 { // deferring under the share, clean path: no growth
+            t += 250_000
+            g.noteDeferred()
+            g.notePathDelay(10_000, nowUS: t)
+            g.adapt(nowUS: t, ceiling: G.maxAutoRate)
+        }
+        #expect(g.autoRate == estimate, "grew under the share: \(estimate) → \(g.autoRate)")
+        g.shareCeiling = .max // video went quiet
+        #expect(g.rate(.auto) == estimate)
+        g.shareCeiling = 1_000 // a stack before its first estimate
+        #expect(g.rate(.auto) == G.minAutoRate, "never under the floor")
+        // A building queue while the share binds cuts what was sent.
+        var h = SendGovernor()
+        t = 0
+        for _ in 0..<8 { t += 25_000; h.notePathDelay(10_000, nowUS: t) }
+        h.shareCeiling = h.autoRate / 4
+        let sent = h.rate(.auto)
+        t += 1_000_000 // (past both recent windows: the clean samples expire)
+        for _ in 0..<4 { t += 25_000; h.notePathDelay(10_000 + 100_000, nowUS: t) }
+        h.noteDeferred()
+        h.adapt(nowUS: t, ceiling: G.maxAutoRate)
+        #expect(h.queueCuts == 1 && h.autoRate <= sent, "\(h.autoRate) after a cut from \(sent)")
+    }
+
     /// A long handshake round trip starts the governor at 32 KB a round
     /// trip; a path sample showing the path is short lifts it to the usual
     /// start (both radios in power save: each handshake round trip carried

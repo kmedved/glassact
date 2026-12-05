@@ -22,6 +22,11 @@ public struct HostStats: Sendable {
     public var videoRegionsFormed = 0
     /// Of those, formed on a tick INV-4 dropped (both batches open), §4.6.
     public var videoSaturatedForms = 0
+    /// Still periods under a live region judged costly to settle (§4.6):
+    /// handoff records from 1 s, the region held instead of dissolved.
+    public var videoSettlesCostly = 0
+    /// Tiles a dissolve sent again (its repaint; ~0 once records settled).
+    public var videoDissolveRepaintTiles = 0
     public var videoRegionsDissolved = 0
     /// Re-sharpening keyframes: the region went quiet after a large change.
     public var videoRefreshes = 0
@@ -79,6 +84,9 @@ public struct HostStats: Sendable {
     public var sharpCeilingOff = 0
     public var smoothFloorOn = 0
     public var smoothFloorOff = 0
+    /// Region encoders handed the stamp-gap cap (`videoPTSGapCapUS`): the
+    /// link had room.
+    public var videoPTSGapCapOn = 0
     public var governorDeferredTiles = 0
     /// Cache slots dropped after a viewer REF miss (DELTA_NACK on a REF).
     public var cacheSlotsPoisoned = 0
@@ -387,6 +395,9 @@ public final class HostEngine: @unchecked Sendable {
     var regionSubmitHead = 0
     /// Whether the link has room for AV1, judged once a second.
     var linkRoom = LinkRoomPolicy()
+    /// The encoder `videoPTSGapCapUS` was last applied to, and what it was.
+    var ptsGapCapEncoder: ObjectIdentifier?
+    var ptsGapCapApplied: UInt64?
     // Re-sharpen (engine queue): VideoToolbox never re-codes content that
     // stops changing, so whatever a large change got coded at — the startup
     // cap, a thin moment, the frame after a blank first capture — is what
@@ -462,6 +473,8 @@ public final class HostEngine: @unchecked Sendable {
     public static let videoMaxEmptyDeliveries = 30 // ~0.5 s of failed encodes at 60 Hz
     var regionLastChangeUS: UInt64 = 0
     var regionQuietTicks = 0
+    /// Post-motion settle of the live region (§4.6; HostEngine+Video.swift).
+    var regionSettle = RegionSettle()
     /// A full-screen region is media browsing until proven otherwise: it
     /// starts with gap-surviving patience (measured: starting at a 30-tick
     /// limit leaves ~800 MB of uncovered transitions on the photos trace
@@ -1225,9 +1238,11 @@ public final class HostEngine: @unchecked Sendable {
     /// Timeout resolution + PING cadence (1/s). Call regularly.
     public func tick(nowUS: UInt64) {
         resolveTimeouts(nowUS: nowUS)
+        applyVideoPTSGapCap()
         // An input nothing followed (it changed nothing on screen).
         if inputPendingSinceUS != 0, nowUS &- inputPendingSinceUS > Self.inputUpdateGiveUpUS { inputPendingSinceUS = 0 }
         checkEncoderStall(nowUS: nowUS)
+        serviceStillRegion(nowUS: nowUS)
         // Video: captures may stop entirely (video paused on an otherwise-static
         // screen) — quiescence dissolve must not depend on encode ticks.
         // Scaled by the same adaptive patience as the tick-based limit: an
@@ -1715,7 +1730,7 @@ public final class HostEngine: @unchecked Sendable {
         // bytes on text; measured in BENCHMARKS.md "Settle coalescing").
         // A full 5K settle (3,600 tiles) fits the 4096 cap ≈ 100 ms fanned
         // out — a one-time stall on a quiet queue.
-        let settleDrain = !regionActive && tickSettleVolunteers > 0
+        let settleDrain = (!regionActive || regionSettling) && tickSettleVolunteers > 0
         let webpLimit = settleDrain ? Self.webpTileLimitSettleCap : Self.webpTileLimit
         let tryWebP = qualCount > 0 && qualCount <= webpLimit
         if qualCount > 0 {
@@ -2167,6 +2182,11 @@ public final class HostEngine: @unchecked Sendable {
         if stack != nil { noteVideoSendRate(nowUS: nowUS) }
         let set = pace.pace(governorRate: governorRate)
         let modeled = Self.datagramPace(lossPace: set, stackPacingRate: stack, videoSendRate: videoSendRate)
+        // (Only while video sends: the stack's own rate, which wavers tick to
+        // tick, already bounds the estimate at each decision.)
+        governor.shareCeiling = videoSendRate > 0
+            ? stack.map { Self.datagramPace(lossPace: .max, stackPacingRate: $0, videoSendRate: videoSendRate) } ?? .max
+            : .max
         paceModeled = modeled
         stats.datagramPaceRate = modeled
         guard set != paceApplied else { return }
@@ -2184,16 +2204,51 @@ public final class HostEngine: @unchecked Sendable {
         return min(lossPace, max(stack / 4, stack - max(videoSendRate, 0)))
     }
 
+    /// While the link has room (`linkRoom`), the video encoder stamps a
+    /// frame at most this far past the last (§4.6). VideoToolbox spends its
+    /// average bitrate over presentation time, and capture time let a frame
+    /// after a second of gate skips spend a second's bits: on a 15 Mbit/s
+    /// path, 1.3–4 MB frames, each 1–3 s of the link, the gate skipping that
+    /// long again; 25 frames in a 25 s typing session against ~270 (2 to 7
+    /// runs in 18 matched ones, every build). Capped at 70 ms, none in 27
+    /// (100 ms: 1, with a higher p95; 150–300 ms: worse again). A thin link
+    /// keeps capture time: frames ≤ 5 fps at 1 Mbit/s still get their time's
+    /// bits (2026-10-10, "Soft video for minutes").
+    static let videoPTSGapCapUS: UInt64 = 70_000
+
+    /// Hands the live region's encoder the cap this link calls for, on a
+    /// change or a new encoder. Every tick; a comparison when nothing moved.
+    func applyVideoPTSGapCap() {
+        guard let encoder = regionEncoder else {
+            ptsGapCapEncoder = nil
+            return
+        }
+        let want: UInt64? = linkRoom.hasRoom ? Self.videoPTSGapCapUS : nil
+        let id = ObjectIdentifier(encoder)
+        guard id != ptsGapCapEncoder || want != ptsGapCapApplied else { return }
+        encoder.setPTSGapCap(want)
+        if want != nil { stats.videoPTSGapCapOn += 1 }
+        ptsGapCapEncoder = id
+        ptsGapCapApplied = want
+    }
+
     /// The governor's ceiling: the loss controller's rate, and under a stack
-    /// that paces its own packets no more than the share it leaves
-    /// datagrams (that rate carries the stack's own probing gain, 1.25–2.89×
-    /// its estimate, so it doesn't hold the stack's measurement down). Over
-    /// it, a quarter-second bucket waits in the transport: on 15 Mbit/s the
-    /// governor reached 8 MB/s against 2.4, and 2 MB batches waited a second.
+    /// that paces its own packets no more than that stack's rate (it carries
+    /// the stack's own probing gain, 1.25–2.89× its estimate, so it doesn't
+    /// hold the stack's measurement down). Over it, a quarter-second bucket
+    /// waits in the transport: on 15 Mbit/s the governor reached 8 MB/s
+    /// against 2.4, and 2 MB batches waited a second. What video takes of
+    /// the stack's rate caps the governor's rate too, but not its estimate
+    /// (`SendGovernor.shareCeiling`, set in `applyPace`): video comes and
+    /// goes, and clamped to its quarter while video sent, the estimate
+    /// regrew ×1.25 a step for the dissolve's repaint. (Clamped to neither,
+    /// slow start doubled on the stack's startup rate, 2.89× its estimate,
+    /// and a 15 Mbit/s link's queue cut it to 0.26 MB/s once the stack
+    /// settled.)
     var governorCeiling: Int {
         guard transport.pacesDatagrams else { return SendGovernor.maxAutoRate }
         guard let stack = transport.stackPacingRate, stack > 0 else { return pace.rate }
-        return Self.datagramPace(lossPace: pace.rate, stackPacingRate: stack, videoSendRate: videoSendRate)
+        return min(pace.rate, stack)
     }
 
     /// `videoSendRate` from `stats.videoBytesSent`.
@@ -2206,8 +2261,10 @@ public final class HostEngine: @unchecked Sendable {
         let elapsed = nowUS - videoSendSampleUS
         guard elapsed >= 50_000 else { return }
         let sample = Int(UInt64(max(0, stats.videoBytesSent - videoSendSampleBytes)) &* 1_000_000 / elapsed)
-        // A step over 250 ms is stale history: start from the sample.
+        // A step over 250 ms is stale history: start from the sample. Under
+        // 16 KB/s with nothing sent, video has stopped.
         videoSendRate = elapsed > 250_000 ? sample : (videoSendRate * 3 + sample) / 4
+        if sample == 0 && videoSendRate < 16_384 { videoSendRate = 0 }
         videoSendSampleUS = nowUS
         videoSendSampleBytes = stats.videoBytesSent
     }

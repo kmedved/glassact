@@ -104,6 +104,10 @@ import GlassActTestSupport
         let host = HostEngine(width: side, height: side, transport: capture,
                               videoEncoderFactory: { MockVideoEncoder(codecID: $0) },
                               videoCodecPreference: [MockVideoEncoder.mockCodecID])
+        // A cheap settle (fast-link governor), so the quiet region dissolves
+        // into a repaint; on a costly one it is held and handed back by
+        // records instead (§4.6, StillRegionSettleTests).
+        host.assumeFastLinkForTests()
         host.start(nowUS: 0)
         host.handleControl(Data(ControlMessage.helloOK(
             ver: WireVersion.current,

@@ -349,6 +349,9 @@ the numbers and the reasoning.
 | Tile governor: a path sample is queue evidence only once its busy stretch proved the path awake; an ignored one holds slow start only behind a counted head; no cut while delivery kept up | kept | power-save desk and switch rows: governor 0.03–0.16 → 2.0–16 MB/s, rung 16–17 s → never; lan-ps typing unchanged; 175 ms GovernorTests −22 % late rate (first flight 852 ms, bar 1,000) | [entry](#wan-pacing-on-the-host-bursts-that-scale-with-the-pace-one-pacer-departure-stamps-and-which-path-samples-are-queue-evidence-darko-display-fork-wave-1-2026-12-05) |
 | Rung and video evidence: hold the capacity rules while only the host's startup limits bound it (≤ 10 s a session); video growth on a 300 ms minimum or the tile path's standing queue; RECEIVED queued only on a standing queue | kept | hotspot-quic video rung 6.2 s (3/3) → never; `PowerSaveRungTests` 6 s → never; true positives 5.2–8.2 s unchanged, high-RTT thin rows fire 6.2–14.2 s | [entry](#wan-pacing-on-the-host-bursts-that-scale-with-the-pace-one-pacer-departure-stamps-and-which-path-samples-are-queue-evidence-darko-display-fork-wave-1-2026-12-05) |
 | A real-time stream priority for the audio lane (`StreamPriority::RealTime`: after control, one packet of pacer borrow, half of control's reserve) | kept | power-save sim: audio p95 58 → 69 ms, control unchanged; audio no longer takes control's whole reserve after a stall (up to 150 ms of control delay in 2/10 seeds) | [entry](#a-real-time-priority-for-the-audio-lane-darko-display-fork-wave-2-2026-12-05) |
+| Still text under a live region: a pass from `tick` judges the settle's cost; costly links get paced handoff records from 1 s, one re-sharpen when worth it, and a 30 s hold; dissolves keep in-flight records | kept | hotspot-quic VT: still periods exact 6/8 → 8/8 (bursts), 0/12 → 12/12 (switch); to exact p50 6.5 → 1.25 s; dissolve repaint 16,384 → 64 tiles; reading forms 8 → 2 | [entry](#still-text-under-a-live-region-records-one-re-sharpen-a-hold-darko-display-fork-wave-2-2026-12-05) |
+| Video stamps a gap of at most 70 ms past the last frame while the link has room (`VideoPTSClock`) | kept | typing vt degraded runs 10/36 → 0/36, worst g2g p95 1347 → 253 ms; per-frame hq p95 +38 ms vs Wave 1's good runs; thin links unchanged | [entry](#video-stamps-a-capped-gap-on-a-roomy-link-the-datagram-share-caps-the-rate-not-the-estimate-darko-display-fork-wave-2-2026-12-05) |
+| VideoToolbox: QP ceiling off; DataRateLimits 0.1 / 0.25 s; a 250 ms stamp cap; clamped (catch-up) stamps | rejected | degraded runs 9 [7], 9 [5], 4 [5], 7 [7]; clamped stamps gave catch-up frames ~3× their bits | [entry](#video-stamps-a-capped-gap-on-a-roomy-link-the-datagram-share-caps-the-rate-not-the-estimate-darko-display-fork-wave-2-2026-12-05) |
 | Rung counts only seconds with a new link reading | rejected | the same fixes cover #144; on the 1 Mbit cursor-drag true positive it fired 7.2 → 9.2 s (the rig's reports come in bursts) | [entry](#a-jittery-lan-the-tile-governors-ratchet-and-the-rungs-false-scale-down-143-144-2026-11-20) |
 | No span across a gap of > 1 s between the viewer's reports | rejected | the 1 Mbit cursor-drag true positive went 7.2 → 17.2 s: on a thin link bytes can land in bursts more than a second apart | [entry](#a-jittery-lan-the-tile-governors-ratchet-and-the-rungs-false-scale-down-143-144-2026-11-20) |
 | Datagram pacing, then adaptive pace | kept | 6 loopback rounds ~28 s → ~11 s with 0 lost | [pacing](#datagram-pacing-burst-loss-at-the-viewers-receive-buffer-2026-09-27), [adaptive](#adaptive-datagram-pacing-2026-09-27), [cold start](#cold-start-phantom-loss-stale-send-stamps--pacer-overflow-2026-09-27) |
@@ -408,6 +411,94 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Still text under a live region: records, one re-sharpen, a hold (darko-display fork, Wave 2) (2026-12-05)
+
+After motion stopped nothing serviced a region on a still screen (no
+captures; the app drains only tile work), so still tiles waited for the
+quiet dissolve (2.1 s, 6.3 s once re-formed) and its lossless repaint; live
+on a hotspot that dissolve dumped 5–31k tiles 8–12× a session. Now a pass
+from `tick` (`serviceStillRegion`, ~30 Hz once the region has been still
+1 s and no encode tick ran for 100 ms) reveals what the canvas holds and
+judges the settle's cost at the governor's rate: the still tiles' repaint
+(pending tiles × the session's bytes a tile) or a re-formation's keyframe,
+either ≥ 0.5 s = costly. Costly: paced handoff records from 1 s (none while
+a standing queue ≥ 60 ms), one re-sharpen when records would take ≥ 1 s and
+longer than a keyframe, and a 30 s hold so the next motion continues the
+region; a change under 32 tiles ends the hold, and an exact region
+dissolves at the first keystroke. Dissolves keep in-flight records, and a
+region the Viewer never showed (no START out) repaints only what changed.
+Records drain at the settle VP8L cap (`settleDrain`; hotspot-quic VT bursts
+tiles 3.58 MB base, 3.96 without the cap, 3.61 with it; total 14.23 → 12.93
+MB). Found on the way: tiles whose newest change sat behind the video gate
+showed a stale canvas copy until the dissolve; the per-tile record backoff
+compounded under one held region (still periods 1.95 → 2.45 → 4.15 s → not
+exact; the rechurn window is now 3 s after a costly still period).
+`HostStats.videoSettlesCostly`, `videoDissolveRepaintTiles`.
+
+Rig (`--quic-pacer`, 4K synth `bursts`/`reading`/`switch` ×2, VT, the
+PTS-gap cap in both builds):
+
+| row | still periods exact | to exact p50 / max | forms | dissolve repaint tiles | total MB |
+|---|---|---|---|---|---|
+| hotspot-quic bursts | 6/8 → 8/8 | 6.5/6.7 → 1.25/2.1 s | 10 → 10 | 16,384 → 64 | 27.97 → 26.12 |
+| hotspot-quic reading | 4/8 → 8/8 | 4.9/6.45 → 1.28/2.1 s | 8 → 2 | 11,915 → 0 | 22.24 → 18.00 (g2g p95 1536 → 157 ms) |
+| hotspot-quic switch | 0/12 → 12/12 | – → 1.78/2.15 s | 14 → 14 | 26,364 → 877 | 40.62 → 44.06 |
+| ethernet-quic bursts / reading / switch | 3/4, 3/4, 0/6 → 4/4, 4/4, 6/6 | ≈6.35 → 1.25–1.75 s | reading 4 → 1 | 8,192 / 5,520 / 11,265 → 32 / 0 / 120 | 14.32 → 13.01, 11.30 → 9.40, 21.69 → 22.67 |
+
+LAN rows: time to exact equal or better (lan-ps switch 0–1/6 → 5/6, reading
+6.35 → 2.2 s); tile rows and goldens byte-identical. The switch rows' bytes
+rise because each screen now gets exact (the base never did within its 3 s
+stills). Host encode p95 on hotspot switch 47 → 140 ms: settle-cap VP8L on
+whole-screen record ticks, the stall a LAN dissolve repaint already has
+(124 ms). No re-sharpen fired in the rig (synthetic text is ~300 B a tile,
+so records beat a 2 MB keyframe); `StillRegionSettleTests` covers it.
+The hold leans on the PTS-gap cap below: without it, reading on VT costs
++27 % bytes (the first P-frame after an idle gap). Rejected: cost on repaint
+bytes alone (compressible text read as cheap), records after motion on LAN
+(the slideshow regression: photos 38 → 95 MB ungated), holding through
+typing (glyphs blurry ~1 s as video), a re-sharpen every costly still period
+(a wasted 2 MB keyframe at the cold start), the 10 s rechurn window under a
+hold. Known: a WAN slideshow can waste up to ~1 s of governor rate a page
+before the backoff; the cold start's first still period is judged costly
+even on LAN (the governor starts at 2 MB/s with no tile sizes yet; exact at
+1.45 instead of 2.55 s).
+
+### Video stamps a capped gap on a roomy link; the datagram share caps the rate, not the estimate (darko-display fork, Wave 2) (2026-12-05)
+
+On the corrected QUIC model, typing over VideoToolbox video still degraded
+(< 150 of ~270 frames) on 6/36 matched runs at Wave 1 and 10/36 at 9f61e86,
+every one with capacity read right (15–16.6 Mbit/s). VideoToolbox budgets
+bits over presentation time: a gate skip left a gap, the next frame took
+the gap's bits (3.2–4.4 MB, 2–3 s of the link), and that frame caused the
+next skips. While `linkRoom` has room a stamp now runs at most 70 ms past
+the last, and the stamps after it keep their real spacing (`VideoPTSClock`;
+clamping each stamp to the last + cap instead let stamps catch up at
+100 ms per 33 ms frame, ~3× the bits). Thin links keep capture time: the
+truepos, thinrtt and 2026-10-10 thin rows are unchanged, and the cap never
+turned on in the QUIC thin rows.
+
+`typing-4k` vt, hotspot-quic and ethernet-quic, `--quic-pacer`, 9 seeds × 2
+reps per build, interleaved under 6 parallel VideoToolbox sessions:
+degraded runs Wave 1 6/36, 9f61e86 10/36 → **0/36** (0/90 over four
+matrices); g2g p95 median eq/hq 183.5/154.5 → 145/186 ms, worst run
+1044/1347 → 172/253 ms; frame → shown (every capture, skipped ones too)
+p50/p95 eq 47.5/2006 → 40/1994, hq 74/2101 → 75/2023 ms. Known: per-frame hq
+p95 is +38 ms against Wave 1's runs that didn't degrade, with more frames
+shown (276 vs 259); the first frame after a pause gets 70 ms of bits (the
+QP-34 ceiling bounds how soft). Rejected, degraded runs in matched sets
+(that matrix's baseline in brackets): QP ceiling off 9 [7]; DataRateLimits
+0.1 s 9 [5], 0.25 s 4 [5]; a 250 ms cap 7 [7]; offset stamps at 100 ms 1/27,
+150 ms 0 but eq p95 269 ms, 200 ms 0 but hq p95 345 ms, 300 ms 1, 50 ms 0 but
+it halves the bits of content under 20 fps.
+
+The datagram share (the stack's rate less video's) now caps the governor's
+rate, not its estimate, and only while video sends: the dissolve's repaint
+had regrown from stack/4 at ×1.25 a step. Exact after the last change on
+hotspot-quic typing vt, matched (9 seeds × 2): 2550 (Wave 1) / 2575
+(9f61e86) → 2300 ms median; rig typing mock 3300 → 2288 ms. The rig's "exact
+after last" was "-" when the settle went quiet between its 50 ms checks; it
+is now checked at quiet too.
 
 ### A real-time priority for the audio lane (darko-display fork, Wave 2) (2026-12-05)
 

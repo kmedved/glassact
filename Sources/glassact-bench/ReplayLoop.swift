@@ -559,6 +559,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                 && link.pendingDatagramCount == 0 {
                 settled = true
                 settledAfterUS = link.nowUS - lastFeedUS
+                // (Exact by now, between two 50 ms looks: the quiet time bounds it.)
+                if finalExactUS == nil && viewerExact() { finalExactUS = settledAfterUS }
                 break
             }
         }
@@ -694,7 +696,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
           + "  rung " + (autoScaleUS.map { String(format: "%.1f s (", Double($0) / 1e6) + host.scaleReason + ")" } ?? "never"))
     if let model = link.modelSummary { print(model) }
     print("  app drain ticks \(opts.has("no-app-drain") ? "off" : "\(drainTicks)")  governor samples ignored as no queue evidence \(host.governorIdleSamplesIgnored)"
-          + "  video regions formed on saturated ticks \(host.stats.videoSaturatedForms)")
+          + "  video regions formed on saturated ticks \(host.stats.videoSaturatedForms)"
+          + "  stamp-gap cap on \(host.stats.videoPTSGapCapOn)")
     let exact = exactAfterUS.sorted()
     let exactP50 = exact.isEmpty ? "-" : "\(exact[exact.count / 2] / 1000) ms"
     let exactMax = exact.isEmpty ? "-" : "\(exact.last! / 1000) ms"
@@ -871,6 +874,7 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     }
     func setMaxFrameQP(_ qp: Int?) { inner.setMaxFrameQP(qp ?? pipeline.defaultMaxFrameQP) }
     func setSmoothMotion(_ on: Bool) { inner.setSmoothMotion(on) }
+    func setPTSGapCap(_ us: UInt64?) { inner.setPTSGapCap(us) }
 
     /// The stopped encoder drops deliveries still queued.
     func stop() {

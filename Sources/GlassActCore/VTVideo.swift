@@ -42,8 +42,9 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     private var pool: CVPixelBufferPool?
     private var width = 0
     private var height = 0
-    /// Last presentation time handed to VT (µs); PTS must strictly increase.
-    private var lastPTSUS: Int64 = -1
+    /// The presentation times handed to VT (strictly increasing; the gap cap,
+    /// `setPTSGapCap`).
+    private var ptsClock = VideoPTSClock()
     /// Claimed on VT's output thread when the parameter sets are extracted
     /// (emit runs there, not on callbackQueue) — a plain Bool read there
     /// and written on callbackQueue would be a data race.
@@ -212,6 +213,18 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         applyBitrate()
     }
 
+    /// Runtime cap on the stamp gap VT sees between frames (µs; nil: capture
+    /// time, the default). VT spends its average bitrate over presentation
+    /// time, so a frame after the send gate skipped a second of captures got
+    /// a second's bits: on a 15 Mbit/s link, 1.3–4 MB frames, each seconds
+    /// of the link, the gate skipping that long again (typing, a 4K region).
+    /// Frames closer together keep their spacing (`VideoPTSClock`).
+    /// The engine sets it only while the link has room (`HostEngine`):
+    /// on a thin one, frames seconds apart keep their time's bits.
+    public func setPTSGapCap(_ us: UInt64?) {
+        ptsClock.gapCapUS = us.map { Int64(clamping: $0) }
+    }
+
     /// Runtime change of the frame-QP ceiling (nil: the product default).
     /// VT applies MaxAllowedFrameQP mid-session; `maxFrameQPAccepted` says
     /// whether it took.
@@ -276,9 +289,7 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         }
         CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
 
-        let us = max(Int64(clamping: timeUS), lastPTSUS + 1)
-        lastPTSUS = us
-        let pts = CMTime(value: us, timescale: 1_000_000)
+        let pts = CMTime(value: ptsClock.stamp(captureUS: timeUS), timescale: 1_000_000)
         nonisolated(unsafe) let frame = pixelBuffer
         nonisolated(unsafe) let s = session
         vtQueue.async { [weak self] in
@@ -411,6 +422,29 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
 
     deinit {
         teardown()
+    }
+}
+
+/// The presentation times the HEVC encoder hands VT (§4.6): capture time,
+/// strictly increasing. With a gap cap a frame's stamp runs at most
+/// `gapCapUS` past the last one's, and the stamps then run behind capture
+/// time by every capped gap's excess, so the frames after a gap keep their
+/// real spacing. (Clamped to the last stamp plus the cap instead, they caught
+/// up at the cap's pace: each a cap's bits at 30 fps, three times their time's.)
+struct VideoPTSClock {
+    var gapCapUS: Int64?
+    private(set) var lastUS: Int64 = -1
+    private var lastCaptureUS: Int64 = -1
+    private var behindUS: Int64 = 0
+
+    mutating func stamp(captureUS: UInt64) -> Int64 {
+        let capture = Int64(clamping: captureUS)
+        if let cap = gapCapUS, lastCaptureUS >= 0, capture - lastCaptureUS > cap {
+            behindUS += capture - lastCaptureUS - cap
+        }
+        lastCaptureUS = capture
+        lastUS = max(capture - behindUS, lastUS + 1)
+        return lastUS
     }
 }
 

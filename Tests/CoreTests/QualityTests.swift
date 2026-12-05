@@ -60,11 +60,12 @@ import GlassActTestSupport
         #expect(h.canvasMatchesFrame())
     }
 
-    /// ~1 s RTT: quality degrades, the region dissolves on quiesce, and the
-    /// settle converges byte-exact — slow is fine, stuck is not. (Reading
-    /// un-ACKed cold repaint tiles as churn would re-form the region from its
-    /// own repaint, a livelock; see `lastObservedHash` and
-    /// highRTTGoldenConvergence.)
+    /// ~1 s RTT: quality degrades; on quiesce the region's tiles go back to
+    /// exact (on this link its settle is costly, so by handoff records while
+    /// the region is held, §4.6), and the settle converges byte-exact — slow
+    /// is fine, stuck is not. (Reading un-ACKed cold repaint tiles as churn
+    /// would re-form the region from its own repaint, a livelock; see
+    /// `lastObservedHash` and highRTTGoldenConvergence.)
     @Test func severeLinkStillConverges() {
         var faults = FaultConfig()
         faults.latencyMinUS = 450_000 // ~1 s RTT → ack-delay above the severe threshold
@@ -78,12 +79,14 @@ import GlassActTestSupport
         churn(h, &rng, ticks: 160, stepMS: 20)
         #expect(h.host.stats.qualityDowngrades > 0, "pressure must degrade quality first")
 
-        // Quiesce long enough for the dissolve + several settle-drain ticks.
+        // Quiesce long enough for the handoff + several settle-drain ticks.
+        let formed = h.host.stats.videoRegionsFormed
         for _ in 0..<200 {
             h.encodeFrame()
             h.run(untilUS: h.now + 33_000)
         }
-        #expect(h.host.stats.videoRegionsDissolved >= 1, "quiesce must dissolve the region")
+        #expect(h.host.stats.overlayHandoffRecords > 0, "quiesce must hand the still tiles back")
+        #expect(h.host.stats.videoRegionsFormed == formed, "no re-form from its own repaint")
         #expect(h.settle(maxSimMS: 240_000), "severe link must still converge")
         #expect(h.canvasMatchesFrame(), "settle is byte-exact even at ~1 s RTT")
     }

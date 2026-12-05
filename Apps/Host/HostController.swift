@@ -2889,7 +2889,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             onStatus("▶ video region FORMED — codec \(VideoCodec.name(engine.activeVideoCodec))\(saturated)")
         }
         if s.videoRegionsDissolved != p.videoRegionsDissolved {
-            onStatus("■ video region DISSOLVED — lossless repaint queued")
+            let repaint = s.videoDissolveRepaintTiles - p.videoDissolveRepaintTiles
+            onStatus("■ video region DISSOLVED — \(repaint) tile\(repaint == 1 ? "" : "s") repainted")
+        }
+        if s.videoSettlesCostly != p.videoSettlesCostly {
+            // A still region on a link where settling costs ≥ 0.5 s (§4.6):
+            // its tiles go exact by paced handoff records and it's held.
+            onStatus("◆ video region still — settling by records, held (costly link)")
         }
         if s.videoRefreshes != p.videoRefreshes {
             // Soft text that never sharpens while this never shows = the
@@ -3006,6 +3012,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             telePrevStats.videoRegionsFormed = s.videoRegionsFormed
             telePrevStats.videoSaturatedForms = s.videoSaturatedForms
             telePrevStats.videoRegionsDissolved = s.videoRegionsDissolved
+            telePrevStats.videoDissolveRepaintTiles = s.videoDissolveRepaintTiles
+            telePrevStats.videoSettlesCostly = s.videoSettlesCostly
             telePrevStats.videoRefreshes = s.videoRefreshes
         }
     }
