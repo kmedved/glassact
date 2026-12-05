@@ -14,12 +14,19 @@ final class HostPermissions {
     enum LocalNetwork: Equatable { case unknown, allowed, blocked }
 
     /// What System Settings › Privacy & Security calls each permission, so
-    /// what we say matches what the user sees there. macOS 27 renamed
-    /// Accessibility to "Device Control and Data Access" (same TCC service,
-    /// same `Privacy_Accessibility` anchor).
+    /// what we say matches what the user sees there. The Accessibility TCC
+    /// service (same `Privacy_Accessibility` anchor throughout) was renamed
+    /// "Device Control and Data Access" in macOS 27, then "System & App
+    /// Protection Override" in 27.3 (SecurityPrivacyExtension's
+    /// `ACCESSIBILITY` string; 27.3's "Accessibility" pane lists only
+    /// screen readers and the like).
     enum PaneName {
         static let screenRecording = "Screen & System Audio Recording"
-        static let deviceControl = "Device Control and Data Access"
+        static let deviceControl: String = {
+            if #available(macOS 27.3, *) { return "System & App Protection Override" }
+            if #available(macOS 27, *) { return "Device Control and Data Access" }
+            return "Accessibility"
+        }()
         static let localNetwork = "Local Network"
         static let clipboard = "Paste from Other Apps"
     }
@@ -149,7 +156,7 @@ final class HostPermissions {
         if !UserDefaults.standard.bool(forKey: Self.askedAccessibilityKey) {
             UserDefaults.standard.set(true, forKey: Self.askedAccessibilityKey)
             // Shows "would like to control this computer" and lists the app,
-            // switched off, under Device Control and Data Access.
+            // switched off, under `PaneName.deviceControl`.
             let prompt = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
             accessibilityStale = true // the answer, whenever it comes, is checked at once
             if AXIsProcessTrustedWithOptions(prompt) { refresh() }

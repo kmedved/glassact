@@ -630,7 +630,7 @@ public final class AgentDriver: @unchecked Sendable {
     private func decodeTree(status: UInt8, json: [UInt8]) throws -> [String: Any] {
         switch status {
         case UITreeStatus.ok: break
-        case UITreeStatus.notPermitted: throw Failure("the host lacks Device Control and Data Access (Accessibility)")
+        case UITreeStatus.notPermitted: throw Failure("the host lacks the Accessibility permission (System & App Protection Override on macOS 27.3+)")
         case UITreeStatus.noWindow: throw Failure("no such window (or nothing focused)")
         case UITreeStatus.refused: throw Failure("the host refused (agent access is off for this session)")
         case UITreeStatus.tooLarge: throw Failure("the tree is too large — ask for fewer nodes")

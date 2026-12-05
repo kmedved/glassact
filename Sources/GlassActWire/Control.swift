@@ -134,7 +134,8 @@ public enum WindowAction {
 /// UI_TREE status codes.
 public enum UITreeStatus {
     public static let ok: UInt8 = 0
-    /// The host lacks Device Control and Data Access (Accessibility).
+    /// The host lacks the Accessibility TCC grant (macOS 27.3 calls it System
+    /// & App Protection Override; 27.0–27.2 Device Control and Data Access).
     public static let notPermitted: UInt8 = 1
     /// No such window, or nothing focused.
     public static let noWindow: UInt8 = 2
