@@ -97,6 +97,24 @@ import GlassActTestSupport
         #expect(host.stallEndedUS == 2_500_000 && host.stats.pathStalls == 1)
     }
 
+    /// An engine rebuilt in session carries the old one's re-ACK deadline,
+    /// but the viewer resets its ACK state on the new HELLO: nothing is due
+    /// until the new engine's first batch reaches it, so its silence until
+    /// then (a deep downlink queue after the rung halved) is no stall.
+    @Test func aRebuildsHelloClearsTheReAckDeadline() {
+        let t = SilentPathTransport()
+        let host = HostEngine(width: 256, height: 192, transport: t)
+        host.start(nowUS: 0)
+        host.reAcksDueUntilUS = 4_500_000 // carried over from the old engine
+        host.lastInboundUS = 900_000
+        host.handleControl(Data(ControlMessage.helloOK(ver: WireVersion.current, caps: 0, geoMode: 0,
+                                                       geoWidth: 0, geoHeight: 0, geoScale: 0).encoded()),
+                           nowUS: 1_000_000)
+        #expect(host.reAcksDueUntilUS == 0)
+        host.noteInbound(nowUS: 2_000_000) // 1 s before the first BATCH_ACK
+        #expect(host.stallEndedUS == 0 && host.stats.pathStalls == 0)
+    }
+
     /// The governor: every sample of a stall's burst reads the stall's
     /// whole length (past the 400 ms that counts as a queue whatever the
     /// evidence), and on a sparse screen they are the only samples in its

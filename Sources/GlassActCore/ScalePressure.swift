@@ -91,6 +91,13 @@ struct ScalePressure {
         thinLinkStreakS = 0
     }
 
+    /// An engine rebuilt in session carries the link estimate over: its
+    /// queued spans so far are the old engine's evidence, not a new reading
+    /// (counted, the first second after a rebuild started the streak at 1).
+    mutating func seedLinkReadings(_ readings: Int) {
+        prevLinkReadings = readings
+    }
+
     /// One second's evidence; true the one time it decides the link is
     /// constrained. `ackSampleUS` changes whenever a new ACK delay was
     /// measured, and `videoLinkMeasurements` whenever a backlogged video

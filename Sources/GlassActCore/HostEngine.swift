@@ -1027,6 +1027,11 @@ public final class HostEngine: @unchecked Sendable {
                 }
                 if state == .helloSent {
                     state = .running
+                    // The viewer reset its ACK state on this HELLO (`acks.reset()`): no
+                    // re-ACKs are due until our first batch reaches it, so its silence
+                    // until then is no stall (an in-session rebuild carried the old
+                    // engine's deadline, up to 4.5 s ahead).
+                    reAcksDueUntilUS = 0
                     sessionOpen = true
                     negotiatedVideoCodecs = videoEncoderFactory == nil ? []
                         : videoCodecPreference.filter {
@@ -1202,6 +1207,7 @@ public final class HostEngine: @unchecked Sendable {
             governor = previous.governor
             pace = previous.pace
             linkEstimate = previous.linkEstimate
+            scalePressure.seedLinkReadings(previous.linkEstimate.queuedSamples)
             linkRoom = previous.linkRoom
             linkCarriedOver = true
             lastDepartureUS = previous.lastDepartureUS

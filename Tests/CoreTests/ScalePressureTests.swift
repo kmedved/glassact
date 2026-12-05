@@ -110,6 +110,24 @@ import GlassActTestSupport
         #expect(at == ScalePressure.thinVideoSeconds - 1, "fresh thin readings: fired at \(at.map { "\($0) s" } ?? "never") (the first one counted already)")
     }
 
+    /// An engine rebuilt in session carries the link estimate, and with it
+    /// the old engine's queued spans: seeded with their count, the new rung
+    /// counts only spans that arrive after the rebuild.
+    @Test func aRebuiltEngineDoesntRecountCarriedReadings() {
+        var p = ScalePressure()
+        p.seedLinkReadings(7)
+        var readings = 7
+        var at: Int?
+        for s in 1...10 where at == nil {
+            if s > 1 { readings += 1 } // the first second: only the carried spans
+            if p.noteSecond(ackSampleUS: 0, ackDelayUS: 0, severeAckDelayUS: Self.severe,
+                            videoLinkMeasurements: 0, videoRateBytesPerSecond: 0, videoLastDrainBytesPerSecond: 0,
+                            linkCapacityBytesPerSecond: 2_600_000 / 8, linkCapacityReadings: readings,
+                            pixels: Self.capture) { at = s }
+        }
+        #expect(at == ScalePressure.thinVideoSeconds + 1, "fired at \(at.map { "\($0) s" } ?? "never"): the carried spans counted")
+    }
+
     /// The engine, with one queued span (a stall's: data waited, little
     /// arrived) and then a quiet path for 10 s: the span's reading stands in
     /// `recentCapacity` all that time, but it is one reading.
