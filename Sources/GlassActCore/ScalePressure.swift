@@ -136,6 +136,12 @@ struct ScalePressure {
                 let thin = Self.isThin(bitsPerSecond: linkCapacityBytesPerSecond * 8, pixels: pixels)
                 thinLinkStreakS = thin ? thinLinkStreakS + 1 : 0
             }
+        } else if linkCapacityBytesPerSecond == 0
+                    || !Self.isThin(bitsPerSecond: linkCapacityBytesPerSecond * 8, pixels: pixels) {
+            // No queued span left in the window, or what it reads now isn't
+            // thin: the run of evidence ended. (Held, five isolated stalls
+            // scattered over a long LAN session added up to a halving.)
+            thinLinkStreakS = 0
         }
         if thinLinkStreakS >= Self.thinVideoSeconds {
             firedBy = .thinLink

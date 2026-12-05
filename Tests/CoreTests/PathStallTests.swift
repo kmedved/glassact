@@ -97,6 +97,19 @@ import GlassActTestSupport
         #expect(host.stallEndedUS == 2_500_000 && host.stats.pathStalls == 1)
     }
 
+    /// On a long path (a 300 ms plane link) uplink jitter alone can hold the
+    /// re-ACKs 400 ms: a stall there is twice the best round trip.
+    @Test func aLongPathsStallScalesWithItsRoundTrip() {
+        let (host, _) = makeRunningHost(width: 256, height: 192)
+        host.pingRTTMinUS = 300_000
+        host.reAcksDueUntilUS = 10_000_000
+        host.lastInboundUS = 1_000_000
+        host.noteInbound(nowUS: 1_500_000) // 500 ms: jitter on this path
+        #expect(host.stats.pathStalls == 0)
+        host.noteInbound(nowUS: 2_200_000) // 700 ms: past 2 × 300 ms
+        #expect(host.stats.pathStalls == 1 && host.stallEndedUS == 2_200_000)
+    }
+
     /// An engine rebuilt in session carries the old one's re-ACK deadline,
     /// but the viewer resets its ACK state on the new HELLO: nothing is due
     /// until the new engine's first batch reaches it, so its silence until

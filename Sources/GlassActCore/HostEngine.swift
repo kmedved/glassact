@@ -2141,12 +2141,21 @@ public final class HostEngine: @unchecked Sendable {
     /// carries the stall, not a queue (`samplePathDelay`).
     var stallEndedUS: UInt64 = 0
 
+    /// The silence that is a stall: `inboundSilenceUS`, or twice the path's
+    /// best PING round trip on a long path (a 300 ms plane link's uplink
+    /// jitter alone can hold its re-ACKs that long, and a stall there would
+    /// hide a real queue's evidence).
+    var stallSilenceUS: UInt64 {
+        max(Self.inboundSilenceUS, pingRTTMinUS == .max ? 0 : pingRTTMinUS &* 2)
+    }
+
     /// Something arrived from the viewer at `nowUS`: a silence of
-    /// `inboundSilenceUS` or more, begun while its re-ACKs were due, was a
+    /// `stallSilenceUS` or more, begun while its re-ACKs were due, was a
     /// stall that ends now.
     func noteInbound(nowUS: UInt64) {
-        if lastInboundUS != 0, nowUS > lastInboundUS, nowUS - lastInboundUS >= Self.inboundSilenceUS,
-           lastInboundUS &+ Self.inboundSilenceUS <= reAcksDueUntilUS {
+        let silenceUS = stallSilenceUS
+        if lastInboundUS != 0, nowUS > lastInboundUS, nowUS - lastInboundUS >= silenceUS,
+           lastInboundUS &+ silenceUS <= reAcksDueUntilUS {
             stallEndedUS = nowUS
             stats.pathStalls += 1
         }

@@ -110,6 +110,31 @@ import GlassActTestSupport
         #expect(at == ScalePressure.thinVideoSeconds - 1, "fresh thin readings: fired at \(at.map { "\($0) s" } ?? "never") (the first one counted already)")
     }
 
+    /// Isolated stalls over a long session: each leaves one fresh thin
+    /// reading, then the window empties (no queued span for 10 s) before the
+    /// next. The streak ends with its evidence; five such stalls never add up
+    /// to a halving. Readings that keep coming still fire.
+    @Test func isolatedStallsDontAddUp() {
+        var p = ScalePressure()
+        var readings = 0
+        var fired = false
+        for _ in 0..<8 { // one stall a minute
+            readings += 1
+            fired = p.noteSecond(ackSampleUS: 0, ackDelayUS: 0, severeAckDelayUS: Self.severe,
+                                 videoLinkMeasurements: 0, videoRateBytesPerSecond: 0,
+                                 videoLastDrainBytesPerSecond: 0, linkCapacityBytesPerSecond: 2_600_000 / 8,
+                                 linkCapacityReadings: readings, pixels: Self.capture) || fired
+            for s in 1..<60 { // its span stands ~10 s, then no reading
+                fired = p.noteSecond(ackSampleUS: 0, ackDelayUS: 0, severeAckDelayUS: Self.severe,
+                                     videoLinkMeasurements: 0, videoRateBytesPerSecond: 0,
+                                     videoLastDrainBytesPerSecond: 0,
+                                     linkCapacityBytesPerSecond: s < 10 ? 2_600_000 / 8 : 0,
+                                     linkCapacityReadings: readings, pixels: Self.capture) || fired
+            }
+        }
+        #expect(!fired, "isolated stalls' readings added up to a halving")
+    }
+
     /// An engine rebuilt in session carries the link estimate, and with it
     /// the old engine's queued spans: seeded with their count, the new rung
     /// counts only spans that arrive after the rebuild.
