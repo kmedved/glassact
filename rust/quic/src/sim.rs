@@ -5,7 +5,7 @@
 //! The link is the relay's: a fixed one-way delay and independent random loss each way, no rate
 //! limit, unless `bottleneck` gives one (a FIFO with a byte budget that drops when full).
 
-use crate::conn::{Connection, Keys, Stats};
+use crate::conn::{Connection, Keys, Stats, StreamPriority};
 use crate::crypto::aes::NoHardware;
 use crate::crypto::hkdf;
 use crate::protect::PacketKey;
@@ -27,6 +27,8 @@ pub struct Config {
     pub cc: Cc,
     /// Run the round twice and report the second, from a warm window.
     pub warm: bool,
+    /// The stack paces its packets (`Pacer`); false sends as the window allows.
+    pub pace: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +51,7 @@ impl Default for Config {
             bottleneck: None,
             cc: Cc::NewReno,
             warm: false,
+            pace: true,
         }
     }
 }
@@ -168,6 +171,8 @@ fn run_with<C: Controller>(cfg: &Config, cc: impl Fn() -> C) -> Report {
     let mut host = Connection::with_controller(hk, cfg.max_packet, cc());
     let mut viewer = Connection::with_controller(vk, cfg.max_packet, cc());
     host.dg_max_wait_us = cfg.dg_max_wait_us;
+    host.pacer.enabled = cfg.pace;
+    viewer.pacer.enabled = cfg.pace;
     let threshold = (cfg.loss * u64::MAX as f64) as u64;
     let link = |seed| Link {
         q: VecDeque::new(),
@@ -294,6 +299,540 @@ fn run_with<C: Controller>(cfg: &Config, cc: impl Fn() -> C) -> Report {
     report.cc_state = host.rec.cc.describe();
     report.srtt_us = host.rec.smoothed_rtt;
     report
+}
+
+// MARK: the measured cellular path (Wave 1, 2026-12-04)
+
+/// The path Darko collapsed on, as measured live: the Host (a Mac Studio on Wi-Fi) sends through a
+/// 60 Mbit/s Wi-Fi hop, then a 15 Mbit/s cellular bottleneck with a ~128 KB drop-tail buffer (a UDP
+/// burst sweep lost 0 % at ≤ 128 KB bursts, 21–28 % at 256 KB), ~38 ms base RTT. ACKs come back
+/// through Wi-Fi power save on the Host: at times it dozes 20–130 ms, and what arrived meanwhile is
+/// released at the wake as a train (one ACK train arrived at 30.7 Mbit/s).
+///
+/// The Host writes video frames on a normal stream (skipping a frame while the last one is still
+/// unsent, newest wins), queues batches of datagrams that an application pump feeds the connection
+/// as `QUICTransport.pumpDatagrams` does (its own token bucket, and only while `datagram_room` > 0,
+/// re-pumped after every step of the connection), and writes a 100 B control message every 50 ms
+/// that the Viewer echoes.
+#[derive(Clone, Copy, Debug)]
+pub struct WanConfig {
+    pub seed: u64,
+    pub duration_us: u64,
+    /// Metrics count from here on (0: the whole run, startup included).
+    pub from_us: u64,
+    pub one_way_us: u64,
+    /// A route change: from this time (µs), this one-way delay (µs), both ways.
+    pub route_change: Option<(u64, u64)>,
+    /// The Host's Wi-Fi uplink, bytes/s; its queue is the Host's own, so it never drops.
+    pub wifi_bytes_s: u64,
+    /// The bottleneck: (bytes/s, drop-tail buffer bytes).
+    pub bottleneck: (u64, u64),
+    /// Changes to the bottleneck's rate, in time order: (from µs, bytes/s); 0 is a stall.
+    pub profile: &'static [(u64, u64)],
+    /// Cellular scheduling: the rate holds for U(min, max) µs epochs at U(lo, hi) % of the
+    /// profile's (the mean is kept when lo + hi = 200).
+    pub variability: Option<((u64, u64), (u64, u64))>,
+    /// Power save on the Host's receive side: awake U(awake) µs, then dozing U(doze) µs.
+    pub doze: Option<((u64, u64), (u64, u64))>,
+    /// Spacing of the packets released at a wake.
+    pub train_gap_us: u64,
+    /// A video frame of U(min, max) bytes every `frame_us`.
+    pub frame_bytes: (u64, u64),
+    pub frame_us: u64,
+    /// `dg_batch` datagrams of `datagram` bytes every `dg_us`.
+    pub dg_batch: usize,
+    pub dg_us: u64,
+    pub datagram: usize,
+    /// The application's datagram pacer: (bytes/s, burst bytes).
+    pub app_pace: (u64, u64),
+    pub control_us: u64,
+    pub max_packet: usize,
+    pub pace: bool,
+    /// How late the connection's timer fires (the Swift timer's leeway).
+    pub timer_late_us: u64,
+}
+
+impl Default for WanConfig {
+    fn default() -> Self {
+        WanConfig {
+            seed: 1,
+            duration_us: 20_000_000,
+            from_us: 0,
+            one_way_us: 19_000,
+            route_change: None,
+            wifi_bytes_s: 7_500_000,
+            bottleneck: (1_875_000, 128 * 1024),
+            profile: &[],
+            variability: None,
+            doze: Some(((50_000, 250_000), (20_000, 130_000))),
+            train_gap_us: 50,
+            frame_bytes: (150_000, 400_000),
+            frame_us: 250_000,
+            dg_batch: 40,
+            dg_us: 100_000,
+            datagram: 1150,
+            app_pace: (10_000_000, 256 * 1024),
+            control_us: 50_000,
+            max_packet: 1232,
+            pace: true,
+            timer_late_us: 500,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct WanReport {
+    pub control_rtts_us: Vec<u64>,
+    pub controls_sent: usize,
+    pub frames_written: usize,
+    pub frames_skipped: usize,
+    /// Completed frames' times from write to the Viewer reading their last byte.
+    pub frame_us: Vec<u64>,
+    pub dg_offered: usize,
+    pub dg_delivered: usize,
+    /// Dropped from the application's queue (full).
+    pub dg_app_dropped: usize,
+    pub bottleneck_drops: u64,
+    pub bottleneck_peak: u64,
+    /// Application bytes the Viewer read (video and datagram payloads).
+    pub delivered_bytes: u64,
+    pub window_us: u64,
+    pub host: Stats,
+    /// Times the Host's timer fired.
+    pub host_wakes: u64,
+    pub cwnd: u64,
+    pub srtt_us: u64,
+    pub pacing_rate: u64,
+    pub cc_state: String,
+}
+
+fn pct(v: &[u64], f: f64) -> u64 {
+    let mut s = v.to_vec();
+    s.sort_unstable();
+    if s.is_empty() {
+        0
+    } else {
+        s[((s.len() as f64 * f) as usize).min(s.len() - 1)]
+    }
+}
+
+impl WanReport {
+    pub fn control_p(&self, f: f64) -> u64 {
+        pct(&self.control_rtts_us, f)
+    }
+
+    pub fn frame_p(&self, f: f64) -> u64 {
+        pct(&self.frame_us, f)
+    }
+
+    /// Delivered application bytes per second over the window.
+    pub fn goodput(&self) -> u64 {
+        self.delivered_bytes * 1_000_000 / self.window_us.max(1)
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "bottleneck drops {} (peak queue {} KB); goodput {} kB/s; control p50 {} p95 {} max {} ms ({}/{}); \
+             frames {}/{} done (skipped {}) p50 {} p95 {} max {} ms; datagrams {}/{} (app drops {}, send drops {}, lost {}); \
+             host paced {} wakes {} pkts {} ptos {}; cwnd {} srtt {} µs pace {} kB/s {}",
+            self.bottleneck_drops,
+            self.bottleneck_peak / 1024,
+            self.goodput() / 1000,
+            self.control_p(0.5) / 1000,
+            self.control_p(0.95) / 1000,
+            self.control_p(1.0) / 1000,
+            self.control_rtts_us.len(),
+            self.controls_sent,
+            self.frame_us.len(),
+            self.frames_written,
+            self.frames_skipped,
+            self.frame_p(0.5) / 1000,
+            self.frame_p(0.95) / 1000,
+            self.frame_p(1.0) / 1000,
+            self.dg_delivered,
+            self.dg_offered,
+            self.dg_app_dropped,
+            self.host.datagrams_dropped_send,
+            self.host.datagrams_lost,
+            self.host.paced,
+            self.host_wakes,
+            self.host.packets_sent,
+            self.host.ptos,
+            self.cwnd,
+            self.srtt_us,
+            self.pacing_rate / 1000,
+            self.cc_state
+        )
+    }
+}
+
+/// A drop-tail FIFO: serves at `rate` (changed by `profile`), holds at most `buf` bytes.
+struct Hop {
+    rate: u64,
+    buf: u64,
+    profile: Vec<(u64, u64)>,
+    /// Departure times and sizes of what's queued.
+    queue: VecDeque<(u64, u64)>,
+    queued: u64,
+    busy_until: u64,
+}
+
+impl Hop {
+    fn new(rate: u64, buf: u64, profile: Vec<(u64, u64)>) -> Self {
+        Hop {
+            rate,
+            buf,
+            profile,
+            queue: VecDeque::new(),
+            queued: 0,
+            busy_until: 0,
+        }
+    }
+
+    /// The rate at `t` and when it next changes.
+    fn rate_at(&self, t: u64) -> (u64, u64) {
+        let i = self.profile.partition_point(|&(from, _)| from <= t);
+        let rate = if i == 0 { self.rate } else { self.profile[i - 1].1 };
+        (rate, self.profile.get(i).map_or(u64::MAX, |p| p.0))
+    }
+
+    /// Queues `len` bytes arriving at `t`; their departure, or `None` when dropped.
+    fn arrive(&mut self, t: u64, len: u64) -> Option<(u64, u64)> {
+        while self.queue.front().is_some_and(|&(d, _)| d <= t) {
+            self.queued -= self.queue.pop_front().unwrap().1;
+        }
+        if self.queued + len > self.buf {
+            return None;
+        }
+        let backlog = self.queued + len;
+        let (mut at, mut left) = (self.busy_until.max(t), len * 1_000_000);
+        loop {
+            let (rate, next) = self.rate_at(at);
+            if rate > 0 && at.saturating_add(left.div_ceil(rate)) <= next {
+                at += left.div_ceil(rate);
+                break;
+            }
+            left = left.saturating_sub((next - at) * rate);
+            at = next;
+        }
+        self.busy_until = at;
+        self.queue.push_back((at, len));
+        self.queued += len;
+        Some((at, backlog))
+    }
+}
+
+/// Power save: what arrives while dozing waits for the wake.
+struct Doze {
+    awake: (u64, u64),
+    doze: (u64, u64),
+    /// The current or next doze: [start, end).
+    start: u64,
+    end: u64,
+}
+
+struct WanLink {
+    q: VecDeque<(u64, usize, [u8; 1500])>,
+    hops: Vec<Hop>,
+    delay: u64,
+    route_change: Option<(u64, u64)>,
+    doze: Option<Doze>,
+    train_gap: u64,
+    rng: Rng,
+    last_at: u64,
+    from: u64,
+    drops: u64,
+    peak: u64,
+}
+
+impl WanLink {
+    fn uniform(rng: &mut Rng, (lo, hi): (u64, u64)) -> u64 {
+        lo + rng.next() % (hi - lo + 1)
+    }
+
+    fn send(&mut self, now: u64, pkt: &[u8]) {
+        let len = pkt.len() as u64;
+        let mut t = now;
+        let last = self.hops.len().saturating_sub(1);
+        for (i, h) in self.hops.iter_mut().enumerate() {
+            let Some((at, backlog)) = h.arrive(t, len) else {
+                if now >= self.from {
+                    self.drops += 1;
+                }
+                return;
+            };
+            if i == last && now >= self.from {
+                self.peak = self.peak.max(backlog);
+            }
+            t = at;
+        }
+        let delay = match self.route_change {
+            Some((from, d)) if now >= from => d,
+            _ => self.delay,
+        };
+        let mut at = t + delay;
+        if let Some(d) = &mut self.doze {
+            while at >= d.end {
+                d.start = d.end + Self::uniform(&mut self.rng, d.awake);
+                d.end = d.start + Self::uniform(&mut self.rng, d.doze);
+            }
+            if at >= d.start {
+                at = d.end.max(self.last_at + self.train_gap);
+            }
+        }
+        at = at.max(self.last_at);
+        self.last_at = at;
+        let mut b = [0u8; 1500];
+        b[..pkt.len()].copy_from_slice(pkt);
+        self.q.push_back((at, pkt.len(), b));
+    }
+
+    fn next_at(&self) -> Option<u64> {
+        self.q.front().map(|p| p.0)
+    }
+}
+
+/// The bottleneck's rate over the run: `profile`, varied per epoch by `variability`.
+fn bottleneck_profile(cfg: &WanConfig) -> Vec<(u64, u64)> {
+    let Some(((e_lo, e_hi), (lo, hi))) = cfg.variability else {
+        return cfg.profile.to_vec();
+    };
+    let base = |t: u64| {
+        cfg.profile
+            .iter()
+            .take_while(|&&(from, _)| from <= t)
+            .last()
+            .map_or(cfg.bottleneck.0, |p| p.1)
+    };
+    let mut rng = Rng(cfg.seed ^ 0xce11);
+    let (mut out, mut t) = (Vec::new(), 0u64);
+    while t < cfg.duration_us + 1_000_000 {
+        let pct = WanLink::uniform(&mut rng, (lo, hi));
+        out.push((t, base(t) * pct / 100));
+        let next = t + WanLink::uniform(&mut rng, (e_lo, e_hi));
+        // A profile change inside the epoch starts a new one there.
+        t = cfg
+            .profile
+            .iter()
+            .map(|p| p.0)
+            .find(|&f| f > t && f < next)
+            .unwrap_or(next);
+    }
+    out
+}
+
+pub fn run_wan(cfg: &WanConfig) -> WanReport {
+    let (hk, vk) = test_keys(b"sim").expect("AES instructions");
+    let mds = cfg.max_packet as u64;
+    let mut host = Connection::with_controller(hk, cfg.max_packet, DeliveryRate::new(mds));
+    let mut viewer = Connection::with_controller(vk, cfg.max_packet, DeliveryRate::new(mds));
+    // Video on a bidirectional normal stream the Host opens, as `QUICTransport` does (both ends of
+    // a pre-keyed pair are servers, so the fixed unidirectional VIDEO stream doesn't apply).
+    let video = host.open_stream(true, StreamPriority::Normal).expect("a stream");
+    host.pacer.enabled = cfg.pace;
+    viewer.pacer.enabled = cfg.pace;
+    let mut rng = Rng(cfg.seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
+    let mut down = WanLink {
+        q: VecDeque::new(),
+        hops: vec![
+            Hop::new(cfg.wifi_bytes_s, u64::MAX / 4, Vec::new()),
+            Hop::new(cfg.bottleneck.0, cfg.bottleneck.1, bottleneck_profile(cfg)),
+        ],
+        delay: cfg.one_way_us,
+        route_change: cfg.route_change,
+        doze: None,
+        train_gap: 0,
+        rng: Rng(cfg.seed ^ 0x5eed),
+        last_at: 0,
+        from: cfg.from_us,
+        drops: 0,
+        peak: 0,
+    };
+    let mut up = WanLink {
+        q: VecDeque::new(),
+        hops: Vec::new(),
+        delay: cfg.one_way_us,
+        route_change: cfg.route_change,
+        doze: cfg.doze.map(|(awake, doze)| Doze {
+            awake,
+            doze,
+            start: 0,
+            end: 0,
+        }),
+        train_gap: cfg.train_gap_us,
+        rng: Rng(cfg.seed ^ 0xd02e),
+        last_at: 0,
+        from: u64::MAX,
+        drops: 0,
+        peak: 0,
+    };
+    let mut r = WanReport {
+        window_us: cfg.duration_us - cfg.from_us,
+        ..WanReport::default()
+    };
+    let payload = vec![0xd6u8; cfg.datagram];
+    let mut buf = [0u8; 1500];
+    let frame = vec![0x56u8; cfg.frame_bytes.1 as usize];
+    // Frames in flight: (stream offset of their end, when written).
+    let mut frames: VecDeque<(u64, u64)> = VecDeque::new();
+    let (mut video_written, mut video_read) = (0u64, 0u64);
+    // The application's datagram queue (enqueue times) and pacer.
+    let mut ring: VecDeque<u64> = VecDeque::new();
+    const RING: usize = 32_768;
+    let (app_rate, app_burst) = (cfg.app_pace.0 as i64, cfg.app_pace.1 as i64);
+    let (mut app_tokens, mut app_refill) = (app_burst, 0u64);
+    let mut app_timer: Option<u64> = None;
+    let (mut next_frame, mut next_dg, mut next_ctl) = (0u64, 50_000u64, 10_000u64);
+    let mut line = Vec::with_capacity(128);
+    let mut now = 0u64;
+    let end = cfg.duration_us;
+    while now < end {
+        let counting = now >= cfg.from_us;
+        let mut pump = false;
+        // The Host's application.
+        if now >= next_frame {
+            if host.stream_unsent(video) > 0 {
+                r.frames_skipped += counting as usize;
+            } else {
+                let n = WanLink::uniform(&mut rng, cfg.frame_bytes) as usize;
+                host.stream_write(video, &frame[..n]);
+                video_written += n as u64;
+                frames.push_back((video_written, now));
+                r.frames_written += counting as usize;
+            }
+            next_frame += cfg.frame_us;
+        }
+        if now >= next_dg {
+            for _ in 0..cfg.dg_batch {
+                if ring.len() == RING {
+                    ring.pop_front();
+                    r.dg_app_dropped += counting as usize;
+                }
+                ring.push_back(now);
+            }
+            r.dg_offered += cfg.dg_batch * counting as usize;
+            next_dg += cfg.dg_us;
+            pump = true;
+        }
+        if now >= next_ctl {
+            let mut msg = format!("P{now} ");
+            while msg.len() < 99 {
+                msg.push('.');
+            }
+            msg.push('\n');
+            host.write_control(msg.as_bytes());
+            r.controls_sent += counting as usize;
+            next_ctl += cfg.control_us;
+        }
+        // Deliveries.
+        while down.next_at().is_some_and(|t| t <= now) {
+            let (_, n, mut b) = down.q.pop_front().unwrap();
+            viewer.recv(now, &mut b[..n]);
+        }
+        let mut stepped = false;
+        while up.next_at().is_some_and(|t| t <= now) {
+            let (_, n, mut b) = up.q.pop_front().unwrap();
+            host.recv(now, &mut b[..n]);
+            stepped = true;
+        }
+        // The Viewer's application: video, datagrams, control echoes.
+        let n = viewer.stream_readable(video).len();
+        if n > 0 {
+            viewer.stream_consume(video, n);
+            video_read += n as u64;
+            if counting {
+                r.delivered_bytes += n as u64;
+            }
+            while frames.front().is_some_and(|&(e, _)| e <= video_read) {
+                let (_, t) = frames.pop_front().unwrap();
+                if t >= cfg.from_us {
+                    r.frame_us.push(now - t);
+                }
+            }
+        }
+        while let Some(n) = viewer.recv_datagram(&mut buf) {
+            if counting {
+                r.dg_delivered += 1;
+                r.delivered_bytes += n as u64;
+            }
+        }
+        while let Some(i) = viewer.control_readable().iter().position(|&b| b == b'\n') {
+            line.clear();
+            line.extend_from_slice(&viewer.control_readable()[..i]);
+            viewer.consume_control(i + 1);
+            if let Some(t) = line.split(|&b| b == b' ').next().and_then(|f| line_number(f, b'P')) {
+                viewer.write_control(format!("E{t}\n").as_bytes());
+            }
+        }
+        while let Some(i) = host.control_readable().iter().position(|&b| b == b'\n') {
+            if let Some(t) = line_number(&host.control_readable()[..i], b'E')
+                && t >= cfg.from_us
+            {
+                r.control_rtts_us.push(now - t);
+            }
+            host.consume_control(i + 1);
+        }
+        // Timers.
+        if host.timeout().is_some_and(|t| t <= now) {
+            host.on_timeout(now);
+            r.host_wakes += counting as u64;
+            stepped = true;
+        }
+        if viewer.timeout().is_some_and(|t| t <= now) {
+            viewer.on_timeout(now);
+        }
+        // The pump runs on a new batch, its own timer, or after a step of the connection while its
+        // timer isn't armed (QUICTransport's `refreshAfterStep`). Flushes first, as `stepAfterInput`.
+        while let Some(n) = host.poll_transmit(now, &mut buf) {
+            down.send(now, &buf[..n]);
+        }
+        let app_timer_due = app_timer.is_some_and(|t| t <= now);
+        if app_timer_due {
+            app_timer = None;
+        }
+        if (pump || app_timer_due || (stepped && app_timer.is_none())) && !ring.is_empty() {
+            app_tokens = (app_tokens + ((now - app_refill) as i64 * app_rate / 1_000_000)).min(app_burst);
+            app_refill = now;
+            while app_tokens > 0 && !ring.is_empty() && host.datagram_room() > 0 {
+                ring.pop_front();
+                app_tokens -= cfg.datagram as i64;
+                host.send_datagram(now, &payload);
+            }
+            if !ring.is_empty() && app_tokens <= 0 && app_timer.is_none() {
+                let wait = ((1 - app_tokens + 1200) * 1_000_000 / app_rate).max(1000) as u64;
+                app_timer = Some(now + wait);
+            }
+        }
+        for (c, l) in [(&mut host, &mut down), (&mut viewer, &mut up)] {
+            while let Some(n) = c.poll_transmit(now, &mut buf) {
+                l.send(now, &buf[..n]);
+            }
+        }
+        let late = cfg.timer_late_us;
+        let next = [
+            down.next_at(),
+            up.next_at(),
+            host.timeout().map(|t| t.max(now) + late),
+            viewer.timeout().map(|t| t.max(now) + late),
+            Some(next_frame),
+            Some(next_dg),
+            Some(next_ctl),
+            app_timer,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(end);
+        now = next.max(now + 1);
+    }
+    r.bottleneck_drops = down.drops;
+    r.bottleneck_peak = down.peak;
+    r.host = host.stats;
+    r.cwnd = host.rec.cc.window();
+    r.srtt_us = host.rec.smoothed_rtt;
+    r.pacing_rate = host.pacer.rate();
+    r.cc_state = host.rec.cc.describe();
+    r
 }
 
 #[cfg(test)]
@@ -449,5 +988,105 @@ mod tests {
                 (b.rtts_us, b.on_time, b.host.packets_sent)
             );
         }
+    }
+
+    /// The measured cellular path (`WanConfig`), its capacity varying ±50 % over 10–50 ms epochs
+    /// (a paced 15 Mbit/s stream still loses nothing through it, as measured): unpaced, the stack
+    /// dumps windows at Wi-Fi rate into the 128 KB buffer, and the max filter's peaks (the window
+    /// reached 150–230 KB) overfill it. Paced, half the loss, control and frames faster, the same
+    /// goodput.
+    #[test]
+    fn measured_cellular_path_pacing_halves_burst_loss() {
+        let (mut drops, mut goodput, mut frames95, mut dgs) = ([0u64; 2], [0u64; 2], [0u64; 2], [0usize; 2]);
+        for seed in 1..=5 {
+            let mut ctl = [0u64; 2];
+            for (i, pace) in [false, true].into_iter().enumerate() {
+                let r = run_wan(&WanConfig {
+                    seed,
+                    pace,
+                    variability: Some(((10_000, 50_000), (50, 150))),
+                    ..WanConfig::default()
+                });
+                eprintln!("seed {seed} pace {pace}: {}", r.summary());
+                assert!(r.frame_us.len() + 2 >= r.frames_written, "{}", r.summary());
+                // Only the last 300 ms of pings may still be out when the run ends.
+                assert!(r.control_rtts_us.len() + 6 >= r.controls_sent, "{}", r.summary());
+                drops[i] += r.bottleneck_drops;
+                goodput[i] += r.goodput();
+                frames95[i] += r.frame_p(0.95);
+                dgs[i] += r.dg_delivered;
+                ctl[i] = r.control_p(0.5);
+            }
+            assert!(ctl[1] + 8_000 < ctl[0], "seed {seed}: control p50 {ctl:?} µs");
+        }
+        assert!(drops[1] * 10 < drops[0] * 6, "bottleneck drops {drops:?}");
+        assert!(goodput[1] * 100 >= goodput[0] * 99, "goodput {goodput:?}");
+        assert!(frames95[1] < frames95[0], "frame p95 sums {frames95:?}");
+        assert!(dgs[1] >= dgs[0], "datagrams {dgs:?}");
+    }
+
+    /// The same path at a steady 15 Mbit/s: little loss either way (the window, 2 × BDP = 143 KB,
+    /// fits the buffer), but pacing still drains the queue control waits behind, and its timer
+    /// wakes stay few.
+    #[test]
+    fn measured_cellular_path_at_a_steady_rate() {
+        for seed in 1..=3 {
+            let [a, b] = [false, true].map(|pace| {
+                run_wan(&WanConfig {
+                    seed,
+                    pace,
+                    ..WanConfig::default()
+                })
+            });
+            eprintln!("seed {seed}:\n  unpaced {}\n  paced   {}", a.summary(), b.summary());
+            assert!(b.bottleneck_drops <= a.bottleneck_drops.max(45), "{}", b.summary());
+            assert!(b.control_p(0.5) + 5_000 < a.control_p(0.5), "{}", b.summary());
+            assert!(b.goodput() * 100 >= a.goodput() * 98, "{}", b.summary());
+            assert!(b.host_wakes < 50 * 20, "{} wakes in 20 s", b.host_wakes);
+        }
+    }
+
+    /// A LAN: 1 Gbit/s, 1 ms RTT, ~100 MB/s of datagrams plus 2 MB video frames offered. Pacing
+    /// keeps the throughput (its bursts are 4 ms of rate, up to 256 KB).
+    #[test]
+    fn lan_rate_flood_keeps_its_throughput() {
+        let lan = |pace| WanConfig {
+            pace,
+            duration_us: 2_000_000,
+            one_way_us: 500,
+            wifi_bytes_s: 1_000_000_000,
+            bottleneck: (125_000_000, 2_000_000),
+            doze: None,
+            frame_bytes: (2_000_000, 2_000_000),
+            frame_us: 40_000,
+            dg_batch: 400,
+            dg_us: 10_000,
+            app_pace: (100_000_000, 256 * 1024),
+            ..WanConfig::default()
+        };
+        let (a, b) = (run_wan(&lan(false)), run_wan(&lan(true)));
+        eprintln!("unpaced {}\npaced   {}", a.summary(), b.summary());
+        assert!(
+            b.goodput() * 100 >= a.goodput() * 99,
+            "{} vs {}",
+            b.goodput(),
+            a.goodput()
+        );
+        assert!(b.frame_p(0.5) <= a.frame_p(0.5) + 2_000);
+        assert_eq!(b.dg_delivered, a.dg_delivered);
+    }
+
+    #[test]
+    fn measured_path_is_deterministic() {
+        let cfg = WanConfig {
+            variability: Some(((10_000, 50_000), (50, 150))),
+            duration_us: 5_000_000,
+            ..WanConfig::default()
+        };
+        let (a, b) = (run_wan(&cfg), run_wan(&cfg));
+        assert_eq!(
+            (a.control_rtts_us, a.frame_us, a.bottleneck_drops, a.host.packets_sent),
+            (b.control_rtts_us, b.frame_us, b.bottleneck_drops, b.host.packets_sent)
+        );
     }
 }

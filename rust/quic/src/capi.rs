@@ -4,7 +4,7 @@
 
 use crate::conn::{ClientConfig, CloseReason, Connection, PeerVerifyFn, ServerConfig, StreamPriority, peek_dcid};
 use crate::crypto::aes;
-use crate::recovery::DeliveryRate;
+use crate::recovery::{Controller, DeliveryRate};
 use crate::tls::{Crypto, CryptoError};
 use crate::transport_params::TransportParams;
 use crate::x509::PeerCert;
@@ -50,6 +50,23 @@ pub struct GqConfig {
     pub initial_max_streams_bidi: u64,
     pub initial_max_streams_uni: u64,
     pub max_datagram_frame_size: u64,
+}
+
+/// `gq_path_stats`: what the path and the stack's pacer look like (bytes and bytes/s).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GqPathStats {
+    pub pacing_rate: u64,
+    pub pacing_burst: u64,
+    /// `poll_transmit` calls where the pacer held 1-RTT data back (cumulative).
+    pub paced: u64,
+    /// The controller's bandwidth estimate (0 before one).
+    pub bandwidth: u64,
+    pub cwnd: u64,
+    pub bytes_in_flight: u64,
+    /// Packets declared lost (cumulative).
+    pub lost_packets: u64,
+    pub packets_sent: u64,
 }
 
 #[repr(C)]
@@ -541,6 +558,39 @@ pub unsafe extern "C" fn gq_rtt(conn: *const GqConn, smoothed_us: *mut u64, min_
         unsafe { *min_us = c.rec.min_rtt };
     }
     true
+}
+
+/// Fills `out` with the path's telemetry; false for a NULL connection or `out`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_path_stats(conn: *const GqConn, out: *mut GqPathStats) -> bool {
+    if conn.is_null() || out.is_null() {
+        return false;
+    }
+    // SAFETY: `conn` is valid.
+    let c = unsafe { &(*conn).0 };
+    let stats = GqPathStats {
+        pacing_rate: if c.pacer.enabled { c.pacer.rate() } else { 0 },
+        pacing_burst: c.pacer.burst(),
+        paced: c.stats.paced,
+        bandwidth: c.rec.cc.bandwidth(),
+        cwnd: c.rec.cc.window(),
+        bytes_in_flight: c.rec.bytes_in_flight,
+        lost_packets: c.rec.lost_packets,
+        packets_sent: c.stats.packets_sent,
+    };
+    // SAFETY: caller owns `out`.
+    unsafe { *out = stats };
+    true
+}
+
+/// Turns the stack's pacer on (the default) or off, for A/B measurements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_set_pacing(conn: *mut GqConn, enabled: bool) {
+    if conn.is_null() {
+        return;
+    }
+    // SAFETY: `conn` is valid.
+    unsafe { &mut (*conn).0 }.pacer.enabled = enabled;
 }
 
 #[unsafe(no_mangle)]

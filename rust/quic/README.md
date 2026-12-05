@@ -85,6 +85,50 @@ Each gate is a go/no-go; the next starts only if this one passes.
      connection) between new peers and falls back to `glassact` + `port + 1` for released
      `Network.framework` peers (`QUICCompatTests`).
 
+## Pacing (Wave 1, 2026-12-04)
+
+The stack paces its 1-RTT ack-eliciting packets (`recovery::Pacer`, RFC 9002 §7.7). Before it,
+`poll_transmit` handed over a whole congestion window at once and Swift's `flush()` put it on the
+socket in microseconds: on the measured cellular path (15 Mbit/s, ~128 KB bottleneck buffer, ~38 ms
+RTT, Wi-Fi power save on the Host) a video frame or keyframe left as a 150–230 KB burst.
+
+- **Rate:** `DeliveryRate`'s bandwidth estimate × 2.89 in startup, × 1.25 after (BBR's gains
+  without its probe cycles: the window, 2 × BDP, still bounds the queue). Before an estimate, and
+  for NewReno, §7.7's N × cwnd / srtt (N = 2 in slow start, 1.25 after). Never under half a window
+  per smoothed RTT, so an estimate the application held down can't throttle the window.
+- **Burst:** 4 ms of that rate, 16–256 KB: ≤ 24 KB at 15 Mbit/s, while ≥ 64 MB/s gets 256 KB, more
+  than a millisecond-granular timer needs. The connection's timer (`timeout`) wakes when the bucket
+  holds half a burst again, once, so data goes out in half-burst steps, not a wake per packet.
+- **Held:** datagrams and normal streams. **Borrow a burst ahead:** control streams and QUIC's own
+  frames (MAX_DATA, PING, …). **Exempt:** ACK-only packets, CONNECTION_CLOSE, PTO and liveness
+  probes, Initial/Handshake packets. The control reserve, probe repair, key updates and
+  amplification limits are unchanged.
+- **Datagrams:** one the pacer holds waits (no `dg_max_wait_us` drop, no zero-delay timer);
+  `datagram_room` is at most what the pacer releases now, so the application's queue holds the
+  rest, where INV-5's drop-oldest applies and `queuedDatagramBytes` sees it.
+- **Window floor:** `DeliveryRate`'s window covers at least 500 µs at its estimate
+  (`MIN_BDP_RTT_US`). Paced, loopback's min RTT reads 20–110 µs (unpaced bursts had inflated it to
+  200–400 µs), while scheduling and ACK batching keep the effective RTT at 0.1–2 ms; without the
+  floor a 16.8 MB loopback stream took 0.170 s against 0.152 s unpaced, with it 0.138 s. No WAN
+  path is under 500 µs.
+- `gq_path_stats` (pacing rate, burst, paced count, bandwidth, cwnd, in flight, losses) and
+  `gq_set_pacing` are in the C API, additively.
+
+Measured in the simulator's model of the path (`sim::run_wan`, `examples/wan.rs`; 5 seeds, 20 s;
+capacity ±50 % over 10–50 ms epochs, through which a paced 15 Mbit/s stream still loses nothing):
+bottleneck drops 282–836 → 140–400, control p50 / p95 91 / 173 → 77 / 162 ms, video frame p95 387 →
+333 ms, the same goodput. The gate 2 cells are unchanged (flood 1–3 %, 250/500 kB/s) or better (the
+5 MB/s bottleneck loses 0 and 12–15 packets, not 84 and 96–98); a 1 Gbit/s LAN and a real loopback
+flood keep their throughput. Measured and left out: a loss-epoch window clamp, a loss-bounded
+estimate (`bw_lo`), a windowed min RTT and a post-startup window gain of 1.5–1.75 (BENCHMARKS,
+Wave 1).
+
+```sh
+cargo run --release --manifest-path rust/quic/Cargo.toml --example wan -- pace 5 0 var=50,150,10,50   # or nopace
+cargo run --release --manifest-path rust/quic/Cargo.toml --example loopflood -- pace 40000 100000000 0 3
+SIM_PACE=0 cargo run --release --manifest-path rust/quic/Cargo.toml --example sim -- 0.01 50000000 12000 0 3 rate warm
+```
+
 Left out: Retry, connection migration, PMTU discovery, 0-RTT, version negotiation beyond v1.
 
 ## Rules

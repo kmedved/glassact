@@ -4,7 +4,8 @@
 //!
 //!   pair host <port>                 SPIKE_ROUNDS (2), SPIKE_DG_COUNT (12000), SPIKE_DG_RATE (50000000 B/s)
 //!   pair viewer <host:port>
-//!   SPIKE_CC=rate|reno (rate), SPIKE_DG_WAIT_US (0), SPIKE_MAX_UDP (1452)
+//!   SPIKE_CC=rate|reno (rate), SPIKE_DG_WAIT_US (0), SPIKE_MAX_UDP (1452), SPIKE_PACE=0|1 (1: the
+//!   stack paces its packets)
 //!
 //! Rounds, driven by the host: `dg` (datagrams host → viewer paced at the rate, control pings every
 //! 5 ms), `mixed` (the same plus 8 MiB on the video stream), `up` (4,000 datagrams viewer → host).
@@ -581,6 +582,7 @@ fn main() {
         ($cc:expr) => {{
             let mut conn = Connection::with_controller(keys, max_udp, $cc);
             conn.dg_max_wait_us = wait;
+            conn.pacer.enabled = env("SPIKE_PACE", 1) != 0;
             if is_host {
                 let sock = UdpSocket::bind(("0.0.0.0", args[2].parse::<u16>().unwrap())).unwrap();
                 big_buffers(&sock);

@@ -506,7 +506,8 @@ verification, DELTA bases and the cache all read it.
 A skipped tick still has work to do:
 - it stashes its dirty rects in `missedDirty`;
 - an INV-4 skip with video negotiated still runs `videoSaturatedTick`, so
-  regions keep streaming (a paused tick doesn't).
+  regions keep streaming, and motion under the capture's own dirty rects can
+  form one (§4.6); no batch goes out either way (a paused tick does neither).
 
 **2. Candidates:** this tick's dirty rects, plus missed damage, plus owed
 tiles (repaint and carry). On the first tick after connect it is every tile.
@@ -597,8 +598,21 @@ side.
   changed since the tile's last observation (`lastObservedHash`), not merely
   that it differs from `ackedHash`: a dissolve repaint's cold tiles stay
   un-ACKed for a round trip and must not re-form the region.
-- INV-4-skipped ticks have no hashes and never form a region; neither do
-  paused ticks (§4.10).
+- An INV-4-skipped tick forms one by the same rule, on a bounded look
+  (`formOnSaturatedTick`): it hashes only the tiles under its own dirty rects
+  — at most 256, sampled evenly, ≥ 32 of those sampled must churn — and
+  never drains owed tiles or missed damage. A skipped tick without rects (a
+  full scan; on a saturated link, the app's synthetic ticks draining a quiet
+  screen) doesn't look. A tile never observed isn't evidence, only observed,
+  and what was hashed becomes the new observation. On a jittery path both
+  batches can stay open for seconds (ACKs wait for radio wakes); motion there
+  went later as lossless tiles. A region formed this way streams at once; the
+  third batch still waits.
+- A dissolve records each region tile's last frame as its observation, so a
+  tile changed under the video doesn't read as churn from one look while its
+  repaint is owed. Tiles never observed (after the cold start's region) stay
+  unknown.
+- Paused ticks never form a region (§4.10).
 - Region edges are trimmed to even dimensions, because HEVC 4:2:0 needs them.
 
 **Codecs:** the encoder factory is keyed by codec id. The host's preference
@@ -988,10 +1002,28 @@ paint. They blit without advancing `tileSeq` and are never ACKed.
     reliable cold-start keyframes (§4.7) do not use this tile bucket.
 - **Capped** mode is a fixed 25, 50 or 100 Mbit/s (Host › Bandwidth).
 
-**`PaceController`** sets the transport's datagram pacer, 10–120 MB/s, from
+**`PaceController`** sets the transport's datagram pacer, 0.25–120 MB/s, from
 ACK-bitmap loss:
-- loss > 10 % moves toward `rate × (1 − loss)`, at most halving;
-- loss ≤ 2 % on a ≥ 2 MB batch probes up by 1/16.
+- loss > 10 % moves toward `pace × (1 − loss)`, at most halving;
+- loss ≤ 2 % on a batch of ≥ ~42 ms of the pace (2 MB from the 50 MB/s start
+  up) probes up by 1/16. A fixed 2 MB was more than any WAN batch, so a cut
+  there was never won back.
+- Its floor follows the tile governor: 2 × the governor's rate, capped at
+  10 MB/s (a LAN's floor as before), never under 0.25 MB/s. The pace must
+  never become the sustained bottleneck, and the governor's slow start
+  (×2 a step) needs room to grow into. The fixed 10 MB/s floor was 5× a
+  15 Mbit/s phone hotspot. The governor's ceiling is still `rate`; below
+  5 MB/s it is at least twice the governor, so it doesn't bind there.
+- The instant burst is ~5.2 ms of the pace, 32–256 KB
+  (`DatagramPacing.burstBytes(bytesPerSecond:)`; 256 KB at 50 MB/s and up).
+  A fixed 256 KB was twice the ~128 KB a hotspot's bottleneck buffers. The
+  bucket earns bytes at the pace (fractions carried) and holds one burst.
+- The host models the pacer as a GCRA (`notePacedBatch`): what the bucket
+  held leaves at once and the rest at the pace. Path-delay samples subtract
+  that departure and batch timeouts allow the serialization time. Spread
+  over the whole batch, a thin pace's burst read the path ~40 ms short.
+  Encode ticks wait while the pacer holds more than 20 ms of the pace, and
+  never for less than one burst.
 
 **`VideoRateController`:**
 - Measures drain rate in 250 ms windows.
@@ -1003,6 +1035,15 @@ ACK-bitmap loss:
   PONG came within 2 s) over 60 ms: SRTT stays high for ~20 s after a
   burst drains and would keep cutting a starved stream. Growth doesn't use
   the PING: one reading can land between bursts on a link that is filling.
+- Growth (the probe and the startup ramp) reads the standing queue: the
+  minimum SRTT − min RTT over the last 300 ms, or the tile governor's
+  standing queue while it is current, whichever is lower. Cuts read no more
+  than the governor's either. On Wi-Fi power save a radio's 20–130 ms wakes
+  keep SRTT over its minimum with no queue at all; a queue that stands
+  shows in every reading and in the fastest datagram. On the raw reading,
+  a phone hotspot's startup ramp never left 3 Mbit/s on a 15 Mbit/s link.
+  Video alone, cuts keep the raw reading: a 300 ms filter on them let a
+  3 Mbit/s relay's queue run to 156–475 ms.
 - It starts capped at 3 Mbit/s until the link is measured, then rises ×1.25
   per clean window. The range is 300 kbit/s–20 Mbit/s.
 - **Link ceiling:** the host's drain readings only see bytes leave it; on a
@@ -1011,11 +1052,17 @@ ACK-bitmap loss:
   a delivered rate (each over ≥ 1 s of the viewer's clock, since bytes land
   in bursts). The capacity is the most delivered over the last 60 s in a
   span queued at both ends: only then is the bottleneck busy. Queued means
-  SRTT − min RTT ≥ 30 ms and the host limited (`hostLimited`: within the
-  last second the tile governor deferred, a tick waited on the pacer, the
-  video gate skipped a frame, or video waited in the transport; not a
-  tick waiting on two open batches, which is latency), with no break in
-  the limited stretch since the span's start. A span with room reads the sender's own rate back, and a ceiling
+  a standing queue ≥ 30 ms and the host limited. The standing queue is, with
+  video live, the video controller's 300 ms minimum of SRTT − min RTT, else
+  SRTT − min RTT; a raw reading also counts while video waits in the
+  transport (`HostEngine.pathQueued`). It isn't the governor's per-datagram
+  minimum: the governor drains its own queue between bursts, so on a
+  1 Mbit/s link it read 0–30 ms under a 100–150 ms SRTT. Limited
+  (`hostLimited`) means that within the last second the tile governor
+  deferred, a tick waited on the pacer, the video gate skipped a frame, or
+  video waited in the transport (not a tick waiting on two open batches,
+  which is latency), with no break in the limited stretch since the span's
+  start. A span with room reads the sender's own rate back, and a ceiling
   built on it would ratchet down by 0.9 a minute. The path's delay alone
   isn't enough: on Wi-Fi in power save an idle path reads as queued, and a
   span reaching back across a pause reads close to nothing (#144). The video rate and the startup cap
@@ -1040,8 +1087,15 @@ capture (`ScalePressure`) after any of:
   backlogged, and a send gate that skips frames keeps it from backing up:
   in an airport lounge at ~0.3 Mbit/s neither older rule fired.
 - The link-capacity rule counts no app-limited second (the capacity needs
-  the host limited, above), and the video rule none by construction. No
-  rule counts a paused second: while the viewer is paused (§4.10) the rung
+  the host limited, above), and the video rule none by construction.
+- Neither capacity rule counts a second (it holds them) while a sender held
+  back only by its own startup limit under the bar, and no sender has
+  measured the link (`ScalePressure.evidenceMeasurable`). That is video
+  still capped only by its 3 Mbit/s startup cap (never measured nor pushed
+  back on), or the governor deferring in slow start under the bar. What
+  arrives then is the host's own rate: on a phone hotspot that halved a
+  3840×2160 capture 6.7 s in, on a 15 Mbit/s link.
+- No rule counts a paused second: while the viewer is paused (§4.10) the rung
   isn't evaluated, and a pause or a resume starts every rule over (#144).
 
 **Back up the rung:** the app arms the halved capture's engine with the full
@@ -1297,8 +1351,16 @@ Negotiation is additive (§12):
     priority, preamble `0x56` `'V'`, bidirectional so older Apple `NWConnectionGroup`
     viewers with 0 uni-stream credit accept it too).
   - Tile records ride RFC 9221 `DATAGRAM` frames on the same connection, paced by
-    the sender token bucket (§4.9) and gated by `DeliveryRate` congestion window
-    room above the control reserve.
+    the sender token bucket (§4.9: a burst of ~5 ms of the pace, which the host
+    sets from `PaceController` on every move of it or of the tile governor) and
+    gated by `DeliveryRate` congestion window room above the control reserve.
+  - Underneath, the stack paces its own 1-RTT packets (`rust/quic` `Pacer`, RFC 9002
+    §7.7) at `DeliveryRate`'s bandwidth estimate × 2.89 in startup, × 1.25 after, in
+    bursts of 4 ms of that rate (16–256 KB). Datagrams and the video stream wait for
+    it, and `gq_datagram_room` counts it, so the sender's own queue holds what can't
+    leave yet; control borrows up to a burst ahead; ACKs, probes and CONNECTION_CLOSE
+    don't wait. Unpaced, a reliable stream left as one window in microseconds, over a
+    thin path's bottleneck buffer (BENCHMARKS, Wave 1 cellular).
   - Limits: 64 bidirectional streams, 64 MiB of connection data, 24 MiB per stream,
     `maxDatagramFrameSize = 1400` (1200 B default payload until peer params land).
   - Automatic RFC 9001 §6 key updates rotate 1-RTT keys before AES-128-GCM's $2^{23}$

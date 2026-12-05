@@ -65,7 +65,30 @@ public enum DatagramPacing {
     /// that don't pace. Below the ~50k datagrams/s a viewer drains on
     /// loopback (~57 MB/s at 1150 B; 256 per 2 ms already lost up to 67 %).
     public static let bytesPerSecond = 50_000_000
-    /// Sent immediately from a full bucket: interactive batches (typing, a
-    /// cursor blink) never wait on the pacer. Well under the receive buffer.
-    public static let burstBytes = 256 * 1024
+    /// The lowest pace a transport accepts (2 Mbit/s): twice a 1 Mbit/s
+    /// link, so the pacer never becomes the bottleneck on the thinnest
+    /// links the host serves.
+    public static let minBytesPerSecond = 250_000
+    /// The instant burst at the starting pace and above. Sent immediately
+    /// from a full bucket: interactive batches (typing, a cursor blink)
+    /// never wait on the pacer. Well under the receive buffer.
+    public static let maxBurstBytes = 256 * 1024
+    /// The instant burst on a thin pace: still one keystroke's batch
+    /// (~27 datagrams), and a quarter of the ~128 KB a cellular
+    /// bottleneck buffers (BENCHMARKS 'WAN pacing: a burst that scales
+    /// with the pace').
+    public static let minBurstBytes = 32 * 1024
+    /// The burst's ceiling, under its old name (the burst was this at every
+    /// pace). A pacer's burst is `burstBytes(bytesPerSecond:)`.
+    public static let burstBytes = maxBurstBytes
+
+    /// The instant burst at `rate` (bytes/s): ~5.2 ms of it (exactly
+    /// `maxBurstBytes` at the starting pace), between `minBurstBytes` and
+    /// `maxBurstBytes`. A fixed 256 KB burst is ~140 ms of a 15 Mbit/s link,
+    /// twice the ~128 KB its bottleneck buffers: live on a phone hotspot,
+    /// every burst overflowed it.
+    @inline(__always)
+    public static func burstBytes(bytesPerSecond rate: Int) -> Int {
+        min(maxBurstBytes, max(minBurstBytes, min(max(rate, 0), 1 << 40) * maxBurstBytes / bytesPerSecond))
+    }
 }

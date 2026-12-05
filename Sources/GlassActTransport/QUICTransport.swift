@@ -190,6 +190,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     // Path RTT updated on every ACK from `rust/quic`'s RFC 9002 recovery estimator.
     private let rttSmoothedUS = Atomic<UInt64>(0)
     private let rttMinUS = Atomic<UInt64>(0)
+    private let pathStatsState = Mutex<QUICPathStats?>(nil)
 
     // Video stream (§3.7): opened lazily by the host on first sendVideo; the
     // viewer adopts the inbound stream whose first byte is the preamble.
@@ -210,11 +211,14 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     private var datagramRingCount = 0
     private let queuedDatagramBytesAtomic = Atomic<Int>(0)
     public var queuedDatagramBytes: Int { queuedDatagramBytesAtomic.load(ordering: .relaxed) }
-    private var paceTokens = DatagramPacing.burstBytes
+    private var paceTokens = DatagramPacing.maxBurstBytes
+    /// Earned but not yet whole bytes, in byte·ns (< 1e9): a pump every few
+    /// µs at a thin pace would otherwise truncate away most of what it earned.
+    private var paceCreditByteNS = 0
     private let paceRateAtomic = Atomic<Int>(DatagramPacing.bytesPerSecond)
     public var pacesDatagrams: Bool { true }
     public func setDatagramPaceRate(bytesPerSecond: Int) {
-        paceRateAtomic.store(max(1_000_000, bytesPerSecond), ordering: .relaxed)
+        paceRateAtomic.store(max(DatagramPacing.minBytesPerSecond, bytesPerSecond), ordering: .relaxed)
     }
     private var paceRefillNS: UInt64 = 0
     private var paceTimer: (any DispatchSourceTimer)?
@@ -629,6 +633,11 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         }
     }
 
+    /// The one-connection path's congestion and pacing state as of the
+    /// last step (nil before one, and on the legacy two-tunnel path's
+    /// datagram side). Any thread.
+    public var pathStats: QUICPathStats? { pathStatsState.withLock { $0 } }
+
     public var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? {
         let smoothed = rttSmoothedUS.load(ordering: .relaxed)
         guard smoothed > 0 else { return nil }
@@ -687,13 +696,24 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
 
     /// Releases queued datagrams as far as the token bucket and QUIC congestion
     /// window room (above the control-stream reserve) allow. `queue` only.
+    ///
+    /// The bucket earns `rate` bytes/s and holds at most one burst at that
+    /// rate (`DatagramPacing.burstBytes`, ~5 ms of it): a pause refills it to
+    /// one burst, never more. The timer's 1 ms minimum wait can't throttle
+    /// the pace: a burst holds ≥ 2.2 ms of any rate up to `maxRate` (5.2 ms
+    /// at 50 MB/s), so a wake never finds the bucket already capped.
     private func pumpDatagrams() {
         guard !finished, datagramRingCount > 0, let dgConn = activeDatagramConn else { return }
         let now = DispatchTime.now().uptimeNanoseconds
+        let rate = paceRateAtomic.load(ordering: .relaxed)
+        let cap = DatagramPacing.burstBytes(bytesPerSecond: rate)
         if paceRefillNS != 0 {
-            let elapsed = min(now &- paceRefillNS, 1_000_000_000)
-            let rate = paceRateAtomic.load(ordering: .relaxed)
-            paceTokens = min(paceTokens + Int(elapsed) * rate / 1_000_000_000, DatagramPacing.burstBytes)
+            let credit = paceCreditByteNS + Int(min(now &- paceRefillNS, 1_000_000_000)) * rate
+            paceCreditByteNS = credit % 1_000_000_000
+            paceTokens = min(paceTokens + credit / 1_000_000_000, cap)
+            if paceTokens == cap { paceCreditByteNS = 0 }
+        } else {
+            paceTokens = min(paceTokens, cap)
         }
         paceRefillNS = now
         guard paceTokens > 0 else {
@@ -1156,6 +1176,13 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         if let rtt = conn.rtt {
             rttSmoothedUS.store(rtt.smoothedUS, ordering: .relaxed)
             rttMinUS.store(rtt.minUS, ordering: .relaxed)
+        }
+        if let p = conn.pathStats {
+            let stats = QUICPathStats(pacingRate: Int(p.pacing_rate), pacingBurst: Int(p.pacing_burst),
+                                      pacedPolls: Int(p.paced), bandwidth: Int(p.bandwidth),
+                                      cwnd: Int(p.cwnd), bytesInFlight: Int(p.bytes_in_flight),
+                                      lostPackets: Int(p.lost_packets), packetsSent: Int(p.packets_sent))
+            pathStatsState.withLock { $0 = stats }
         }
         if let vidID = videoStreamID {
             streamUnsentVideoAtomic.store(Int(conn.streamUnsent(vidID)), ordering: .relaxed)
@@ -2164,4 +2191,22 @@ public final class QUICServer: @unchecked Sendable {
             datagramConnsByCID[cid] = nil
         }
     }
+}
+
+/// The QUIC stack's view of the path (`gq_path_stats`): its pacer, its
+/// congestion window and its loss count. Bytes and bytes per second; the
+/// counts are cumulative over the connection.
+public struct QUICPathStats: Sendable, Equatable {
+    /// What 1-RTT packets are paced at now (0: pacing off).
+    public var pacingRate: Int
+    /// The most the pacer lets out at once.
+    public var pacingBurst: Int
+    /// Sends the pacer held back.
+    public var pacedPolls: Int
+    /// The congestion controller's bandwidth estimate (0 before one).
+    public var bandwidth: Int
+    public var cwnd: Int
+    public var bytesInFlight: Int
+    public var lostPackets: Int
+    public var packetsSent: Int
 }

@@ -9,17 +9,109 @@ import GlassActWire
 extension HostEngine {
     // MARK: - Video regions
 
-    /// Reduced video phase for INV-4-dropped ticks: no hashes exist, so there
-    /// is no churn evidence and nothing forms — an active region keeps
-    /// streaming (its frames don't ride batches) and can still dissolve.
+    /// Reduced video phase for INV-4-dropped ticks: an active region keeps
+    /// streaming (its frames don't ride batches) and can still dissolve;
+    /// without one, motion under this capture's own dirty rects can form one
+    /// (`formOnSaturatedTick`). Either way no batch goes out.
     func videoSaturatedTick(frame: UnsafeRawBufferPointer, bytesPerRow: Int,
                             dirtyRects: [DirtyRect]?, nowUS: UInt64) {
         videoTickCounter += 1
-        guard regionActive else { return }
+        guard regionActive else {
+            formOnSaturatedTick(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects, nowUS: nowUS)
+            return
+        }
         serviceRegion(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects, nowUS: nowUS)
         if regionActive && regionQuietTicks >= regionQuietLimit {
             dissolveRegion()
         }
+    }
+
+    /// Formation on an INV-4-dropped tick (§4.6). On a jittery path ACKs wait
+    /// for radio wakes and both batch slots stay open for seconds; motion
+    /// then never reached a normal tick's formation and all went, later, as
+    /// lossless tiles (live, 2026-12-04: phone hotspot, Wi-Fi power save on
+    /// the Host). The rule is the normal tick's (`videoPhase`), on a bounded
+    /// look: only the tiles under this capture's own dirty rects are hashed —
+    /// no missed damage, no owed tiles, nothing drained — at most
+    /// `saturatedFormHashCap` of them, sampled evenly; ≥ 32 of those sampled
+    /// must churn (changed since their last observation and differ from the
+    /// ACKed copy) and qualify. Sampling only makes it stricter. A tile never
+    /// observed (`lastObservedHash` 0) isn't evidence yet, only observed.
+    /// What was hashed becomes the new observation, as on a normal tick. A
+    /// region formed here streams from this tick; the batch limit stands (its
+    /// frames ride the video stream).
+    ///
+    /// No rects (nil, a full scan) get no look: on a saturated link they are
+    /// the app's synthetic ticks draining a quiet screen (30 a second while
+    /// a repaint goes out), never motion: looking at them was 85 % of all
+    /// looks at 5K, 0.3–0.6 ms each (BENCHMARKS 2026-12-04). A capture
+    /// carries its rects.
+    ///
+    /// Shares the tick-local `worklist`/`hashResults` scratch with
+    /// `collectCandidates` (an extension holds no storage of its own): both
+    /// are rebuilt by the next tick that collects candidates, and nothing
+    /// reads them between ticks.
+    func formOnSaturatedTick(frame: UnsafeRawBufferPointer, bytesPerRow: Int,
+                             dirtyRects: [DirtyRect]?, nowUS: UInt64) {
+        guard let rects = dirtyRects, firstBatchSent, videoEncoderFactory != nil, !videoStalled, !videoSuppressed,
+              videoTickCounter - lastDissolveTick >= Self.videoReformGuardTicks else { return }
+        worklist.removeAll(keepingCapacity: true)
+        defer {
+            worklist.removeAll(keepingCapacity: true)
+            worklistFresh = 0
+        }
+        candidateEpoch &+= 1
+        if candidateEpoch == 0 {
+            candidateEpoch = 1
+            for i in 0..<candidateMark.count { candidateMark[i] = 0 }
+        }
+        let ts = TileGrid.tileSize
+        for r in rects {
+            guard r.width > 0 && r.height > 0 else { continue }
+            let c0 = max(0, r.x) / ts
+            let c1 = min(grid.width - 1, r.x + r.width - 1) / ts
+            let r0 = max(0, r.y) / ts
+            let r1 = min(grid.height - 1, r.y + r.height - 1) / ts
+            guard c0 <= c1 && r0 <= r1 && c0 < grid.cols && r0 < grid.rows else { continue }
+            for row in r0...r1 {
+                for col in c0...c1 {
+                    let idx = row * grid.cols + col
+                    if candidateMark[idx] != candidateEpoch {
+                        candidateMark[idx] = candidateEpoch
+                        worklist.append(Int32(idx))
+                    }
+                }
+            }
+        }
+        let total = worklist.count
+        guard total >= Self.pinnedFormMinTiles else { return }
+        if total > Self.saturatedFormHashCap {
+            // Evenly over the rects' tiles, in place (index i * total / cap ≥ i).
+            for i in 0..<Self.saturatedFormHashCap {
+                worklist[i] = worklist[i * total / Self.saturatedFormHashCap]
+            }
+            worklist.removeLast(total - Self.saturatedFormHashCap)
+        }
+        worklistFresh = worklist.count
+        hashCandidates(frame: frame, bytesPerRow: bytesPerRow)
+        var demand = 0, churning = 0
+        for i in 0..<worklist.count {
+            let idx = Int(worklist[i])
+            let h = hashResults[i]
+            if ledger.qualifies(idx, hash: h) { demand += 1 }
+            let seen = lastObservedHash[idx]
+            if seen != 0 && h != seen && h != ledger[idx].ackedHash { churning += 1 }
+        }
+        if demand >= Self.pinnedFormMinTiles && churning >= Self.pinnedFormMinTiles {
+            formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
+            if regionActive {
+                stats.videoSaturatedForms += 1
+                traceDrag("region form on a saturated tick tick=\(videoTickCounter) now=\(nowUS) "
+                          + "rectTiles=\(total) hashed=\(worklist.count) churning=\(churning)")
+                return
+            }
+        }
+        noteObservedHashes()
     }
 
     /// `demandCount`: tiles that wanted to send this tick, admitted or
@@ -37,7 +129,7 @@ extension HostEngine {
         // screen.
         if !regionActive
             && demandCount >= Self.pinnedFormMinTiles
-            && videoTickCounter - lastDissolveTick >= 3
+            && videoTickCounter - lastDissolveTick >= Self.videoReformGuardTicks
             && churningCandidateCount(atLeast: Self.pinnedFormMinTiles) {
             formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
             if regionActive { return }
@@ -50,6 +142,13 @@ extension HostEngine {
             }
         }
     }
+
+    /// Ticks after a dissolve before a region may form again, on either path:
+    /// it only stops same-instant thrash (the churn rule keeps the repaint out).
+    static let videoReformGuardTicks = 3
+    /// Tiles a saturated tick hashes at most for formation evidence (4 MB,
+    /// a fraction of a millisecond): a full-screen rect at 5K is 3,600.
+    static let saturatedFormHashCap = 256
 
     /// True when at least `threshold` of this tick's candidates actually
     /// changed since their last observation (and differ from the ACKed
@@ -903,24 +1002,37 @@ extension HostEngine {
         let reveal = revealUnchanged && shown != nil && regionPixels != nil
         var revealBits = reveal ? [UInt8](repeating: 0, count: (grid.count + 7) / 8) : []
         var revealed = 0
-        if let shown {
-            if reveal, let pixels = regionPixels {
-                let r = regionPixelRect
-                for row in r0...r1 {
-                    for col in c0...c1 {
-                        let idx = row * grid.cols + col
-                        let t = ledger[idx]
-                        guard t.ackedHash != 0, t.inflightSeq == 0 else { continue }
-                        let (x, y, tw, th) = grid.rect(of: idx)
-                        let h = XXH64.hashRows(frame: UnsafeRawBufferPointer(pixels), bytesPerRow: r.w * 4,
-                                               x: x - r.x, y: y - r.y, tw: tw, th: th)
-                        if h == t.ackedHash {
-                            revealBits[idx >> 3] |= 1 << UInt8(idx & 7)
-                            revealed += 1
-                        }
+        // The last region frame is also each region tile's newest observation:
+        // it becomes the churn baseline (`lastObservedHash`). Region tiles are
+        // never candidates while it lives, so the baseline would otherwise
+        // still be from before it formed, and a tile changed under the video
+        // would read as churn from one look. A normal tick gets past that by
+        // observing the whole repaint on its first tick after the dissolve
+        // (inside the re-form guard); a dissolve with both batches open is
+        // followed by saturated ticks, which observe only fresh dirty tiles
+        // (`formOnSaturatedTick`). A tile never observed (0: after a video
+        // cold start, all of them) has no baseline to correct and isn't
+        // hashed for one: it stays unknown, which a saturated look skips.
+        if let pixels = regionPixels {
+            let r = regionPixelRect
+            for row in r0...r1 {
+                for col in c0...c1 {
+                    let idx = row * grid.cols + col
+                    let t = ledger[idx]
+                    let revealable = reveal && t.ackedHash != 0 && t.inflightSeq == 0
+                    guard revealable || lastObservedHash[idx] != 0 else { continue }
+                    let (x, y, tw, th) = grid.rect(of: idx)
+                    let h = XXH64.hashRows(frame: UnsafeRawBufferPointer(pixels), bytesPerRow: r.w * 4,
+                                           x: x - r.x, y: y - r.y, tw: tw, th: th)
+                    lastObservedHash[idx] = h
+                    if revealable && h == t.ackedHash {
+                        revealBits[idx >> 3] |= 1 << UInt8(idx & 7)
+                        revealed += 1
                     }
                 }
             }
+        }
+        if let shown {
             sendVideoMessage(.stop(region: 0, generation: shown, reveal: revealBits))
         }
         stats.overlayTilesRevealed += revealed

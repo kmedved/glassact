@@ -115,7 +115,7 @@ public final class InProcTransport: GlassActTransport, @unchecked Sendable {
     public var pacesDatagrams: Bool { isA && link?.bottleneck != nil }
     public var queuedDatagramBytes: Int { isA ? link?.pacerQueuedBytes ?? 0 : 0 }
     public func setDatagramPaceRate(bytesPerSecond: Int) {
-        if isA { link?.paceRate = max(1_000_000, bytesPerSecond) }
+        if isA { link?.paceRate = max(DatagramPacing.minBytesPerSecond, bytesPerSecond) }
     }
     /// The host's QUIC RTT view, modeled only with a bottleneck.
     public var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? { isA ? link?.modeledRTT : nil }
@@ -211,7 +211,8 @@ public final class InProcLink: @unchecked Sendable {
     /// through a `bufferBytes` queue (the viewer's UDP receive buffer, or a
     /// bottleneck link) — overflow drops. With one set, the host side also
     /// paces like QUICTransport: a GCRA token bucket at `paceRate` with a
-    /// `DatagramPacing.burstBytes` instant burst. Virtual time, deterministic.
+    /// `DatagramPacing.burstBytes(bytesPerSecond:)` instant burst (the same
+    /// ~5 ms of the pace, 32–256 KB). Virtual time, deterministic.
     ///
     /// The host's control and video streams share the same FIFO (one path
     /// out of the host's network). They are reliable, so they never drop:
@@ -299,7 +300,7 @@ public final class InProcLink: @unchecked Sendable {
     public var bottleneckBacklogUS: UInt64 { bottleneckFreeUS > nowUS ? bottleneckFreeUS - nowUS : 0 }
     /// Bytes the modeled pacer has accepted but not yet released.
     var pacerQueuedBytes: Int {
-        let burstUS = UInt64(DatagramPacing.burstBytes) * 1_000_000 / UInt64(paceRate)
+        let burstUS = UInt64(DatagramPacing.burstBytes(bytesPerSecond: paceRate)) * 1_000_000 / UInt64(paceRate)
         guard paceTATUS > nowUS &+ burstUS else { return 0 }
         return Int((paceTATUS - nowUS - burstUS) * UInt64(paceRate) / 1_000_000)
     }
@@ -441,7 +442,7 @@ public final class InProcLink: @unchecked Sendable {
         if fromA, let bottleneck {
             // Pacer (GCRA): released at once while within the burst window.
             let costUS = UInt64(data.count) * 1_000_000 / UInt64(paceRate)
-            let burstUS = UInt64(DatagramPacing.burstBytes) * 1_000_000 / UInt64(paceRate)
+            let burstUS = UInt64(DatagramPacing.burstBytes(bytesPerSecond: paceRate)) * 1_000_000 / UInt64(paceRate)
             paceTATUS = max(paceTATUS, nowUS)
             let sendUS = max(nowUS, paceTATUS > burstUS ? paceTATUS - burstUS : 0)
             paceTATUS &+= costUS

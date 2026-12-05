@@ -834,6 +834,19 @@ final class RustQUICConnection: @unchecked Sendable {
         return (smoothed, minRTT)
     }
 
+    /// The stack's pacer and congestion state (`gq_path_stats`), for telemetry.
+    var pathStats: gq_path_stats_t? {
+        guard let raw else { return nil }
+        var s = gq_path_stats_t()
+        return gq_path_stats(raw, &s) ? s : nil
+    }
+
+    /// The stack paces 1-RTT packets by default; false sends as the window allows (A/B only).
+    func setPacing(_ enabled: Bool) {
+        guard let raw else { return }
+        gq_set_pacing(raw, enabled)
+    }
+
     // MARK: - Stream & datagram operations
 
     func openStream(bidi: Bool, controlPriority: Bool) -> UInt64? {

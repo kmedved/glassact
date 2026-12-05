@@ -21,6 +21,12 @@
 /// - Network queue: the transport's smoothed − minimum RTT. Above
 ///   `queueHighUS` the link is buffering what we already sent: back the
 ///   estimate off; below `queueLowUS` on an app-limited window, probe up.
+///   Growth (the probe, the startup ramp) reads the standing queue: the
+///   minimum over the last `growthQueueFilterUS`, or the tile path's own
+///   (`notePathQueue`) when that is lower; cuts read no more than the tile
+///   path's either. A queue that stands shows in every reading; Wi-Fi
+///   power-save jitter doesn't (BENCHMARKS 'WAN pacing: a burst that scales
+///   with the pace, and the rung's evidence').
 /// - Send budget: a token bucket at the estimate (burst `burstUS` of it).
 ///   The backlog limit alone keeps QUIC fed, and QUIC then fills the
 ///   bottleneck's buffer (relay test: 130–170 ms standing); handing bytes
@@ -132,6 +138,41 @@ public struct VideoRateController: Sendable {
     public static let queueFilterUS: UInt64 = 1_000_000
     /// The same filter while the startup ramp probes: ~6 readings.
     public static let rampQueueFilterUS: UInt64 = 100_000
+    /// Growth's filter: the tile governor's standing-queue window (two
+    /// 200 ms windows, `SendGovernor.recentWindowUS`), ~18 readings. Growth
+    /// on the raw reading never happened on a phone hotspot's path: its
+    /// Host's Wi-Fi power save put the smoothed RTT 20–130 ms over the
+    /// minimum in bursts, so the startup cap sat at 3 Mbit/s on a 15 Mbit/s
+    /// link (under the rung's 4 Mbit/s bar). A queue our probe builds stands
+    /// for the whole window and stops growth; cuts still act on the raw
+    /// (measured) or short-filtered (ramping) reading, bounded only by the
+    /// tile path's (`notePathQueue`).
+    public static let growthQueueFilterUS: UInt64 = 300_000
+    /// A power-save wake adds 20–130 ms to an RTT sample, and the smoothed
+    /// RTT averages it with its neighbours: a raw reading over this is a
+    /// queue, whatever the filters say. Growth stops, and the tile path's
+    /// reading doesn't veto a cut. (On a 1 Mbit/s link the ramp stepped
+    /// with 1.9 s raw: the tile path's last sample, from before video filled
+    /// the link, was still current.)
+    public static let jitterCeilingUS: UInt64 = 150_000
+    /// The tile governor's standing queue (`SendGovernor.standingQueueUS`:
+    /// the minimum per-datagram path delay over its last 200–400 ms, above
+    /// its baseline) and when it was read; ignored once older than
+    /// `growthQueueFilterUS`. Growth and cuts both read no more queue than
+    /// it. The smoothed RTT the ring holds averages every sample, so jitter
+    /// whose mean is itself over 30 ms (a radio dozing between packets)
+    /// stands in its minimum too, and over 60 ms cuts a measured link on
+    /// every hold: the fastest datagram of a window doesn't wait for the
+    /// radio.
+    private var pathQueueUS: UInt64 = 0
+    private var pathQueueAtUS: UInt64 = 0
+
+    /// The tile path's standing queue now (nil: no current reading).
+    public mutating func notePathQueue(_ queueUS: UInt64?, nowUS: UInt64) {
+        guard let queueUS else { return }
+        pathQueueUS = queueUS
+        pathQueueAtUS = max(nowUS, 1)
+    }
 
 
     public init() {}
@@ -189,7 +230,20 @@ public struct VideoRateController: Sendable {
         // Growth keeps the smoothed one alone: a PING can land between
         // bursts and read an empty queue the link is filling (10 Mbit/s
         // scroll-win: the startup ramp ran to 17.9 Mbit/s on it).
-        let cutQueue = freshQueueUS.map { min(queue, $0) } ?? queue
+        var cutQueue = freshQueueUS.map { min(queue, $0) } ?? queue
+        var growthQueue = standingQueueUS(nowUS: nowUS, window: Self.growthQueueFilterUS)
+        // The tile path's standing queue, while current, bounds both: a
+        // queue that stands holds its fastest datagram too; a dozing radio's
+        // wake doesn't. (Video alone, cuts keep the raw reading: a 300 ms
+        // filter there let the relay rig's queue run to 156–475 ms.) Past
+        // what jitter makes, the raw reading stands.
+        let rawQueue = networkQueueUS ?? 0
+        if rawQueue >= Self.jitterCeilingUS {
+            growthQueue = max(growthQueue, rawQueue)
+        } else if pathQueueAtUS != 0, nowUS &- pathQueueAtUS <= Self.growthQueueFilterUS {
+            growthQueue = min(growthQueue, pathQueueUS)
+            cutQueue = min(cutQueue, pathQueueUS)
+        }
         // A queue we aren't feeding isn't ours to drain: with nothing backed
         // up here and well under half the rate handed, cutting again only
         // walks the cap to the floor (measured: a 6 s queue at a quiet connect)
@@ -247,7 +301,7 @@ public struct VideoRateController: Sendable {
             let used = sample * 2 >= rate
             rate = max(rate, sample)
             lastSentRate = sample
-            if used, queue < Self.queueLowUS {
+            if used, growthQueue < Self.queueLowUS {
                 rate = Int(Double(rate) * (recovering ? Self.recoveryProbeFactor : Self.probeFactor))
                 grewSinceBackoff = true
             }
@@ -272,16 +326,25 @@ public struct VideoRateController: Sendable {
         if rate == 0 {
             lastSentRate = sample
             // Startup ramp: a clean path carrying at least half the cap.
-            // Growth also needs a clean RAW reading: it must stop the window
-            // a queue starts to show, before any filter agrees.
-            if let cap = startupCap, !backlogged, (networkQueueUS ?? 0) < Self.queueLowUS,
-               queue < Self.queueLowUS, sample * 8 * 2 >= cap {
+            // Clean is the growth filter's reading (its minimum over 300 ms),
+            // not the raw one: jitter blocked the ramp for good; a queue the
+            // ramp builds stands through the window and stops it there.
+            if let cap = startupCap, !backlogged, growthQueue < Self.queueLowUS,
+               sample * 8 * 2 >= cap {
                 let next = Int(Double(cap) * Self.startupProbeFactor)
                 startupCap = next >= Self.maxRate * 8 ? nil : next
             }
         }
         startWindow(nowUS, backlogBytes)
         return rate != old || (rate == 0 && startupCap != oldStartup)
+    }
+
+    /// The network queue that stands (µs): the minimum reading in the last
+    /// `growthQueueFilterUS`, nil with none (no video ticks, or no RTT view).
+    public func standingQueueUS(nowUS: UInt64) -> UInt64? {
+        var m = UInt64.max
+        for (t, q) in queueRing where t != 0 && nowUS &- t <= Self.growthQueueFilterUS { m = min(m, q) }
+        return m == .max ? nil : m
     }
 
     /// Min of the readings in the last `window` µs (0 with none).

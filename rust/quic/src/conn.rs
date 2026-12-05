@@ -11,12 +11,19 @@
 //!   streams may use all of it, so a full window of pixels never queues control behind it.
 //! - A datagram that doesn't fit the window within `dg_max_wait_us` is dropped, not queued.
 //! - Datagrams aren't retransmitted (RFC 9221 §5.2).
+//! - 1-RTT ack-eliciting packets are paced (`recovery::Pacer`): datagrams and normal streams wait
+//!   for its tokens (a datagram it holds is never dropped for it, and `datagram_room` keeps the
+//!   application holding the rest); control streams and QUIC's own frames borrow up to a burst
+//!   ahead; ACK-only packets, CONNECTION_CLOSE, probes and Initial/Handshake packets are exempt.
+//!   `timeout` includes the pacer's next release.
 
 use crate::crypto::aes::NoHardware;
 use crate::frame::{self, Frame, Malformed, Reader, Writer};
 use crate::protect::{self, AppKeys, PacketKey, Unprotect};
 use crate::ranges::RangeSet;
-use crate::recovery::{Chunk, Controller, Events, MAX_CHUNKS, NewReno, Recovery, STREAM_CRYPTO, SentPacket, Space};
+use crate::recovery::{
+    Chunk, Controller, Events, GRANULARITY_US, MAX_CHUNKS, NewReno, Pacer, Recovery, STREAM_CRYPTO, SentPacket, Space,
+};
 use crate::stream::{RecvStream, SendStream, StreamError};
 use crate::tls::{Crypto, Level, Role, TlsConfig, TlsEngine, TlsError};
 use crate::transport_params::{Cid, TransportParams};
@@ -108,6 +115,8 @@ pub struct Stats {
     pub datagrams_lost: u64,
     pub datagrams_received: u64,
     pub ptos: u64,
+    /// `poll_transmit` calls where the pacer held 1-RTT data back.
+    pub paced: u64,
 }
 
 /// A ring of fixed-size datagram buffers.
@@ -304,7 +313,14 @@ pub struct Connection<C = NewReno> {
     /// When the window last held back stream data or a datagram.
     blocked_at: Option<u64>,
     /// How long a queued datagram may wait for the window before it's dropped; 0 drops at once.
+    /// A datagram the pacer holds isn't dropped: `datagram_room` keeps the application holding
+    /// the rest.
     pub dg_max_wait_us: u64,
+    /// Paces 1-RTT ack-eliciting packets (`Pacer`); `pacer.enabled = false` sends as the window
+    /// allows, as before it.
+    pub pacer: Pacer,
+    /// The front queued datagram waits on the pacer, not the window: no drop deadline.
+    dg_paced: bool,
     /// Whether the last `recv` carried the highest-numbered non-probing 1-RTT packet so far.
     recv_may_migrate: bool,
     /// When the last peer-liveness recovery probe was armed (rate-limited to one per PTO period).
@@ -456,7 +472,13 @@ impl<C: Controller> Connection<C> {
             hs_rx: None,
             app_keys: Some(AppKeys::from_fixed(keys.tx, keys.rx)),
             handshake: None,
-            local_tp: TransportParams::default(),
+            // Streams beyond the two fixed ones get their 64 MiB windows too.
+            local_tp: TransportParams {
+                initial_max_stream_data_bidi_local: 64 << 20,
+                initial_max_stream_data_bidi_remote: 64 << 20,
+                initial_max_stream_data_uni: 64 << 20,
+                ..TransportParams::default()
+            },
             peer_tp: None,
             peer_tp_applied: true,
             max_packet,
@@ -496,6 +518,8 @@ impl<C: Controller> Connection<C> {
             last_activity: None,
             blocked_at: None,
             dg_max_wait_us: 0,
+            pacer: Pacer::default(),
+            dg_paced: false,
             recv_may_migrate: false,
             last_liveness_probe_us: None,
             stats: Stats::default(),
@@ -605,6 +629,8 @@ impl<C: Controller> Connection<C> {
             last_activity: None,
             blocked_at: None,
             dg_max_wait_us: 0,
+            pacer: Pacer::default(),
+            dg_paced: false,
             recv_may_migrate: false,
             last_liveness_probe_us: None,
             stats: Stats::default(),
@@ -710,6 +736,8 @@ impl<C: Controller> Connection<C> {
             last_activity: None,
             blocked_at: None,
             dg_max_wait_us: 0,
+            pacer: Pacer::default(),
+            dg_paced: false,
             recv_may_migrate: false,
             last_liveness_probe_us: None,
             stats: Stats::default(),
@@ -767,8 +795,11 @@ impl<C: Controller> Connection<C> {
         pkt_cap.min(frame_cap).min(MAX_DATAGRAM)
     }
 
-    /// Approximate congestion-window bytes currently available for outbound datagrams
-    /// (above the control reserve and accounting for datagrams already queued in `dg_out`).
+    /// Approximate bytes outbound datagrams may take now: congestion-window room above the control
+    /// reserve and, while pacing, what the pacer can release (as of its last update), less the
+    /// datagrams already queued in `dg_out`. At 0 the application keeps the rest in its own queue
+    /// (where it can drop the oldest, INV-5); the pacer's `release_at` is in `timeout`, so the
+    /// connection wakes when it can take more.
     pub fn datagram_room(&self) -> u64 {
         if !self.established || self.peer_max_datagram_frame == 0 || self.dg_out.len >= DGRAM_QUEUE {
             return 0;
@@ -777,7 +808,34 @@ impl<C: Controller> Connection<C> {
         self.rec
             .room()
             .saturating_sub(res)
+            .min(self.pacer.available())
             .saturating_sub(self.dg_out.queued_bytes as u64)
+    }
+
+    /// Sets the pacer's rate from the controller and refills it to `now`. Before the controller
+    /// has a bandwidth estimate (and for NewReno) the rate is RFC 9002 §7.7's N × cwnd / srtt:
+    /// N = 2 in slow start, 1.25 after. It's never slower than half a window per smoothed RTT, so
+    /// an estimate the application held down (app-limited) can't throttle what the window allows.
+    fn pace_update(&mut self, now: u64) {
+        if !self.pacer.enabled {
+            return;
+        }
+        let srtt = self.rec.smoothed_rtt.max(GRANULARITY_US);
+        let cwnd = self.rec.cc.window();
+        let floor = cwnd * 1_000_000 / (2 * srtt);
+        let rate = self.rec.cc.pacing_rate().unwrap_or_else(|| {
+            let (n, d) = if self.rec.cc.in_startup() { (2, 1) } else { (5, 4) };
+            cwnd * 1_000_000 * n / d / srtt
+        });
+        self.pacer.update(now, rate.max(floor));
+    }
+
+    /// When the pacer next releases half a burst, while 1-RTT traffic can flow.
+    fn pace_release_at(&self) -> Option<u64> {
+        if !self.established || self.closing.is_some() || self.app_keys.is_none() {
+            return None;
+        }
+        self.pacer.release_at()
     }
 
     /// Initiates a 1-RTT key update (RFC 9001 §6.2). Returns false if the handshake isn't
@@ -1070,6 +1128,7 @@ impl<C: Controller> Connection<C> {
 
     /// Queues a datagram. False if it's too big, peer didn't negotiate datagrams, or queue is full.
     pub fn send_datagram(&mut self, now: u64, d: &[u8]) -> bool {
+        self.pace_update(now);
         let cap = self.max_datagram_payload();
         let ok = d.len() <= cap && self.dg_out.push(now, d);
         if !ok {
@@ -1831,7 +1890,12 @@ impl<C: Controller> Connection<C> {
         if self.closed {
             return None;
         }
-        let dg = self.dg_out.front().map(|(_, t)| t + self.dg_max_wait_us);
+        // A datagram the pacer holds has no drop deadline; the pacer's release wakes it instead.
+        let dg = if self.dg_paced && self.pacer.enabled {
+            None
+        } else {
+            self.dg_out.front().map(|(_, t)| t + self.dg_max_wait_us)
+        };
         let rec_t = self.rec.timeout(self.role == Role::Client, self.hs_tx.is_some());
         let key_discard = self.app_keys.as_ref().and_then(|k| k.prev_discard_at());
         [
@@ -1840,6 +1904,7 @@ impl<C: Controller> Connection<C> {
             dg,
             key_discard,
             self.idle_deadline(),
+            self.pace_release_at(),
         ]
         .into_iter()
         .flatten()
@@ -1859,6 +1924,9 @@ impl<C: Controller> Connection<C> {
         }
         if let Some(keys) = &mut self.app_keys {
             keys.on_timeout(now);
+        }
+        if self.pace_release_at().is_some_and(|t| t <= now) {
+            self.pace_update(now);
         }
         let app_sp = &mut self.spaces[Space::App as usize];
         if app_sp.ack_deadline.is_some_and(|t| t <= now) {
@@ -2192,9 +2260,7 @@ impl<C: Controller> Connection<C> {
             || self.send_max_data
             || self.send_handshake_done;
         if probe {
-            if !has_app_work
-                && let Some(old) = self.rec.oldest_in_flight(Space::App).copied()
-            {
+            if !has_app_work && let Some(old) = self.rec.oldest_in_flight(Space::App).copied() {
                 for c in old.chunks() {
                     if let Some(s) = self.streams.iter_mut().find(|s| s.id == c.stream) {
                         s.send.on_lost(c.offset, c.len as u64, c.fin);
@@ -2282,6 +2348,12 @@ impl<C: Controller> Connection<C> {
         let room = if probe { u64::MAX } else { self.rec.room() };
         let res = reserve(self.max_packet, self.rec.cc.window());
         let mut blocked = false;
+        // The pacer (§7.7): datagrams and normal streams wait for tokens; control streams may run
+        // a burst ahead; a probe goes regardless. Each debits what it sends.
+        self.pace_update(now);
+        let pace_ok = probe || self.pacer.ready();
+        let control_ok = probe || self.pacer.control_ready();
+        let mut paced = false;
 
         let sp = &self.spaces[sidx];
         let want_ack = sp.ack_pending > 0 && (sp.ack_now || sp.ack_deadline.is_some_and(|t| t <= now));
@@ -2348,9 +2420,14 @@ impl<C: Controller> Connection<C> {
 
         let fits = |floor: u64| room > floor;
         // Two passes: Control streams first (floor 0), then Normal/Video streams (floor `res`).
-        for (prio, floor) in [(StreamPriority::Control, 0u64), (StreamPriority::Normal, res)] {
-            if !fits(floor) {
-                blocked |= self.streams.iter().any(|s| s.priority == prio && s.send.has_data());
+        for (prio, floor, pace) in [
+            (StreamPriority::Control, 0u64, control_ok),
+            (StreamPriority::Normal, res, pace_ok),
+        ] {
+            if !fits(floor) || !pace {
+                let held = self.streams.iter().any(|s| s.priority == prio && s.send.has_data());
+                blocked |= held;
+                paced |= held && fits(floor);
                 continue;
             }
             for i in 0..self.streams.len() {
@@ -2385,7 +2462,9 @@ impl<C: Controller> Connection<C> {
             }
         }
 
-        // Datagrams: one that can't fit the window within `dg_max_wait_us` of being queued is dropped.
+        // Datagrams: one that can't fit the window within `dg_max_wait_us` of being queued is dropped;
+        // one the pacer holds waits for it.
+        self.dg_paced = false;
         while let Some((d, queued)) = self.dg_out.front() {
             let need = 1 + frame::varint_len(d.len() as u64) + d.len();
             if self.peer_max_datagram_frame == 0 || need > self.peer_max_datagram_frame {
@@ -2401,6 +2480,12 @@ impl<C: Controller> Connection<C> {
                 self.dg_out.pop();
                 self.stats.datagrams_dropped_send += 1;
                 continue;
+            }
+            if !pace_ok {
+                blocked = true;
+                paced = true;
+                self.dg_paced = true;
+                break;
             }
             if w.left() < need || sent.has_datagram {
                 break; // the next packet
@@ -2422,7 +2507,14 @@ impl<C: Controller> Connection<C> {
             self.ping_pending = false;
         }
 
+        if paced {
+            self.stats.paced += 1;
+        }
         if !sent.ack_eliciting && !wrote_ack {
+            if paced {
+                // Pacing-limited isn't application-limited: the next packets' rate samples count.
+                self.blocked_at = Some(now);
+            }
             return None;
         }
 
@@ -2436,6 +2528,7 @@ impl<C: Controller> Connection<C> {
             self.blocked_at = Some(now);
         }
         if sent.ack_eliciting {
+            self.pacer.on_sent(n as u64);
             sent.size = n as u32;
             let in_flight = self.rec.bytes_in_flight + n as u64;
             sent.cwnd_limited = 2 * in_flight >= self.rec.cc.window()

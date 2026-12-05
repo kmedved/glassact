@@ -9,6 +9,8 @@ pub mod crypto;
 pub mod frame;
 #[cfg(test)]
 mod handshake_tests;
+#[cfg(all(test, feature = "sim"))]
+mod pacing_tests;
 pub mod protect;
 pub mod ranges;
 pub mod recovery;

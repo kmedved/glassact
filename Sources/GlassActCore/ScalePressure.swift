@@ -30,6 +30,16 @@
 ///   the link delivered in the last ~10 s, so a stall right after a fast
 ///   stretch doesn't read as a thin link (`HostEngine.thinLinkEvidence`).
 ///
+/// Neither capacity rule counts a reading the host's own startup limits
+/// could explain (`measurable` false: `evidenceMeasurable`): video still
+/// capped only by its startup cap under the bar, or the tile governor
+/// deferring in slow start under it, and neither sender has measured the
+/// link. What arrives then is what the
+/// host allowed itself, not what the link carries: on a phone hotspot
+/// (15 Mbit/s, Wi-Fi power-save jitter on the Host) video sat at its
+/// 3 Mbit/s startup cap, the readings read under the 4 Mbit/s bar, and the
+/// rung halved a Retina capture 6.7 s in. Such seconds hold the streaks.
+///
 /// Seconds while the viewer is paused (hidden or covered: PAUSE_HINT,
 /// §4.10) aren't evaluated, and a pause or a resume starts every rule over
 /// (`restart`): a streak held through minutes of pause, then completed by
@@ -72,11 +82,12 @@ struct ScalePressure {
     /// constrained. `ackSampleUS` changes whenever a new ACK delay was
     /// measured, and `videoLinkMeasurements` whenever a backlogged video
     /// window measured the link. `linkCapacityBytesPerSecond`: the viewer's
-    /// reading (0: none).
+    /// reading (0: none). `measurable`: false while the host's own startup
+    /// limits, not the link, bound what it sent (the capacity rules hold).
     mutating func noteSecond(ackSampleUS: UInt64, ackDelayUS: UInt64, severeAckDelayUS: UInt64,
                              videoLinkMeasurements: Int, videoRateBytesPerSecond: Int,
                              videoLastDrainBytesPerSecond: Int, linkCapacityBytesPerSecond: Int = 0,
-                             pixels: Int) -> Bool {
+                             pixels: Int, measurable: Bool = true) -> Bool {
         guard !constrained else { return false }
         if ackSampleUS != prevAckSampleUS {
             prevAckSampleUS = ackSampleUS
@@ -85,9 +96,11 @@ struct ScalePressure {
         if videoLinkMeasurements != prevVideoMeasurements {
             prevVideoMeasurements = videoLinkMeasurements
             let bits = max(videoRateBytesPerSecond, videoLastDrainBytesPerSecond) * 8
-            thinVideoStreakS = Self.isThin(bitsPerSecond: bits, pixels: pixels) ? thinVideoStreakS + 1 : 0
+            if measurable {
+                thinVideoStreakS = Self.isThin(bitsPerSecond: bits, pixels: pixels) ? thinVideoStreakS + 1 : 0
+            }
         }
-        if linkCapacityBytesPerSecond > 0 {
+        if linkCapacityBytesPerSecond > 0, measurable {
             let thin = Self.isThin(bitsPerSecond: linkCapacityBytesPerSecond * 8, pixels: pixels)
             thinLinkStreakS = thin ? thinLinkStreakS + 1 : 0
         }
@@ -102,6 +115,28 @@ struct ScalePressure {
         }
         constrained = true
         return true
+    }
+
+    /// Can what arrives measure the link (`noteSecond`'s `measurable`)? Not
+    /// while a sender holding back is held only by its own startup limit
+    /// under the bar (bits/s) — an active video region still capped only by
+    /// its startup cap (`VideoRateController.rate` 0: the link never
+    /// measured, nor pushed back on), or the tile governor deferring tiles
+    /// in slow start (it has never backed off) at a rate under it — and
+    /// neither has measured the link. Once one has (video backed up or was
+    /// pushed back; the governor backed off, or defers above the bar), the
+    /// link is what held it: on a 1 Mbit/s link video backs up within
+    /// seconds while the governor, its datagrams 2 s behind the video,
+    /// can't leave slow start (an AND of the two held the rung 2 s).
+    static func evidenceMeasurable(videoActive: Bool, videoRateBytesPerSecond: Int, videoStartupCapBps: Int?,
+                                   governorSlowStart: Bool, governorDeferring: Bool,
+                                   governorRateBytesPerSecond: Int, barBitsPerSecond: Int) -> Bool {
+        let videoMeasures = videoActive
+            && (videoRateBytesPerSecond > 0 || (videoStartupCapBps ?? .max) >= barBitsPerSecond)
+        let tilesMeasure = governorDeferring
+            && (!governorSlowStart || governorRateBytesPerSecond * 8 >= barBitsPerSecond)
+        let selfCapped = (videoActive && !videoMeasures) || (governorDeferring && !tilesMeasure)
+        return videoMeasures || tilesMeasure || !selfCapped
     }
 
     private static func isThin(bitsPerSecond bits: Int, pixels: Int) -> Bool {

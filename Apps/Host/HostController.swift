@@ -282,6 +282,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     // Video telemetry snapshot (encodeQueue-confined): transition lines fire
     // the moment a region forms or dissolves; rates ride the 2 s heartbeat.
     private var telePrevStats = HostStats()
+    /// The QUIC path's cumulative loss/send counts at the last telemetry line.
+    private var telePrevPath: QUICPathStats?
     private var telePrevUS: UInt64 = 0
     /// The engine `telePrevStats` came from: a new session's engine starts
     /// its counters at 0, and diffing against the old one's would print
@@ -2878,11 +2880,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             || s.tilesSent < p0.tilesSent || s.videoFramesSent < p0.videoFramesSent {
             telePrevEngine = ObjectIdentifier(engine)
             telePrevStats = HostStats()
+            telePrevPath = nil
             telePrevUS = nowUS
         }
         let p = telePrevStats
         if s.videoRegionsFormed != p.videoRegionsFormed {
-            onStatus("▶ video region FORMED — codec \(VideoCodec.name(engine.activeVideoCodec))")
+            let saturated = s.videoSaturatedForms > p.videoSaturatedForms ? " (both batches open)" : ""
+            onStatus("▶ video region FORMED — codec \(VideoCodec.name(engine.activeVideoCodec))\(saturated)")
         }
         if s.videoRegionsDissolved != p.videoRegionsDissolved {
             onStatus("■ video region DISSOLVED — lossless repaint queued")
@@ -2951,6 +2955,19 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             line += String(format: " · srtt %.1f ms · path %.0f ms · pace %.0f MB/s · rate %.1f MB/s · encode %d%%",
                            Double(engine.srttUS) / 1000, Double(engine.ackDelayUS) / 1000,
                            Double(s.datagramPaceRate) / 1e6, Double(s.governorRate) / 1e6, s.encodeDutyPercent)
+            // The QUIC stack's side (rust/quic): its pacer, window and packet
+            // loss since the last line — burst loss at a thin path's
+            // bottleneck shows here first.
+            if let q = sessionTransport?.pathStats {
+                let prev = telePrevPath.flatMap { $0.packetsSent <= q.packetsSent ? $0 : nil }
+                let sent = q.packetsSent - (prev?.packetsSent ?? 0)
+                let lost = q.lostPackets - (prev?.lostPackets ?? 0)
+                let lossPct = sent > 0 ? Double(lost) * 100 / Double(sent) : 0
+                line += String(format: " · qpace %.2f MB/s burst %d KB · qbw %.2f MB/s · cwnd %d KB · inflight %d KB · qloss %d/%d (%.1f%%)",
+                               Double(q.pacingRate) / 1e6, q.pacingBurst / 1024, Double(q.bandwidth) / 1e6,
+                               q.cwnd / 1024, q.bytesInFlight / 1024, lost, sent, lossPct)
+                telePrevPath = q
+            }
             // The link as the viewer reports it (RECEIVED, §4.9): the most
             // it delivered in ~10 s (a lower bound: a quiet screen sends
             // little), and its capacity, what arrived while the path was
@@ -2987,6 +3004,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         } else {
             // Transition detection must not wait for the heartbeat window.
             telePrevStats.videoRegionsFormed = s.videoRegionsFormed
+            telePrevStats.videoSaturatedForms = s.videoSaturatedForms
             telePrevStats.videoRegionsDissolved = s.videoRegionsDissolved
             telePrevStats.videoRefreshes = s.videoRefreshes
         }

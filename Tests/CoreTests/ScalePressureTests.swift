@@ -1,5 +1,6 @@
 import Testing
 @testable import GlassActCore
+import GlassActTestSupport
 
 /// §4.9 resolution rung: which seconds of evidence add up to "constrained".
 /// The video rule runs against the real `VideoRateController` over a
@@ -303,5 +304,150 @@ import Testing
         for s in 1...5 { #expect(!ack(UInt64(s), 900_000)) }
         for _ in 0..<10 { #expect(!ack(5, 900_000), "a stale sample doesn't count") }
         #expect(ack(6, 900_000))
+    }
+}
+
+/// The rung on a phone hotspot (live 2026-12-04: Viewer on cellular, Host on
+/// Wi-Fi in power save, 15 Mbit/s carried at 0 % loss): video sat at its
+/// 3 Mbit/s startup cap (the ramp needed a raw queue reading under 30 ms,
+/// which the radio's 20–130 ms wakes never gave), the tile governor sat at
+/// its floor, the RECEIVED reports read every span as queued, and the
+/// resolution rung halved a 3840×2160 capture 6.7 s in, on a link that
+/// carries four times its 4 Mbit/s bar. The engine's pieces, wired as it
+/// wires them (`HostEngine.pathQueued`, `ScalePressure.evidenceMeasurable`),
+/// over a simulated link.
+@Suite struct PowerSaveRungTests {
+    static let capture = 3840 * 2160 // the bar: 4 Mbit/s
+
+    /// Video frames sized to the encoder's cap at 60 Hz (submitted when the
+    /// gate allows) and tiles at a governor's `tilesBps` rate, into a
+    /// `link` B/s path. The video backlog is the path's queue; the smoothed
+    /// RTT is an EWMA (1/8) of one sample a tick, waiting U(20, 130) ms for
+    /// the radio with probability `dozing`. The tile path's standing queue
+    /// (`notePathQueue`) is the real queue. The Viewer reports every 250 ms.
+    /// Returns when the rung fired (seconds), and when video's cap first
+    /// passed the bar.
+    static func run(seconds: Int, link: Int, dozing: Double, tilesBps: Int = 32_000,
+                    governorSlowStart: Bool = false, seed: UInt64 = 1)
+        -> (firedAtS: Int?, overBarAtS: Double?, rule: ScalePressure.Rule?) {
+        var rng = SplitMix64(seed: seed)
+        var c = VideoRateController()
+        var estimate = LinkEstimate()
+        var p = ScalePressure()
+        var backlog = 0.0, smoothedUS = 0.0, delivered = 0.0
+        var now: UInt64 = 1_000_000
+        var lastLimitedUS: UInt64 = 0, limitedSinceUS: UInt64 = 0
+        var fired: Int?, over: Double?
+        let videoLink = Double(link - tilesBps)
+        let bar = ScalePressure.thinBitsPerSecond(pixels: capture)
+        func limited(_ t: UInt64) -> Bool { lastLimitedUS != 0 && t - lastLimitedUS <= HostEngine.limitedHoldUS }
+        func noteLimited(_ t: UInt64) {
+            if !limited(t) { limitedSinceUS = t }
+            lastLimitedUS = t
+        }
+        for tick in 0..<(seconds * 60) {
+            now += 16_667
+            let drained = min(backlog, videoLink / 60)
+            backlog -= drained
+            delivered += drained + Double(tilesBps) / 60
+            let queueUS = backlog / videoLink * 1_000_000
+            let wakeUS = Double.random(in: 0..<1, using: &rng) < dozing
+                ? Double.random(in: 20_000...130_000, using: &rng) : Double.random(in: 0...3_000, using: &rng)
+            smoothedUS = smoothedUS * 7 / 8 + (queueUS + wakeUS) / 8
+            c.notePathQueue(UInt64(queueUS), nowUS: now)
+            c.observe(nowUS: now, backlogBytes: Int(backlog), networkQueueUS: UInt64(smoothedUS))
+            noteLimited(now) // the governor defers tiles every tick
+            if c.allowsFrame(backlogBytes: Int(backlog)) {
+                let frame = (c.bitrateCap ?? 20_000_000) / 8 / 60
+                backlog += Double(frame)
+                c.noteHanded(frame)
+            }
+            if over == nil, (c.bitrateCap ?? .max) > bar { over = Double(tick) / 60 }
+            if tick % 15 == 14 { // a RECEIVED report
+                if backlog > 0 { noteLimited(now) }
+                let queued = HostEngine.pathQueued(standingUS: c.standingQueueUS(nowUS: now),
+                                                   smoothedUS: UInt64(smoothedUS), videoBacklogged: backlog > 0)
+                    && limited(now)
+                estimate.noteReceived(bytes: UInt64(delivered), viewerTUS: now, nowUS: now, queued: queued,
+                                      limitedSinceUS: limitedSinceUS)
+            }
+            if tick % 60 == 59 { // the PING cadence
+                let capacity = estimate.recentCapacityBytesPerSecond(nowUS: now)
+                let evidence = capacity == 0 ? 0 : max(capacity, estimate.deliveredBytesPerSecond(nowUS: now))
+                let measurable = ScalePressure.evidenceMeasurable(
+                    videoActive: true, videoRateBytesPerSecond: c.rate, videoStartupCapBps: c.startupCap,
+                    governorSlowStart: governorSlowStart, governorDeferring: true,
+                    governorRateBytesPerSecond: tilesBps, barBitsPerSecond: bar)
+                if p.noteSecond(ackSampleUS: 0, ackDelayUS: 0, severeAckDelayUS: ScalePressureTests.severe,
+                                videoLinkMeasurements: c.linkMeasurements, videoRateBytesPerSecond: c.rate,
+                                videoLastDrainBytesPerSecond: c.lastLinkDrain, linkCapacityBytesPerSecond: evidence,
+                                pixels: capture, measurable: measurable) {
+                    fired = tick / 60 + 1
+                }
+            }
+        }
+        return (fired, over, p.firedBy)
+    }
+
+    /// 15 Mbit/s, the radio dozing before 70 % of the RTT samples, tiles
+    /// deferred at the governor's floor the whole time: video ramps past the
+    /// bar within seconds and the capture is never halved.
+    @Test(arguments: [UInt64(1), 2, 3])
+    func aPowerSaveHotspotKeepsItsCapture(seed: UInt64) {
+        let r = Self.run(seconds: 30, link: 1_875_000, dozing: 0.7, seed: seed)
+        #expect(r.firedAtS == nil, "fired at \(r.firedAtS ?? 0) s by \(String(describing: r.rule))")
+        #expect(r.overBarAtS.map { $0 < 3 } == true, "video past 4 Mbit/s at \(r.overBarAtS.map { "\($0) s" } ?? "never")")
+    }
+
+    /// The true positive: a 1 Mbit/s link (the same jitter on top, or none)
+    /// still fires at 7–8 s, as before (BENCHMARKS' 1 Mbit/s rows: 7.2–8.2 s).
+    @Test(arguments: [0.0, 0.7])
+    func aOneMegabitLinkStillFires(dozing: Double) {
+        let r = Self.run(seconds: 20, link: 125_000, dozing: dozing)
+        #expect(r.firedAtS.map { $0 >= 6 && $0 <= 8 } == true, "fired at \(r.firedAtS.map { "\($0) s" } ?? "never")")
+    }
+
+    /// Readings bounded by the host's own startup limits aren't evidence; a
+    /// sender that has measured the link makes them so.
+    @Test func startupLimitsArentEvidence() {
+        let bar = ScalePressure.thinBitsPerSecond(pixels: Self.capture)
+        func measurable(video: Bool = true, rate: Int = 0, cap: Int? = VideoRateController.startupCapBps,
+                        slowStart: Bool = true, deferring: Bool = true, governor: Int = 2_000_000) -> Bool {
+            ScalePressure.evidenceMeasurable(videoActive: video, videoRateBytesPerSecond: rate, videoStartupCapBps: cap,
+                                             governorSlowStart: slowStart, governorDeferring: deferring,
+                                             governorRateBytesPerSecond: governor, barBitsPerSecond: bar)
+        }
+        // Video at its 3 Mbit/s startup cap, tiles not held back: the host's own rate.
+        #expect(!measurable(deferring: false))
+        // …nor tiles in a high-RTT slow start under the bar (32 KB a round trip).
+        #expect(!measurable(governor: 200_000))
+        #expect(!measurable(video: false, governor: 200_000))
+        // Measured: video pushed back on, its ramp past the bar or done, the
+        // governor backed off or deferring above the bar.
+        #expect(measurable(rate: 120_000, deferring: false))
+        #expect(measurable(cap: 4_687_500, deferring: false))
+        #expect(measurable(cap: nil, deferring: false))
+        #expect(measurable(slowStart: false, governor: 32_000))
+        #expect(measurable(governor: 2_000_000))
+        // Nothing self-capped held back (no video, no deferrals): as before.
+        #expect(measurable(video: false, deferring: false))
+    }
+
+    /// A second the evidence can't measure the link holds the capacity rules:
+    /// it neither counts nor resets them.
+    @Test func unmeasurableSecondsHold() {
+        var p = ScalePressure()
+        var video = 0
+        func second(measurable: Bool) -> Bool {
+            video += 1
+            return p.noteSecond(ackSampleUS: 0, ackDelayUS: 0, severeAckDelayUS: ScalePressureTests.severe,
+                                videoLinkMeasurements: video, videoRateBytesPerSecond: 30_000,
+                                videoLastDrainBytesPerSecond: 30_000, linkCapacityBytesPerSecond: 300_000 / 8,
+                                pixels: ScalePressureTests.capture, measurable: measurable)
+        }
+        for _ in 0..<30 { #expect(!second(measurable: false)) }
+        for _ in 0..<(ScalePressure.thinVideoSeconds - 1) { #expect(!second(measurable: true)) }
+        #expect(!second(measurable: false), "held, not counted")
+        #expect(second(measurable: true), "the held streak completes")
     }
 }

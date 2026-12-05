@@ -1,8 +1,14 @@
-//! Loss detection and congestion control (RFC 9002), across all three QUIC v1 packet number
-//! spaces (Initial, Handshake, Application Data). Times are microseconds on the caller's clock.
+//! Loss detection, congestion control and pacing (RFC 9002), across all three QUIC v1 packet
+//! number spaces (Initial, Handshake, Application Data). Times are microseconds on the caller's
+//! clock.
 //!
-//! Left out: persistent congestion (§7.6), ECN, and pacing by the stack (the application paces
-//! its datagrams, as Glass Act's Host does, DESIGN §4.9).
+//! The stack paces its own 1-RTT ack-eliciting packets (`Pacer`, §7.7): a token bucket at the
+//! controller's rate whose burst scales with that rate. Without it, a reliable stream (video, a
+//! keyframe) left as one congestion window in microseconds, over a thin path's bottleneck buffer.
+//! The application still paces its datagrams on top (DESIGN §4.9); the stack bounds what reaches
+//! the wire at once whatever the application does.
+//!
+//! Left out: persistent congestion (§7.6) and ECN.
 
 use crate::frame::{AckRanges, Malformed};
 use std::collections::VecDeque;
@@ -118,6 +124,20 @@ pub trait Controller {
     fn describe(&self) -> String {
         String::new()
     }
+    /// The rate to pace at, bytes/s, from a bandwidth estimate; `None` before there is one (or for
+    /// a window-only controller), when the connection paces at RFC 9002 §7.7's N × cwnd / srtt.
+    fn pacing_rate(&self) -> Option<u64> {
+        None
+    }
+    /// Still in slow start / startup: §7.7's fallback paces at 2 × cwnd / srtt then, not 1.25 ×,
+    /// so the window can double each round.
+    fn in_startup(&self) -> bool {
+        false
+    }
+    /// The bandwidth estimate, bytes/s (0 if none), for telemetry.
+    fn bandwidth(&self) -> u64 {
+        0
+    }
 }
 
 /// NewReno (RFC 9002 §7, Appendix B).
@@ -175,6 +195,10 @@ impl Controller for NewReno {
         self.cwnd = self.ssthresh;
         self.acked = 0;
     }
+
+    fn in_startup(&self) -> bool {
+        self.cwnd < self.ssthresh
+    }
 }
 
 /// A window from measured delivery rate, after BBRv1's startup and its steady window, without its
@@ -200,6 +224,13 @@ pub struct DeliveryRate {
     filled: bool,
     min_rtt: u64,
 }
+
+/// The window covers at least this long at the estimated rate. On loopback min RTT is 20–110 µs
+/// once the stack paces (its own bursts no longer queue in the socket), while end-host scheduling
+/// and ACK batching keep the effective round trip at 0.1–2 ms: a window of 2 × bw × min RTT
+/// starved there (BENCHMARKS, Wave 1). No WAN path is under it. Linux's BBR has the same headroom
+/// for send and ACK batching (`bbr_quantization_budget`).
+pub const MIN_BDP_RTT_US: u64 = 500;
 
 impl DeliveryRate {
     pub fn new(max_datagram_size: u64) -> Self {
@@ -236,7 +267,8 @@ impl DeliveryRate {
     pub fn target(&self) -> u64 {
         // Gains as fractions: 2.89 ≈ 2/ln 2 in startup, 2 after.
         let (num, den) = if self.filled { (2, 1) } else { (289, 100) };
-        (self.max_bw() * self.min_rtt / 1_000_000 * num / den).max(4 * self.mds)
+        let rtt = self.min_rtt.max(MIN_BDP_RTT_US);
+        (self.max_bw() * rtt / 1_000_000 * num / den).max(4 * self.mds)
     }
 }
 
@@ -260,6 +292,21 @@ impl Controller for DeliveryRate {
     }
 
     fn on_congestion(&mut self, _now: u64, _sent_time: u64) {}
+
+    /// BBR's pacing gains without its probe cycles: 2.89 in startup, 1.25 after, so a rise in the
+    /// path's rate still shows in the samples (25 % a round) while the window bounds the queue.
+    fn pacing_rate(&self) -> Option<u64> {
+        let bw = self.max_bw();
+        (bw > 0).then(|| if self.filled { bw * 5 / 4 } else { bw * 289 / 100 })
+    }
+
+    fn in_startup(&self) -> bool {
+        !self.filled
+    }
+
+    fn bandwidth(&self) -> u64 {
+        self.max_bw()
+    }
 
     fn describe(&self) -> String {
         format!(
@@ -302,6 +349,112 @@ impl Controller for DeliveryRate {
                 self.filled = self.full_bw_rounds >= 3;
             }
         }
+    }
+}
+
+/// A burst holds this long at the pacing rate, within `PACE_MIN_BURST`..=`PACE_MAX_BURST`.
+pub const PACE_BURST_US: u64 = 4_000;
+/// The smallest burst: 16 KB, an eighth of the ~128 KB a measured cellular bottleneck absorbed
+/// whole (BENCHMARKS, Wave 1 cellular), and more than the initial window, so the first flight
+/// leaves at once as it did unpaced.
+pub const PACE_MIN_BURST: u64 = 16 * 1024;
+/// The largest: at ≥ 64 MB/s, 4 ms of rate would be more than a loopback or LAN needs between
+/// timer wakes (the bucket wakes the connection at half of it).
+pub const PACE_MAX_BURST: u64 = 256 * 1024;
+const MICRO: i64 = 1_000_000;
+
+/// Paces 1-RTT ack-eliciting packets (RFC 9002 §7.7): a token bucket at the connection's pacing
+/// rate holding at most one burst, `rate` × `PACE_BURST_US` within the burst bounds. Tokens are
+/// bytes × 10⁶ so a refill never rounds away.
+///
+/// - Datagrams and normal streams leave only while the bucket holds tokens; control streams and
+///   QUIC's own small frames may borrow up to a burst ahead, so they don't wait behind the pacer;
+///   ACK-only packets, CONNECTION_CLOSE, probes and Initial/Handshake packets are exempt.
+/// - While it holds less than half a burst, `release_at` is when it holds half again: the
+///   connection's timer wakes there, once, so held data (or the application's own queue, which
+///   `datagram_room` keeps it holding) goes out in half-burst steps rather than a packet a wake.
+#[derive(Clone, Copy, Debug)]
+pub struct Pacer {
+    pub enabled: bool,
+    tokens: i64,
+    last: u64,
+    rate: u64,
+    burst: u64,
+}
+
+impl Default for Pacer {
+    fn default() -> Self {
+        Pacer {
+            enabled: true,
+            tokens: PACE_MIN_BURST as i64 * MICRO,
+            last: 0,
+            rate: 0,
+            burst: PACE_MIN_BURST,
+        }
+    }
+}
+
+impl Pacer {
+    /// Bytes per second, as last set.
+    pub fn rate(&self) -> u64 {
+        self.rate
+    }
+
+    /// The most the bucket holds, bytes.
+    pub fn burst(&self) -> u64 {
+        self.burst
+    }
+
+    /// Refills to `now` at the rate in effect since the last update, then sets the rate.
+    pub fn update(&mut self, now: u64, rate: u64) {
+        if self.rate > 0 && now > self.last {
+            let elapsed = (now - self.last).min(10_000_000) as i64;
+            self.tokens = self.tokens.saturating_add(elapsed * self.rate as i64);
+        }
+        self.last = self.last.max(now);
+        self.rate = rate.clamp(1, 10_000_000_000);
+        self.burst = (self.rate * PACE_BURST_US / 1_000_000).clamp(PACE_MIN_BURST, PACE_MAX_BURST);
+        self.tokens = self.tokens.min(self.burst as i64 * MICRO);
+    }
+
+    /// A datagram or normal-stream packet may leave.
+    pub fn ready(&self) -> bool {
+        !self.enabled || self.tokens > 0
+    }
+
+    /// A control-stream packet may leave: up to a burst of debt.
+    pub fn control_ready(&self) -> bool {
+        !self.enabled || self.tokens > -(self.burst as i64 * MICRO)
+    }
+
+    pub fn on_sent(&mut self, bytes: u64) {
+        let floor = -2 * self.burst as i64 * MICRO;
+        self.tokens = (self.tokens - bytes as i64 * MICRO).max(floor);
+    }
+
+    /// Bytes that may leave now (as of the last update).
+    pub fn available(&self) -> u64 {
+        if !self.enabled {
+            return u64::MAX;
+        }
+        (self.tokens.max(0) / MICRO) as u64
+    }
+
+    /// When the bucket next holds half a burst, while it holds less.
+    pub fn release_at(&self) -> Option<u64> {
+        let half = (self.burst / 2) as i64 * MICRO;
+        if !self.enabled || self.tokens >= half {
+            return None;
+        }
+        let deficit = (half - self.tokens) as u64;
+        Some(self.last + deficit.div_ceil(self.rate.max(1)))
+    }
+
+    /// Tests: the bucket holds `bytes` (negative: in debt) as of `now`.
+    #[cfg(test)]
+    pub(crate) fn set_tokens(&mut self, now: u64, bytes: i64) {
+        self.tokens = bytes * MICRO;
+        self.last = now;
     }
 }
 
@@ -723,9 +876,10 @@ impl<C: Controller> Recovery<C> {
 
     /// The oldest unacknowledged packet still in flight in `space` carrying a chunk on a matching stream.
     pub fn oldest_in_flight_stream(&self, space: Space, mut matches: impl FnMut(u64) -> bool) -> Option<&SentPacket> {
-        self.spaces[space as usize].sent.iter().find(|p| {
-            p.state == State::InFlight && p.chunks().iter().any(|c| matches(c.stream))
-        })
+        self.spaces[space as usize]
+            .sent
+            .iter()
+            .find(|p| p.state == State::InFlight && p.chunks().iter().any(|c| matches(c.stream)))
     }
 
     pub fn has_ack_eliciting_in_flight(&self, space: Space) -> bool {
@@ -734,5 +888,75 @@ impl<C: Controller> Recovery<C> {
 
     pub fn has_rtt(&self) -> bool {
         self.has_rtt
+    }
+}
+
+#[cfg(test)]
+mod pacer_tests {
+    use super::*;
+
+    #[test]
+    fn burst_scales_with_the_rate_within_its_bounds() {
+        for (rate, burst) in [
+            (500_000, PACE_MIN_BURST),
+            (2_000_000, PACE_MIN_BURST), // 15 Mbit/s: 8 KB of rate, the 16 KB floor
+            (5_420_000, 21_680),         // the measured path in startup (2.89 × 1.875 MB/s)
+            (50_000_000, 200_000),
+            (64_000_000, 256_000),
+            (1_000_000_000, PACE_MAX_BURST),
+        ] {
+            let mut p = Pacer::default();
+            p.update(0, rate);
+            assert_eq!(p.burst(), burst, "{rate} B/s");
+        }
+        // A thin path's burst stays well under the ~128 KB its bottleneck absorbs.
+        let mut p = Pacer::default();
+        p.update(0, 2_340_000);
+        assert!(p.burst() <= 24 * 1024);
+    }
+
+    #[test]
+    fn refills_never_round_away() {
+        let mut p = Pacer::default();
+        p.update(0, 333);
+        p.set_tokens(0, 0);
+        for t in 1..=3_000_000 {
+            p.update(t, 333);
+        }
+        assert_eq!(p.available(), 999);
+    }
+
+    #[test]
+    fn releases_when_half_a_burst_is_back_and_only_while_short() {
+        let mut p = Pacer::default();
+        p.update(1_000, 2_000_000);
+        assert_eq!(p.release_at(), None, "a full bucket wakes nobody");
+        p.set_tokens(1_000, -1_000);
+        assert!(!p.ready() && p.control_ready());
+        // (8192 + 1000) B at 2 B/µs.
+        assert_eq!(p.release_at(), Some(1_000 + 4_596));
+        p.update(1_000 + 4_595, 2_000_000);
+        assert!(p.release_at() == Some(1_000 + 4_596) && p.available() < 8_192);
+        p.update(1_000 + 4_596, 2_000_000);
+        assert_eq!((p.release_at(), p.available()), (None, 8_192));
+        // Control may run a burst into debt, no further; the debt is bounded at two.
+        p.on_sent(8_192 + PACE_MIN_BURST - 1);
+        assert!(p.control_ready());
+        p.on_sent(1);
+        assert!(!p.control_ready());
+        p.on_sent(1 << 30);
+        assert_eq!(p.release_at(), Some(1_000 + 4_596 + (2 * PACE_MIN_BURST + 8_192) / 2));
+    }
+
+    #[test]
+    fn disabled_holds_nothing() {
+        let mut p = Pacer {
+            enabled: false,
+            ..Pacer::default()
+        };
+        p.update(0, 1);
+        p.on_sent(1 << 20);
+        assert!(p.ready() && p.control_ready());
+        assert_eq!((p.available(), p.release_at()), (u64::MAX, None));
     }
 }

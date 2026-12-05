@@ -188,6 +188,7 @@ struct SendGovernor {
     private var recentMinUS = UInt64.max
     private var previousRecentMinUS = UInt64.max
     private var recentWindowStartUS: UInt64 = 0
+    private var lastPathSampleUS: UInt64 = 0
     private var baselineMinUS = UInt64.max
     private var previousBaselineMinUS = UInt64.max
     private var baselineWindowStartUS: UInt64 = 0
@@ -218,6 +219,15 @@ struct SendGovernor {
         return recent - base
     }
 
+    /// `queueDelayUS` while it's current: a path sample in the last two
+    /// recent windows (nil otherwise, or before any). The windows only
+    /// rotate on a sample, so after the tiles go quiet the last estimate
+    /// would otherwise stand for as long as they stay quiet.
+    func standingQueueUS(nowUS: UInt64) -> UInt64? {
+        guard lastPathSampleUS != 0, nowUS &- lastPathSampleUS <= Self.recentWindowUS * 2 else { return nil }
+        return queueDelayUS
+    }
+
     /// The rate the bucket refills at under `limit`.
     func rate(_ limit: RateLimit) -> Int {
         switch limit {
@@ -245,6 +255,7 @@ struct SendGovernor {
     mutating func notePathDelay(_ sampleUS: UInt64, nowUS: UInt64) {
         pathDelayUS = pathDelayUS == 0 ? sampleUS : (pathDelayUS &* 3 &+ sampleUS) / 4
         pathSampleFresh = true
+        lastPathSampleUS = max(nowUS, 1)
         if baselineWindowStartUS == 0 || nowUS &- baselineWindowStartUS > Self.baselineWindowUS {
             previousBaselineMinUS = baselineMinUS
             baselineMinUS = .max

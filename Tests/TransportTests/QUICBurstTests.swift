@@ -53,4 +53,49 @@ import GlassActTestSupport
         // that noise.
         #expect(got * 100 >= count * 70, "delivered \(got)/\(count)")
     }
+
+    /// A thin pace is kept (a phone hotspot's, `PaceController` at 2× a
+    /// 1 MB/s governor): the instant burst is ~5 ms of the pace, 32 KB here,
+    /// and the rest leaves at the pace. With the old fixed 256 KB burst this
+    /// whole 230 KB batch left at once, into a bottleneck that buffers ~128 KB.
+    @Test func aThinPaceSpreadsTheBatch() throws {
+        let (identity, fingerprint) = try QUICLoopbackTests.makeTestIdentity()
+        let received = Atomic<Int>(0)
+        let lastAt = Mutex<Date?>(nil)
+        guard let session = try QUICLoopbackTests.makeSession(
+            fingerprint: fingerprint, identity: identity,
+            configureHost: { _ in },
+            configureClient: { client in
+                client.onDatagram = { _ in
+                    received.add(1, ordering: .relaxed)
+                    lastAt.withLock { $0 = Date() }
+                }
+            }
+        ) else {
+            Issue.record("QUIC loopback session failed to become ready")
+            return
+        }
+        defer {
+            session.client.cancel()
+            session.host.cancel()
+            session.server.cancel()
+        }
+        let pace = 2_000_000, count = 200
+        session.host.setDatagramPaceRate(bytesPerSecond: pace)
+        let payload = Data(repeating: 0xCD, count: min(1150, session.host.maxDatagramSize))
+        let start = Date()
+        session.host.sendDatagrams([Data](repeating: payload, count: count))
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline && received.load(ordering: .relaxed) < count {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        let got = received.load(ordering: .relaxed)
+        let spreadS = lastAt.withLock { $0 }.map { $0.timeIntervalSince(start) } ?? 0
+        let bytes = count * payload.count
+        let paced = Double(bytes - DatagramPacing.burstBytes(bytesPerSecond: pace)) / Double(pace)
+        #expect(got == count, "delivered \(got)/\(count)")
+        // ~99 ms at the pace; well under it would mean a bigger burst, well
+        // over it a bucket that loses what it earned between wakes.
+        #expect(spreadS >= paced * 0.8 && spreadS < paced * 3, "spread \(spreadS) s, paced \(paced) s")
+    }
 }

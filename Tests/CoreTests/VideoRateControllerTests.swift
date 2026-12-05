@@ -1,5 +1,6 @@
 import Testing
 import GlassActCore
+import GlassActTestSupport
 
 /// VideoRateController: the video send gate is time at the measured drain
 /// rate, not bytes; the network-queue signal backs it off; an idle screen
@@ -280,5 +281,82 @@ import GlassActCore
         let late = trace.filter { $0.t > 20 }.map(\.rate)
         let mean = late.reduce(0, +) / late.count
         #expect(mean < 180_000, "late mean \(mean) B/s on a 125 KB/s link")
+    }
+}
+
+/// Wi-Fi power save on the path (live 2026-12-04, a phone hotspot whose Host
+/// was on Wi-Fi): an RTT sample can wait 20–130 ms for a dozing radio, so the
+/// transport's smoothed RTT sits over its minimum with no queue at all. The
+/// startup ramp needed a raw reading under 30 ms and held at 3 Mbit/s on a
+/// 15 Mbit/s link, under the resolution rung's 4 Mbit/s bar. Growth now reads
+/// the standing queue: the minimum over 300 ms, or the tile path's
+/// per-datagram minimum (`notePathQueue`) when that is lower.
+@Suite struct VideoPowerSaveTests {
+    /// 60 Hz, frames sized to the cap, into a `link` B/s path whose real queue
+    /// (backlog / link) both readings see. The smoothed one is an EWMA (1/8)
+    /// of one RTT sample a tick, each waiting U(20, 130) ms for the radio
+    /// with probability `dozing`. With `tilePath`, the tile governor's
+    /// standing queue (its per-datagram minimum: the real queue) is fed too.
+    static func run(seconds: Double, link: Double, dozing: Double, tilePath: Bool, seed: UInt64 = 1)
+        -> (c: VideoRateController, overBarAtS: Double?, worstQueueS: Double, trace: [(t: Double, cap: Int?)]) {
+        var rng = SplitMix64(seed: seed)
+        var c = VideoRateController()
+        var backlog = 0.0, worst = 0.0, smoothedUS = 0.0
+        var now: UInt64 = 1_000_000
+        var over: Double?
+        var trace: [(Double, Int?)] = []
+        for i in 0..<Int(seconds * 60) {
+            let t = Double(i) / 60
+            now += 16_667
+            backlog = max(0, backlog - link / 60)
+            let queueUS = backlog / link * 1_000_000
+            let wakeUS = Double.random(in: 0..<1, using: &rng) < dozing
+                ? Double.random(in: 20_000...130_000, using: &rng) : Double.random(in: 0...3_000, using: &rng)
+            smoothedUS = smoothedUS * 7 / 8 + (queueUS + wakeUS) / 8
+            if tilePath { c.notePathQueue(UInt64(queueUS), nowUS: now) }
+            c.observe(nowUS: now, backlogBytes: Int(backlog), networkQueueUS: UInt64(smoothedUS))
+            if c.allowsFrame(backlogBytes: Int(backlog)) {
+                let frame = (c.bitrateCap ?? 20_000_000) / 8 / 60
+                backlog += Double(frame)
+                c.noteHanded(frame)
+            }
+            worst = max(worst, backlog / link)
+            if over == nil, (c.bitrateCap ?? .max) > 4_000_000 { over = t } // the rung's bar
+            trace.append((t, c.bitrateCap))
+        }
+        return (c, over, worst, trace)
+    }
+
+    /// The radio dozes before 60 % of the samples: the smoothed reading's
+    /// minimum over 300 ms still dips under 30 ms between wakes, and video
+    /// alone ramps past the rung's bar. (On the raw reading it never did for
+    /// two of these seeds and took 6 s for the third.)
+    @Test(arguments: [UInt64(1), 2, 3])
+    func powerSaveSpikesDontHoldTheStartupRamp(seed: UInt64) {
+        let r = Self.run(seconds: 10, link: 1_875_000, dozing: 0.6, tilePath: false, seed: seed)
+        #expect(r.overBarAtS.map { $0 < 3 } == true, "over 4 Mbit/s at \(r.overBarAtS.map { "\($0) s" } ?? "never")")
+        #expect(r.worstQueueS < 0.2, "worst queue \(r.worstQueueS) s")
+    }
+
+    /// A radio dozing before 70 % of the samples: the smoothed RTT stands
+    /// 30–80 ms over its minimum, its 300 ms minimum too, and only the tile
+    /// path's fastest datagram shows there is no queue. With it, the ramp
+    /// runs. (On the raw reading it never did.)
+    @Test(arguments: [UInt64(1), 2, 3])
+    func aDozingRadioRampsOnTheTilePathsReading(seed: UInt64) {
+        let r = Self.run(seconds: 10, link: 1_875_000, dozing: 0.7, tilePath: true, seed: seed)
+        #expect(r.overBarAtS.map { $0 < 3 } == true, "over 4 Mbit/s at \(r.overBarAtS.map { "\($0) s" } ?? "never")")
+        #expect(r.worstQueueS < 0.2, "worst queue \(r.worstQueueS) s")
+    }
+
+    /// …and a queue that really stands still stops it: a 6 Mbit/s link under
+    /// the same jitter is caught and ridden, as without it
+    /// (`VideoStartupTests.aThinLinkIsCaughtBeforeTheQueueGrows`).
+    @Test func aRealQueueStillStopsTheRamp() {
+        let r = Self.run(seconds: 10, link: 750_000, dozing: 0.35, tilePath: true)
+        #expect(r.c.rate > 0, "never measured")
+        let late = r.trace.filter { $0.t > 6 }.compactMap(\.cap)
+        #expect(!late.isEmpty && late.allSatisfy { $0 < 6_600_000 }, "late caps \(late.max() ?? 0)")
+        #expect(r.worstQueueS < 0.25, "worst queue \(r.worstQueueS) s")
     }
 }

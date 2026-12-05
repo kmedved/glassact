@@ -63,6 +63,18 @@ typedef struct {
     uint64_t error;
 } gq_close_info_t;
 
+/// `gq_path_stats`: the path and the stack's pacer (bytes and bytes/s).
+typedef struct {
+    uint64_t pacing_rate;     ///< what the stack paces 1-RTT packets at now (0: pacing off)
+    uint64_t pacing_burst;    ///< the most it lets out at once
+    uint64_t paced;           ///< poll_transmit calls where the pacer held data back (cumulative)
+    uint64_t bandwidth;       ///< the congestion controller's bandwidth estimate (0 before one)
+    uint64_t cwnd;
+    uint64_t bytes_in_flight;
+    uint64_t lost_packets;    ///< cumulative
+    uint64_t packets_sent;    ///< cumulative
+} gq_path_stats_t;
+
 bool gq_has_hardware_crypto(void);
 
 /// Always takes ownership of `cb.ctx` and calls `cb.drop_ctx` (even if returning NULL).
@@ -87,8 +99,15 @@ bool gq_peer_cert(const gq_conn_t *conn,
                   uint8_t *key_id_out,
                   char *cn_out, size_t cn_cap, size_t *cn_len);
 size_t gq_max_datagram_payload(const gq_conn_t *conn);
+/// Bytes of datagrams the connection takes now: congestion-window room above the control reserve,
+/// at most what the pacer releases now, less what's queued. At 0, hold datagrams in the caller's
+/// queue: the connection's timer (`gq_timeout`) wakes when the pacer releases more.
 uint64_t gq_datagram_room(const gq_conn_t *conn);
 bool gq_rtt(const gq_conn_t *conn, uint64_t *smoothed_us, uint64_t *min_us);
+/// Fills `out`; false for a NULL connection or `out`.
+bool gq_path_stats(const gq_conn_t *conn, gq_path_stats_t *out);
+/// The stack paces its 1-RTT packets by default; false sends as the congestion window allows.
+void gq_set_pacing(gq_conn_t *conn, bool enabled);
 size_t gq_local_cid(const gq_conn_t *conn, uint8_t *out);
 bool gq_peek_dcid(const uint8_t *pkt, size_t pkt_len, size_t local_cid_len,
                   uint8_t *dcid_out, size_t *dcid_len, bool *is_initial);

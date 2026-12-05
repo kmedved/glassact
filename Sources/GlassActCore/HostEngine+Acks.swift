@@ -86,11 +86,13 @@ extension HostEngine {
         }
         // Path delay for the auto rate: this datagram's ACK time
         // minus its estimated departure from the pacer (what was
-        // queued ahead, then its share of the batch's own bytes).
+        // queued ahead, then its share of the batch's own bytes, less
+        // what the instant burst sent at once).
         // (A transport that doesn't pace releases everything at once.)
+        let ownShareUS = UInt64(d + 1) &* batches[batchIdx].ownUS / UInt64(batches[batchIdx].dgramCnt)
         let departUS = batches[batchIdx].paceRate == 0 ? batches[batchIdx].sendTimeUS
             : batches[batchIdx].sendTimeUS &+ batches[batchIdx].aheadUS
-                &+ UInt64(d + 1) &* batches[batchIdx].ownUS / UInt64(batches[batchIdx].dgramCnt)
+                &+ (ownShareUS > batches[batchIdx].burstCreditUS ? ownShareUS - batches[batchIdx].burstCreditUS : 0)
         let pathSample = Self.elapsedUS(lastControlNowUS, since: departUS)
         if pathSample < 60_000_000 {
             governor.notePathDelay(pathSample, nowUS: lastControlNowUS)
@@ -194,12 +196,12 @@ extension HostEngine {
     /// are ignored by the controller (they describe the old rate).
     func observePace(batchIndex i: Int, lost: Int) {
         guard batches[i].paceRate > 0,
-              pace.observe(sentAtRate: batches[i].paceRate, datagrams: batches[i].dgramCnt,
-                           bytes: batches[i].byteSize, lost: lost) else { return }
-        transport.setDatagramPaceRate(bytesPerSecond: pace.rate)
-        stats.datagramPaceRate = pace.rate
+              pace.observe(generation: batches[i].paceGeneration, pacedAt: batches[i].paceRate,
+                           datagrams: batches[i].dgramCnt, bytes: batches[i].byteSize, lost: lost,
+                           governorRate: governor.rate(rateLimit)) else { return }
         stats.paceDecreases = pace.decreases
         stats.paceIncreases = pace.increases
+        applyPace()
     }
 
     func commitAck(batchIndex: Int, entry: Int) {

@@ -20,6 +20,8 @@ public struct HostStats: Sendable {
     public var webpProbes = 0
     public var webpProbesSkipped = 0
     public var videoRegionsFormed = 0
+    /// Of those, formed on a tick INV-4 dropped (both batches open), §4.6.
+    public var videoSaturatedForms = 0
     public var videoRegionsDissolved = 0
     /// Re-sharpening keyframes: the region went quiet after a large change.
     public var videoRefreshes = 0
@@ -161,12 +163,17 @@ public final class HostEngine: @unchecked Sendable {
         /// allowance.
         var serializationUS: UInt64 = 0
         /// The same split for path-delay samples: time for what the pacer
-        /// held ahead of this batch, and for the batch's own bytes.
+        /// held ahead of this batch, and for the batch's own bytes; and how
+        /// much of that own time the pacer's instant burst covered (nothing
+        /// waited ahead, so the bucket's tokens left at once).
         var aheadUS: UInt64 = 0
         var ownUS: UInt64 = 0
+        var burstCreditUS: UInt64 = 0
         /// The adaptive pace this batch was sent at (0 = transport doesn't
-        /// pace), and its own bytes — the controller's input on resolution.
+        /// pace), the loss controller's generation then, and its own bytes —
+        /// the controller's input on resolution.
         var paceRate = 0
+        var paceGeneration = 0
         var byteSize = 0
         var dgramCnt = 0
         var confirmed: [Bool] = []
@@ -1074,13 +1081,16 @@ public final class HostEngine: @unchecked Sendable {
             case let .viewerBye(reason):
                 onViewerBye?(reason)
             case let .received(bytes, tUS):
-                // The smoothed reading: a PING between bursts reads empty
-                // while the link is full. Its lag after a burst only marks
+                // Not a PING: one between bursts reads empty while the link
+                // is full. The standing queue's lag after a burst only marks
                 // slow spans, which the max filter passes over.
                 // Queued: a standing queue on the path, and the host holding
                 // back what it had to send (§4.9, #144).
-                if transport.videoBacklogBytes > 0 { noteLimited(nowUS: nowUS) }
-                let queued = (videoSmoothedQueueUS ?? 0) >= VideoRateController.queueLowUS && hostLimited(nowUS: nowUS)
+                let videoBacklogged = transport.videoBacklogBytes > 0
+                if videoBacklogged { noteLimited(nowUS: nowUS) }
+                let queued = Self.pathQueued(standingUS: pathStandingQueueUS(nowUS: nowUS),
+                                             smoothedUS: videoSmoothedQueueUS, videoBacklogged: videoBacklogged)
+                    && hostLimited(nowUS: nowUS)
                 linkEstimate.noteReceived(bytes: bytes, viewerTUS: tUS, nowUS: nowUS, queued: queued,
                                           limitedSinceUS: limitedSinceUS)
             case let .syncRequest(region, generation):
@@ -1327,7 +1337,7 @@ public final class HostEngine: @unchecked Sendable {
     private func evaluateScaleRecovery(nowUS: UInt64) {
         // (nor is a paused second evidence of room: the count holds)
         guard var recovery = scaleRecovery, !contentPaused else { return }
-        let queued = (videoSmoothedQueueUS ?? 0) >= VideoRateController.queueLowUS
+        let queued = (pathStandingQueueUS(nowUS: nowUS) ?? 0) >= VideoRateController.queueLowUS
         let capacity = linkEstimate.capacityBytesPerSecond(nowUS: nowUS)
         if recovery.noteSecond(nowUS: nowUS, linkCapacityBytesPerSecond: capacity, queued: queued) {
             let room = ScaleRecovery.roomFactor * ScalePressure.thinBitsPerSecond(pixels: recovery.fullPixels) / 8
@@ -1339,18 +1349,61 @@ public final class HostEngine: @unchecked Sendable {
         scaleRecovery = recovery
     }
 
+    /// The standing queue on the path (µs, §4.9) for the link estimate's
+    /// queued spans and the rung's recovery: with video live, the video
+    /// controller's short-window minimum of the transport's smoothed
+    /// reading (`VideoRateController.standingQueueUS`, 300 ms), else that
+    /// reading. A queue that stands shows in every reading; a Wi-Fi
+    /// power-save wake's spike doesn't. Not the tile governor's
+    /// per-datagram minimum: the governor keeps its own queue drained
+    /// between bursts, so on a 1 Mbit/s link it read 0–30 ms while the
+    /// smoothed RTT stood at 100–150 ms, and the thin-link rule waited
+    /// 19 s instead of 9 for a queued span.
+    func pathStandingQueueUS(nowUS: UInt64) -> UInt64? {
+        (regionActive ? videoRate.standingQueueUS(nowUS: lastEncodeNowUS) : nil) ?? videoSmoothedQueueUS
+    }
+
+    /// Is the path queued, for a RECEIVED report (§4.9)? A queue that stands
+    /// (`standingUS`, `pathStandingQueueUS`), or the smoothed reading with
+    /// video backed up in the transport right now: real backlog, not a
+    /// wake's spike. (The standing reading lags a queue that is still
+    /// building by its window, and the first reports anchor spans: alone it
+    /// put a 1 Mbit/s link's first capacity reading 2 s later.)
+    static func pathQueued(standingUS: UInt64?, smoothedUS: UInt64?, videoBacklogged: Bool) -> Bool {
+        (standingUS ?? 0) >= VideoRateController.queueLowUS
+            || (videoBacklogged && (smoothedUS ?? 0) >= VideoRateController.queueLowUS)
+    }
+
+    /// Can what arrives now measure the link, for the resolution rung's
+    /// capacity rules (`ScalePressure.evidenceMeasurable`)? Not while a
+    /// sender holds back only under its own startup limit below the rung's
+    /// bar (`barBitsPerSecond`) — the video region capped only by its
+    /// startup cap, the tile governor deferring in slow start — and neither
+    /// has measured the link. Readings then are the host's own rate.
+    func rungEvidenceMeasurable(nowUS: UInt64, barBitsPerSecond: Int) -> Bool {
+        ScalePressure.evidenceMeasurable(
+            videoActive: regionActive, videoRateBytesPerSecond: videoRate.rate,
+            videoStartupCapBps: videoRate.startupCap, governorSlowStart: governor.slowStart,
+            governorDeferring: lastGovernorDeferUS != 0
+                && Self.elapsedUS(nowUS, since: lastGovernorDeferUS) <= Self.limitedHoldUS,
+            governorRateBytesPerSecond: governor.rate(rateLimit), barBitsPerSecond: barBitsPerSecond)
+    }
+
     private func evaluateScalePressure(nowUS: UInt64) {
         // Paused (the viewer can't be seen): the host sends nothing, and
         // nothing it reads is evidence (#144).
         guard !contentPaused else { return }
         let evidence = thinLinkEvidence(nowUS: nowUS)
         let pixels = grid.width * grid.height
+        let measurable = rungEvidenceMeasurable(nowUS: nowUS,
+                                                barBitsPerSecond: ScalePressure.thinBitsPerSecond(pixels: pixels))
         guard scalePressure.noteSecond(ackSampleUS: ackDelaySampleUS, ackDelayUS: ackDelayUS,
                                        severeAckDelayUS: Self.governorSevereAckDelayUS,
                                        videoLinkMeasurements: videoRate.linkMeasurements,
                                        videoRateBytesPerSecond: videoRate.rate,
                                        videoLastDrainBytesPerSecond: videoRate.lastLinkDrain,
-                                       linkCapacityBytesPerSecond: evidence, pixels: pixels)
+                                       linkCapacityBytesPerSecond: evidence, pixels: pixels,
+                                       measurable: measurable)
         else { return }
         let bar = Self.mbit(ScalePressure.thinBitsPerSecond(pixels: pixels) / 8)
         switch scalePressure.firedBy {
@@ -1405,6 +1458,9 @@ public final class HostEngine: @unchecked Sendable {
         }
         resolveTimeouts(nowUS: nowUS)
         guard state == .running else { return }
+        // The video controller reads the tile path's standing queue too
+        // (§4.9): its per-datagram minimum sees through power-save jitter.
+        videoRate.notePathQueue(governor.standingQueueUS(nowUS: lastControlNowUS), nowUS: nowUS)
         // Paused: viewer invisible — ship nothing at all. Changed pixels
         // still differ from the ACKed map and re-qualify on resume (INV-4's
         // argument); the active region idles un-dissolved.
@@ -1426,7 +1482,7 @@ public final class HostEngine: @unchecked Sendable {
         // as viewer loss and halves itself. Waiting for the backlog to drain
         // sends fresher pixels no later.
         let pacerBacklogged = transport.pacesDatagrams
-            && transport.queuedDatagramBytes > pace.rate / 1_000_000 * Self.pacerBacklogLimitUS
+            && transport.queuedDatagramBytes > Self.pacerBacklogLimitBytes(pace: transportPace)
         guard openBatchCount < 2 && !pacerBacklogged else {
             stats.batchesDropped += 1
             if pacerBacklogged {
@@ -1438,8 +1494,9 @@ public final class HostEngine: @unchecked Sendable {
             noteSkippedRects(dirtyRects)
             // Video: the path is exempt from record-pipeline saturation —
             // an active region keeps streaming (its frames don't ride
-            // batches). Without hashes there is no churn evidence, so a
-            // saturated tick never forms a region.
+            // batches) — and motion under this capture's own dirty rects
+            // can form one (`formOnSaturatedTick`, §4.6). No batch goes out
+            // either way.
             if videoNegotiated {
                 videoSaturatedTick(frame: frame, bytesPerRow: bytesPerRow,
                                    dirtyRects: dirtyRects, nowUS: nowUS)
@@ -1536,6 +1593,7 @@ public final class HostEngine: @unchecked Sendable {
         governor.adapt(nowUS: nowUS,
                        ceiling: transport.pacesDatagrams ? pace.rate : SendGovernor.maxAutoRate)
         governor.refill(nowUS: nowUS, limit: rateLimit)
+        applyPace()
         stats.governorRate = governor.rate(rateLimit)
         stats.governorQueueCuts = governor.queueCuts
         stats.governorSevereCuts = governor.severeCuts
@@ -1605,6 +1663,7 @@ public final class HostEngine: @unchecked Sendable {
             governor.noteDeferred()
             noteLimited(nowUS: nowUS)
         }
+        if governorDeferred > 0 { lastGovernorDeferUS = max(nowUS, 1) }
         stats.governorDeferredTiles += governorDeferred
         let qualCount = qualTiles.count
 
@@ -1830,11 +1889,18 @@ public final class HostEngine: @unchecked Sendable {
         batches[slot].active = true
         batches[slot].frameSeq = frameSeq
         batches[slot].sendTimeUS = sendStampUS(nowUS)
-        let serializationRate = transport.pacesDatagrams ? pace.rate : DatagramPacing.bytesPerSecond
+        // At the pace the transport runs now (`applyPace`, this tick), the
+        // first burst of it leaving at once.
+        let serializationRate = transport.pacesDatagrams ? transportPace : DatagramPacing.bytesPerSecond
         batches[slot].aheadUS = UInt64(queuedAhead) &* 1_000_000 / UInt64(serializationRate)
         batches[slot].ownUS = UInt64(batchBytes) &* 1_000_000 / UInt64(serializationRate)
         batches[slot].serializationUS = batches[slot].aheadUS &+ batches[slot].ownUS
-        batches[slot].paceRate = transport.pacesDatagrams ? pace.rate : 0
+        batches[slot].burstCreditUS = transport.pacesDatagrams
+            ? notePacedBatch(sendUS: batches[slot].sendTimeUS, aheadUS: batches[slot].aheadUS,
+                             ownUS: batches[slot].ownUS, pace: serializationRate)
+            : 0
+        batches[slot].paceRate = transport.pacesDatagrams ? transportPace : 0
+        batches[slot].paceGeneration = pace.generation
         batches[slot].byteSize = batchBytes
         batches[slot].dgramCnt = dgramCnt
         batches[slot].confirmed.removeAll(keepingCapacity: true)
@@ -1904,9 +1970,59 @@ public final class HostEngine: @unchecked Sendable {
     var ackDelaySampleUS: UInt64 = 0
     var lastControlNowUS: UInt64 = 0
     var pace = PaceController()
+    /// The pace last handed to the transport (`applyPace`; 0 before).
+    var paceApplied = 0
+    /// The pace the transport runs at: the last one handed to it, else its
+    /// starting pace.
+    var transportPace: Int { paceApplied > 0 ? paceApplied : DatagramPacing.bytesPerSecond }
+    /// The host's model of the transport's pacer, a GCRA as InProcLink's: the
+    /// theoretical arrival time of the next byte (host send-stamp clock).
+    var paceTATUS: UInt64 = 0
+
+    /// A batch of `ownUS` at `pace` was handed to the pacer at `sendUS` with
+    /// `aheadUS` of bytes still waiting in it. Returns how much of its own
+    /// time the instant burst covers: what the bucket held left at once. At
+    /// a thin pace that is most of a batch (32 KB is 128 ms of 0.25 MB/s),
+    /// and a departure model that spread it over the batch read the path
+    /// that much short. (Measured with a pace at 4× the governor: on a
+    /// 250 KB/s link the governor grew to 731 KB/s into a queue it couldn't
+    /// see.)
+    func notePacedBatch(sendUS: UInt64, aheadUS: UInt64, ownUS: UInt64, pace: Int) -> UInt64 {
+        let burstUS = UInt64(DatagramPacing.burstBytes(bytesPerSecond: pace)) * 1_000_000 / UInt64(max(pace, 1))
+        // Something waiting ahead: the bucket is empty, and the transport's
+        // count (not the model) says when it drains.
+        let tat = aheadUS > 0 ? sendUS &+ aheadUS &+ burstUS : max(paceTATUS, sendUS)
+        let held = tat &- sendUS // ≤ burstUS while nothing waits
+        let credit = aheadUS > 0 || held >= burstUS ? 0 : min(ownUS, burstUS - held)
+        paceTATUS = tat &+ ownUS
+        return credit
+    }
+    /// When the tile governor last deferred tiles (0: never).
+    var lastGovernorDeferUS: UInt64 = 0
     /// Encode ticks are skipped while the pacer holds more than this much
-    /// sending time (at the current pace) — a new batch waits ≤ ~20 ms.
+    /// sending time (at the current pace) — a new batch waits ≤ ~20 ms —
+    /// and never for less than one instant burst at it: a thin pace's
+    /// 20 ms (5 KB at 2 Mbit/s) would hold back every tick behind a batch
+    /// the pacer is still allowed to release at once.
     static let pacerBacklogLimitUS = 20_000
+    static func pacerBacklogLimitBytes(pace: Int) -> Int {
+        max(DatagramPacing.burstBytes(bytesPerSecond: pace), max(pace, 0) * pacerBacklogLimitUS / 1_000_000)
+    }
+
+    /// Couples the transport's pace to the tile governor (§4.9,
+    /// `PaceController`): the loss controller keeps to its floor at the
+    /// governor's current rate, and the transport paces at `pace(governorRate:)`.
+    /// Engine queue; after every governor or loss-controller move.
+    func applyPace() {
+        guard transport.pacesDatagrams else { return }
+        let governorRate = governor.rate(rateLimit)
+        pace.follow(governorRate: governorRate)
+        let rate = pace.pace(governorRate: governorRate)
+        guard rate != paceApplied else { return }
+        paceApplied = rate
+        transport.setDatagramPaceRate(bytesPerSecond: rate)
+        stats.datagramPaceRate = rate
+    }
     /// Extra caps bits for the outgoing HELLO (the app sets geometryFinal
     /// after applying a handshake geometry request).
     public var extraHelloCaps: UInt32 = 0
