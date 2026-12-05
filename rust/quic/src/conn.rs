@@ -6,7 +6,8 @@
 //! RFC 9001 §6 key updates, flow control and multi-stream multiplexing, as well as a pre-keyed
 //! 1-RTT mode (`with_controller`, feature `sim`) for the Gate 2/3 simulator and relay benchmarks.
 //!
-//! Sending order on 1-RTT is control streams, then normal/video streams, then datagrams:
+//! Sending order on 1-RTT is control streams, then real-time streams, then normal/video streams and
+//! datagrams:
 //! - Datagrams and normal streams fill the congestion window up to `reserve` short of it; control
 //!   streams may use all of it, so a full window of pixels never queues control behind it.
 //! - A datagram that doesn't fit the window within `dg_max_wait_us` is dropped, not queued.
@@ -16,6 +17,8 @@
 //!   application holding the rest); control streams and QUIC's own frames borrow up to a burst
 //!   ahead; ACK-only packets, CONNECTION_CLOSE, probes and Initial/Handshake packets are exempt.
 //!   `timeout` includes the pacer's next release.
+//! - After control come real-time streams (audio: one packet of pacer borrow, half of control's
+//!   reserve), then normal streams and datagrams taking turns, a packet each, while both have data.
 
 use crate::crypto::aes::NoHardware;
 use crate::frame::{self, Frame, Malformed, Reader, Writer};
@@ -63,6 +66,9 @@ const LOCAL_ACK_DELAY_EXPONENT: u32 = 3;
 /// The ACK frame carries at most this many ranges; older ones are forgotten.
 const ACK_RANGES: usize = 32;
 const DGRAM_QUEUE: usize = 512;
+/// While normal streams and datagrams both have data, one packet in this many leads with a
+/// datagram (`Connection::datagram_turn`).
+pub const DATAGRAM_TURN: u8 = 2;
 
 /// Fixed 1-RTT keys for Gate 2/3 pre-keyed tests (`feature = "sim"`).
 pub struct Keys {
@@ -94,7 +100,14 @@ pub struct ServerConfig {
 pub enum StreamPriority {
     /// Control stream: bypasses congestion-window reserve and is ACKed immediately.
     Control,
-    /// Video / bulk stream: respects the reserve kept free for control.
+    /// Real-time stream (audio): after control, ahead of normal streams and datagrams. Keeps half
+    /// of control's window reserve and the datagrams' window room free, borrows at most one packet
+    /// from the pacer (control may borrow a burst), is ACKed as a normal stream, and isn't
+    /// repaired first on a probe (stale audio isn't worth it).
+    RealTime,
+    /// Video / bulk stream: respects the reserve kept free for control. Takes turns with datagrams
+    /// (`datagram_turn`); with other normal streams in the order they were opened, or a packet each
+    /// (`Connection::round_robin`).
     Normal,
 }
 
@@ -319,8 +332,18 @@ pub struct Connection<C = NewReno> {
     /// Paces 1-RTT ack-eliciting packets (`Pacer`); `pacer.enabled = false` sends as the window
     /// allows, as before it.
     pub pacer: Pacer,
-    /// The front queued datagram waits on the pacer, not the window: no drop deadline.
-    dg_paced: bool,
+    /// While normal streams and datagrams both have data, one packet in `datagram_turn` leads with
+    /// a datagram (`DATAGRAM_TURN`); 0 sends normal streams first, as before Wave 1b.
+    pub datagram_turn: u8,
+    /// Normal-stream packets since the last datagram packet.
+    normal_run: u8,
+    /// Normal streams take turns, a packet each, starting after the one that sent last; false (the
+    /// default) packs them in the order they were opened. Measured (BENCHMARKS, Wave 2): turns make
+    /// a bulk transfer independent of open order but cost video frames a third more delay while
+    /// it runs, so they're off until bulk has a priority of its own below video.
+    pub round_robin: bool,
+    /// Where the next normal packet starts looking (an index into `streams`).
+    normal_cursor: usize,
     /// Whether the last `recv` carried the highest-numbered non-probing 1-RTT packet so far.
     recv_may_migrate: bool,
     /// When the last peer-liveness recovery probe was armed (rate-limited to one per PTO period).
@@ -519,7 +542,10 @@ impl<C: Controller> Connection<C> {
             blocked_at: None,
             dg_max_wait_us: 0,
             pacer: Pacer::default(),
-            dg_paced: false,
+            datagram_turn: DATAGRAM_TURN,
+            normal_run: 0,
+            round_robin: false,
+            normal_cursor: 0,
             recv_may_migrate: false,
             last_liveness_probe_us: None,
             stats: Stats::default(),
@@ -630,7 +656,10 @@ impl<C: Controller> Connection<C> {
             blocked_at: None,
             dg_max_wait_us: 0,
             pacer: Pacer::default(),
-            dg_paced: false,
+            datagram_turn: DATAGRAM_TURN,
+            normal_run: 0,
+            round_robin: false,
+            normal_cursor: 0,
             recv_may_migrate: false,
             last_liveness_probe_us: None,
             stats: Stats::default(),
@@ -737,7 +766,10 @@ impl<C: Controller> Connection<C> {
             blocked_at: None,
             dg_max_wait_us: 0,
             pacer: Pacer::default(),
-            dg_paced: false,
+            datagram_turn: DATAGRAM_TURN,
+            normal_run: 0,
+            round_robin: false,
+            normal_cursor: 0,
             recv_may_migrate: false,
             last_liveness_probe_us: None,
             stats: Stats::default(),
@@ -805,11 +837,27 @@ impl<C: Controller> Connection<C> {
             return 0;
         }
         let res = reserve(self.max_packet, self.rec.cc.window());
-        self.rec
+        // Real-time data leaves first; while normal streams have data, datagrams get their turn's
+        // share of the rest: what this flush will send, so none waits in `dg_out` for the window
+        // to close on it.
+        let realtime: u64 = self
+            .streams
+            .iter()
+            .filter(|s| s.priority == StreamPriority::RealTime)
+            .map(|s| s.send.unsent())
+            .sum();
+        let room = self
+            .rec
             .room()
             .saturating_sub(res)
             .min(self.pacer.available())
-            .saturating_sub(self.dg_out.queued_bytes as u64)
+            .saturating_sub(realtime);
+        let room = if self.datagram_turn > 0 && self.has_stream_data(StreamPriority::Normal) {
+            room / self.datagram_turn as u64
+        } else {
+            room
+        };
+        room.saturating_sub(self.dg_out.queued_bytes as u64)
     }
 
     /// Sets the pacer's rate from the controller and refills it to `now`. Before the controller
@@ -992,6 +1040,10 @@ impl<C: Controller> Connection<C> {
         *seq += 1;
         self.ensure_stream(id, priority);
         Some(id)
+    }
+
+    pub fn stream_priority(&self, id: u64) -> Option<StreamPriority> {
+        self.streams.iter().find(|s| s.id == id).map(|s| s.priority)
     }
 
     pub fn set_stream_priority(&mut self, id: u64, priority: StreamPriority) {
@@ -1215,6 +1267,11 @@ impl<C: Controller> Connection<C> {
         }
         if any_valid {
             self.last_activity = Some(now);
+            // ACKs moved the rate and time moved the bucket: `datagram_room` is current for an
+            // application that pumps before it flushes.
+            if self.established {
+                self.pace_update(now);
+            }
         }
     }
 
@@ -1890,8 +1947,12 @@ impl<C: Controller> Connection<C> {
         if self.closed {
             return None;
         }
-        // A datagram the pacer holds has no drop deadline; the pacer's release wakes it instead.
-        let dg = if self.dg_paced && self.pacer.enabled {
+        // A datagram the pacer holds (the window has room, the bucket is empty) has no drop
+        // deadline; the pacer's release, which `release_at` has armed, wakes it instead.
+        let pacer_holds = self.pacer.enabled
+            && !self.pacer.ready()
+            && self.rec.room() > reserve(self.max_packet, self.rec.cc.window());
+        let dg = if pacer_holds {
             None
         } else {
             self.dg_out.front().map(|(_, t)| t + self.dg_max_wait_us)
@@ -2418,85 +2479,52 @@ impl<C: Controller> Connection<C> {
             }
         }
 
-        let fits = |floor: u64| room > floor;
-        // Two passes: Control streams first (floor 0), then Normal/Video streams (floor `res`).
-        for (prio, floor, pace) in [
-            (StreamPriority::Control, 0u64, control_ok),
-            (StreamPriority::Normal, res, pace_ok),
-        ] {
-            if !fits(floor) || !pace {
-                let held = self.streams.iter().any(|s| s.priority == prio && s.send.has_data());
-                blocked |= held;
-                paced |= held && fits(floor);
-                continue;
-            }
-            for i in 0..self.streams.len() {
-                if self.streams[i].priority != prio {
-                    continue;
-                }
-                while (sent.n_chunks as usize) < MAX_CHUNKS {
-                    let s = &mut self.streams[i];
-                    let id = s.id;
-                    let left = w.left();
-                    let overhead = frame::stream_header_len(id, u32::MAX as u64, 0) + 2;
-                    if left <= overhead + 1 {
-                        break;
-                    }
-                    let stream_credit = s.send_max.saturating_sub(s.send.highest_sent());
-                    let conn_credit = self.peer_max_data.saturating_sub(self.data_sent);
-                    let new_cap = stream_credit.min(conn_credit).min(usize::MAX as u64) as usize;
-                    let Some((offset, data, fin, new_used)) = s.send.next_chunk_capped(left - overhead, new_cap) else {
-                        break;
-                    };
-                    frame::write_stream(&mut w, id, offset, data, fin);
-                    self.data_sent = self.data_sent.saturating_add(new_used as u64);
-                    sent.chunks[sent.n_chunks as usize] = Chunk {
-                        stream: id,
-                        offset,
-                        len: data.len() as u32,
-                        fin,
-                    };
-                    sent.n_chunks += 1;
-                    sent.ack_eliciting = true;
-                }
-            }
+        // Control streams first (floor 0): always, and never behind the turns below.
+        if room > 0 && control_ok {
+            self.pack_streams(StreamPriority::Control, &mut w, &mut sent);
+        } else if self.has_stream_data(StreamPriority::Control) {
+            blocked |= room == 0;
+            paced |= room > 0;
         }
-
-        // Datagrams: one that can't fit the window within `dg_max_wait_us` of being queued is dropped;
-        // one the pacer holds waits for it.
-        self.dg_paced = false;
-        while let Some((d, queued)) = self.dg_out.front() {
-            let need = 1 + frame::varint_len(d.len() as u64) + d.len();
-            if self.peer_max_datagram_frame == 0 || need > self.peer_max_datagram_frame {
-                self.dg_out.pop();
-                self.stats.datagrams_dropped_send += 1;
-                continue;
-            }
-            if !probe && !fits(res) {
-                blocked = true;
-                if now.saturating_sub(queued) < self.dg_max_wait_us {
-                    break;
-                }
-                self.dg_out.pop();
-                self.stats.datagrams_dropped_send += 1;
-                continue;
-            }
-            if !pace_ok {
-                blocked = true;
-                paced = true;
-                self.dg_paced = true;
-                break;
-            }
-            if w.left() < need || sent.has_datagram {
-                break; // the next packet
-            }
-            w.varint(frame::DATAGRAM_LEN);
-            w.varint(d.len() as u64);
-            w.bytes(d);
-            self.dg_out.pop();
-            sent.has_datagram = true;
-            sent.ack_eliciting = true;
-            self.stats.datagrams_sent += 1;
+        // Datagrams the stack took (`datagram_room`) keep their window room against streams below
+        // control, so none closes the window on them between turns (the window drops a datagram):
+        // such a packet has to fit whole above it.
+        let packet = limit as u64 + TAG_LEN as u64;
+        let held_for_datagrams = |q: usize| if q > 0 { q as u64 + packet } else { 0 };
+        // Real-time streams (audio) next: ahead of video and datagrams, borrowing at most one packet
+        // from the pacer so control keeps its burst of borrow. They may use half of control's
+        // window reserve, never the datagrams' room: with none of it, audio waited out every
+        // power-save ACK hold (p95 58 → 85 ms on the measured path); with all of it, an audio
+        // backlog after a stall held control back by up to 150 ms (BENCHMARKS, Wave 2).
+        let rt_window_ok = probe || room > res / 2 + held_for_datagrams(self.dg_out.queued_bytes);
+        if rt_window_ok && (probe || self.pacer.realtime_ready(packet)) {
+            self.pack_streams(StreamPriority::RealTime, &mut w, &mut sent);
+        } else if self.has_stream_data(StreamPriority::RealTime) {
+            blocked |= !rt_window_ok;
+            paced |= rt_window_ok;
+        }
+        // Then normal streams and datagrams (floor `res`). While both have data they take turns, a
+        // packet each: on a paced path normal streams would otherwise take every release while a
+        // frame drains, and datagrams wait it out (DESIGN §6).
+        let window_ok = room > res;
+        if self.datagram_turn > 0 && self.normal_run + 1 >= self.datagram_turn {
+            let (b, p) = self.pack_datagram(now, &mut w, &mut sent, window_ok, pace_ok);
+            (blocked, paced) = (blocked | b, paced | p);
+        }
+        let normal_window_ok = probe || room > res + held_for_datagrams(self.dg_out.queued_bytes);
+        let mut wrote_normal = false;
+        if normal_window_ok && pace_ok {
+            wrote_normal = self.pack_streams(StreamPriority::Normal, &mut w, &mut sent);
+        } else if self.has_stream_data(StreamPriority::Normal) {
+            blocked |= !normal_window_ok;
+            paced |= normal_window_ok;
+        }
+        let (b, p) = self.pack_datagram(now, &mut w, &mut sent, window_ok, pace_ok);
+        (blocked, paced) = (blocked | b, paced | p);
+        if sent.has_datagram {
+            self.normal_run = 0;
+        } else if wrote_normal {
+            self.normal_run = self.normal_run.saturating_add(1);
         }
 
         if (probe || self.ping_pending) && !sent.ack_eliciting && w.left() >= 1 {
@@ -2510,9 +2538,11 @@ impl<C: Controller> Connection<C> {
         if paced {
             self.stats.paced += 1;
         }
+        // Pacing-limited isn't application-limited (the next packets' rate samples count), unless
+        // the application's own ceiling is what holds them.
+        let pace_limited = paced && !self.pacer.capped();
         if !sent.ack_eliciting && !wrote_ack {
-            if paced {
-                // Pacing-limited isn't application-limited: the next packets' rate samples count.
+            if pace_limited {
                 self.blocked_at = Some(now);
             }
             return None;
@@ -2524,7 +2554,7 @@ impl<C: Controller> Connection<C> {
             .as_mut()
             .unwrap()
             .protect(out, 1 + cid_len, PN_LEN, pn, payload);
-        if blocked {
+        if blocked || pace_limited {
             self.blocked_at = Some(now);
         }
         if sent.ack_eliciting {
@@ -2542,6 +2572,104 @@ impl<C: Controller> Connection<C> {
         self.rec.on_sent(Space::App, sent);
         self.stats.packets_sent += 1;
         Some(n)
+    }
+
+    fn has_stream_data(&self, prio: StreamPriority) -> bool {
+        self.streams.iter().any(|s| s.priority == prio && s.send.has_data())
+    }
+
+    /// Packs `prio` streams' data into the packet, in stream order, up to `MAX_CHUNKS` pieces.
+    /// Whether it packed any.
+    fn pack_streams(&mut self, prio: StreamPriority, w: &mut Writer, sent: &mut SentPacket) -> bool {
+        let before = sent.n_chunks;
+        let n = self.streams.len();
+        // Normal streams start after the one that sent last; others in the order they were opened.
+        let start = if prio == StreamPriority::Normal && self.round_robin && n > 0 {
+            self.normal_cursor % n
+        } else {
+            0
+        };
+        for k in 0..n {
+            let i = (start + k) % n;
+            if self.streams[i].priority != prio {
+                continue;
+            }
+            let chunks = sent.n_chunks;
+            while (sent.n_chunks as usize) < MAX_CHUNKS {
+                let s = &mut self.streams[i];
+                let id = s.id;
+                let left = w.left();
+                let overhead = frame::stream_header_len(id, u32::MAX as u64, 0) + 2;
+                if left <= overhead + 1 {
+                    break;
+                }
+                let stream_credit = s.send_max.saturating_sub(s.send.highest_sent());
+                let conn_credit = self.peer_max_data.saturating_sub(self.data_sent);
+                let new_cap = stream_credit.min(conn_credit).min(usize::MAX as u64) as usize;
+                let Some((offset, data, fin, new_used)) = s.send.next_chunk_capped(left - overhead, new_cap) else {
+                    break;
+                };
+                frame::write_stream(w, id, offset, data, fin);
+                self.data_sent = self.data_sent.saturating_add(new_used as u64);
+                sent.chunks[sent.n_chunks as usize] = Chunk {
+                    stream: id,
+                    offset,
+                    len: data.len() as u32,
+                    fin,
+                };
+                sent.n_chunks += 1;
+                sent.ack_eliciting = true;
+            }
+            if prio == StreamPriority::Normal && sent.n_chunks > chunks {
+                self.normal_cursor = i + 1;
+            }
+        }
+        sent.n_chunks > before
+    }
+
+    /// Packs the next datagram if it fits the packet (one a packet). One that can't fit the window
+    /// within `dg_max_wait_us` of being queued is dropped; one the pacer holds waits for it.
+    /// Returns (held by the window, held by the pacer).
+    fn pack_datagram(
+        &mut self,
+        now: u64,
+        w: &mut Writer,
+        sent: &mut SentPacket,
+        window_ok: bool,
+        pace_ok: bool,
+    ) -> (bool, bool) {
+        let mut window_held = false;
+        while let Some((d, queued)) = self.dg_out.front() {
+            let need = 1 + frame::varint_len(d.len() as u64) + d.len();
+            if self.peer_max_datagram_frame == 0 || need > self.peer_max_datagram_frame {
+                self.dg_out.pop();
+                self.stats.datagrams_dropped_send += 1;
+                continue;
+            }
+            if !window_ok {
+                window_held = true;
+                if now.saturating_sub(queued) < self.dg_max_wait_us {
+                    break;
+                }
+                self.dg_out.pop();
+                self.stats.datagrams_dropped_send += 1;
+                continue;
+            }
+            if !pace_ok {
+                return (false, true);
+            }
+            if w.left() < need || sent.has_datagram {
+                break; // the next packet
+            }
+            w.varint(frame::DATAGRAM_LEN);
+            w.varint(d.len() as u64);
+            w.bytes(d);
+            self.dg_out.pop();
+            sent.has_datagram = true;
+            sent.ack_eliciting = true;
+            self.stats.datagrams_sent += 1;
+        }
+        (window_held, false)
     }
 
     fn write_ack(&mut self, space: Space, now: u64, w: &mut Writer) {

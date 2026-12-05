@@ -119,6 +119,8 @@ public final class InProcTransport: GlassActTransport, @unchecked Sendable {
     }
     /// The host's QUIC RTT view, modeled only with a bottleneck.
     public var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? { isA ? link?.modeledRTT : nil }
+    /// When the modeled pacer released the datagram (with a bottleneck).
+    public func datagramHandoffUS(index: UInt64) -> UInt64? { isA ? link?.handoffLog.handoffUS(index: index) : nil }
 }
 
 /// In-process pair of transports joined by a virtual-time event queue with
@@ -238,6 +240,10 @@ public final class InProcLink: @unchecked Sendable {
     public internal(set) var paceRate = DatagramPacing.bytesPerSecond
     public private(set) var bottleneckDroppedDatagrams = 0
     private var paceTATUS: UInt64 = 0 // GCRA theoretical arrival time
+    /// Datagrams the host side has been handed, and when the pacer released
+    /// each (`datagramHandoffUS`).
+    private var datagramsFromA: UInt64 = 0
+    var handoffLog = DatagramHandoffLog()
     private var bottleneckFreeUS: UInt64 = 0
     /// Host video waiting for room in the bottleneck, oldest first, with
     /// the bytes of each not yet admitted.
@@ -437,8 +443,11 @@ public final class InProcLink: @unchecked Sendable {
     }
 
     func enqueueDatagram(fromA: Bool, _ data: Data) {
+        let index = datagramsFromA
+        if fromA { datagramsFromA &+= 1 }
         guard !blocked(fromA: fromA) else { return }
         var departUS = nowUS
+        if fromA && bottleneck == nil { handoffLog.record(first: index, last: index, atUS: nowUS) }
         if fromA, let bottleneck {
             // Pacer (GCRA): released at once while within the burst window.
             let costUS = UInt64(data.count) * 1_000_000 / UInt64(paceRate)
@@ -446,6 +455,7 @@ public final class InProcLink: @unchecked Sendable {
             paceTATUS = max(paceTATUS, nowUS)
             let sendUS = max(nowUS, paceTATUS > burstUS ? paceTATUS - burstUS : 0)
             paceTATUS &+= costUS
+            handoffLog.record(first: index, last: index, atUS: sendUS)
             // Receiver/bottleneck FIFO: drop what doesn't fit its buffer.
             let backlogUS = bottleneckFreeUS > sendUS ? bottleneckFreeUS - sendUS : 0
             let backlogBytes = Int(backlogUS * UInt64(bottleneck.bytesPerSecond) / 1_000_000)

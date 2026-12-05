@@ -583,6 +583,16 @@ pub unsafe extern "C" fn gq_path_stats(conn: *const GqConn, out: *mut GqPathStat
     true
 }
 
+/// A ceiling on the stack's pacing rate, bytes/s; 0 removes it. At least 16 KB/s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_set_max_pacing_rate(conn: *mut GqConn, bytes_per_s: u64) {
+    if conn.is_null() {
+        return;
+    }
+    // SAFETY: `conn` is valid.
+    unsafe { &mut (*conn).0 }.pacer.set_max_rate(bytes_per_s);
+}
+
 /// Turns the stack's pacer on (the default) or off, for A/B measurements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gq_set_pacing(conn: *mut GqConn, enabled: bool) {
@@ -659,6 +669,54 @@ pub unsafe extern "C" fn gq_open_stream(
         // SAFETY: caller owns `stream_id_out`.
         unsafe { *stream_id_out = id };
     }
+    true
+}
+
+/// `gq_open_stream_ex` / `gq_set_stream_priority_ex` priorities.
+pub const GQ_PRIORITY_CONTROL: u8 = 0;
+pub const GQ_PRIORITY_REALTIME: u8 = 1;
+pub const GQ_PRIORITY_NORMAL: u8 = 2;
+
+fn priority(p: u8) -> Option<StreamPriority> {
+    match p {
+        GQ_PRIORITY_CONTROL => Some(StreamPriority::Control),
+        GQ_PRIORITY_REALTIME => Some(StreamPriority::RealTime),
+        GQ_PRIORITY_NORMAL => Some(StreamPriority::Normal),
+        _ => None,
+    }
+}
+
+/// `gq_open_stream` with a `GQ_PRIORITY_*`; false for an unknown one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_open_stream_ex(conn: *mut GqConn, bidi: bool, prio: u8, stream_id_out: *mut u64) -> bool {
+    let Some(prio) = priority(prio) else {
+        return false;
+    };
+    if conn.is_null() {
+        return false;
+    }
+    // SAFETY: `conn` is valid.
+    let Some(id) = unsafe { &mut (*conn).0 }.open_stream(bidi, prio) else {
+        return false;
+    };
+    if !stream_id_out.is_null() {
+        // SAFETY: caller owns `stream_id_out`.
+        unsafe { *stream_id_out = id };
+    }
+    true
+}
+
+/// `gq_set_stream_priority` with a `GQ_PRIORITY_*`; false for an unknown one (nothing changes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_set_stream_priority_ex(conn: *mut GqConn, stream_id: u64, prio: u8) -> bool {
+    let Some(prio) = priority(prio) else {
+        return false;
+    };
+    if conn.is_null() {
+        return false;
+    }
+    // SAFETY: `conn` is valid.
+    unsafe { &mut (*conn).0 }.set_stream_priority(stream_id, prio);
     true
 }
 
@@ -838,4 +896,36 @@ pub unsafe extern "C" fn gq_close(conn: *mut GqConn, app: bool, error: u64, reas
     // SAFETY: `conn` and `reason[..reason_len]` are valid.
     let bytes = unsafe { opt_slice(reason, reason_len) };
     unsafe { &mut (*conn).0 }.close(app, error, bytes);
+}
+
+#[cfg(all(test, feature = "sim"))]
+mod tests {
+    use super::*;
+    use crate::sim::test_keys;
+
+    #[test]
+    fn stream_priorities_by_number_and_the_old_bool() {
+        let (keys, _) = test_keys(b"capi").unwrap();
+        let mut c = GqConn(Connection::with_controller(keys, 1452, DeliveryRate::new(1452)));
+        let conn: *mut GqConn = &mut c;
+        let mut id = 0u64;
+        // SAFETY: `conn` and `id` are valid for these calls.
+        unsafe {
+            assert!(gq_open_stream_ex(conn, true, GQ_PRIORITY_REALTIME, &mut id));
+            assert_eq!(c.0.stream_priority(id), Some(StreamPriority::RealTime));
+            assert!(!gq_open_stream_ex(conn, true, 3, &mut id), "an unknown priority");
+            assert!(gq_set_stream_priority_ex(conn, id, GQ_PRIORITY_NORMAL));
+            assert_eq!(c.0.stream_priority(id), Some(StreamPriority::Normal));
+            assert!(!gq_set_stream_priority_ex(conn, id, 200));
+            assert_eq!(c.0.stream_priority(id), Some(StreamPriority::Normal), "unchanged");
+            gq_set_stream_priority(conn, id, true);
+            assert_eq!(c.0.stream_priority(id), Some(StreamPriority::Control));
+            assert!(gq_set_stream_priority_ex(conn, id, GQ_PRIORITY_CONTROL));
+            assert!(!gq_set_stream_priority_ex(
+                core::ptr::null_mut(),
+                id,
+                GQ_PRIORITY_CONTROL
+            ));
+        }
+    }
 }

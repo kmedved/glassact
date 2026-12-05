@@ -11,7 +11,8 @@ let synthCommand = Command(
         .int("height", "<px>", 32...16_384, "frame height (default 400)"),
         .int("frames", "<n>", 1...Int.max, "frame count (default 120)"),
         .int("seed", "<n>", 0...Int.max, "RNG seed (default 1)"),
-        .choice("kind", ["mixed", "noise", "ui", "fullscan", "video", "panel", "spinner", "typing", "desk"], "content model (default mixed)"),
+        .choice("kind", ["mixed", "noise", "ui", "fullscan", "video", "panel", "spinner", "typing", "desk", "switch"],
+                "content model (default mixed)"),
     ],
     notes: """
       kinds:
@@ -34,6 +35,10 @@ let synthCommand = Command(
                   changes once a second — a menu opens, then closes; the document's
                   tab switches; the sidebar's selection moves; a dialog opens, then
                   closes — and a caret blinks; a frame every 0.5 s
+        switch    sparse typing, then a full-screen change: keystrokes 0.3 s apart (each
+                  onto an idle path) for 3.6 s, then the screen switches to another app's
+                  page of text and stays still for 3 s; and again (13 frames per 6.6 s).
+                  The still periods' time to exact is the switch's
     """,
     run: cmdSynth
 )
@@ -163,7 +168,7 @@ func cmdSynth(_ opts: Options) throws {
         return rects
     }
 
-    if kind == "typing" || kind == "desk" {
+    if kind == "typing" || kind == "desk" || kind == "switch" {
         let scene = SynthScene(kind: kind, width: width, height: height, frame: frame, rng: rng)
         for i in 0..<frames {
             let (rects, stepUS) = scene.next(i)
@@ -189,7 +194,7 @@ func cmdSynth(_ opts: Options) throws {
     print("synth: wrote \(frames) frames (\(width)x\(height), kind \(kind), seed \(seed)) to \(out)")
 }
 
-/// The event-paced kinds (`typing`, `desk`): frames come only on change, as a capture delivers
+/// The event-paced kinds (`typing`, `desk`, `switch`): frames come only on change, as a capture delivers
 /// them, each with its own gap to the next.
 private final class SynthScene {
     let kind: String
@@ -200,6 +205,7 @@ private final class SynthScene {
     let cellW: Int, cellH: Int
     var caretX = 0, caretY = 0, column = 0
     static let keysPerCycle = 45, scrollFrames = 90
+    static let keysPerSwitch = 12
     // desk
     var saved: [UInt8] = []
     var savedRect = DirtyRect(x: 0, y: 0, width: 0, height: 0)
@@ -290,7 +296,37 @@ private final class SynthScene {
 
     /// Frame `i`'s dirty rects, and the gap to the next frame (µs).
     func next(_ i: Int) -> ([DirtyRect], UInt64) {
-        kind == "typing" ? typing(i) : desk(i)
+        switch kind {
+        case "typing": typing(i)
+        case "switch": switching(i)
+        default: desk(i)
+        }
+    }
+
+    /// A terminal's page and its prompt line, the caret at its start.
+    private func page() {
+        let full = DirtyRect(x: 0, y: 0, width: width, height: height)
+        text(full)
+        caretX = 8
+        caretY = height - 3 * cellH
+        column = 0
+        fill(DirtyRect(x: caretX, y: caretY, width: cellW * 80 + cellW, height: cellH), 0xF4, 0xF2, 0xF0)
+    }
+
+    private func switching(_ i: Int) -> ([DirtyRect], UInt64) {
+        let full = DirtyRect(x: 0, y: 0, width: width, height: height)
+        let k = i == 0 ? Self.keysPerSwitch : (i - 1) % (Self.keysPerSwitch + 1)
+        guard k < Self.keysPerSwitch else {
+            // Another app comes forward: the whole screen, then still.
+            page()
+            return ([full], i == 0 ? 300_000 : 3_000_000)
+        }
+        // A keystroke: the glyph where the caret was, the caret one cell on.
+        glyph(caretX, caretY)
+        caretX += cellW
+        column += 1
+        fill(DirtyRect(x: caretX, y: caretY, width: cellW, height: cellH), 0x30, 0x30, 0x34)
+        return ([DirtyRect(x: caretX - cellW, y: caretY, width: 2 * cellW, height: cellH)], 300_000)
     }
 
     private func typing(_ i: Int) -> ([DirtyRect], UInt64) {

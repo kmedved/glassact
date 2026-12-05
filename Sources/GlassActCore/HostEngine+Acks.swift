@@ -44,6 +44,7 @@ extension HostEngine {
         // 275 ms).
         var confirmedNew = false
         var newlyConfirmed = 0
+        var maxNewlyConfirmed = 0
         for d in 0..<batches[batchIdx].dgramCnt {
             let received = (bitmap[d >> 3] >> UInt8(d & 7)) & 1 == 1
             guard received && !batches[batchIdx].confirmed[d] else { continue }
@@ -54,6 +55,7 @@ extension HostEngine {
             batches[batchIdx].confirmed[d] = true
             batches[batchIdx].confirmedCnt += 1
             newlyConfirmed += 1
+            maxNewlyConfirmed = d
             var t = Int(batches[batchIdx].dgramFirstTile[d])
             guard t >= 0 else { continue } // header-only datagram (none are sent)
             let tileCount = batches[batchIdx].tiles.count
@@ -70,6 +72,8 @@ extension HostEngine {
         if newlyConfirmed > 0 {
             governor.noteDelivered(newlyConfirmed * batches[batchIdx].byteSize / batches[batchIdx].dgramCnt,
                                    nowUS: lastControlNowUS)
+            noteAckArrival(maxIndex: batches[batchIdx].firstDatagramIndex &+ UInt64(maxNewlyConfirmed),
+                           nowUS: lastControlNowUS)
         }
         if batches[batchIdx].confirmedCnt == batches[batchIdx].dgramCnt {
             batches[batchIdx].active = false
@@ -89,13 +93,25 @@ extension HostEngine {
         // queued ahead, then its share of the batch's own bytes, less
         // what the instant burst sent at once).
         // (A transport that doesn't pace releases everything at once.)
+        // The transport's own stamp of when it left for the wire, where it
+        // keeps one: a model of its pacer can't see stream bytes ahead of it
+        // on the stack's pacer, and that wait read as path delay.
+        let index = batches[batchIdx].firstDatagramIndex &+ UInt64(d)
         let ownShareUS = UInt64(d + 1) &* batches[batchIdx].ownUS / UInt64(batches[batchIdx].dgramCnt)
         let departUS = batches[batchIdx].paceRate == 0 ? batches[batchIdx].sendTimeUS
-            : batches[batchIdx].sendTimeUS &+ batches[batchIdx].aheadUS
-                &+ (ownShareUS > batches[batchIdx].burstCreditUS ? ownShareUS - batches[batchIdx].burstCreditUS : 0)
+            : transport.datagramHandoffUS(index: index)
+                ?? batches[batchIdx].sendTimeUS &+ batches[batchIdx].aheadUS
+                    &+ (ownShareUS > batches[batchIdx].burstCreditUS ? ownShareUS - batches[batchIdx].burstCreditUS : 0)
         let pathSample = Self.elapsedUS(lastControlNowUS, since: departUS)
         if pathSample < 60_000_000 {
-            governor.notePathDelay(pathSample, nowUS: lastControlNowUS)
+            let (stretch, proven) = pathSampleEvidence(index: index, departUS: departUS)
+            let trailing = stretch == countedStretch && index > countedStretchIndex
+            let counted = governor.notePathDelay(pathSample, nowUS: lastControlNowUS,
+                                                 evidence: proven, trailing: trailing)
+            if counted, !proven, stretch != countedStretch {
+                countedStretch = stretch
+                countedStretchIndex = index
+            }
         }
     }
 
@@ -103,17 +119,20 @@ extension HostEngine {
     /// bytes only (same rules as a live ACK — one sample per ACK that
     /// confirms something new, never the keepalive re-ACKs).
     func measureLateAck(batchIndex batchIdx: Int, bitmap: [UInt8]) {
-        var newlyConfirmed = 0
+        var newlyConfirmed = 0, maxNewlyConfirmed = 0
         for d in 0..<batches[batchIdx].dgramCnt {
             guard (bitmap[d >> 3] >> UInt8(d & 7)) & 1 == 1, !batches[batchIdx].confirmed[d] else { continue }
             if newlyConfirmed == 0 { samplePathDelay(batchIndex: batchIdx, datagram: d) }
             batches[batchIdx].confirmed[d] = true
             batches[batchIdx].confirmedCnt += 1
             newlyConfirmed += 1
+            maxNewlyConfirmed = d
         }
         if newlyConfirmed > 0 {
             governor.noteDelivered(newlyConfirmed * batches[batchIdx].byteSize / batches[batchIdx].dgramCnt,
                                    nowUS: lastControlNowUS)
+            noteAckArrival(maxIndex: batches[batchIdx].firstDatagramIndex &+ UInt64(maxNewlyConfirmed),
+                           nowUS: lastControlNowUS)
         }
     }
 
@@ -201,7 +220,7 @@ extension HostEngine {
                            governorRate: governor.rate(rateLimit)) else { return }
         stats.paceDecreases = pace.decreases
         stats.paceIncreases = pace.increases
-        applyPace()
+        applyPace(nowUS: lastControlNowUS)
     }
 
     func commitAck(batchIndex: Int, entry: Int) {

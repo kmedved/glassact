@@ -167,11 +167,12 @@ public struct VideoRateController: Sendable {
     private var pathQueueUS: UInt64 = 0
     private var pathQueueAtUS: UInt64 = 0
 
-    /// The tile path's standing queue now (nil: no current reading).
-    public mutating func notePathQueue(_ queueUS: UInt64?, nowUS: UInt64) {
-        guard let queueUS else { return }
+    /// The tile path's standing queue, as of its newest sample (taken at
+    /// `sampledAtUS`, this controller's clock): it goes stale by that, not
+    /// by when it's passed in.
+    public mutating func notePathQueue(_ queueUS: UInt64, sampledAtUS: UInt64) {
         pathQueueUS = queueUS
-        pathQueueAtUS = max(nowUS, 1)
+        pathQueueAtUS = max(sampledAtUS, 1)
     }
 
 
@@ -240,7 +241,7 @@ public struct VideoRateController: Sendable {
         let rawQueue = networkQueueUS ?? 0
         if rawQueue >= Self.jitterCeilingUS {
             growthQueue = max(growthQueue, rawQueue)
-        } else if pathQueueAtUS != 0, nowUS &- pathQueueAtUS <= Self.growthQueueFilterUS {
+        } else if pathQueueAtUS != 0, nowUS <= pathQueueAtUS || nowUS - pathQueueAtUS <= Self.growthQueueFilterUS {
             growthQueue = min(growthQueue, pathQueueUS)
             cutQueue = min(cutQueue, pathQueueUS)
         }

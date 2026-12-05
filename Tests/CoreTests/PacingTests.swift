@@ -189,6 +189,38 @@ import GlassActTestSupport
     }
 }
 
+/// Wave 1b: the engine's pace under a stack that paces its own packets
+/// (rust/quic), and the transport's handoff stamps.
+@Suite struct StackPacingTests {
+    /// Datagrams leave at the lower of the loss controller's pace and what
+    /// video leaves them of the stack's rate (at least a quarter of it). No
+    /// stack pacer: the loss controller's pace, as before.
+    @Test func datagramsGetTheStacksShare() {
+        #expect(HostEngine.datagramPace(lossPace: 50_000_000, stackPacingRate: nil, videoSendRate: 0) == 50_000_000)
+        #expect(HostEngine.datagramPace(lossPace: 50_000_000, stackPacingRate: 2_400_000, videoSendRate: 0) == 2_400_000)
+        #expect(HostEngine.datagramPace(lossPace: 50_000_000, stackPacingRate: 2_400_000, videoSendRate: 1_400_000) == 1_000_000)
+        #expect(HostEngine.datagramPace(lossPace: 50_000_000, stackPacingRate: 2_400_000, videoSendRate: 9_000_000) == 600_000)
+        #expect(HostEngine.datagramPace(lossPace: 3_000_000, stackPacingRate: 80_000_000, videoSendRate: 0) == 3_000_000)
+    }
+
+    /// When each datagram left (`DatagramHandoffLog`): runs at one time
+    /// merge, gaps (a ring's drop-oldest) read as unknown, and the oldest
+    /// runs go once the log is full.
+    @Test func theHandoffLogKeepsRuns() {
+        var log = DatagramHandoffLog(capacity: 4)
+        log.record(first: 0, last: 9, atUS: 100)
+        log.record(first: 10, last: 19, atUS: 100) // merges
+        log.record(first: 25, last: 30, atUS: 200) // 20...24 dropped
+        #expect(log.handoffUS(index: 0) == 100 && log.handoffUS(index: 19) == 100)
+        #expect(log.handoffUS(index: 22) == nil)
+        #expect(log.handoffUS(index: 27) == 200)
+        #expect(log.handoffUS(index: 31) == nil)
+        for k in 0..<4 { log.record(first: 31 + UInt64(k), last: 31 + UInt64(k), atUS: 300 + UInt64(k)) }
+        #expect(log.handoffUS(index: 5) == nil, "the oldest runs are gone")
+        #expect(log.handoffUS(index: 33) == 302)
+    }
+}
+
 @Suite struct AdaptivePacingTests {
     /// Full-screen changes separated by idle (so the governor's bucket
     /// refills and each change goes out as one big paced batch), every

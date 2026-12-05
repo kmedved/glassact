@@ -313,7 +313,7 @@ import GlassActTestSupport
             let wakeUS = Double.random(in: 0..<1, using: &rng) < dozing
                 ? Double.random(in: 20_000...130_000, using: &rng) : Double.random(in: 0...3_000, using: &rng)
             smoothedUS = smoothedUS * 7 / 8 + (queueUS + wakeUS) / 8
-            if tilePath { c.notePathQueue(UInt64(queueUS), nowUS: now) }
+            if tilePath { c.notePathQueue(UInt64(queueUS), sampledAtUS: now) }
             c.observe(nowUS: now, backlogBytes: Int(backlog), networkQueueUS: UInt64(smoothedUS))
             if c.allowsFrame(backlogBytes: Int(backlog)) {
                 let frame = (c.bitrateCap ?? 20_000_000) / 8 / 60
@@ -347,6 +347,22 @@ import GlassActTestSupport
         let r = Self.run(seconds: 10, link: 1_875_000, dozing: 0.7, tilePath: true, seed: seed)
         #expect(r.overBarAtS.map { $0 < 3 } == true, "over 4 Mbit/s at \(r.overBarAtS.map { "\($0) s" } ?? "never")")
         #expect(r.worstQueueS < 0.2, "worst queue \(r.worstQueueS) s")
+    }
+
+    /// The tile path's reading goes stale by when its sample was taken, not
+    /// when it's passed in: one taken before the tiles went quiet, passed on
+    /// every tick since, no longer bounds anything 300 ms on (Fable B1: it
+    /// held the ramp's queue at bay under pinned video).
+    @Test func aStaleTilePathReadingNoLongerCounts() {
+        var c = VideoRateController()
+        var now: UInt64 = 2_000_000
+        for _ in 0..<120 { // 2 s of video at the cap under a 50 ms standing queue
+            now += 16_667
+            c.notePathQueue(0, sampledAtUS: 1_000_000) // the tiles' last reading, a second old, re-passed
+            c.noteHanded((c.bitrateCap ?? 20_000_000) / 8 / 60)
+            c.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 50_000)
+        }
+        #expect(c.bitrateCap == VideoRateController.startupCapBps, "grew on a stale reading: \(String(describing: c.bitrateCap))")
     }
 
     /// …and a queue that really stands still stops it: a 6 Mbit/s link under

@@ -369,6 +369,7 @@ const MICRO: i64 = 1_000_000;
 ///
 /// - Datagrams and normal streams leave only while the bucket holds tokens; control streams and
 ///   QUIC's own small frames may borrow up to a burst ahead, so they don't wait behind the pacer;
+///   real-time streams (audio) may borrow one packet;
 ///   ACK-only packets, CONNECTION_CLOSE, probes and Initial/Handshake packets are exempt.
 /// - While it holds less than half a burst, `release_at` is when it holds half again: the
 ///   connection's timer wakes there, once, so held data (or the application's own queue, which
@@ -380,6 +381,10 @@ pub struct Pacer {
     last: u64,
     rate: u64,
     burst: u64,
+    /// The application's ceiling on the rate (bytes/s), 0 for none.
+    max_rate: u64,
+    /// The ceiling, not the controller, set the rate.
+    capped: bool,
 }
 
 impl Default for Pacer {
@@ -390,6 +395,8 @@ impl Default for Pacer {
             last: 0,
             rate: 0,
             burst: PACE_MIN_BURST,
+            max_rate: 0,
+            capped: false,
         }
     }
 }
@@ -405,13 +412,32 @@ impl Pacer {
         self.burst
     }
 
-    /// Refills to `now` at the rate in effect since the last update, then sets the rate.
+    /// An application ceiling on the rate, bytes/s (0: none), e.g. a receiver's buffer on a
+    /// gigabit LAN, where 1.25 × the estimate can outrun it. At least `PACE_MIN_BURST` a second.
+    /// Held under it isn't pacing-limited for the estimate: the application chose the rate.
+    pub fn set_max_rate(&mut self, max: u64) {
+        self.max_rate = if max == 0 { 0 } else { max.max(PACE_MIN_BURST) };
+    }
+
+    pub fn max_rate(&self) -> u64 {
+        self.max_rate
+    }
+
+    /// The application's ceiling set the rate last update.
+    pub fn capped(&self) -> bool {
+        self.capped
+    }
+
+    /// Refills to `now` at the rate in effect since the last update, then sets the rate (under
+    /// the application's ceiling).
     pub fn update(&mut self, now: u64, rate: u64) {
         if self.rate > 0 && now > self.last {
             let elapsed = (now - self.last).min(10_000_000) as i64;
             self.tokens = self.tokens.saturating_add(elapsed * self.rate as i64);
         }
         self.last = self.last.max(now);
+        self.capped = self.max_rate > 0 && rate > self.max_rate;
+        let rate = if self.capped { self.max_rate } else { rate };
         self.rate = rate.clamp(1, 10_000_000_000);
         self.burst = (self.rate * PACE_BURST_US / 1_000_000).clamp(PACE_MIN_BURST, PACE_MAX_BURST);
         self.tokens = self.tokens.min(self.burst as i64 * MICRO);
@@ -425,6 +451,11 @@ impl Pacer {
     /// A control-stream packet may leave: up to a burst of debt.
     pub fn control_ready(&self) -> bool {
         !self.enabled || self.tokens > -(self.burst as i64 * MICRO)
+    }
+
+    /// A real-time-stream packet may leave: at most one `packet` of debt.
+    pub fn realtime_ready(&self, packet: u64) -> bool {
+        !self.enabled || self.tokens > -(packet as i64 * MICRO)
     }
 
     pub fn on_sent(&mut self, bytes: u64) {
@@ -946,6 +977,21 @@ mod pacer_tests {
         assert!(!p.control_ready());
         p.on_sent(1 << 30);
         assert_eq!(p.release_at(), Some(1_000 + 4_596 + (2 * PACE_MIN_BURST + 8_192) / 2));
+    }
+
+    #[test]
+    fn an_application_ceiling_holds_the_rate_and_burst() {
+        let mut p = Pacer::default();
+        p.set_max_rate(2_000_000);
+        p.update(0, 50_000_000);
+        assert_eq!((p.rate(), p.burst(), p.capped()), (2_000_000, PACE_MIN_BURST, true));
+        p.update(1, 1_000_000);
+        assert_eq!((p.rate(), p.capped()), (1_000_000, false));
+        p.set_max_rate(1);
+        assert_eq!(p.max_rate(), PACE_MIN_BURST);
+        p.set_max_rate(0);
+        p.update(2, 50_000_000);
+        assert_eq!((p.rate(), p.capped()), (50_000_000, false));
     }
 
     #[test]

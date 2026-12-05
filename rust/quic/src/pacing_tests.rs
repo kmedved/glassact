@@ -202,3 +202,233 @@ fn an_idle_connection_wakes_once() {
         host.timeout()
     );
 }
+
+/// The application's side of a step, as `QUICTransport` pumps before a flush (`onBeforeFlush`):
+/// hands the stack datagrams while it says it has room.
+fn pump(c: &mut Connection<Fixed>, now: u64, queue: &mut usize) -> usize {
+    let mut n = 0;
+    while *queue > 0 && c.datagram_room() > 0 {
+        assert!(c.send_datagram(now, &[0xd6; 1150]));
+        *queue -= 1;
+        n += 1;
+    }
+    n
+}
+
+/// While a 400 KB frame drains through the pacer, datagrams the application pumps before each
+/// flush get every other packet, none is dropped, and the frame still leaves at the pacing rate.
+/// Before Wave 1b, normal streams took every release and datagrams waited out the frame.
+#[test]
+fn datagrams_take_turns_with_a_draining_stream() {
+    assert_eq!(crate::conn::DATAGRAM_TURN, 2, "the default alternates");
+    for turn in [2, 0] {
+        let (mut host, _) = pair(1 << 20, RATE);
+        host.datagram_turn = turn;
+        let video = host.open_stream(true, StreamPriority::Normal).unwrap();
+        host.stream_write(video, &vec![0x56; 400_000]);
+        let mut queue = 300usize;
+        let (mut now, mut dg_bytes, mut video_bytes) = (0u64, 0u64, 0u64);
+        while host.stream_unsent(video) > 0 {
+            let (unsent, sent) = (host.stream_unsent(video), host.stats.datagrams_sent);
+            pump(&mut host, now, &mut queue);
+            drain(&mut host, now);
+            if queue > 0 || host.stats.datagrams_sent < 300 - queue as u64 {
+                dg_bytes += (host.stats.datagrams_sent - sent) * 1150;
+                video_bytes += unsent - host.stream_unsent(video);
+            }
+            let t = host.timeout().unwrap();
+            assert!(t > now, "a wake at {t} µs, not after {now} µs");
+            now = t;
+            host.on_timeout(now);
+        }
+        let share = dg_bytes * 100 / (dg_bytes + video_bytes);
+        assert_eq!(host.stats.datagrams_dropped_send, 0);
+        if turn == 2 {
+            assert!((40..=55).contains(&share), "datagrams' share {share} %");
+            // Together they still leave at the pacing rate (after the first 16 KB burst).
+            let rate = (dg_bytes + video_bytes) * 1_000_000 / now;
+            assert!((1_850_000..=2_150_000).contains(&rate), "{rate} B/s over {now} µs");
+        } else {
+            assert!(share <= 5, "video first: datagrams' share {share} %");
+        }
+    }
+}
+
+/// A tight window (the pacer not binding): datagrams the stack took keep their window room,
+/// so a stream taking turns with them never closes the window on one (which would drop it).
+#[test]
+fn a_stream_never_closes_the_window_on_admitted_datagrams() {
+    let (mut host, _) = pair(30_000, 100_000_000);
+    host.dg_max_wait_us = 0;
+    host.pacer.set_tokens(0, 200_000);
+    let video = host.open_stream(true, StreamPriority::Normal).unwrap();
+    host.stream_write(video, &vec![0x56; 400_000]);
+    let mut queue = 100usize;
+    let admitted = pump(&mut host, 0, &mut queue);
+    assert!(admitted >= 5, "{admitted} admitted");
+    drain(&mut host, 0);
+    assert_eq!(
+        (host.stats.datagrams_sent, host.stats.datagrams_dropped_send),
+        (admitted as u64, 0)
+    );
+    assert!(host.stream_unsent(video) < 400_000, "the stream had its turns too");
+}
+
+/// Carbon 1e: a datagram queued while the bucket is empty, with no flush since, never makes
+/// `timeout` a deadline in the past (a timer that would spin until the next flush).
+#[test]
+fn a_datagram_queued_without_a_flush_never_spins_the_timer() {
+    let (mut host, _) = pair(1 << 20, RATE);
+    host.dg_max_wait_us = 0;
+    let now = 3_000;
+    host.pacer.set_tokens(now, -1);
+    assert!(host.send_datagram(now, &[0xd6; 1150]));
+    assert!(host.timeout().unwrap() > now, "{:?}", host.timeout());
+}
+
+/// The application's ceiling holds the pacing rate (and so the burst) under it.
+#[test]
+fn an_application_ceiling_caps_the_pacing_rate() {
+    let (mut host, _) = pair(1 << 20, 20_000_000);
+    host.pacer.set_max_rate(RATE);
+    let video = host.open_stream(true, StreamPriority::Normal).unwrap();
+    host.stream_write(video, &vec![0x56; 200_000]);
+    let (_, first) = drain(&mut host, 0);
+    assert!(first <= PACE_MIN_BURST as usize + MTU, "first burst {first} B");
+    let mut now = 0;
+    while host.stream_unsent(video) > 0 {
+        let t = host.timeout().unwrap();
+        assert!(t > now, "a wake at {t} µs, not after {now} µs");
+        now = t;
+        host.on_timeout(now);
+        drain(&mut host, now);
+    }
+    let rate = (200_000 - first) as u64 * 1_000_000 / now;
+    assert!((1_900_000..=2_100_000).contains(&rate), "{rate} B/s");
+    assert!(host.pacer.capped());
+}
+
+/// Audio on a real-time stream leaves ahead of a draining frame and of datagrams, borrowing at
+/// most one packet from the pacer; past that it waits, while control still borrows its burst.
+#[test]
+fn realtime_departs_ahead_of_video_and_borrows_one_packet() {
+    let (mut host, _) = pair(1 << 20, RATE);
+    let audio = host.open_stream(true, StreamPriority::RealTime).unwrap();
+    let video = host.open_stream(true, StreamPriority::Normal).unwrap();
+    host.stream_write(video, &vec![0x56; 400_000]);
+    drain(&mut host, 0);
+    let held = host.stream_unsent(video);
+    let mut queue = 5;
+    let now = 1_000;
+    host.pacer.set_tokens(now, -1);
+    pump(&mut host, now, &mut queue);
+    host.stream_write(audio, &[0xa0; 200]);
+    assert_eq!(drain(&mut host, now).0, 1, "the audio packet");
+    assert_eq!((host.stream_unsent(audio), host.stream_unsent(video)), (0, held));
+    assert_eq!(host.stats.datagrams_sent, 0, "datagrams wait for tokens");
+    // A packet in debt: audio waits, control doesn't.
+    host.pacer.set_tokens(now, -(MTU as i64) - 1);
+    host.stream_write(audio, &[0xa0; 200]);
+    host.write_control(b"lease\n");
+    assert_eq!(drain(&mut host, now).0, 1, "the control packet");
+    assert_eq!(host.stream_unsent(audio), 200);
+    assert!(host.timeout().unwrap() > now);
+}
+
+/// With the window nearly full, a real-time stream stops at half of control's reserve: control
+/// still has a packet of window for its own.
+#[test]
+fn realtime_leaves_control_half_its_reserve() {
+    let cwnd = 40 * MTU as u64;
+    let res = (2 * MTU as u64).min(cwnd / 4);
+    let (mut host, _) = pair(cwnd, 1_000_000_000);
+    let audio = host.open_stream(true, StreamPriority::RealTime).unwrap();
+    let video = host.open_stream(true, StreamPriority::Normal).unwrap();
+    host.stream_write(video, &vec![0x56; 400_000]);
+    host.pacer.set_tokens(0, 200_000);
+    drain(&mut host, 0);
+    assert!(host.rec.room() <= res, "video stops at the reserve");
+    for _ in 0..40 {
+        host.stream_write(audio, &[0xa0; 200]);
+        drain(&mut host, 0);
+    }
+    let room = host.rec.room();
+    assert!(
+        host.stream_unsent(audio) > 0 && room > 0 && room <= res / 2,
+        "room {room}"
+    );
+    host.write_control(b"lease\n");
+    assert_eq!(drain(&mut host, 0).0, 1, "control still has a packet of window");
+}
+
+/// The Viewer acknowledges audio as it does video (delayed, every other packet), not at once as
+/// it does control, whatever priority it gives the stream.
+#[test]
+fn realtime_data_is_acked_like_normal_data() {
+    for viewer_prio in [None, Some(StreamPriority::RealTime)] {
+        let (mut host, mut viewer) = pair(1 << 20, RATE);
+        let audio = host.open_stream(true, StreamPriority::RealTime).unwrap();
+        let mut buf = [0u8; 2048];
+        // The first packet makes the stream known to the Viewer; its ACK goes at the deadline.
+        host.stream_write(audio, &[0xa0; 200]);
+        let n = host.poll_transmit(0, &mut buf).unwrap();
+        viewer.recv(0, &mut buf[..n]);
+        if let Some(p) = viewer_prio {
+            viewer.set_stream_priority(audio, p);
+        }
+        let deadline = viewer.timeout().unwrap();
+        viewer.on_timeout(deadline);
+        drain(&mut viewer, deadline);
+        // The second is acknowledged no sooner.
+        let now = deadline + 1_000;
+        host.stream_write(audio, &[0xa0; 200]);
+        let n = host.poll_transmit(now, &mut buf).unwrap();
+        viewer.recv(now, &mut buf[..n]);
+        assert!(
+            viewer.poll_transmit(now, &mut buf).is_none(),
+            "{viewer_prio:?}: an ACK at once"
+        );
+        assert_eq!(
+            viewer.timeout(),
+            Some(now + crate::conn::ACK_DELAY_US),
+            "{viewer_prio:?}"
+        );
+    }
+}
+
+/// Normal streams, opened in turn: in the order they were opened by default (the first drains
+/// before the second starts), a packet each with `round_robin`.
+#[test]
+fn normal_streams_in_open_order_or_taking_turns() {
+    for rr in [false, true] {
+        let (mut host, _) = pair(1 << 20, 1_000_000_000);
+        host.round_robin = rr;
+        host.pacer.set_tokens(0, 200_000);
+        let a = host.open_stream(true, StreamPriority::Normal).unwrap();
+        let b = host.open_stream(true, StreamPriority::Normal).unwrap();
+        host.stream_write(a, &vec![0x56; 20_000]);
+        host.stream_write(b, &vec![0xdb; 20_000]);
+        let mut buf = [0u8; 2048];
+        let mut order = Vec::new();
+        while host.stream_unsent(a) + host.stream_unsent(b) > 0 {
+            let (ua, ub) = (host.stream_unsent(a), host.stream_unsent(b));
+            host.poll_transmit(0, &mut buf).unwrap();
+            order.push(if host.stream_unsent(a) < ua {
+                'a'
+            } else if host.stream_unsent(b) < ub {
+                'b'
+            } else {
+                '-'
+            });
+        }
+        let order: String = order.into_iter().collect();
+        if rr {
+            assert!(order.starts_with("ababab"), "{order}");
+        } else {
+            assert!(
+                order.starts_with("aaaaaaaaaaaaaaa") && order.ends_with("bbbb"),
+                "{order}"
+            );
+        }
+    }
+}

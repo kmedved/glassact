@@ -40,6 +40,18 @@ public protocol GlassActTransport: AnyObject {
     /// minimum is the standing queue in the network — the signal PING (1/s,
     /// EWMA over 8 samples) sees ~8 s late. Readable from any queue.
     var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? { get }
+    /// What the transport's stack meters its own 1-RTT packets at now
+    /// (bytes/s; video, control and datagrams alike), or nil if it doesn't
+    /// pace them. Datagrams leave no faster than this, whatever
+    /// `setDatagramPaceRate` says: the host engine models their departures
+    /// at the lower of the two (§4.9). Readable from any queue.
+    var stackPacingRate: Int? { get }
+    /// When the datagram this transport was handed `index`-th (from 0,
+    /// counting every `sendDatagram`, dropped ones included) left it for
+    /// the wire: handed to the stack, or released by its pacer. Nil while
+    /// it still waits, if it was dropped, if it's too old, or if the
+    /// transport doesn't say. The engine's clock. Readable from any queue.
+    func datagramHandoffUS(index: UInt64) -> UInt64?
 }
 
 public extension GlassActTransport {
@@ -51,6 +63,57 @@ public extension GlassActTransport {
     var pacesDatagrams: Bool { false }
     func setDatagramPaceRate(bytesPerSecond: Int) {}
     var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? { nil }
+    var stackPacingRate: Int? { nil }
+    func datagramHandoffUS(index: UInt64) -> UInt64? { nil }
+}
+
+/// When datagrams left a transport for the wire (`datagramHandoffUS`), as
+/// runs of consecutive indices sent at one time. Fixed capacity, oldest
+/// runs dropped; indices only grow.
+public struct DatagramHandoffLog: Sendable {
+    private var first: [UInt64]
+    private var last: [UInt64]
+    private var at: [UInt64]
+    private var head = 0, count = 0
+
+    public init(capacity: Int = 32_768) {
+        first = [UInt64](repeating: 0, count: capacity)
+        last = first
+        at = first
+    }
+
+    /// Datagrams `first...last` left at `atUS`.
+    public mutating func record(first f: UInt64, last l: UInt64, atUS: UInt64) {
+        let cap = first.count
+        if count > 0 {
+            let n = (head + count - 1) % cap
+            if at[n] == atUS && last[n] &+ 1 == f {
+                last[n] = l
+                return
+            }
+        }
+        if count == cap {
+            head = (head + 1) % cap
+            count -= 1
+        }
+        let i = (head + count) % cap
+        first[i] = f
+        last[i] = l
+        at[i] = atUS
+        count += 1
+    }
+
+    public func handoffUS(index: UInt64) -> UInt64? {
+        let cap = first.count
+        guard count > 0, index >= first[head], index <= last[(head + count - 1) % cap] else { return nil }
+        var lo = 0, hi = count - 1
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if first[(head + mid) % cap] <= index { lo = mid } else { hi = mid - 1 }
+        }
+        let i = (head + lo) % cap
+        return index <= last[i] ? at[i] : nil
+    }
 }
 
 /// Sender-side datagram pacing (QUICTransport; the host engine adapts the

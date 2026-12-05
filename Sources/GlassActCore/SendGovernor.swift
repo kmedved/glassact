@@ -189,6 +189,32 @@ struct SendGovernor {
     private var previousRecentMinUS = UInt64.max
     private var recentWindowStartUS: UInt64 = 0
     private var lastPathSampleUS: UInt64 = 0
+    /// Samples in the recent window and the previous one, and each one's first.
+    private var recentCount = 0, previousRecentCount = 0
+    private var recentFirstUS: UInt64 = 0, previousRecentFirstUS: UInt64 = 0
+    /// Started for a long path (`start`), still in that slow start: a path
+    /// sample under `highRTTUS` lifts it to the usual start. With both ends
+    /// in power save the handshake's round trips each carried a wake (~200
+    /// ms on a 37 ms path) and the governor opened at 0.16 MB/s on a LAN.
+    private var highRTTStart = false
+    /// Path samples that weren't queue evidence (`notePathDelay`): telemetry.
+    private(set) var idleSamplesIgnored = 0
+    /// The recent window, or the previous one, ignored a sample that trailed
+    /// a counted one of its busy stretch (`notePathDelay`'s `trailing`): a
+    /// queue building behind a clean head. Slow start doesn't double past
+    /// it: the clean samples left would be a first flight's earliest, and on
+    /// a 175 ms path it doubled into its own queue (0.53 → 1.33 s). A wake
+    /// delays a stretch's head instead, and holding on those kept a LAN in
+    /// power save at its 4 MB/s start for a whole session of typing (every
+    /// sparse batch a stretch of its own). After slow start, ×1.25 steps grow
+    /// on clean samples as before (held, a governor cut on a power-save path
+    /// never won its rate back).
+    private var recentUnproven = false, previousRecentUnproven = false
+    /// The most a proven sample read over the baseline, this 2 s window and
+    /// the last (`notePathDelay`): an unproven one no higher counts.
+    private var awakeSpreadUS: UInt64 = 0, previousAwakeSpreadUS: UInt64 = 0
+    private var awakeWindowStartUS: UInt64 = 0
+    static let awakeSpreadWindowUS: UInt64 = 2_000_000
     private var baselineMinUS = UInt64.max
     private var previousBaselineMinUS = UInt64.max
     private var baselineWindowStartUS: UInt64 = 0
@@ -219,14 +245,25 @@ struct SendGovernor {
         return recent - base
     }
 
-    /// `queueDelayUS` while it's current: a path sample in the last two
-    /// recent windows (nil otherwise, or before any). The windows only
-    /// rotate on a sample, so after the tiles go quiet the last estimate
-    /// would otherwise stand for as long as they stay quiet.
-    func standingQueueUS(nowUS: UInt64) -> UInt64? {
-        guard lastPathSampleUS != 0, nowUS &- lastPathSampleUS <= Self.recentWindowUS * 2 else { return nil }
-        return queueDelayUS
+    /// `queueDelayUS` and when its newest sample was taken, while it's a
+    /// reading: the newest sample at most two recent windows before `nowUS`
+    /// (the caller's clock, not the last ACK's: the windows only rotate on a
+    /// sample, so after the tiles go quiet the last estimate would otherwise
+    /// stand for as long as they stay quiet), and at least
+    /// `standingMinSamples` samples spanning `standingMinSpanUS` (one sample
+    /// is no minimum). Nil otherwise.
+    func standingQueue(nowUS: UInt64) -> (queueUS: UInt64, sampledAtUS: UInt64)? {
+        guard lastPathSampleUS != 0,
+              nowUS <= lastPathSampleUS || nowUS - lastPathSampleUS <= Self.recentWindowUS * 2 else { return nil }
+        let withPrevious = previousRecentMinUS != .max && previousRecentCount > 0
+        let count = recentCount + (withPrevious ? previousRecentCount : 0)
+        let firstUS = withPrevious ? previousRecentFirstUS : recentFirstUS
+        guard count >= Self.standingMinSamples, lastPathSampleUS &- firstUS >= Self.standingMinSpanUS else { return nil }
+        return (queueDelayUS, lastPathSampleUS)
     }
+    static let standingMinSamples = 4
+    static let idleQueueSevereUS: UInt64 = 400_000
+    static let standingMinSpanUS: UInt64 = 150_000
 
     /// The rate the bucket refills at under `limit`.
     func rate(_ limit: RateLimit) -> Int {
@@ -243,6 +280,7 @@ struct SendGovernor {
     /// and seed the baseline before a congested first ACK can define it.
     mutating func start(roundTripUS: UInt64, nowUS: UInt64) {
         guard !fastLinkStart, roundTripUS >= Self.highRTTUS else { return }
+        highRTTStart = true
         autoRate = max(Self.minAutoRate, min(Self.initialAutoRate,
             Int(UInt64(Self.initialWindowBytes) * 1_000_000 / roundTripUS)))
         tokens = min(tokens, bucketCapacity(.auto))
@@ -251,25 +289,93 @@ struct SendGovernor {
     }
 
     /// A confirmed datagram's path delay: its ACK time minus its estimated
-    /// departure from the pacer.
-    mutating func notePathDelay(_ sampleUS: UInt64, nowUS: UInt64) {
-        pathDelayUS = pathDelayUS == 0 ? sampleUS : (pathDelayUS &* 3 &+ sampleUS) / 4
-        pathSampleFresh = true
-        lastPathSampleUS = max(nowUS, 1)
-        if baselineWindowStartUS == 0 || nowUS &- baselineWindowStartUS > Self.baselineWindowUS {
-            previousBaselineMinUS = baselineMinUS
-            baselineMinUS = .max
-            baselineWindowStartUS = nowUS
+    /// departure from the pacer. `evidence`: whether it can show a queue
+    /// we're feeding (`HostEngine.samplePathDelay`): its datagram left once
+    /// the path was proven awake. One that can't still reads a clean path
+    /// (a radio's wake only ever adds delay), a queue past
+    /// `idleQueueSevereUS` (no two radios' wakes make one: Viewer and Host
+    /// both in power save stacked 20–130 ms each to 250 ms), or anything no
+    /// higher than the proven samples of the last 2–4 s read (a path's
+    /// jitter: 20–80 ms per datagram reads the same awake or not). Above
+    /// that, in between, it is ignored: a wake stands out. `trailing`: its
+    /// datagram left behind one of the same busy stretch whose sample
+    /// counted; ignored, it holds slow start (`recentUnproven`). Returns
+    /// whether it counted.
+    @discardableResult
+    mutating func notePathDelay(_ sampleUS: UInt64, nowUS: UInt64, evidence: Bool = true,
+                                trailing: Bool = true) -> Bool {
+        var counts = true
+        let base = min(baselineMinUS, previousBaselineMinUS)
+        if evidence, base != .max {
+            // The awake path's spread: the most a proven sample read over the
+            // baseline in the last 2–4 s (jitter, or a queue that stands).
+            if awakeWindowStartUS == 0 || nowUS &- awakeWindowStartUS > Self.awakeSpreadWindowUS {
+                let quiet = nowUS &- awakeWindowStartUS > Self.awakeSpreadWindowUS * 2
+                previousAwakeSpreadUS = quiet ? 0 : awakeSpreadUS
+                awakeSpreadUS = 0
+                awakeWindowStartUS = max(nowUS, 1)
+            }
+            awakeSpreadUS = max(awakeSpreadUS, sampleUS > base ? sampleUS - base : 0)
         }
-        baselineMinUS = min(baselineMinUS, sampleUS)
+        if !evidence, base != .max {
+            let excess = sampleUS > base ? sampleUS - base : 0
+            // Unremarkable next to what the path reads awake (per-datagram
+            // jitter, a standing queue): it counts. A wake stands out. The
+            // windows move only on a proven sample, so age them here: after
+            // 20 s without one, a 150 ms reading from the last busy spell let
+            // every wake count (a cut, and the rung on a mock row).
+            let age = nowUS > awakeWindowStartUS ? nowUS - awakeWindowStartUS : 0
+            let spread = age > Self.awakeSpreadWindowUS * 2 ? 0
+                : age > Self.awakeSpreadWindowUS ? awakeSpreadUS
+                : max(awakeSpreadUS, previousAwakeSpreadUS)
+            if excess >= Self.queueHealthyUS, excess <= Self.idleQueueSevereUS, excess > spread {
+                idleSamplesIgnored += 1
+                counts = false
+            }
+        }
+        if highRTTStart {
+            if !slowStart {
+                highRTTStart = false
+            } else if sampleUS < Self.highRTTUS {
+                highRTTStart = false
+                autoRate = max(autoRate, Self.initialAutoRate)
+            }
+        }
+        if counts {
+            pathDelayUS = pathDelayUS == 0 ? sampleUS : (pathDelayUS &* 3 &+ sampleUS) / 4
+            pathSampleFresh = true
+            lastPathSampleUS = max(nowUS, 1)
+            if baselineWindowStartUS == 0 || nowUS &- baselineWindowStartUS > Self.baselineWindowUS {
+                previousBaselineMinUS = baselineMinUS
+                baselineMinUS = .max
+                baselineWindowStartUS = nowUS
+            }
+            baselineMinUS = min(baselineMinUS, sampleUS)
+        }
+        // The recent windows move with every sample, ignored or not: else an
+        // early clean minimum would outlive its window while the samples after
+        // it are ignored, and slow start grow on it.
         if recentWindowStartUS == 0 || nowUS &- recentWindowStartUS > Self.recentWindowUS {
             // A quiet gap expires BOTH windows. Keeping the old clean
             // minimum would let the first queued ACK after idle grow Auto.
-            previousRecentMinUS = nowUS &- recentWindowStartUS > Self.recentWindowUS * 2 ? .max : recentMinUS
+            let quietGap = nowUS &- recentWindowStartUS > Self.recentWindowUS * 2
+            previousRecentMinUS = quietGap ? .max : recentMinUS
+            previousRecentUnproven = quietGap ? false : recentUnproven
+            recentUnproven = false
+            previousRecentCount = recentCount
+            previousRecentFirstUS = recentFirstUS
             recentMinUS = .max
             recentWindowStartUS = nowUS
+            recentCount = 0
+            recentFirstUS = max(nowUS, 1)
+        }
+        guard counts else {
+            if trailing { recentUnproven = true }
+            return false
         }
         recentMinUS = min(recentMinUS, sampleUS)
+        recentCount += 1
+        return true
     }
 
     /// A batch resolved by timeout with `lost` of its `datagrams` never
@@ -412,8 +518,17 @@ struct SendGovernor {
         } else if queue > Self.queueBuildingUS {
             if !decreaseHeld {
                 slowStart = false
-                if deferredSinceAdapt {
-                    if let delivered = limitedDeliveryRate(nowUS: nowUS) {
+                let delivered = deferredSinceAdapt ? limitedDeliveryRate(nowUS: nowUS) : nil
+                let recentLoss = lastLossEventUS != 0 && nowUS &- lastLossEventUS < Self.growthQuietAfterLossUS
+                if deferredSinceAdapt, let delivered, delivered >= autoRate, !recentLoss {
+                    // The link carried the whole rate while the governor was
+                    // the limit: the queue isn't this rate's doing, and
+                    // cutting to 0.9 × delivery took 10 % a reading anyway.
+                    // (At 0.9 × the rate, a deep thin link's governor sat 12 %
+                    // over it and its queue grew: GovernorTests' thin link.)
+                    queueHolds += 1
+                } else if deferredSinceAdapt {
+                    if let delivered {
                         autoRate = min(autoRate, Int(Double(delivered) * Self.drainFactor))
                     } else {
                         autoRate = Int(Double(autoRate) * Self.drainFactor)
@@ -439,6 +554,7 @@ struct SendGovernor {
                 }
             }
         } else if queue < Self.queueHealthyUS && deferredSinceAdapt && encodeHeadroom && !decreaseHeld
+                    && !(slowStart && (recentUnproven || previousRecentUnproven))
                     && (lastLossEventUS == 0 || nowUS &- lastLossEventUS >= Self.growthQuietAfterLossUS)
                     && (lastGrowthUS == 0 || nowUS &- lastGrowthUS >= max(Self.growthIntervalUS, pathDelayUS)) {
             autoRate = Int(Double(autoRate) * (slowStart ? Self.slowStartFactor : Self.growthFactor))

@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import GlassActWire
 import GlassActCore
+import GlassActTransport
 import GlassActTestSupport
 
 /// Stranded tiles: states where the host believes the viewer is
@@ -82,5 +83,63 @@ import GlassActTestSupport
                            busyMS: 8_000, quietMS: 1_000)
         #expect(h.canvasMatchesFrame(),
                 "deferred warm tiles must re-volunteer without new dirty rects")
+    }
+
+    /// A region formed on INV-4-saturated ticks (both batch slots held open by
+    /// a 150–180 ms path) and dissolved with both still open: the dissolve's
+    /// repaint, and changes inside the old region and outside it meanwhile,
+    /// converge from explicit dirty rects alone (Fable's review of Wave 1:
+    /// a dissolve right after a saturated formation must strand nothing).
+    @Test func aSaturatedFormationDissolvedUnderTwoOpenBatchesConverges() {
+        var faults = FaultConfig()
+        faults.latencyMinUS = 150_000
+        faults.latencyMaxUS = 180_000
+        faults.seed = 2111
+        var rng = SplitMix64(seed: 2111)
+        let side = 512
+        let box = DirtyRect(x: 64, y: 64, width: 384, height: 384)
+        let corner = DirtyRect(x: 0, y: 0, width: 64, height: 64)
+        let h = Harness(width: side, height: side, faults: faults, video: true)
+        h.run(untilUS: 1_000_000)
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()
+        #expect(h.settle(maxSimMS: 120_000), "setup: the cold start settles")
+        let formed = h.host.stats.videoRegionsFormed
+        for _ in 0..<2 { // two small batches open both slots
+            h.frame.fillRect(x: 0, y: 0, w: 64, h: 64, &rng)
+            h.encodeFrame(dirtyRects: [corner])
+            h.run(untilUS: h.now + 8_000)
+        }
+        #expect(h.host.openBatchCount == 2)
+        for _ in 0..<30 where h.host.stats.videoRegionsFormed == formed {
+            h.frame.fillRect(x: box.x, y: box.y, w: box.width, h: box.height, &rng)
+            h.encodeFrame(dirtyRects: [box])
+            h.run(untilUS: h.now + 16_000)
+        }
+        #expect(h.host.stats.videoRegionsFormed == formed + 1, "the motion formed a region on a saturated tick")
+        for _ in 0..<2 { // both slots open again, then the region goes
+            h.frame.fillRect(x: 0, y: 0, w: 64, h: 64, &rng)
+            h.encodeFrame(dirtyRects: [corner])
+            h.run(untilUS: h.now + 4_000)
+        }
+        #expect(h.host.openBatchCount == 2)
+        h.host.videoChannelReset() // a dissolve with both batches open
+        #expect(h.host.activeVideoRegionCount == 0)
+        // Small changes after it, inside the old region and outside: never
+        // enough to re-form one.
+        for k in 0..<10 {
+            let inside = DirtyRect(x: 128 + (k % 4) * 64, y: 192, width: 64, height: 64)
+            h.frame.fillRect(x: inside.x, y: inside.y, w: 64, h: 64, &rng)
+            h.frame.fillRect(x: 0, y: 448, w: 64, h: 64, &rng)
+            h.encodeFrame(dirtyRects: [inside, DirtyRect(x: 0, y: 448, width: 64, height: 64)])
+            h.run(untilUS: h.now + 16_000)
+        }
+        // Still: a capture that reports nothing changed.
+        for _ in 0..<300 {
+            h.encodeFrame(dirtyRects: [])
+            h.run(untilUS: h.now + 16_000)
+        }
+        #expect(h.host.activeVideoRegionCount == 0)
+        #expect(h.canvasMatchesFrame(), "a tile stranded after the dissolve")
     }
 }

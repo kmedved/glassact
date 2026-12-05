@@ -86,7 +86,8 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     public var onVideoReset: () -> Void = {}
 
     // darko-display stream (DESIGN §15): one long-lived host-opened
-    // bidirectional stream at Control priority, prefixed with `0xDA`. Never
+    // bidirectional stream at real-time priority (after control, ahead of
+    // video and tiles; it carries audio only), prefixed with `0xDA`. Never
     // control's first byte (HELLO, 0x01) nor video's (0x56). A viewer that
     // leaves `onDarkoStream` unset still reads (and drains) it, so a darko
     // stream never stalls the connection.
@@ -207,6 +208,11 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     // Sender-side datagram pacing ring (32,768 slots; overflow drops oldest per INV-5).
     static let maxQueuedDatagrams = 32_768
     private var datagramRing = [Data?](repeating: nil, count: QUICTransport.maxQueuedDatagrams)
+    /// Each ring slot's datagram index (`datagramHandoffUS`), and how many
+    /// datagrams this transport has been handed. `queue` only.
+    private var datagramRingIndex = [UInt64](repeating: 0, count: QUICTransport.maxQueuedDatagrams)
+    private var datagramsHanded: UInt64 = 0
+    private let handoffLog = Mutex(DatagramHandoffLog())
     private var datagramRingHead = 0
     private var datagramRingCount = 0
     private let queuedDatagramBytesAtomic = Atomic<Int>(0)
@@ -217,8 +223,17 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     private var paceCreditByteNS = 0
     private let paceRateAtomic = Atomic<Int>(DatagramPacing.bytesPerSecond)
     public var pacesDatagrams: Bool { true }
+    /// Sets this transport's own pacer, and on one connection the stack's
+    /// pacing ceiling too (`gq_set_max_pacing_rate`): while rust/quic paces
+    /// its packets this transport's bucket steps aside (`pumpDatagrams`), and
+    /// the host's loss-based pace bounds the stack's instead.
     public func setDatagramPaceRate(bytesPerSecond: Int) {
-        paceRateAtomic.store(max(DatagramPacing.minBytesPerSecond, bytesPerSecond), ordering: .relaxed)
+        let rate = max(DatagramPacing.minBytesPerSecond, bytesPerSecond)
+        paceRateAtomic.store(rate, ordering: .relaxed)
+        queue.async { [self] in
+            guard !finished, oneConnection, let conn = controlConn else { return }
+            conn.setMaxPacingRate(bytesPerSecond: UInt64(rate))
+        }
     }
     private var paceRefillNS: UInt64 = 0
     private var paceTimer: (any DispatchSourceTimer)?
@@ -381,6 +396,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         conn.onClosed = nil
         conn.onDatagram = nil
         conn.onAfterStep = nil
+        conn.onBeforeFlush = nil
         return (conn, cleanup)
     }
 
@@ -535,7 +551,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             defer { pendingDarkoBytesAtomic.subtract(data.count, ordering: .relaxed) }
             guard !finished, !closing, role == .host, let conn = controlConn else { return }
             guard let id = writeDarkoLane(&darkoStreamID, opened: &darkoStreamsOpened, limit: Self.maxDarkoStreams,
-                                          preamble: Self.darkoPreamble, controlPriority: true,
+                                          preamble: Self.darkoPreamble, priority: .realTime,
                                           data: data, conn: conn) else { return }
             streamUnsentDarkoAtomic.store(Int(conn.streamUnsent(id)), ordering: .relaxed)
         }
@@ -545,8 +561,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     /// (`darkoStreamBacklogBytes`) is already past `maxUnsentBytes`: then
     /// it is dropped whole, and the result is false. For audio
     /// (`defaultDarkoAudioMaxUnsentBytes`): a stalled link sheds fresh
-    /// packets instead of queueing seconds of stale sound at Control
-    /// priority. `data` must be whole messages, since a drop takes all of it.
+    /// packets instead of queueing seconds of stale sound ahead of video. `data` must be whole messages, since a drop takes all of it.
     @discardableResult
     public func sendDarkoStream(_ data: Data, maxUnsentBytes: Int) -> Bool {
         guard darkoStreamBacklogBytes <= maxUnsentBytes else { return false }
@@ -564,7 +579,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             guard !finished, !closing, role == .host, let conn = controlConn else { return }
             guard let id = writeDarkoLane(&darkoBulkStreamID, opened: &darkoBulkStreamsOpened,
                                           limit: Self.maxDarkoBulkStreams, preamble: Self.darkoBulkPreamble,
-                                          controlPriority: false, data: data, conn: conn) else { return }
+                                          priority: .normal, data: data, conn: conn) else { return }
             streamUnsentBulkAtomic.store(Int(conn.streamUnsent(id)), ordering: .relaxed)
         }
     }
@@ -573,9 +588,10 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     /// it first (preamble, then `data`) while fewer than `limit` have been.
     /// The stream written, or nil.
     private func writeDarkoLane(_ streamID: inout UInt64?, opened: inout Int, limit: Int, preamble: UInt8,
-                                controlPriority: Bool, data: Data, conn: RustQUICConnection) -> UInt64? {
+                                priority: RustQUICConnection.StreamPriority, data: Data,
+                                conn: RustQUICConnection) -> UInt64? {
         if streamID == nil {
-            guard opened < limit, let id = conn.openStream(bidi: true, controlPriority: controlPriority) else {
+            guard opened < limit, let id = conn.openStream(bidi: true, priority: priority) else {
                 quicDebug("host: darko stream 0x\(String(preamble, radix: 16)) not opened (\(opened) opened)")
                 return nil
             }
@@ -637,6 +653,9 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     /// last step (nil before one, and on the legacy two-tunnel path's
     /// datagram side). Any thread.
     public var pathStats: QUICPathStats? { pathStatsState.withLock { $0 } }
+    /// rust/quic's pacer rate (`gq_path_stats`), as of the last step.
+    public var stackPacingRate: Int? { pathStats.flatMap { $0.pacingRate > 0 ? $0.pacingRate : nil } }
+    public func datagramHandoffUS(index: UInt64) -> UInt64? { handoffLog.withLock { $0.handoffUS(index: index) } }
 
     public var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? {
         let smoothed = rttSmoothedUS.load(ordering: .relaxed)
@@ -680,6 +699,8 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
 
     /// `queue` only.
     private func enqueueDatagram(_ data: Data) {
+        let index = datagramsHanded
+        datagramsHanded &+= 1
         guard !finished, datagramReady, activeDatagramConn != nil else { return }
         if datagramRingCount == Self.maxQueuedDatagrams { // full: drop the oldest (INV-5)
             let dropped = datagramRing[datagramRingHead]!
@@ -690,6 +711,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             pacingDroppedDatagrams += 1
         }
         datagramRing[(datagramRingHead + datagramRingCount) % Self.maxQueuedDatagrams] = data
+        datagramRingIndex[(datagramRingHead + datagramRingCount) % Self.maxQueuedDatagrams] = index
         datagramRingCount += 1
         queuedDatagramBytesAtomic.add(data.count, ordering: .relaxed)
     }
@@ -702,9 +724,21 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     /// one burst, never more. The timer's 1 ms minimum wait can't throttle
     /// the pace: a burst holds ≥ 2.2 ms of any rate up to `maxRate` (5.2 ms
     /// at 50 MB/s), so a wake never finds the bucket already capped.
-    private func pumpDatagrams() {
+    ///
+    /// One connection with rust/quic pacing its own packets: its pacer is the
+    /// one, and this bucket steps aside (the ring drains as `datagramRoom`,
+    /// bounded by the stack's pacer, allows). Two buckets in series beat: a
+    /// stack wake with room found this one empty and armed its timer ~1–2 ms
+    /// on, while video took the room. The stack's timer fires whenever its
+    /// pacer refills half a burst, whatever it holds, and `onAfterStep`
+    /// pumps again.
+    private func pumpDatagrams(flush: Bool = true) {
         guard !finished, datagramRingCount > 0, let dgConn = activeDatagramConn else { return }
         let now = DispatchTime.now().uptimeNanoseconds
+        if oneConnection && stackPacingRate != nil {
+            drainDatagrams(dgConn, nowUS: now / 1_000, tokens: nil, flush: flush)
+            return
+        }
         let rate = paceRateAtomic.load(ordering: .relaxed)
         let cap = DatagramPacing.burstBytes(bytesPerSecond: rate)
         if paceRefillNS != 0 {
@@ -720,25 +754,36 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             armPaceTimer()
             return
         }
-        var sentAny = false
-        let nowUS = now / 1_000
-        while paceTokens > 0, datagramRingCount > 0, dgConn.datagramRoom > 0 {
-            let next = datagramRing[datagramRingHead]!
-            datagramRing[datagramRingHead] = nil
-            datagramRingHead = (datagramRingHead + 1) % Self.maxQueuedDatagrams
-            datagramRingCount -= 1
-            queuedDatagramBytesAtomic.subtract(next.count, ordering: .relaxed)
-            paceTokens -= next.count // may dip below zero by one datagram
-            _ = dgConn.sendDatagram(next, nowUS: nowUS)
-            sentAny = true
-        }
-        if sentAny {
-            dgConn.flush(nowUS: nowUS)
-        }
+        drainDatagrams(dgConn, nowUS: now / 1_000, tokens: &paceTokens, flush: flush)
         if datagramRingCount > 0 && paceTokens <= 0 {
             armPaceTimer()
         }
-        // (If stopped on `datagramRoom == 0`, incoming ACKs / PTO fire `onAfterStep` and re-pump.)
+        // (A pump stopped on `datagramRoom == 0` — the window or the stack's
+        // pacer — resumes at the next step: before its flush via
+        // `onBeforeFlush`, and after it via `onAfterStep`.)
+    }
+
+    /// Hands the ring's datagrams to the stack while it has room (and
+    /// `tokens`, when this transport paces), stamping when each left
+    /// (`datagramHandoffUS`). `queue` only.
+    private func drainDatagrams(_ dgConn: RustQUICConnection, nowUS: UInt64, tokens: UnsafeMutablePointer<Int>?,
+                                flush: Bool = true) {
+        var firstSent: UInt64?, lastSent: UInt64 = 0
+        while tokens.map({ $0.pointee > 0 }) ?? true, datagramRingCount > 0, dgConn.datagramRoom > 0 {
+            let next = datagramRing[datagramRingHead]!
+            datagramRing[datagramRingHead] = nil
+            lastSent = datagramRingIndex[datagramRingHead]
+            if firstSent == nil { firstSent = lastSent }
+            datagramRingHead = (datagramRingHead + 1) % Self.maxQueuedDatagrams
+            datagramRingCount -= 1
+            queuedDatagramBytesAtomic.subtract(next.count, ordering: .relaxed)
+            tokens?.pointee -= next.count // may dip below zero by one datagram
+            _ = dgConn.sendDatagram(next, nowUS: nowUS)
+        }
+        if let firstSent {
+            if flush { dgConn.flush(nowUS: nowUS) }
+            handoffLog.withLock { $0.record(first: firstSent, last: lastSent, atUS: nowUS) }
+        }
     }
 
     /// `queue` only.
@@ -817,6 +862,13 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         conn.onAfterStep = { [weak self] in
             self?.refreshAfterStep()
         }
+        // Before each flush the stack makes on its own (a timer, a received
+        // batch): the ring's datagrams take their turn with the streams (rust/quic
+        // alternates them) instead of waiting for the flush's after-step.
+        conn.onBeforeFlush = { [weak self] in
+            guard let self, self.oneConnection, !self.finished, self.datagramRingCount > 0, !self.paceTimerArmed else { return }
+            self.pumpDatagrams(flush: false)
+        }
 
         if oneConnection {
             conn.onDatagram = { [weak self] data in
@@ -858,6 +910,10 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             if self.datagramRingCount > 0 && !self.paceTimerArmed {
                 self.pumpDatagrams()
             }
+        }
+        conn.onBeforeFlush = { [weak self] in
+            guard let self, !self.finished, self.datagramRingCount > 0, !self.paceTimerArmed else { return }
+            self.pumpDatagrams(flush: false)
         }
         let maxDg = conn.maxDatagramPayload
         if maxDg > 0 {
@@ -972,6 +1028,13 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         conn.onAfterStep = { [weak self] in
             self?.refreshAfterStep()
         }
+        // Before each flush the stack makes on its own (a timer, a received
+        // batch): the ring's datagrams take their turn with the streams (rust/quic
+        // alternates them) instead of waiting for the flush's after-step.
+        conn.onBeforeFlush = { [weak self] in
+            guard let self, self.oneConnection, !self.finished, self.datagramRingCount > 0, !self.paceTimerArmed else { return }
+            self.pumpDatagrams(flush: false)
+        }
 
         path.onPacket = { [weak conn] ptr, count, nowUS in
             conn?.receiveOnly(ptr, count: count, nowUS: nowUS)
@@ -1052,6 +1115,10 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             if self.datagramRingCount > 0 && !self.paceTimerArmed {
                 self.pumpDatagrams()
             }
+        }
+        conn.onBeforeFlush = { [weak self] in
+            guard let self, !self.finished, self.datagramRingCount > 0, !self.paceTimerArmed else { return }
+            self.pumpDatagrams(flush: false)
         }
 
         socket.onPacket = { [weak conn] ptr, count, nowUS in

@@ -54,8 +54,9 @@ extension InProcLink: ReplayLink {
 /// - One congestion window for everything the Host sends: rust/quic's `DeliveryRate`, ported
 ///   (2.89 × max_bw × min_rtt in startup, 2 × once the rate stopped growing; max_bw the largest
 ///   delivery-rate sample over 10 window-limited rounds; loss doesn't shrink it), or a fixed one
-///   (`--quic-cwnd-kb`). Control goes first and may use the whole window; video, then
-///   datagrams, keep the control reserve (min(2 packets, window / 4)) free.
+///   (`--quic-cwnd-kb`). Control goes first and may use the whole window; video and
+///   datagrams keep the control reserve (min(2 packets, window / 4)) free, and take turns a
+///   packet each while both wait (rust/quic since Wave 1b).
 /// - No pacing in the stack: a packet leaves the moment the window has room, so a video frame,
 ///   or the window a run of ACKs frees, enters the bottleneck as one burst.
 /// - Datagrams reach the stack through QUICTransport's pacer: a token bucket at the engine's
@@ -64,7 +65,10 @@ extension InProcLink: ReplayLink {
 /// - `--quic-pacer`: the stack paces too, as rust/quic's `Pacer` does in Wave 1 (2026-12-04):
 ///   a token bucket at 1.25 × max_bw (2.89 × in startup; before a reading, 2 or 1.25 × window /
 ///   srtt; never under window / 2 srtt), a burst of 4 ms of it within 16–256 KB; video and
-///   datagrams wait for tokens, control may run a burst into debt.
+///   datagrams wait for tokens, control may run a burst into debt. QUICTransport's own bucket
+///   then steps aside, as it does on one connection (Wave 1b): datagrams leave its ring as the
+///   stack has room, and it stamps when each did (`datagramHandoffUS`); the engine's pace is the
+///   stack's ceiling (`gq_set_max_pacing_rate`).
 /// - The bottleneck is drop-tail in bytes for every packet. Stream packets it drops are lost too:
 ///   found lost as RFC 9002 finds them (3 packets later, or 9/8 RTT; a PTO for a lost tail) and
 ///   sent again. A stream's messages reach the Viewer whole and in order (head-of-line blocking).
@@ -106,6 +110,10 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
             if isHost { link?.setPaceRate(bytesPerSecond) }
         }
         var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? { isHost ? link?.rttView : nil }
+        /// The stack pacer's rate (`--quic-pacer`), as QUICTransport reports rust/quic's.
+        var stackPacingRate: Int? { isHost ? link?.stackPacingRate : nil }
+        /// When the datagram left QUICTransport's ring for the stack, as QUICTransport stamps it.
+        func datagramHandoffUS(index: UInt64) -> UInt64? { isHost ? link?.handoffLog.handoffUS(index: index) : nil }
     }
 
     enum Kind: UInt8 { case datagram, control, video }
@@ -344,7 +352,15 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     private var tokenCredit = 0
     private var tokensAtUS: UInt64 = 0
     private var stackPacer: StackPacer?
+    private var lastWasVideo = false
+    /// What the stack pacer meters packets at now (nil: `--quic-pacer` off).
+    var stackPacingRate: Int? { stackPacer == nil ? nil : stackRateNow() }
     private var datagramRing: [Data] = []
+    /// Each ring entry's datagram index, how many the Host has handed over, and when each left
+    /// for the stack (`datagramHandoffUS`).
+    private var datagramRingIndex: [UInt64] = []
+    private var datagramsHanded: UInt64 = 0
+    fileprivate var handoffLog = DatagramHandoffLog()
     private var datagramRingHead = 0
     private(set) var pacerQueuedBytes = 0
     /// Datagrams sent and not yet landed: payload, and copies still to land.
@@ -458,6 +474,8 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
                 pacingDroppedDatagrams += 1
             }
             datagramRing.append(data)
+            datagramRingIndex.append(datagramsHanded)
+            datagramsHanded &+= 1
             pacerQueuedBytes += data.count
         }
         pump()
@@ -471,16 +489,28 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     /// rust/quic's `pace_update`: the stack pacer's rate from the controller, refilled to now.
     private func stackPacerUpdate() {
         guard stackPacer != nil else { return }
+        stackPacer!.update(nowUS: nowUS, rate: stackRateNow())
+    }
+
+    /// The ceiling QUICTransport sets on the stack's pacer (`gq_set_max_pacing_rate`): the
+    /// engine's pace, at least 16 KB/s.
+    private var stackCeiling: Int { max(paceRate, 16 * 1024) }
+
+    /// The rate `pace_update` sets from the controller now.
+    private func stackRateNow() -> Int {
         let srtt = Int(max(hasRTT ? smoothedRTT : 333_000, 1000))
         let w = cwnd
         let floor = w * 1_000_000 / (2 * srtt)
         let bw = cc.maxBW
         let rate = bw > 0 ? (cc.filled ? bw * 5 / 4 : bw * 289 / 100)
             : (cc.filled ? w * 1_000_000 * 5 / 4 / srtt : w * 1_000_000 * 2 / srtt)
-        stackPacer!.update(nowUS: nowUS, rate: max(rate, floor))
+        return min(max(max(rate, floor), 1), 10_000_000_000, stackCeiling)
     }
 
     private var paceReady: Bool { stackPacer?.ready ?? true }
+    /// QUICTransport's own bucket allows a datagram: with the stack pacing (`--quic-pacer`) it
+    /// steps aside, as QUICTransport's does on one connection.
+    private var swiftTokensReady: Bool { stackPacer != nil || tokens > 0 }
 
     /// A `.pacer` wake at `due` (the earliest one pending wins).
     private func wake(at due: UInt64) {
@@ -503,19 +533,27 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
                 continue
             }
             guard room > reserve, paceReady else { break }
-            if video.hasData, let c = video.nextChunk(payload: Self.streamPayload) {
+            // While video and datagrams both wait, they take turns a packet each (rust/quic's
+            // poll_transmit_app since Wave 1b).
+            let datagramReady = datagramRingHead < datagramRing.count && swiftTokensReady
+            if video.hasData, !(datagramReady && lastWasVideo), let c = video.nextChunk(payload: Self.streamPayload) {
                 sendPacket(.video, item: c, size: video.chunkBytes[c])
+                lastWasVideo = true
                 continue
             }
-            if datagramRingHead < datagramRing.count, tokens > 0 {
+            lastWasVideo = false
+            if datagramRingHead < datagramRing.count, swiftTokensReady {
                 let d = datagramRing[datagramRingHead]
+                let index = datagramRingIndex[datagramRingHead]
                 datagramRingHead += 1
                 if datagramRingHead > 4096 && datagramRingHead * 2 > datagramRing.count {
                     datagramRing.removeFirst(datagramRingHead)
+                    datagramRingIndex.removeFirst(datagramRingHead)
                     datagramRingHead = 0
                 }
+                handoffLog.record(first: index, last: index, atUS: nowUS)
                 pacerQueuedBytes -= d.count
-                tokens -= d.count
+                if stackPacer == nil { tokens -= d.count }
                 let id = nextDatagramID
                 nextDatagramID += 1
                 datagramPayloads[id] = (d, 1)
@@ -526,15 +564,15 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
         }
         let room = cwnd - inFlight, reserve = min(2 * Self.mds, cwnd / 4)
         let datagramsWaiting = datagramRingHead < datagramRing.count
-        if (control.hasData && room <= 0) || ((video.hasData || (datagramsWaiting && tokens > 0)) && room <= reserve) {
+        if (control.hasData && room <= 0) || ((video.hasData || (datagramsWaiting && swiftTokensReady)) && room <= reserve) {
             blockedAtUS = nowUS
         }
-        if datagramsWaiting && tokens <= 0 {
+        if datagramsWaiting && !swiftTokensReady {
             wake(at: nowUS &+ max(1, UInt64(1 - tokens) * 1_000_000 / UInt64(paceRate)))
         }
         if let p = stackPacer, let due = p.releaseAtUS,
            (control.hasData && room > 0 && !p.controlReady)
-            || ((video.hasData || (datagramsWaiting && tokens > 0)) && room > reserve && !p.ready) {
+            || ((video.hasData || (datagramsWaiting && swiftTokensReady)) && room > reserve && !p.ready) {
             wake(at: due)
         }
         armTimer()

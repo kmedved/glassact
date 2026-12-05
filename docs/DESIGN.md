@@ -968,7 +968,11 @@ paint. They blit without advancing `tileSeq` and are never ACKed.
   - Slow start at 2 MB/s. When the final HELLO round trip is ≥ 150 ms,
     start at 32 KB / RTT (floored at 32 KB/s) and shrink the initial bucket
     before the first tile batch. The handshake also seeds the delay baseline
-    on these long paths, before tile traffic can build a queue.
+    on these long paths, before tile traffic can build a queue. The round
+    trip is the lower of the HELLO's and the transport's minimum RTT, and a
+    path sample under 150 ms while still in that slow start lifts the rate
+    to the usual 2 MB/s. With both ends in Wi-Fi power save, every
+    handshake round trip carried a wake (~200 ms on a 37 ms path).
   - Double per growth step until the first backoff; after that, ×1.25.
     Steps wait at least max(200 ms, the tile-path delay EWMA), and growth
     also observes the 400 ms hold after a queue/loss decrease. A LAN still
@@ -978,7 +982,34 @@ paint. They blit without advancing `tileSeq` and are never ACKed.
     two 200 ms windows minus its 10–20 s baseline. A gap longer than both
     recent windows expires the old clean sample. The baseline still ages
     so a route change can be learned.
-  - A standing queue > 60 ms backs off to 0.9 × the measured delivery rate;
+  - **Queue evidence.** A path sample counts toward the queue only if its
+    datagram left once the path was proven awake (`pathSampleEvidence`).
+    That means an ACK for a datagram of its busy stretch had already
+    arrived, or it left 150 ms into the stretch, by which time a wake is
+    over. A busy stretch starts with a batch sent while nothing of ours is
+    in flight (no batch open, nothing in the pacer) and nothing left in the
+    last 50 ms. Its datagram's departure is the transport's own stamp
+    (`datagramHandoffUS`). A batch sent onto an idle path finds a dozing
+    radio, and its whole delay, its minimum too, carries the 10–130 ms wake.
+    On a still desktop that changes once a second, every change read as a
+    building queue, and one reading cut the governor from 2.25 MB/s to its
+    32 KB/s floor. Such a sample still reads a clean path (< 20 ms over the
+    baseline: a wake only adds delay), a queue past 400 ms (no two
+    radios' wakes make one), or anything no higher than the proven samples
+    of the last 2–4 s read over the baseline (the path's jitter, awake or
+    not; that spread ages out with time, not only with the next proven
+    sample). In between it is ignored: it neither cuts nor prompts a
+    decision. In slow start, an ignored sample that trailed a counted one
+    of its busy stretch also holds doubling until its window passes: a
+    queue builds behind a clean head (a 175 ms path's first flight doubled
+    into its own queue, 0.53 → 1.33 s, without it), while a wake delays
+    the head itself, and holding on those kept a LAN in power save at its
+    4 MB/s start for a whole session of typing. The ignored part is at most
+    a round trip or a wake per busy period; a path carrying our datagrams
+    stays one busy period however they bunch.
+  - A standing queue > 60 ms backs off to 0.9 × the measured delivery rate,
+    unless that delivery is at least the rate with no loss in the last
+    second (the link carried the rate: it holds);
     > 200 ms halves the rate, or drops to 0.9 × delivery if that's lower.
     Delivery is a reading of the link only while the governor is the limit,
     so it's measured over the current limited stretch (decisions with
@@ -1003,7 +1034,8 @@ paint. They blit without advancing `tileSeq` and are never ACKed.
 - **Capped** mode is a fixed 25, 50 or 100 Mbit/s (Host › Bandwidth).
 
 **`PaceController`** sets the transport's datagram pacer, 0.25–120 MB/s, from
-ACK-bitmap loss:
+ACK-bitmap loss (under a stack that paces its own packets, the engine's pace
+is the lower of this and the stack's share, below):
 - loss > 10 % moves toward `pace × (1 − loss)`, at most halving;
 - loss ≤ 2 % on a batch of ≥ ~42 ms of the pace (2 MB from the 50 MB/s start
   up) probes up by 1/16. A fixed 2 MB was more than any WAN batch, so a cut
@@ -1024,6 +1056,21 @@ ACK-bitmap loss:
   over the whole batch, a thin pace's burst read the path ~40 ms short.
   Encode ticks wait while the pacer holds more than 20 ms of the pace, and
   never for less than one burst.
+- **The stack's pacer.** rust/quic paces every 1-RTT packet at ~1.25× its
+  bandwidth estimate (2.89× in startup), video ahead of datagrams
+  (`stackPacingRate`). Datagrams get its rate less what video is taking
+  (handed in the last ~50–250 ms), never under a quarter of it, and the
+  engine models departures, batch deadlines and the backlog gate at the
+  lower of that and the loss controller's pace (`datagramPace`), refreshed
+  every tick. At the loss controller's 50 MB/s, a batch's wait behind the
+  stack's pacer read as path delay: on a 15 Mbit/s path the governor cut
+  itself from 44 to 0.08 MB/s. On one connection QUICTransport's own bucket
+  then steps aside, so the stack's pacer alone meters datagrams; two
+  buckets in series beat. Path-delay samples start from when QUICTransport
+  handed each datagram to the stack (`datagramHandoffUS`, a log of runs),
+  so neither its ring nor stream bytes ahead on the stack's pacer read as
+  path; the model above is the fallback. The governor's ceiling stays the
+  loss controller's rate, so the stack keeps the room it needs to measure.
 
 **`VideoRateController`:**
 - Measures drain rate in 250 ms windows.
@@ -1038,7 +1085,10 @@ ACK-bitmap loss:
 - Growth (the probe and the startup ramp) reads the standing queue: the
   minimum SRTT − min RTT over the last 300 ms, or the tile governor's
   standing queue while it is current, whichever is lower. Cuts read no more
-  than the governor's either. On Wi-Fi power save a radio's 20–130 ms wakes
+  than the governor's either. The governor's is a reading only from at
+  least four samples spanning 150 ms, and it goes stale 300 ms after its
+  newest sample was taken (not when it was last passed in), so a reading
+  from before the tiles went quiet bounds nothing. On Wi-Fi power save a radio's 20–130 ms wakes
   keep SRTT over its minimum with no queue at all; a queue that stands
   shows in every reading and in the fastest datagram. On the raw reading,
   a phone hotspot's startup ramp never left 3 Mbit/s on a 15 Mbit/s link.
@@ -1094,7 +1144,9 @@ capture (`ScalePressure`) after any of:
   still capped only by its 3 Mbit/s startup cap (never measured nor pushed
   back on), or the governor deferring in slow start under the bar. What
   arrives then is the host's own rate: on a phone hotspot that halved a
-  3840×2160 capture 6.7 s in, on a 15 Mbit/s link.
+  3840×2160 capture 6.7 s in, on a 15 Mbit/s link. The hold lasts at most
+  10 s of a session: a startup limit that never lifts is the link's answer
+  too (a long thin path can keep the governor in slow start for good).
 - No rule counts a paused second: while the viewer is paused (§4.10) the rung
   isn't evaluated, and a pause or a resume starts every rule over (#144).
 
@@ -1351,16 +1403,23 @@ Negotiation is additive (§12):
     priority, preamble `0x56` `'V'`, bidirectional so older Apple `NWConnectionGroup`
     viewers with 0 uni-stream credit accept it too).
   - Tile records ride RFC 9221 `DATAGRAM` frames on the same connection, paced by
-    the sender token bucket (§4.9: a burst of ~5 ms of the pace, which the host
-    sets from `PaceController` on every move of it or of the tile governor) and
-    gated by `DeliveryRate` congestion window room above the control reserve.
+    rust/quic's pacer with every other 1-RTT packet (QUICTransport's own token
+    bucket, a burst of ~5 ms of the host's pace, steps aside while the stack
+    paces; the legacy datagram tunnel keeps it) and gated by `DeliveryRate`
+    congestion window room above the control reserve. QUICTransport stamps
+    when each datagram left its ring for the stack (§4.9).
   - Underneath, the stack paces its own 1-RTT packets (`rust/quic` `Pacer`, RFC 9002
     §7.7) at `DeliveryRate`'s bandwidth estimate × 2.89 in startup, × 1.25 after, in
     bursts of 4 ms of that rate (16–256 KB). Datagrams and the video stream wait for
     it, and `gq_datagram_room` counts it, so the sender's own queue holds what can't
     leave yet; control borrows up to a burst ahead; ACKs, probes and CONNECTION_CLOSE
     don't wait. Unpaced, a reliable stream left as one window in microseconds, over a
-    thin path's bottleneck buffer (BENCHMARKS, Wave 1 cellular).
+    thin path's bottleneck buffer (BENCHMARKS, Wave 1 cellular). After control,
+    normal streams and datagrams take turns, a packet each, while both have data; the
+    transport pumps its datagram queue before each step's flush (`onBeforeFlush`), so
+    tiles share the releases while a video frame drains instead of waiting it out. A
+    real-time stream (audio) goes between control and those turns: it borrows one packet
+    from the pacer and keeps half of control's window reserve free.
   - Limits: 64 bidirectional streams, 64 MiB of connection data, 24 MiB per stream,
     `maxDatagramFrameSize = 1400` (1200 B default payload until peer params land).
   - Automatic RFC 9001 §6 key updates rotate 1-RTT keys before AES-128-GCM's $2^{23}$
@@ -1518,7 +1577,16 @@ the same inputs give the same outputs.
   `--power-save lo-hi` adds Wi-Fi power save (§6), `--pause-at`/`--pause-s`
   pause the viewer for a stretch, and `--repeat n` plays the trace n times
   as one session; the summary gives the tile governor's rate and its cuts.
-- `synth`: synthetic traces.
+  Between frames of an event-paced trace, the loop ticks the encoder on the
+  last frame at ~30 Hz once frames have stopped for 100 ms and work waits,
+  as the Host app does (`--no-app-drain`: only on frames). `--link-kbit`
+  sets a link under 1 Mbit/s. The summary lists the first 12 still periods'
+  times to exact in order, and when the final settle went quiet: its
+  "exact after the last frame" is checked every 50 ms, and reads "never"
+  when the settle went quiet in between.
+- `synth`: synthetic traces. `--kind switch` is sparse typing, then a
+  full-screen change (an app switch) and 3 s still, repeated: its still
+  periods time each switch.
 - `glassact-bench help` lists the rest.
 
 **`glassact-trace`** inspects and diffs traces.
@@ -2115,8 +2183,11 @@ windows with less work.
   this package never interprets (darko-display's sub-ops live in its own
   package). The sub-op is required: an empty body is malformed (INV-6).
   Released peers skip the type by its length.
-- The darko stream: one host-opened bidirectional stream at Control
-  priority, prefixed `0xDA` (never control's first byte, HELLO `0x01`, nor
+- The darko stream: one host-opened bidirectional stream at real-time
+  priority (rust/quic `StreamPriority::RealTime`: after control, ahead of
+  video and tiles; it borrows one packet from the pacer and keeps half of
+  control's window reserve free), carrying audio only, prefixed `0xDA`
+  (never control's first byte, HELLO `0x01`, nor
   video's `0x56`); the bytes after the preamble belong to darko-display.
   `QUICTransport.sendDarkoStream` opens it lazily and keeps it for the
   connection, reopening after a reset at most `maxDarkoStreams` (4) times:
@@ -2133,7 +2204,7 @@ windows with less work.
   `darkoStreamBacklogBytes` (bytes queued for the transport plus QUIC's
   unsent and awaiting-retransmit bytes, not those in flight), is past the
   cap, so a stalled link sheds fresh packets instead of queueing seconds of
-  stale sound at Control priority. `defaultDarkoAudioMaxUnsentBytes`
+  stale sound ahead of video. `defaultDarkoAudioMaxUnsentBytes`
   (16 KB) is about a second of AAC-ELD at 128 kbit/s. A send must be whole
   messages; the plain `sendDarkoStream(_:)` never drops.
 - The bulk stream: a second host-opened bidirectional stream, prefixed

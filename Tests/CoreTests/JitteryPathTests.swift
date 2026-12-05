@@ -89,4 +89,42 @@ import GlassActTestSupport
         #expect(h.settle())
         #expect(h.canvasMatchesFrame())
     }
+
+    /// A still desktop on Wi-Fi power save: every 500 ms a window-sized
+    /// change (1.2 MB raw, more than the governor's 0.5 MB bucket), drained
+    /// between captures as the Host app does (`drainPendingWhileStatic`: at
+    /// ~30 Hz once captures have been quiet for 100 ms). Each change leaves
+    /// onto an idle path and every sample of it carries the radio's wake: on
+    /// such a desktop one reading cut the governor from 2.25 MB/s to its
+    /// 32 KB/s floor, and the rung halved the capture at 16 s (BENCHMARKS
+    /// 'Wave 1b'). Those samples are no queue evidence now: the rate holds.
+    @Test(arguments: [UInt64(51), 52])
+    func aStillDesktopKeepsItsRate(seed: UInt64) {
+        var rng = SplitMix64(seed: seed)
+        let h = Harness(width: 1024, height: 768, faults: Self.faults(seed: seed))
+        var fired = false
+        h.host.onScalePressureConstrained = { fired = true }
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()
+        #expect(h.settle())
+        var lowest = Int.max
+        for _ in 0..<40 { // 20 s
+            let x = rng.int(0..<(1024 - 640)), y = rng.int(0..<(768 - 480))
+            h.frame.fillRect(x: x, y: y, w: 640, h: 480, &rng)
+            h.encodeFrame(dirtyRects: [DirtyRect(x: x, y: y, width: 640, height: 480)])
+            let changeUS = h.now
+            h.run(untilUS: changeUS + 100_000)
+            while h.now < changeUS + 500_000 {
+                if h.host.stats.lastTickQualifiedTiles > 0 || h.host.pendingRepaintTiles > 0 || h.host.openBatchCount > 0 {
+                    h.encodeFrame()
+                }
+                h.run(untilUS: h.now + 33_000)
+            }
+            lowest = min(lowest, h.host.stats.governorRate)
+        }
+        #expect(lowest >= 1_000_000, "the governor fell to \(lowest) B/s, \(h.host.stats.governorQueueCuts) queue cuts")
+        #expect(h.host.governorIdleSamplesIgnored > 0, "the wakes were there to ignore")
+        #expect(!fired, "the rung stays put")
+        #expect(h.settle() && h.canvasMatchesFrame())
+    }
 }

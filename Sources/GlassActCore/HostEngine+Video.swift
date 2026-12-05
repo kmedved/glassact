@@ -1002,6 +1002,16 @@ extension HostEngine {
         let reveal = revealUnchanged && shown != nil && regionPixels != nil
         var revealBits = reveal ? [UInt8](repeating: 0, count: (grid.count + 7) / 8) : []
         var revealed = 0
+        // `regionPixels` holds the region as of the last capture a tick
+        // serviced (`serviceRegion`, on normal and INV-4-saturated ticks
+        // alike): re-extracted whenever that capture's dirty rects may touch
+        // the region, or damage from skipped ticks (`missedDirty`) is pending,
+        // and found changed. It is older than the screen only by a change no
+        // serviced capture has reported yet (one arriving between the last
+        // tick and a dissolve from `tick`'s quiet timer or a stream reset):
+        // its tiles then read as changed from this baseline on the first look
+        // after (one observation, the churn count's cost; the repaint below
+        // compares against ackedHash, not this, so nothing is stranded).
         // The last region frame is also each region tile's newest observation:
         // it becomes the churn baseline (`lastObservedHash`). Region tiles are
         // never candidates while it lives, so the baseline would otherwise

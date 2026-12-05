@@ -106,20 +106,46 @@ RTT, Wi-Fi power save on the Host) a video frame or keyframe left as a 150–230
 - **Datagrams:** one the pacer holds waits (no `dg_max_wait_us` drop, no zero-delay timer);
   `datagram_room` is at most what the pacer releases now, so the application's queue holds the
   rest, where INV-5's drop-oldest applies and `queuedDatagramBytes` sees it.
+- **Datagrams and normal streams take turns (Wave 1b):** after control, while both have data, one
+  packet in `DATAGRAM_TURN` (2) leads with a datagram. Normal streams packed every packet first,
+  so on a paced path a draining video frame took every release and datagrams waited it out: 0 %
+  of what the Host sent while both waited. Three parts, each needed:
+  - the application pumps its queue before each flush of a step (`RustQUICConnection
+    .onBeforeFlush`), not only after it, or datagrams aren't in the stack when the pacer releases;
+  - `datagram_room` admits only datagrams' turn of what can leave while a normal stream has data,
+    so few wait in `dg_out` between turns;
+  - datagrams the stack took keep their window room: a normal packet has to fit whole above them,
+    or a stream would close the window on one between turns and the window rule would drop it.
+- **Real-time streams (Wave 2):** `StreamPriority::RealTime` (audio) packs after control and
+  ahead of the datagram/normal turns. It borrows at most one packet from the pacer (control borrows
+  a burst), keeps half of control's 2-packet window reserve and all of the datagrams' window room
+  free, is acknowledged like a normal stream (delayed; urgency is the receiver's per-stream setting
+  and a host-opened stream is normal there), and isn't repaired first on a probe. Half the reserve
+  is measured: with none of it audio waited out every power-save ACK hold (p95 58 → 85 ms), with
+  all of it an audio backlog after a stall held control back by up to 150 ms. C API:
+  `gq_open_stream_ex` / `gq_set_stream_priority_ex` with `GQ_PRIORITY_{CONTROL,REALTIME,NORMAL}`.
+- **Normal streams** pack in the order they were opened; `Connection::round_robin` makes them take
+  a packet each, off by default (it costs video a third more frame delay while a bulk transfer
+  runs).
 - **Window floor:** `DeliveryRate`'s window covers at least 500 µs at its estimate
   (`MIN_BDP_RTT_US`). Paced, loopback's min RTT reads 20–110 µs (unpaced bursts had inflated it to
   200–400 µs), while scheduling and ACK batching keep the effective RTT at 0.1–2 ms; without the
   floor a 16.8 MB loopback stream took 0.170 s against 0.152 s unpaced, with it 0.138 s. No WAN
   path is under 500 µs.
-- `gq_path_stats` (pacing rate, burst, paced count, bandwidth, cwnd, in flight, losses) and
-  `gq_set_pacing` are in the C API, additively.
+- `gq_path_stats` (pacing rate, burst, paced count, bandwidth, cwnd, in flight, losses),
+  `gq_set_pacing` and `gq_set_max_pacing_rate` (an application ceiling, e.g. a receiver's buffer
+  on a gigabit LAN; what it holds back doesn't age the bandwidth estimate) are in the C API,
+  additively.
 
 Measured in the simulator's model of the path (`sim::run_wan`, `examples/wan.rs`; 5 seeds, 20 s;
 capacity ±50 % over 10–50 ms epochs, through which a paced 15 Mbit/s stream still loses nothing):
 bottleneck drops 282–836 → 140–400, control p50 / p95 91 / 173 → 77 / 162 ms, video frame p95 387 →
 333 ms, the same goodput. The gate 2 cells are unchanged (flood 1–3 %, 250/500 kB/s) or better (the
 5 MB/s bottleneck loses 0 and 12–15 packets, not 84 and 96–98); a 1 Gbit/s LAN and a real loopback
-flood keep their throughput. Measured and left out: a loss-epoch window clamp, a loss-bounded
+flood keep their throughput. With frames and datagram
+batches at once (Wave 1b, 10 seeds, power save): datagrams' share while both wait 0 → 23 %, their
+delay p50 262 → 84 ms and, queued while a frame drains, p95 721 → 201 ms, none dropped at send;
+frame p95 333 → 378 ms (351 unpaced). Measured and left out: a loss-epoch window clamp, a loss-bounded
 estimate (`bw_lo`), a windowed min RTT and a post-startup window gain of 1.5–1.75 (BENCHMARKS,
 Wave 1).
 

@@ -100,6 +100,12 @@ import GlassActTestSupport
             }
             if matched {
                 completedRounds += 1
+                let (g, pace, cuts, secs) = session.serverQueue.sync {
+                    (host.stats.governorRate, host.stats.datagramPaceRate,
+                     "\(host.stats.governorQueueCuts)/\(host.stats.governorSevereCuts)/\(host.stats.governorLossCuts)",
+                     Date().timeIntervalSince(deadline.addingTimeInterval(-25)))
+                }
+                print("sustained QUIC round \(round): exact after \(String(format: "%.2f", secs)) s, governor \(g) B/s, pace \(pace) B/s, cuts q/s/l \(cuts)")
             } else {
                 break
             }

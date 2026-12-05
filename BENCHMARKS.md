@@ -190,6 +190,7 @@ the numbers and the reasoning.
 
 | idea | verdict | key number | entry |
 |---|---|---|---|
+| Video forms on INV-4-dropped ticks (`formOnSaturatedTick`: the capture's own dirty rects, ≤ 256 tiles hashed, ≥ 32 churning) + a dissolve baseline | kept | hotspot rig with both batches open: motion → region 67–150 ms median (max 1238) → 0; first video shown 1124 → 727 ms (17–20 ms mock); LAN byte-identical | [entry](#video-forms-on-inv-4-dropped-ticks-darko-display-fork-wave-1-2026-12-04) |
 | Video regions over hardware HEVC (P6) | kept | ~60× on a churning region (40.8 MB/s lossless → ~4.5 Mbit/s) | [entry](#p6--video-regions-over-hardware-hevc-2026-08-05) |
 | Software AV1 (libaom) for regions (P6b) | retired 2026-10-10; revisit with hardware AV1 | −34 % bytes vs HEVC on photos at 5K, but no Apple chip through M6 encodes AV1, and loading libaom forced `disable-library-validation` | [feasibility](#av1-software-encode-feasibility-on-m4-2026-08-05), [re-check](#av1-encoder-re-check-libaom-3151-vs-svt-av1-420-2026-10-10) |
 | SVT-AV1 | rejected | ~14 fps low-delay at 5K; screen tools off at fast presets | [entry](#av1-encoder-re-check-libaom-3151-vs-svt-av1-420-2026-10-10) |
@@ -340,6 +341,14 @@ the numbers and the reasoning.
 | Fresh tiles before owed tiles | kept | keystrokes no longer queue behind a dissolve repaint (live spikes were 0.6–1.8 s) | [entry](#fresh-before-owed-admission-video-cap-on-an-unmeasured-queue-2026-09-29) |
 | Tile governor: delivery measured over the limited stretch only; app-limited, a queue it isn't feeding holds the rate (#143) | kept | Wi-Fi power-save loop, typing-cc ×4: rate p50 0.33 → 2.00 MB/s (end 0.062 → 2.00); ide: deferred tiles 9,336 → 1,006 (1,309 with no power save), ×4 53,803 → 27,142; thin-link rig unchanged (224 KB/s on 250) | [entry](#a-jittery-lan-the-tile-governors-ratchet-and-the-rungs-false-scale-down-143-144-2026-11-20) |
 | Resolution rung: capacity only from spans the host was limited throughout; paused seconds not evaluated, a pause or resume restarts the rules (#144) | kept | power-save loop: typing-cc fired at 16.1 s (paused or not), ide at 16.1 s → never; 1 Mbit true positives unchanged (cursor-drag 7.2, scroll-win 8.2, photos 7.2 s) | [entry](#a-jittery-lan-the-tile-governors-ratchet-and-the-rungs-false-scale-down-143-144-2026-11-20) |
+| Stack-side QUIC pacing (`rust/quic` `Pacer`: 2.89× / 1.25× the bandwidth estimate, RFC 9002 §7.7 before one; bursts 4 ms of the rate, 16–256 KB; ACKs, probes exempt, control borrows) + a 500 µs DeliveryRate window floor | kept | measured-path sim (15 Mbit/s, 128 KB buffer, 38 ms, power save, ±50 % rate): drops 282–836 → 140–400, control p50/p95 91/173 → 77/162 ms, same goodput; loopback 100 MB/s flood 0.604 → 0.483 s | [entry](#stack-side-quic-pacing-and-datagrams-taking-turns-with-draining-streams-darko-display-fork-wave-1-2026-12-04) |
+| Datagrams take turns with draining Normal streams on the stack pacer, pumped before each flush (`onBeforeFlush`) | kept | power-save sim: datagram share while a frame drains 0 → 23 %, its p95 721 → 201 ms; frame p95 333 → 378 ms | [entry](#stack-side-quic-pacing-and-datagrams-taking-turns-with-draining-streams-darko-display-fork-wave-1-2026-12-04) |
+| Stack pacer: cwnd clamp on burst-loss rounds; 10 s windowed min RTT; post-startup window gain 1.5–1.75; turns without the pre-flush pump | rejected | drops −0–13 %; 40–405 drops after a route change; goodput −3.8 / −7.8 % under power save; no effect | [entry](#stack-side-quic-pacing-and-datagrams-taking-turns-with-draining-streams-darko-display-fork-wave-1-2026-12-04) |
+| Cellular rig: `--quic-sender` (the stack's sender), `--power-save-host`, `--quic-pacer`, synth `typing`/`desk` | kept | reproduces the hotspot's false rung at 6.2 s (3/3); `InProcLink` doesn't | [entry](#a-cellular-rig-the-hotspot-path-and-a-sender-like-the-shipping-stacks-darko-display-fork-2026-12-04) |
+| WAN pacing on the Host: the datagram burst ~5 ms of the pace (32–256 KB); the pace floor 2× the governor (≤ 10 MB/s); under the stack pacer, one pacer (the host's pace as its ceiling) and the datagrams' share of it; path samples from each datagram's handoff | kept | hotspot-quic loss 0.8–8 → 0.0–0.2 %; `ethernet-quic desk vt` no collapse to 0.08 MB/s; LAN rows identical | [entry](#wan-pacing-on-the-host-bursts-that-scale-with-the-pace-one-pacer-departure-stamps-and-which-path-samples-are-queue-evidence-darko-display-fork-wave-1-2026-12-05) |
+| Tile governor: a path sample is queue evidence only once its busy stretch proved the path awake; an ignored one holds slow start only behind a counted head; no cut while delivery kept up | kept | power-save desk and switch rows: governor 0.03–0.16 → 2.0–16 MB/s, rung 16–17 s → never; lan-ps typing unchanged; 175 ms GovernorTests −22 % late rate (first flight 852 ms, bar 1,000) | [entry](#wan-pacing-on-the-host-bursts-that-scale-with-the-pace-one-pacer-departure-stamps-and-which-path-samples-are-queue-evidence-darko-display-fork-wave-1-2026-12-05) |
+| Rung and video evidence: hold the capacity rules while only the host's startup limits bound it (≤ 10 s a session); video growth on a 300 ms minimum or the tile path's standing queue; RECEIVED queued only on a standing queue | kept | hotspot-quic video rung 6.2 s (3/3) → never; `PowerSaveRungTests` 6 s → never; true positives 5.2–8.2 s unchanged, high-RTT thin rows fire 6.2–14.2 s | [entry](#wan-pacing-on-the-host-bursts-that-scale-with-the-pace-one-pacer-departure-stamps-and-which-path-samples-are-queue-evidence-darko-display-fork-wave-1-2026-12-05) |
+| A real-time stream priority for the audio lane (`StreamPriority::RealTime`: after control, one packet of pacer borrow, half of control's reserve) | kept | power-save sim: audio p95 58 → 69 ms, control unchanged; audio no longer takes control's whole reserve after a stall (up to 150 ms of control delay in 2/10 seeds) | [entry](#a-real-time-priority-for-the-audio-lane-darko-display-fork-wave-2-2026-12-05) |
 | Rung counts only seconds with a new link reading | rejected | the same fixes cover #144; on the 1 Mbit cursor-drag true positive it fired 7.2 → 9.2 s (the rig's reports come in bursts) | [entry](#a-jittery-lan-the-tile-governors-ratchet-and-the-rungs-false-scale-down-143-144-2026-11-20) |
 | No span across a gap of > 1 s between the viewer's reports | rejected | the 1 Mbit cursor-drag true positive went 7.2 → 17.2 s: on a thin link bytes can land in bursts more than a second apart | [entry](#a-jittery-lan-the-tile-governors-ratchet-and-the-rungs-false-scale-down-143-144-2026-11-20) |
 | Datagram pacing, then adaptive pace | kept | 6 loopback rounds ~28 s → ~11 s with 0 lost | [pacing](#datagram-pacing-burst-loss-at-the-viewers-receive-buffer-2026-09-27), [adaptive](#adaptive-datagram-pacing-2026-09-27), [cold start](#cold-start-phantom-loss-stale-send-stamps--pacer-overflow-2026-09-27) |
@@ -399,6 +408,245 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### A real-time priority for the audio lane (darko-display fork, Wave 2) (2026-12-05)
+
+The `0xDA` darko stream (audio only) ran at Control priority, so after a
+stall audio could take control's window reserve. rust/quic now has
+`StreamPriority::RealTime` (`gq_open_stream_ex`, `GQ_PRIORITY_*`): after
+control, ahead of video and tiles; it borrows one packet from the pacer,
+keeps half of control's 2-packet window reserve free, gets delayed ACKs and
+isn't probe-repaired. QUICTransport opens the darko stream at it.
+
+`sim::run_wan` (10 seeds × 20 s; audio 100 packets/s × 200 B with DTX, beside
+video, tiles and control), Control → RealTime: power save, audio p50/p95
+34.5/58.1 → 37.5/69.4 ms (a Normal stream: 91.7/293), control 62/143 →
+61/142 ms; ±50 % rate variability, audio 41.6/92.1 → 44.8/94.8 ms; frame p95
+and tile share and delay unchanged on every path. How much reserve
+RealTime may use was measured: none, audio p95 85 ms; all of it (Control
+today), control delayed up to 150 ms after a 1.5 s stall in 2 of 10 seeds;
+half, as kept. Normal-stream round-robin (video beside a 2 MB bulk
+transfer: bulk 6.1 → 3.2 s, video frame p95 +35 %) is built and off.
+
+### WAN pacing on the Host: bursts that scale with the pace, one pacer, departure stamps, and which path samples are queue evidence (darko-display fork, Wave 1) (2026-12-05)
+
+Live on the hotspot (see the rig entry) the rung halved a 3840×2160 capture
+6.7 s in on a 15 Mbit/s link, and the tile governor sat at its 32 KB/s
+floor. Causes, in the code: tile datagrams left in fixed 256 KB bursts; the
+pace couldn't go under 10 MB/s (5× the link); the backlog limit divided
+before multiplying (0 under 1 MB/s); video sat at its 3 Mbit/s startup cap,
+since its ramp needed a raw queue reading under 30 ms that power-save jitter
+never gave; RECEIVED called every span queued; and, once rust/quic paced
+(the stack pacing entry), the engine still modelled departures at its own
+50 MB/s pace, so waiting behind the stack read as path delay. Under it all,
+content that changes once a second on a power-save path collapsed the
+governor: each change left onto an idle path, every sample carried the
+radio's wake, and one building-queue reading cut 2.25 MB/s to the floor.
+
+**The changes:**
+- The datagram burst is ~5.2 ms of the pace, 32–256 KB (256 KB at 50 MB/s);
+  the loss controller's floor follows the governor (2×, capped at the old
+  10 MB/s); its probe threshold is ~42 ms of the pace; batches match the
+  controller by generation, not by rate.
+- Under the stack's pacer, datagrams leave at the lower of the loss
+  controller's pace and what video leaves them of the stack's rate (never
+  under a quarter of it); the governor's ceiling follows that share; on one
+  connection QUICTransport's own bucket steps aside and the host's pace is
+  the stack's ceiling (`gq_set_max_pacing_rate`); RustQUIC's `onBeforeFlush`
+  pumps the ring before each flush.
+- Path samples run from each datagram's actual handoff to the stack.
+- A sample is queue evidence only once its busy stretch proved the path
+  awake (an ACK came back, or 150 ms passed). One that isn't still counts if
+  it reads clean, over 400 ms, or within the awake spread (what proven
+  samples read lately; it ages with time). An ignored sample holds slow
+  start only when it trails a counted one in the same stretch (a queue
+  builds behind a clean head; a wake delays the head).
+- A building-queue reading doesn't cut while delivery kept up with the rate.
+  A high-RTT start inflated by wakes lifts on the first short sample.
+- Video growth reads a 300 ms minimum of its queue, or the tile path's
+  standing queue (≥ 4 samples over ≥ 150 ms, fresh by the tick's clock); a
+  raw reading ≥ 150 ms is a queue regardless. RECEIVED is queued only on a
+  standing queue (or a raw one with video backed up).
+- The rung holds its capacity rules while only the host's own startup
+  limits bound what it sent, at most 10 s a session; bar and window
+  unchanged.
+
+**Rig** (`/tmp/darko-wave1/bench-hotspot.sh`, `QUIC_EXTRA=--quic-pacer`, M5 Max,
+synth 3840×2160; baseline with the app's drain ticks, which the rig now
+mirrors → after):
+
+| row | rung | governor p10 / p50 MB/s | bottleneck loss |
+|---|---|---|---|
+| hotspot-quic video, tiles | 3/3 at 6.2 s (no drain) → 0/3 | 0.37 / 1.68 → 2.37 / 2.38 | 0.0 |
+| hotspot-quic desk, tiles | 2/3 at 17.2 s → 0/3 | 0.05 / 0.16 → 2.36 / 2.36 | 0.1 → 0.2 % |
+| hotspot-quic switch, tiles | 0/1 | 0.28 / 0.87 → 2.18 / 2.43 | 0.0 |
+| lan-quic-ps switch, tiles | 1/1 at 16.2 s (no drain) → 0/1 | 0.03 / 0.03 → 2.00 / 8.00 | 0.0 |
+| lan-ps desk, tiles | never | 5.00 / 6.25 → 8.00 / 16.00 | — |
+| lan, every trace | never | identical | — |
+
+Against the branch point with no drain ticks, hotspot-quic bottleneck loss
+was 0.8–8 % and is 0.0–0.2 %. On the QUIC-model rows with video the
+governor now reads the datagram share video leaves (0.2–0.9 MB/s p50 on a
+15 Mbit/s link) where the unpaced baseline read 40–48 MB/s it could never
+send. Switches (12 keystrokes, then a full-screen change; ms to exact each
+time): lan-quic-ps `1650 1200 550 750 800 650` → `650 150 150 100 100 50`;
+hotspot-quic `450 1300 1150 1100 900 800` → `400 850 850 950 950 850`.
+True positives unchanged (5.2–8.2 s); new rows at handshake RTT ≥ 150 ms
+fire at 6.2–11.2 s (1 Mbit/s) and 7.2–14.2 s (0.3 Mbit/s,
+`--link-kbit`). `PowerSaveRungTests` (15 Mbit/s, radio dozing): old logic
+fired the rung at 6 s, new never; video passes 4 Mbit/s in < 3 s.
+GovernorTests: the 700 ms rows identical or +9 % rate; the thin link
+351 KB/s; the 175 ms row −22 % late rate, first flight 529 → 852 ms (bar
+1,000) — its one round trip of blindness per busy period. The typing golden
+is byte-identical; the mixed golden sends 87 more datagrams (+1 %), the
+start-up hold on 7 samples trailing a clean head under 20–80 ms jitter,
+canvas byte-identical.
+
+**Known:** `hotspot typing mock` (InProcLink) seed 3 now collapses as seed 1
+does at the baseline (deferrals from the owed-pass cap count as "the
+limit"; a stretch can stay proven across gaps longer than the awake hold);
+`hotspot-quic typing mock` seed 1 fires the rung at 26.2 s (the mock
+codec's multi-megabyte frames, as #144's tabs-and-mock row; vt never).
+Rejected: pacing at a multiple of the governor from the first batch (no
+fewer drops, slower LAN slow start); stretches by departure gaps alone
+(broke the 700 ms path); dropping unproven samples with no growth hold
+(175 ms first flight 1.33 s); holding growth after slow start too (the
+spinner's governor never re-grew); corroboration at 0.9× the rate (thin link
+12 % over); the governor's queue estimate for RECEIVED (tiles-only true
+positive 9.2 → 19.2 s); counting only bucket exhaustion as "the limit"
+(fixes the mock seeds, halves the mixed golden's governor).
+
+### Video forms on INV-4-dropped ticks (darko-display fork, Wave 1) (2026-12-04)
+
+Live on a phone hotspot (Host on Wi-Fi in power save) both tile batches sat
+open while ACKs waited for radio wakes, and an INV-4-dropped tick never
+formed a region (no hashes): motion went out later as lossless tiles. Now a
+dropped tick forms one by the normal churn rule on a bounded look
+(`formOnSaturatedTick`, §4.6): only the capture's own dirty-rect tiles, at
+most 256 hashed (evenly sampled), at least 32 of them churning against both
+their last observed and their ACKed hash. Nil-rect ticks (the app's static
+drain) aren't looked at. A dissolve records each region tile's last frame
+as its observed baseline, so an owed repaint isn't churn. The two-open-batch
+limit is unchanged; `HostStats.videoSaturatedForms` counts these.
+
+`glassact-bench replay --mode loop --trace bursts1440.scap --repeat 3
+--static-drain --link-mbit 15 --link-buffer-ms 70 --power-save 20-130
+--quic-sender --power-save-host 20-130 --latency 17-20|35-45 --video mock|vt`,
+seeds 1–5, M5 Max, 2560×1440 (scroll bursts while an 8-tile panel keeps
+batches flowing; a private bench patch, `/tmp/darko-wave1/video`). Bursts
+whose first motion capture found both slots open:
+
+| profile | motion → region before (median / max) | after | first video shown (median) |
+|---|---|---|---|
+| 17–20 ms one-way, mock | 67 / 233 ms | 0 | 1124 → 727 ms |
+| 17–20 ms one-way, vt | 150 / 167 ms | 0 | 901 → 579 ms |
+| 35–45 ms one-way, mock | 100 / 1238 ms | 0 | 2589 → 1437 ms |
+| 35–45 ms one-way, vt | 133 / 300 ms | 0 | 1660 → 1247 ms |
+
+Regions formed and dissolved: identical counts in every run. Tile bytes
+−2 to −22 %; video bytes +18–21 % on the 35–45 profiles (a few more motion
+frames through a gate that passes 3–32 a run). All settle byte-exact; LAN
+(2–4 ms) and the video, spinner and mixed controls are byte-identical.
+Cost: a look 0.2 ms at 1440p, 0.3 ms at 5K; the dissolve baseline ≤ 3.7 ms at
+5K once per dissolve. Rejected: sampling nil-rect ticks (85 % of looks at
+5K, all on a still screen); a baseline of 0 instead of hashing (the rule
+reads 0 as churn); extrapolating sampled churn (looser than the rule).
+Tests: `SaturatedFormationTests`.
+
+### Stack-side QUIC pacing, and datagrams taking turns with draining streams (darko-display fork, Wave 1) (2026-12-04)
+
+On the hotspot path `RustQUICConnection.flush()` looped `gq_poll_transmit`,
+so a reliable stream (video, keyframes) left as a whole window in
+microseconds, over a bottleneck that holds ~128 KB. The stack now paces its
+own 1-RTT ack-eliciting packets (`recovery::Pacer`):
+- at DeliveryRate's estimate × 2.89 in startup and × 1.25 after, or RFC 9002
+  §7.7's N × cwnd / srtt before an estimate, never under cwnd / (2·srtt);
+- in bursts of 4 ms of that rate, 16–256 KB; the timer wakes at half a burst;
+- ACK-only packets, probes, CONNECTION_CLOSE and Initial/Handshake are
+  exempt; control borrows up to a burst ahead;
+- `datagram_room` counts the pacer, so the transport's ring holds the
+  backlog; DeliveryRate's window covers at least 500 µs (loopback);
+- `gq_path_stats` (pace, burst, bandwidth, window, in flight, loss) and
+  `gq_set_pacing` / `gq_set_max_pacing_rate`.
+
+Then (1b) datagrams starved: Normal streams filled every packet before
+datagrams, and QUICTransport pumped its ring only after each flush, so
+while a video frame drained the tiles got 0 % of the sends and their wait
+read as network queue. Now, after control, video and datagrams alternate a
+packet each while both wait; the transport pumps before each step's flush
+(`onBeforeFlush`); `datagram_room` admits only the datagrams' turn; accepted
+datagrams keep their window room.
+
+`sim::run_wan` (rust/quic): a 60 Mbit/s Wi-Fi hop, then 15 Mbit/s with a
+128 KB drop-tail buffer, 38 ms RTT, power-save ACK holds of 20–130 ms; the
+app writes 150–400 KB frames every 250 ms, 40 × 1150 B datagrams every
+100 ms and 100 B of control every 50 ms. Unpaced → paced (5 seeds × 20 s):
+
+| scenario | drops | goodput kB/s | control p50/p95 ms | frame p95 ms |
+|---|---|---|---|---|
+| steady + power save | 0–44 → 0–41 | 1437 → 1435 | 75/160 → 65/150 | 351 → 329 |
+| ±50 % rate, 10–50 ms epochs | 282–836 → 140–400 | 1478 → 1480 | 91/173 → 77/162 | 387 → 333 |
+| ±75 % | 1136–2087 → 941–1307 | 1460 → 1457 | 93/184 → 81/166 | 456 → 372 |
+| half-rate step-down, ±50 % | 357–801 → 210–373 | 1306 → 1314 | 96/188 → 84/180 | 535 → 507 |
+| 1.5 s stall, ±50 % | 419–760 → 215–441 | 1389 → 1390 | 96/798 → 82/753 | 412 → 337 |
+
+Turns (10 seeds × 20 s, power save): datagram share while both wait 0 →
+23 %, datagram p50 262 → 84 ms, p95 while a frame drains 721 → 201 ms,
+delivery 98.7 → 99.5 %, frame p95 333 → 378 ms (unpaced 351; the sim skips
+whole frames newest-wins, 82 → 167 of ~800). ±50 % variability: share 0 →
+28 %, p95 525 → 171 ms. Gate-2 cells unchanged (the 5 MB/s bottleneck loses
+84 → 0 packets at 0 % loss); a simulated 125 MB/s LAN keeps 95.5 MB/s, its
+datagrams 9 → 4 ms, 2 MB frames 17 → 28 ms. Real-UDP loopback
+(`examples/loopflood`, 5 reps): a 100 MB/s datagram flood 0.604 → 0.483 s,
+a 16.8 MB stream 0.152 → 0.138 s (paced without the 500 µs window floor:
+0.857 s, since pacing removed the self-queueing that had held min RTT at
+200–400 µs).
+
+Measured and rejected: a cwnd clamp to 0.75 × inflight on ≥ 10 % loss rounds
+(drops −0 to −13 %); keeping lossy rounds' samples out of the filter (no
+effect); a BBRv2-style loss bound (drops −36 % at ±75 % but goodput −2.3 %;
+the next lever if live loss persists); a 10 s windowed min RTT (+14 %
+goodput after a route change, but 40–405 drops); a post-startup window gain
+of 1.75 / 1.5 (goodput −3.8 / −7.8 % under power save: ACK aggregation needs
+the headroom); turns without the pre-flush pump (no effect); 1-in-3/4/6
+turns (worse datagram delay, more wakes).
+
+### A cellular rig: the hotspot path and a sender like the shipping stack's (darko-display fork) (2026-12-04)
+
+Live on a phone hotspot (Viewer: MacBook Air on cellular; Host: Mac Studio
+on Wi-Fi; Tailscale, 1280 B MTU) the link carried 15 Mbit/s of paced UDP at
+0 % loss, lost 0 % of 16–128 KB bursts and 21–28 % of 256 KB ones, and idled
+at 56–62 ms RTT over a 35 ms minimum (the Studio's power save). Chrome
+Remote Desktop held ~5 Mbit/s there; Darko's governor sat at its floor for
+15+ s and the rung halved a 3840×2160 capture 6.7 s in.
+
+**The rig.** `replay --mode loop` on synthetic 3840×2160 traces (`synth
+--kind typing|desk|panel|spinner|video`, seed 1; none of the reference
+traces are on these Macs). Hotspot: `--link-mbit 15 --link-buffer-ms 70
+--latency 17-20 --power-save 20-130` (`--latency` is one-way per datagram,
+so a 37 ms base RTT; 70 ms of buffer is 131 KB, drop-tail). `InProcLink`
+lets video wait for room at the bottleneck, so it never drops and its
+backlog is measured at once, and gives datagrams no congestion window. New
+`--quic-sender` models the stack's sender instead: one DeliveryRate window
+(ported from `rust/quic`) for control, video and datagrams, every packet
+drop-tail at the bottleneck, stream loss found and resent as RFC 9002 does,
+video in flight not counted as backlog, an in-order path. Also new:
+`--power-save-host` (the Host's radio), `--quic-cwnd-kb`, `--quic-pacer`
+(rust/quic's pacer), and the summary's pace rate, bottleneck loss, regions
+formed/dissolved and the rung's time and reason.
+`/tmp/darko-wave1/bench-hotspot.sh <bench> <out>` runs 138 jobs in ~7 min, 8
+at a time on an M5 Max: hotspot and hotspot with the QUIC model, both
+without power save, the 1 Mbit/s true positives, LAN with and without power
+save, and the golden run.
+
+**At the branch point:** hotspot `InProcLink` loses 22–67 % of datagrams on
+busy traces; with the QUIC model and power save on both radios the video
+trace sent as tiles fires the rung at 6.2 s on all three seeds ("the viewer
+received 0.6–4.0 Mbit/s while the path was queued"), and desk's governor
+sits at 0.03 MB/s and fires at 16–18 s, even on a LAN with power save (the
+#143 class). True positives fire at 5.2–8.2 s. Not reproduced: video held
+at its 3 Mbit/s startup cap (synthetic frames backlog and get measured;
+`PowerSaveRungTests` covers it) and the live region churn.
 
 ### Present blit in spans, and no idle display-link hops (darko-display fork) (2026-12-03)
 

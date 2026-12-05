@@ -10,7 +10,7 @@ private let loopOnlyFlags = ["drop", "dup", "reorder", "latency", "seed", "video
                              "fault-decode", "fault-reset", "fault-dissolve", "check-pictures",
                              "no-check-pictures", "fault-reset-untold", "decoder", "chroma", "score-rgb-every",
                              "power-save", "power-save-idle-ms", "pause-at", "pause-s", "repeat",
-                             "quic-sender", "quic-cwnd-kb", "power-save-host", "quic-pacer"]
+                             "quic-sender", "quic-cwnd-kb", "power-save-host", "quic-pacer", "link-kbit", "no-app-drain"]
 
 let replayCommand = Command(
     name: "replay",
@@ -24,6 +24,8 @@ let replayCommand = Command(
         .span("latency", "<lo-hi>", "loop: one-way latency range in ms, e.g. 20-80 (default 0-0)"),
         .int("seed", "<n>", 0...Int.max, "loop: fault RNG seed (default 1)"),
         .int("link-mbit", "<n>", 1...10_000, "loop: a thin link — everything the host sends shares one n Mbit/s bottleneck (default none)"),
+        .int("link-kbit", "<n>", 64...10_000_000, "loop: --link-mbit in kbit/s, for links under 1 Mbit/s (plane Wi-Fi's 300)"),
+        .bool("no-app-drain", "loop: no drain ticks between frames (by default, as the Host app, the encoder ticks on the last frame at ~30 Hz once frames have stopped for 100 ms and it still has work)"),
         .int("link-buffer-ms", "<n>", 1...60_000, "loop: the bottleneck's buffer, as time at its rate (default 2000, airline Wi-Fi depth)"),
         .span("power-save", "<lo-hi>", "loop: Wi-Fi power save on the Viewer's downlink — after --power-save-idle-ms with nothing arriving, the next packet waits lo-hi ms for the radio to wake (a jittery path with no bottleneck; the modeled RTT sees it)"),
         .int("power-save-idle-ms", "<n>", 1...10_000, "loop, --power-save: how long the radio stays awake after a packet (default 50)"),
@@ -91,8 +93,11 @@ let replayCommand = Command(
             if opts.has("count-allocs") {
                 throw UsageError(message: "--count-allocs only applies to --mode encode", command: opts.command)
             }
-            if opts.has("quic-sender") && !opts.has("link-mbit") {
+            if opts.has("quic-sender") && !opts.has("link-mbit") && !opts.has("link-kbit") {
                 throw UsageError(message: "--quic-sender needs --link-mbit (its bottleneck)", command: opts.command)
+            }
+            if opts.has("link-mbit") && opts.has("link-kbit") {
+                throw UsageError(message: "--link-mbit or --link-kbit, not both", command: opts.command)
             }
             if let flag = ["quic-cwnd-kb", "power-save-host", "quic-pacer"].first(where: { opts.has($0) }), !opts.has("quic-sender") {
                 throw UsageError(message: "--\(flag) only applies with --quic-sender", command: opts.command)

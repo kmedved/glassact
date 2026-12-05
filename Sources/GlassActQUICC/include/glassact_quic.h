@@ -108,12 +108,28 @@ bool gq_rtt(const gq_conn_t *conn, uint64_t *smoothed_us, uint64_t *min_us);
 bool gq_path_stats(const gq_conn_t *conn, gq_path_stats_t *out);
 /// The stack paces its 1-RTT packets by default; false sends as the congestion window allows.
 void gq_set_pacing(gq_conn_t *conn, bool enabled);
+/// A ceiling on the stack's pacing rate (bytes/s), e.g. from the host's loss-based pace on a
+/// gigabit LAN where 1.25 × the bandwidth estimate can outrun the viewer's UDP receive buffer.
+/// 0 removes it; values under 16 KB/s count as 16 KB/s. Data the ceiling holds back doesn't age
+/// the bandwidth estimate.
+void gq_set_max_pacing_rate(gq_conn_t *conn, uint64_t bytes_per_s);
 size_t gq_local_cid(const gq_conn_t *conn, uint8_t *out);
 bool gq_peek_dcid(const uint8_t *pkt, size_t pkt_len, size_t local_cid_len,
                   uint8_t *dcid_out, size_t *dcid_len, bool *is_initial);
 
 bool gq_open_stream(gq_conn_t *conn, bool bidi, bool control_priority, uint64_t *stream_id_out);
 void gq_set_stream_priority(gq_conn_t *conn, uint64_t stream_id, bool control_priority);
+/// Stream priorities for the `_ex` calls. Control: first, may use the whole window and borrow a
+/// pacer burst, ACKed at once. RealTime (audio): after control, ahead of normal streams and
+/// datagrams, keeps control's window reserve, borrows at most one packet from the pacer, ACKed as
+/// a normal stream. Normal (video, bulk): take turns with each other and with datagrams.
+#define GQ_PRIORITY_CONTROL 0u
+#define GQ_PRIORITY_REALTIME 1u
+#define GQ_PRIORITY_NORMAL 2u
+/// `gq_open_stream` with a `GQ_PRIORITY_*`; false for an unknown priority.
+bool gq_open_stream_ex(gq_conn_t *conn, bool bidi, uint8_t prio, uint64_t *stream_id_out);
+/// `gq_set_stream_priority` with a `GQ_PRIORITY_*`; false (and no change) for an unknown one.
+bool gq_set_stream_priority_ex(gq_conn_t *conn, uint64_t stream_id, uint8_t prio);
 void gq_stream_write(gq_conn_t *conn, uint64_t stream_id, const uint8_t *data, size_t len);
 void gq_stream_finish(gq_conn_t *conn, uint64_t stream_id);
 void gq_stream_reset(gq_conn_t *conn, uint64_t stream_id, uint64_t error);

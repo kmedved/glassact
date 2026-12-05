@@ -54,11 +54,15 @@ import GlassActTestSupport
         #expect(got * 100 >= count * 70, "delivered \(got)/\(count)")
     }
 
-    /// A thin pace is kept (a phone hotspot's, `PaceController` at 2× a
-    /// 1 MB/s governor): the instant burst is ~5 ms of the pace, 32 KB here,
-    /// and the rest leaves at the pace. With the old fixed 256 KB burst this
-    /// whole 230 KB batch left at once, into a bottleneck that buffers ~128 KB.
-    @Test func aThinPaceSpreadsTheBatch() throws {
+    /// With rust/quic pacing its own packets (one connection, the default),
+    /// QUICTransport's bucket steps aside (two buckets in series beat) and
+    /// the host's pace becomes the stack's ceiling (`gq_set_max_pacing_rate`):
+    /// a 2 MB/s pace (`PaceController` at 2× a 1 MB/s governor) spreads a
+    /// 230 KB batch over ~100 ms on loopback, through the stack's pacer and
+    /// its 16 KB minimum burst. Every datagram arrives, and the transport
+    /// stamps when each left for the stack (`datagramHandoffUS`), in order and
+    /// as spread: what the engine's path-delay samples measure from.
+    @Test func theHostsPaceCapsTheStacksPacer() throws {
         let (identity, fingerprint) = try QUICLoopbackTests.makeTestIdentity()
         let received = Atomic<Int>(0)
         let lastAt = Mutex<Date?>(nil)
@@ -82,6 +86,7 @@ import GlassActTestSupport
         }
         let pace = 2_000_000, count = 200
         session.host.setDatagramPaceRate(bytesPerSecond: pace)
+        Thread.sleep(forTimeInterval: 0.05) // the ceiling reaches the stack on its queue
         let payload = Data(repeating: 0xCD, count: min(1150, session.host.maxDatagramSize))
         let start = Date()
         session.host.sendDatagrams([Data](repeating: payload, count: count))
@@ -91,11 +96,21 @@ import GlassActTestSupport
         }
         let got = received.load(ordering: .relaxed)
         let spreadS = lastAt.withLock { $0 }.map { $0.timeIntervalSince(start) } ?? 0
-        let bytes = count * payload.count
-        let paced = Double(bytes - DatagramPacing.burstBytes(bytesPerSecond: pace)) / Double(pace)
+        let paced = Double(count * payload.count - 16 * 1024) / Double(pace)
         #expect(got == count, "delivered \(got)/\(count)")
-        // ~99 ms at the pace; well under it would mean a bigger burst, well
-        // over it a bucket that loses what it earned between wakes.
-        #expect(spreadS >= paced * 0.8 && spreadS < paced * 3, "spread \(spreadS) s, paced \(paced) s")
+        #expect(session.host.stackPacingRate != nil, "rust/quic paces 1-RTT packets by default")
+        #expect(spreadS >= paced * 0.7 && spreadS < paced * 3, "spread \(spreadS) s, paced \(paced) s")
+        var first: UInt64?, previous: UInt64 = 0
+        for index in UInt64(0)..<UInt64(count) {
+            guard let t = session.host.datagramHandoffUS(index: index) else {
+                Issue.record("no handoff stamp for datagram \(index)")
+                return
+            }
+            #expect(t >= previous)
+            if first == nil { first = t }
+            previous = t
+        }
+        let stampedS = Double(previous - (first ?? previous)) / 1e6
+        #expect(stampedS >= paced * 0.7, "handoffs span \(stampedS) s: the stack's pacer, not the ring, spaced them")
     }
 }

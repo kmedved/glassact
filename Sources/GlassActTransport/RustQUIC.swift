@@ -627,6 +627,12 @@ final class RustQUICConnection: @unchecked Sendable {
     var onStreamData: ((_ streamID: UInt64, _ data: Data) -> Void)?
     var onStreamFinished: ((_ streamID: UInt64, _ wasReset: Bool) -> Void)?
     var onDatagram: ((_ data: Data) -> Void)?
+    /// A step of the connection (input processed, or its timer fired) is about to flush: hand
+    /// the stack what it may take now (`datagramRoom`) without flushing, so it leaves in this
+    /// flush and shares the pacer's release with the streams (rust/quic takes turns, a packet
+    /// each). Pumped only after the flush, datagrams found every release already spent on a
+    /// draining video frame. Must not call `flush()`.
+    var onBeforeFlush: (() -> Void)?
     var onAfterStep: (() -> Void)?
 
     private init(
@@ -847,6 +853,12 @@ final class RustQUICConnection: @unchecked Sendable {
         gq_set_pacing(raw, enabled)
     }
 
+    /// A ceiling on the stack's pacing rate (bytes/s; 0: none, at least 16 KB/s).
+    func setMaxPacingRate(bytesPerSecond: UInt64) {
+        guard let raw else { return }
+        gq_set_max_pacing_rate(raw, bytesPerSecond)
+    }
+
     // MARK: - Stream & datagram operations
 
     func openStream(bidi: Bool, controlPriority: Bool) -> UInt64? {
@@ -859,6 +871,18 @@ final class RustQUICConnection: @unchecked Sendable {
     func setStreamPriority(_ streamID: UInt64, controlPriority: Bool) {
         guard let raw else { return }
         gq_set_stream_priority(raw, streamID, controlPriority)
+    }
+
+    /// The stack's send priorities (`GQ_PRIORITY_*`): control first, then
+    /// real-time (one packet of pacer borrow, half of control's window
+    /// reserve left free), then normal streams taking turns with datagrams.
+    enum StreamPriority: UInt8 { case control = 0, realTime = 1, normal = 2 }
+
+    func openStream(bidi: Bool, priority: StreamPriority) -> UInt64? {
+        guard let raw else { return nil }
+        var id: UInt64 = 0
+        guard gq_open_stream_ex(raw, bidi, priority.rawValue, &id) else { return nil }
+        return id
     }
 
     func writeStream(_ streamID: UInt64, data: Data) {
@@ -1041,6 +1065,7 @@ final class RustQUICConnection: @unchecked Sendable {
         onStreamData = nil
         onStreamFinished = nil
         onDatagram = nil
+        onBeforeFlush = nil
         onAfterStep = nil
         if let raw {
             self.raw = nil
@@ -1061,6 +1086,8 @@ final class RustQUICConnection: @unchecked Sendable {
         }
         guard self.raw != nil else { return }
         drainStreamsAndDatagrams()
+        guard self.raw != nil else { return }
+        onBeforeFlush?()
         guard self.raw != nil else { return }
         flush(nowUS: nowUS)
         guard self.raw != nil else { return }
@@ -1157,6 +1184,8 @@ final class RustQUICConnection: @unchecked Sendable {
         scheduledDeadlineUS = .max
         let now = MonotonicClock.nowUS
         gq_on_timeout(raw, now)
+        onBeforeFlush?()
+        guard self.raw != nil else { return }
         flush(nowUS: now)
         guard self.raw != nil else { return }
         onAfterStep?()

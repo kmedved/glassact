@@ -174,6 +174,9 @@ public final class HostEngine: @unchecked Sendable {
         /// the controller's input on resolution.
         var paceRate = 0
         var paceGeneration = 0
+        /// Its first datagram's index among all the transport was handed
+        /// (`datagramHandoffUS`).
+        var firstDatagramIndex: UInt64 = 0
         var byteSize = 0
         var dgramCnt = 0
         var confirmed: [Bool] = []
@@ -1004,7 +1007,15 @@ public final class HostEngine: @unchecked Sendable {
                     // rebuilding its canvas.)
                     if nowUS > helloSentUS, !linkCarriedOver {
                         updateSRTT(sample: nowUS - helloSentUS)
-                        governor.start(roundTripUS: nowUS - helloSentUS, nowUS: nowUS)
+                        // The governor's start reads the path's length: the
+                        // transport's minimum RTT bounds it where it has one.
+                        // One round trip can carry a dozing radio's wake each
+                        // way: with both ends in power save the HELLO took
+                        // ~300 ms on a 37 ms path, and the governor opened at
+                        // 32 KB a round trip (0.16 MB/s) on 15 Mbit/s.
+                        let roundTripUS = min(nowUS - helloSentUS,
+                                              transport.transportRTT.map { max($0.minUS, 1) } ?? .max)
+                        governor.start(roundTripUS: roundTripUS, nowUS: nowUS)
                     }
                     lastPingUS = nowUS
                     if hostNotice != HostNotice.none { sendControl(.hostNotice(code: hostNotice)) }
@@ -1460,7 +1471,9 @@ public final class HostEngine: @unchecked Sendable {
         guard state == .running else { return }
         // The video controller reads the tile path's standing queue too
         // (§4.9): its per-datagram minimum sees through power-save jitter.
-        videoRate.notePathQueue(governor.standingQueueUS(nowUS: lastControlNowUS), nowUS: nowUS)
+        if let standing = governor.standingQueue(nowUS: nowUS) {
+            videoRate.notePathQueue(standing.queueUS, sampledAtUS: standing.sampledAtUS)
+        }
         // Paused: viewer invisible — ship nothing at all. Changed pixels
         // still differ from the ACKed map and re-qualify on resume (INV-4's
         // argument); the active region idles un-dissolved.
@@ -1481,6 +1494,7 @@ public final class HostEngine: @unchecked Sendable {
         // 1,431 datagrams die on the host, and the adaptive pace reads them
         // as viewer loss and halves itself. Waiting for the backlog to drain
         // sends fresher pixels no later.
+        applyPace(nowUS: nowUS) // the stack's rate moves per ACK
         let pacerBacklogged = transport.pacesDatagrams
             && transport.queuedDatagramBytes > Self.pacerBacklogLimitBytes(pace: transportPace)
         guard openBatchCount < 2 && !pacerBacklogged else {
@@ -1590,10 +1604,9 @@ public final class HostEngine: @unchecked Sendable {
         // freshness (the INV-4 property, applied per tile). Deferrals still
         // count as pending work (lastTickQualifiedTiles) so settle knows the
         // canvas hasn't converged.
-        governor.adapt(nowUS: nowUS,
-                       ceiling: transport.pacesDatagrams ? pace.rate : SendGovernor.maxAutoRate)
+        governor.adapt(nowUS: nowUS, ceiling: governorCeiling)
         governor.refill(nowUS: nowUS, limit: rateLimit)
-        applyPace()
+        applyPace(nowUS: nowUS)
         stats.governorRate = governor.rate(rateLimit)
         stats.governorQueueCuts = governor.queueCuts
         stats.governorSevereCuts = governor.severeCuts
@@ -1881,6 +1894,9 @@ public final class HostEngine: @unchecked Sendable {
             batchBytes += size
         }
         let queuedAhead = transport.queuedDatagramBytes
+        let nothingInFlight = openBatchCount == 0 && queuedAhead == 0
+        let firstDatagramIndex = datagramsHanded
+        datagramsHanded &+= UInt64(outgoingDatagrams.count)
         transport.sendDatagrams(outgoingDatagrams) // one handoff per batch
         outgoingDatagrams.removeAll(keepingCapacity: true)
 
@@ -1901,6 +1917,8 @@ public final class HostEngine: @unchecked Sendable {
             : 0
         batches[slot].paceRate = transport.pacesDatagrams ? transportPace : 0
         batches[slot].paceGeneration = pace.generation
+        batches[slot].firstDatagramIndex = firstDatagramIndex
+        noteStretch(firstIndex: firstDatagramIndex, sendUS: batches[slot].sendTimeUS, nothingInFlight: nothingInFlight)
         batches[slot].byteSize = batchBytes
         batches[slot].dgramCnt = dgramCnt
         batches[slot].confirmed.removeAll(keepingCapacity: true)
@@ -1972,9 +1990,19 @@ public final class HostEngine: @unchecked Sendable {
     var pace = PaceController()
     /// The pace last handed to the transport (`applyPace`; 0 before).
     var paceApplied = 0
-    /// The pace the transport runs at: the last one handed to it, else its
+    /// The pace datagrams actually leave at (`applyPace`; 0 before): the
+    /// loss controller's, or what the transport's stack pacer leaves them if
+    /// that's lower.
+    var paceModeled = 0
+    /// The pace the engine models departures at (batch deadlines, path-delay
+    /// samples, the pacer-backlog gate): `paceModeled`, else the transport's
     /// starting pace.
-    var transportPace: Int { paceApplied > 0 ? paceApplied : DatagramPacing.bytesPerSecond }
+    var transportPace: Int { paceModeled > 0 ? paceModeled : DatagramPacing.bytesPerSecond }
+    /// Video bytes handed to the transport per second (EWMA over ~50 ms
+    /// steps): video goes through a stack pacer ahead of datagrams.
+    var videoSendRate = 0
+    var videoSendSampleUS: UInt64 = 0
+    var videoSendSampleBytes = 0
     /// The host's model of the transport's pacer, a GCRA as InProcLink's: the
     /// theoretical arrival time of the next byte (host send-stamp clock).
     var paceTATUS: UInt64 = 0
@@ -1999,6 +2027,93 @@ public final class HostEngine: @unchecked Sendable {
     }
     /// When the tile governor last deferred tiles (0: never).
     var lastGovernorDeferUS: UInt64 = 0
+
+    // MARK: Queue evidence (§4.9)
+
+    /// A Wi-Fi radio stays awake this long after traffic (the rig's
+    /// power-save model: 50 ms); departures closer than this are one busy
+    /// stretch.
+    static let awakeHoldUS: UInt64 = 50_000
+    /// A dozing radio wakes within this of the traffic that woke it (the
+    /// live hotspot: 20–130 ms): after this much continuous sending, the
+    /// path is awake whether or not an ACK came back yet. A round trip
+    /// longer than this (a 700 ms path) waits no longer for proof.
+    static let wakeBoundUS: UInt64 = 150_000
+    /// Datagrams handed to the transport so far (`datagramHandoffUS`'s index).
+    var datagramsHanded: UInt64 = 0
+    /// Path samples the governor ignored as no queue evidence (telemetry).
+    public var governorIdleSamplesIgnored: Int { governor.idleSamplesIgnored }
+    /// Recent ACKs that confirmed something new: the highest datagram index
+    /// each confirmed, and when it arrived (a ring, oldest overwritten).
+    var ackLogIndex = [UInt64](repeating: 0, count: 256)
+    var ackLogUS = [UInt64](repeating: 0, count: 256)
+    var ackLogNext = 0
+
+    func noteAckArrival(maxIndex: UInt64, nowUS: UInt64) {
+        ackLogIndex[ackLogNext] = maxIndex
+        ackLogUS[ackLogNext] = max(nowUS, 1)
+        ackLogNext = (ackLogNext + 1) % ackLogUS.count
+    }
+
+    /// Busy stretches (§4.9): one starts with a batch sent while nothing of
+    /// ours is in flight (no batch open, nothing in the pacer) and nothing
+    /// left in the last `awakeHoldUS`. Their first datagrams' indices and
+    /// send times, oldest overwritten.
+    var stretchStartIndex = [UInt64](repeating: .max, count: 64)
+    var stretchStartUS = [UInt64](repeating: 0, count: 64)
+    var stretchNext = 0
+    var lastDepartureUS: UInt64 = 0
+
+    /// A batch whose first datagram is `firstIndex` goes out at `sendUS`.
+    func noteStretch(firstIndex: UInt64, sendUS: UInt64, nothingInFlight: Bool) {
+        // The datagram before it: when it left (`nothingInFlight`: it has).
+        let previousUS = firstIndex == 0 ? nil : transport.datagramHandoffUS(index: firstIndex - 1) ?? lastDepartureUS
+        if nothingInFlight, previousUS.map({ sendUS > $0 &+ Self.awakeHoldUS }) ?? true {
+            stretchStartIndex[stretchNext] = firstIndex
+            stretchStartUS[stretchNext] = max(sendUS, 1)
+            stretchNext = (stretchNext + 1) % stretchStartUS.count
+        }
+        lastDepartureUS = sendUS
+    }
+
+    /// Can a sample from `batch`'s datagram `d`, which left at `departUS`,
+    /// show a queue we're feeding? Only once its busy stretch has proven the
+    /// path awake: an ACK for one of the stretch's datagrams arrived before
+    /// it left, or it left `wakeBoundUS` into the stretch (a wake is over by
+    /// then). A batch sent onto an idle path finds the radio asleep, and its
+    /// delay carries the 10–130 ms wake; so does every datagram behind it
+    /// until the radio is awake, and with both ends in power save its ACK can
+    /// wait for a second one. On a still desktop that changes once a second,
+    /// every change read as a building queue and one reading cut the
+    /// governor from 2.25 MB/s to its 32 KB/s floor (0.9 × a delivery rate
+    /// measured across the idle gaps). The ignored part is at most one round
+    /// trip or one wake per busy period, and a path carrying our datagrams
+    /// stays one busy period however its departures bunch (two batches per
+    /// round trip on a 700 ms path). Also its stretch (the first datagram's
+    /// index; `.max` before any).
+    func pathSampleEvidence(index: UInt64, departUS: UInt64) -> (stretch: UInt64, proven: Bool) {
+        // Its stretch: the latest start at or before it.
+        var start = UInt64.max, startUS: UInt64 = 0
+        for i in 0..<stretchStartIndex.count where stretchStartIndex[i] != .max && stretchStartIndex[i] <= index
+            && (start == .max || stretchStartIndex[i] > start) {
+            start = stretchStartIndex[i]
+            startUS = stretchStartUS[i]
+        }
+        guard start != .max else { return (start, true) }
+        let leftUS = transport.datagramHandoffUS(index: start) ?? startUS
+        if departUS >= leftUS &+ Self.wakeBoundUS { return (start, true) }
+        for i in 0..<ackLogUS.count where ackLogUS[i] != 0 && ackLogUS[i] <= departUS && ackLogIndex[i] >= start {
+            return (start, true)
+        }
+        return (start, false)
+    }
+    /// The stretch whose unproven sample first counted, and that sample's
+    /// datagram: an ignored sample behind it in the same stretch is a queue
+    /// building behind a clean head (it holds slow start; a wake delays the
+    /// head itself).
+    var countedStretch = UInt64.max
+    var countedStretchIndex: UInt64 = 0
+
     /// Encode ticks are skipped while the pacer holds more than this much
     /// sending time (at the current pace) — a new batch waits ≤ ~20 ms —
     /// and never for less than one instant burst at it: a thin pace's
@@ -2011,17 +2126,70 @@ public final class HostEngine: @unchecked Sendable {
 
     /// Couples the transport's pace to the tile governor (§4.9,
     /// `PaceController`): the loss controller keeps to its floor at the
-    /// governor's current rate, and the transport paces at `pace(governorRate:)`.
-    /// Engine queue; after every governor or loss-controller move.
-    func applyPace() {
+    /// governor's current rate. Datagrams leave at that pace, or at what the
+    /// transport's own stack pacer leaves them if that's lower
+    /// (`stackPacingRate`: rust/quic meters every 1-RTT packet at ~1.25× its
+    /// bandwidth estimate, video and datagrams taking turns), and the engine
+    /// models their departures at that (`paceModeled`). Modeled at the loss
+    /// controller's 50 MB/s instead, a batch's wait behind the stack's pacer
+    /// read as path delay: on a 15 Mbit/s path's QUIC model the governor cut
+    /// itself from 44 to 0.08 MB/s. The transport is handed the loss
+    /// controller's pace: its own pacer, or under the stack (whose rate grows
+    /// per ACK, ×2.89 a round in its startup) the stack's ceiling, never the
+    /// share, which a tick-old reading would hold a cold-start paint under.
+    /// Engine queue; every tick, and after every governor or loss-controller
+    /// move.
+    func applyPace(nowUS: UInt64) {
         guard transport.pacesDatagrams else { return }
         let governorRate = governor.rate(rateLimit)
         pace.follow(governorRate: governorRate)
-        let rate = pace.pace(governorRate: governorRate)
-        guard rate != paceApplied else { return }
-        paceApplied = rate
-        transport.setDatagramPaceRate(bytesPerSecond: rate)
-        stats.datagramPaceRate = rate
+        let stack = transport.stackPacingRate
+        if stack != nil { noteVideoSendRate(nowUS: nowUS) }
+        let set = pace.pace(governorRate: governorRate)
+        let modeled = Self.datagramPace(lossPace: set, stackPacingRate: stack, videoSendRate: videoSendRate)
+        paceModeled = modeled
+        stats.datagramPaceRate = modeled
+        guard set != paceApplied else { return }
+        paceApplied = set
+        transport.setDatagramPaceRate(bytesPerSecond: set)
+    }
+
+    /// What datagrams leave at: the loss controller's pace, or, under a
+    /// stack that paces its packets, the share video leaves datagrams of the
+    /// stack's rate (at least a quarter; rust/quic alternates the two) if
+    /// that's lower. (The transport is handed the loss controller's pace
+    /// either way: under the stack it's the stack's ceiling.)
+    static func datagramPace(lossPace: Int, stackPacingRate: Int?, videoSendRate: Int) -> Int {
+        guard let stack = stackPacingRate, stack > 0 else { return lossPace }
+        return min(lossPace, max(stack / 4, stack - max(videoSendRate, 0)))
+    }
+
+    /// The governor's ceiling: the loss controller's rate, and under a stack
+    /// that paces its own packets no more than the share it leaves
+    /// datagrams (that rate carries the stack's own probing gain, 1.25–2.89×
+    /// its estimate, so it doesn't hold the stack's measurement down). Over
+    /// it, a quarter-second bucket waits in the transport: on 15 Mbit/s the
+    /// governor reached 8 MB/s against 2.4, and 2 MB batches waited a second.
+    var governorCeiling: Int {
+        guard transport.pacesDatagrams else { return SendGovernor.maxAutoRate }
+        guard let stack = transport.stackPacingRate, stack > 0 else { return pace.rate }
+        return Self.datagramPace(lossPace: pace.rate, stackPacingRate: stack, videoSendRate: videoSendRate)
+    }
+
+    /// `videoSendRate` from `stats.videoBytesSent`.
+    private func noteVideoSendRate(nowUS: UInt64) {
+        if videoSendSampleUS == 0 || nowUS < videoSendSampleUS {
+            videoSendSampleUS = nowUS
+            videoSendSampleBytes = stats.videoBytesSent
+            return
+        }
+        let elapsed = nowUS - videoSendSampleUS
+        guard elapsed >= 50_000 else { return }
+        let sample = Int(UInt64(max(0, stats.videoBytesSent - videoSendSampleBytes)) &* 1_000_000 / elapsed)
+        // A step over 250 ms is stale history: start from the sample.
+        videoSendRate = elapsed > 250_000 ? sample : (videoSendRate * 3 + sample) / 4
+        videoSendSampleUS = nowUS
+        videoSendSampleBytes = stats.videoBytesSent
     }
     /// Extra caps bits for the outgoing HELLO (the app sets geometryFinal
     /// after applying a handshake geometry request).

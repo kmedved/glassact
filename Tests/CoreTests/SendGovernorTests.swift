@@ -368,4 +368,147 @@ import Testing
         for _ in 0..<50 { g.settle(batchBytes: 1_000 * 100, tilesSent: 1_000) } // 100 B per tile
         #expect(g.admissionEstimate < before && g.admissionEstimate >= 256, "estimate tracks reality, floored")
     }
+
+    // MARK: Queue evidence (Wave 1b)
+
+    /// A sample that can't show a queue we're feeding (its datagram left
+    /// before the path was proven awake) neither cuts nor grows when it reads
+    /// 20–400 ms over the baseline: a dozing radio's wake reads just so. It
+    /// still reads a clean path, and past `idleQueueSevereUS` a queue.
+    @Test func unprovenSamplesNeitherCutNorGrow() {
+        var g = SendGovernor()
+        var t: UInt64 = 0
+        for _ in 0..<8 { t += 25_000; g.notePathDelay(10_000, nowUS: t) } // baseline 10 ms
+        let rate = g.autoRate
+        // A still desktop's changes, each onto a dozing radio: 60–130 ms wakes.
+        for k in 0..<40 {
+            t += 500_000
+            g.noteDeferred()
+            g.notePathDelay(10_000 + UInt64(60_000 + (k % 8) * 10_000), nowUS: t, evidence: false)
+            g.adapt(nowUS: t, ceiling: G.maxAutoRate)
+        }
+        #expect(g.autoRate == rate, "wakes moved the rate: \(rate) → \(g.autoRate)")
+        #expect(g.queueCuts == 0 && g.idleSamplesIgnored == 40)
+        // The same readings as evidence cut it.
+        var h = SendGovernor()
+        t = 0
+        for _ in 0..<8 { t += 25_000; h.notePathDelay(10_000, nowUS: t) }
+        for _ in 0..<4 {
+            t += 500_000
+            h.noteDeferred()
+            h.notePathDelay(10_000 + 100_000, nowUS: t)
+            h.adapt(nowUS: t, ceiling: G.maxAutoRate)
+        }
+        #expect(h.queueCuts > 0)
+        // Unproven but clean: counts. Unproven past 400 ms: a queue.
+        var c = SendGovernor()
+        t = 0
+        for _ in 0..<8 { t += 25_000; c.notePathDelay(10_000, nowUS: t) }
+        c.notePathDelay(12_000, nowUS: t + 25_000, evidence: false)
+        c.notePathDelay(10_000 + G.idleQueueSevereUS + 50_000, nowUS: t + 50_000, evidence: false)
+        #expect(c.idleSamplesIgnored == 0)
+        #expect(c.queueDelayUS == 0, "the window's minimum is the clean one")
+    }
+
+    /// An ignored sample that trailed a counted one of its busy stretch holds
+    /// slow start too: dropping only the readings that show a queue would
+    /// leave the clean ones, and slow start doubled into the first flight's
+    /// queue on them (a 175 ms path's first flight 0.53 → 1.33 s). One at a
+    /// stretch's head is a wake, and doesn't: holding on those kept a LAN in
+    /// power save at 4 MB/s through a session of typing.
+    @Test func anUnprovenQueueHoldsGrowth() {
+        func grows(trailing: Bool) -> Bool {
+            var g = SendGovernor()
+            var t: UInt64 = 0
+            for _ in 0..<8 { t += 25_000; g.notePathDelay(10_000, nowUS: t) }
+            let rate = g.autoRate
+            t += 25_000
+            g.notePathDelay(10_000, nowUS: t, evidence: false)               // clean, counted
+            g.notePathDelay(10_000 + 80_000, nowUS: t + 1, evidence: false,  // ignored, in the window
+                            trailing: trailing)
+            g.noteDeferred()
+            g.adapt(nowUS: t + 300_000, ceiling: G.maxAutoRate)
+            #expect(g.idleSamplesIgnored == 1)
+            return g.autoRate > rate
+        }
+        #expect(!grows(trailing: true), "grew past a queue building behind a clean head")
+        #expect(grows(trailing: false), "a wake at a stretch's head held slow start")
+    }
+
+    /// The awake spread an unproven sample is judged against is the proven
+    /// samples' of the last 2–4 s by the clock, not by the last proven one:
+    /// after 20 s without one, a 150 ms reading from the last busy spell let
+    /// every wake count as a queue.
+    @Test func theAwakeSpreadAgesWithTime() {
+        var g = SendGovernor()
+        var t: UInt64 = 0
+        for _ in 0..<8 { t += 25_000; g.notePathDelay(10_000, nowUS: t) }  // baseline 10 ms
+        t += 25_000
+        g.notePathDelay(10_000 + 150_000, nowUS: t)                          // a proven 150 ms queue
+        let soon = g.notePathDelay(10_000 + 120_000, nowUS: t + 1_000_000, evidence: false)
+        #expect(soon, "within the spread a second later: counts")
+        let later = g.notePathDelay(10_000 + 120_000, nowUS: t + 5_000_000, evidence: false)
+        #expect(!later, "5 s later the spread is gone: a wake")
+        #expect(g.idleSamplesIgnored == 1)
+    }
+
+    /// A building reading while the link carried the whole rate (no loss) is
+    /// no reason to cut: it holds.
+    @Test func aBuildingQueueTheLinkCarriedHolds() {
+        var g = SendGovernor(fastLinkStart: true) // 8.4 MB/s
+        var t: UInt64 = 1_000_000
+        g.notePathDelay(10_000, nowUS: t)
+        // The governor limits and the link delivers 12 MB/s: a delivery
+        // reading (≥ 100 ms of it) before the queue shows.
+        for _ in 0..<6 {
+            t += 25_000
+            g.noteDelivered(300_000, nowUS: t)
+            g.noteDeferred()
+            g.notePathDelay(10_000, nowUS: t)
+            g.adapt(nowUS: t, ceiling: G.fastStartRate) // held at 8.4 MB/s
+        }
+        let rate = g.autoRate
+        for _ in 0..<30 { // an 80 ms queue while it still carries 12 MB/s
+            t += 25_000
+            g.noteDelivered(300_000, nowUS: t)
+            g.noteDeferred()
+            g.notePathDelay(10_000 + 80_000, nowUS: t)
+            g.adapt(nowUS: t, ceiling: G.fastStartRate) // held at 8.4 MB/s
+        }
+        #expect(rate * 10 < 12_000_000 * 9, "the setup: \(rate) under 0.9 × delivery")
+        #expect(g.queueCuts == 0 && g.queueHolds > 0, "cuts \(g.queueCuts), holds \(g.queueHolds)")
+        #expect(g.autoRate == rate)
+    }
+
+    /// The standing queue the video controller may read (`standingQueue`):
+    /// only a window of at least four samples spanning 150 ms, and only while
+    /// its newest sample is two windows old at most by the caller's clock.
+    @Test func theStandingQueueIsAReadingOnlyWhilePopulatedAndCurrent() {
+        var g = SendGovernor()
+        g.notePathDelay(10_000, nowUS: 1_000_000)
+        #expect(g.standingQueue(nowUS: 1_000_000) == nil, "one sample is no minimum")
+        for k in 1...5 { g.notePathDelay(10_000, nowUS: 1_000_000 + UInt64(k) * 40_000) }
+        let reading = g.standingQueue(nowUS: 1_200_000)
+        #expect(reading?.sampledAtUS == 1_200_000 && reading?.queueUS == 0)
+        #expect(g.standingQueue(nowUS: 1_200_000 + 2 * G.recentWindowUS + 1) == nil, "stale by the tick's clock")
+    }
+
+    /// A long handshake round trip starts the governor at 32 KB a round
+    /// trip; a path sample showing the path is short lifts it to the usual
+    /// start (both radios in power save: each handshake round trip carried
+    /// a wake, ~200 ms on a 37 ms path).
+    @Test func aShortSampleLiftsAHighRTTStart() {
+        var g = SendGovernor()
+        g.start(roundTripUS: 200_000, nowUS: 1_000_000)
+        #expect(g.autoRate == 160_000)
+        g.notePathDelay(180_000, nowUS: 1_200_000)
+        #expect(g.autoRate == 160_000, "still long")
+        g.notePathDelay(40_000, nowUS: 1_300_000)
+        #expect(g.autoRate == G.initialAutoRate)
+        // A real long path never sees a short sample: it keeps the start.
+        var p = SendGovernor()
+        p.start(roundTripUS: 700_000, nowUS: 1_000_000)
+        for k in 1...20 { p.notePathDelay(700_000 + UInt64(k) * 1_000, nowUS: 1_000_000 + UInt64(k) * 50_000) }
+        #expect(p.autoRate == G.initialWindowBytes * 1_000_000 / 700_000)
+    }
 }

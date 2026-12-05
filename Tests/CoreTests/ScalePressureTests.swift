@@ -354,7 +354,7 @@ import GlassActTestSupport
             let wakeUS = Double.random(in: 0..<1, using: &rng) < dozing
                 ? Double.random(in: 20_000...130_000, using: &rng) : Double.random(in: 0...3_000, using: &rng)
             smoothedUS = smoothedUS * 7 / 8 + (queueUS + wakeUS) / 8
-            c.notePathQueue(UInt64(queueUS), nowUS: now)
+            c.notePathQueue(UInt64(queueUS), sampledAtUS: now)
             c.observe(nowUS: now, backlogBytes: Int(backlog), networkQueueUS: UInt64(smoothedUS))
             noteLimited(now) // the governor defers tiles every tick
             if c.allowsFrame(backlogBytes: Int(backlog)) {
@@ -434,8 +434,10 @@ import GlassActTestSupport
     }
 
     /// A second the evidence can't measure the link holds the capacity rules:
-    /// it neither counts nor resets them.
-    @Test func unmeasurableSecondsHold() {
+    /// it neither counts nor resets them — for at most `maxHeldSeconds` of a
+    /// session. A startup limit that never lifts (a long thin path keeping
+    /// the governor in slow start under the bar) is the link's answer too.
+    @Test func unmeasurableSecondsHoldForAWhile() {
         var p = ScalePressure()
         var video = 0
         func second(measurable: Bool) -> Bool {
@@ -445,9 +447,17 @@ import GlassActTestSupport
                                 videoLastDrainBytesPerSecond: 30_000, linkCapacityBytesPerSecond: 300_000 / 8,
                                 pixels: ScalePressureTests.capture, measurable: measurable)
         }
-        for _ in 0..<30 { #expect(!second(measurable: false)) }
         for _ in 0..<(ScalePressure.thinVideoSeconds - 1) { #expect(!second(measurable: true)) }
-        #expect(!second(measurable: false), "held, not counted")
+        for _ in 0..<(ScalePressure.maxHeldSeconds - 1) { #expect(!second(measurable: false), "held, not counted") }
         #expect(second(measurable: true), "the held streak completes")
+
+        p = ScalePressure() // a link the host's startup limits never stop explaining
+        var fired: Int?
+        for s in 1...30 where fired == nil {
+            if second(measurable: false) { fired = s }
+        }
+        #expect(fired == ScalePressure.maxHeldSeconds + ScalePressure.thinVideoSeconds,
+                "held \(ScalePressure.maxHeldSeconds) s, then counted: \(fired.map { "\($0) s" } ?? "never")")
+        #expect(p.heldSeconds == ScalePressure.maxHeldSeconds)
     }
 }

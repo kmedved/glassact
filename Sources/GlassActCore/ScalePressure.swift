@@ -38,7 +38,11 @@
 /// host allowed itself, not what the link carries: on a phone hotspot
 /// (15 Mbit/s, Wi-Fi power-save jitter on the Host) video sat at its
 /// 3 Mbit/s startup cap, the readings read under the 4 Mbit/s bar, and the
-/// rung halved a Retina capture 6.7 s in. Such seconds hold the streaks.
+/// rung halved a Retina capture 6.7 s in. Such seconds hold the streaks,
+/// for at most `maxHeldSeconds` of a session: a startup limit that never
+/// lifts is the link's answer too (on a long thin path the governor starts
+/// at 32 KB a round trip, under the bar, and a queue of 20–60 ms neither
+/// grows nor cuts it, so it can stay in slow start for good).
 ///
 /// Seconds while the viewer is paused (hidden or covered: PAUSE_HINT,
 /// §4.10) aren't evaluated, and a pause or a resume starts every rule over
@@ -69,6 +73,9 @@ struct ScalePressure {
     private var thinLinkStreakS = 0
     private var prevAckSampleUS: UInt64 = 0
     private var prevVideoMeasurements = 0
+    /// Seconds held as unmeasurable so far (`measurable`), session-long.
+    private(set) var heldSeconds = 0
+    static let maxHeldSeconds = 10
 
     /// A pause or a resume (§4.10): every rule starts over. The readings'
     /// counters are kept, so only evidence that arrives from here on counts.
@@ -89,6 +96,14 @@ struct ScalePressure {
                              videoLastDrainBytesPerSecond: Int, linkCapacityBytesPerSecond: Int = 0,
                              pixels: Int, measurable: Bool = true) -> Bool {
         guard !constrained else { return false }
+        var measurable = measurable
+        if !measurable {
+            if heldSeconds < Self.maxHeldSeconds {
+                heldSeconds += 1
+            } else {
+                measurable = true
+            }
+        }
         if ackSampleUS != prevAckSampleUS {
             prevAckSampleUS = ackSampleUS
             severeStreakS = ackDelayUS > severeAckDelayUS ? severeStreakS + 1 : 0

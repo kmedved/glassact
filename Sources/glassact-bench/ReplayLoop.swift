@@ -30,12 +30,15 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     let width = reader.header.width
     let height = reader.header.height
     let link: any ReplayLink
+    // The bottleneck's rate (bytes/s): --link-mbit, or --link-kbit for under 1 Mbit/s.
+    let hasLink = opts.has("link-mbit") || opts.has("link-kbit")
+    let linkRate = opts.has("link-kbit") ? opts.int("link-kbit", 2000) * 1000 / 8 : opts.int("link-mbit", 2) * 1_000_000 / 8
     // --link-mbit: one bottleneck for everything the host sends (tile
     // datagrams, video, control), with a deep buffer, as on airline Wi-Fi.
     // --quic-sender: the Host's sends into it shaped as the shipping QUIC
     // stack shapes them (ReplayLink.swift).
     if opts.has("quic-sender") {
-        let rate = opts.int("link-mbit", 2) * 1_000_000 / 8
+        let rate = linkRate
         let bufferMS = opts.int("link-buffer-ms", 2000)
         let hostWake = opts.span("power-save-host")
         if hostWake != nil { faults.powerSaveIdleUS = UInt64(opts.int("power-save-idle-ms", 50)) * 1000 }
@@ -45,8 +48,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                               stackPaces: opts.has("quic-pacer"))
     } else {
         let inProc = InProcLink(faults: faults)
-        if opts.has("link-mbit") {
-            let rate = opts.int("link-mbit", 2) * 1_000_000 / 8
+        if hasLink {
+            let rate = linkRate
             let bufferMS = opts.int("link-buffer-ms", 2000)
             inProc.bottleneck = .init(bytesPerSecond: rate, bufferBytes: rate * bufferMS / 1000)
         }
@@ -342,6 +345,12 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             }
         }
     }
+    // The app's drain while captures are quiet (HostController.drainPendingWhileStatic): once no
+    // frame has come for 100 ms and the engine still has deliverable work, it ticks the encoder on
+    // the last frame (full scan) at ~30 Hz. Event-paced traces (desk, typing) leave a deferred
+    // change waiting for the next frame otherwise, 500 ms on desk. Set once frames flow;
+    // --no-app-drain turns it off (the rig before Wave 1b).
+    var appDrainTick: ((UInt64) -> Void)?
     func drive(untilUS: UInt64) {
         var t = link.nowUS
         while t < untilUS {
@@ -351,6 +360,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             if videoFaults.active { videoFaultsTick() }
             timed(&timings.viewerTick) { viewer.tick(nowUS: link.nowUS) }
             timed(&timings.hostTick) { host.tick(nowUS: link.nowUS) }
+            appDrainTick?(link.nowUS)
             if timeline && t >= nextTimelineUS {
                 nextTimelineUS = t + 1_000_000
                 print("  t=\(t / 1_000_000)s video \(viewer.overlayVisibleTileCount) region \(host.activeVideoRegionCount) "
@@ -376,7 +386,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             }
             if sampling && !host.contentPaused && t >= nextPaceSampleUS {
                 nextPaceSampleUS = t + 100_000
-                paceSamples.append(link.datagramPaceRate)
+                // What datagrams leave at: the engine's pace, the stack's share where that's lower.
+                paceSamples.append(host.stats.datagramPaceRate)
             }
             if link.bottleneckShape != nil && t >= nextBacklogSampleUS {
                 nextBacklogSampleUS = t + 10_000
@@ -416,6 +427,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     let stillGapUS: UInt64 = 500_000
     var exactAfterUS: [UInt64] = []
     var stillPeriods = 0
+    var stillPeriodLog: [UInt64?] = [] // the first 12, in order (nil: not exact within it)
     func viewerExact() -> Bool {
         guard viewer.overlayVisibleTileCount == 0 else { return false }
         return viewer.withCanvas { canvas in
@@ -433,16 +445,35 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             return
         }
         stillPeriods += 1
+        var exactUS: UInt64?
         while link.nowUS < untilUS {
             if viewerExact() {
-                exactAfterUS.append(link.nowUS - stillSinceUS)
+                exactUS = link.nowUS - stillSinceUS
+                exactAfterUS.append(exactUS!)
                 break
             }
             drive(untilUS: min(untilUS, link.nowUS + 50_000))
         }
+        if stillPeriodLog.count < 12 { stillPeriodLog.append(exactUS) }
         drive(untilUS: untilUS)
     }
     var lastFeedUS = link.nowUS
+    var lastDrainTickUS: UInt64 = 0
+    var drainTicks = 0
+    if !opts.has("no-app-drain") {
+        appDrainTick = { now in
+            guard frames > 0, !host.contentPaused, now &- lastFeedUS > 100_000, now &- lastDrainTickUS > 33_000,
+                  host.stats.lastTickQualifiedTiles > 0 || host.pendingRepaintTiles > 0 || host.openBatchCount > 0
+            else { return }
+            lastDrainTickUS = now
+            drainTicks += 1
+            let e0 = DispatchTime.now().uptimeNanoseconds
+            lastFrame.withUnsafeBytes { raw in
+                host.encodeTick(frame: raw, bytesPerRow: width * 4, dirtyRects: nil, captureTimestampUS: now, nowUS: now)
+            }
+            timings.hostEncode &+= DispatchTime.now().uptimeNanoseconds &- e0
+        }
+    }
 
     // --pause-at s: the Viewer's window hides at that point of the trace
     // (PAUSE_HINT 1, §4.10) for --pause-s seconds of virtual time, then shows
@@ -502,10 +533,14 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     }
 
     sampling = false
+    appDrainTick = nil // the settle ticks on its own
     // §7 settle: keep ticking the encoder on the final frame until quiescent.
     var settled = false
     var sinceEncodeMS = 16
     var finalExactUS: UInt64?
+    // When the settle went quiet (exactness is checked every 50 ms: a settle
+    // that goes quiet first reads "never" however fast it was).
+    var settledAfterUS: UInt64?
     for _ in 0..<(opts.int("settle-s", 60) * 1000) {
         if finalExactUS == nil && frames > 0 && (link.nowUS - lastFeedUS) % 50_000 < 1_000 && viewerExact() {
             finalExactUS = link.nowUS - lastFeedUS
@@ -520,6 +555,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                 && !host.keyframeInFlight
                 && link.pendingDatagramCount == 0 {
                 settled = true
+                settledAfterUS = link.nowUS - lastFeedUS
                 break
             }
         }
@@ -647,18 +683,24 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         paceSorted.isEmpty ? "-" : String(format: "%.2f", Double(paceSorted[min(paceSorted.count - 1, Int(Double(paceSorted.count) * p))]) / 1e6)
     }
     let sentDatagrams = host.stats.datagramsSent
-    print("  pace rate (MB/s): end \(String(format: "%.2f", Double(link.datagramPaceRate) / 1e6)) while frames played "
+    print("  pace rate (MB/s): end \(String(format: "%.2f", Double(host.stats.datagramPaceRate) / 1e6)) while frames played "
           + "min \(paceAt(0)) p10 \(paceAt(0.1)) p50 \(paceAt(0.5))  "
           + "bottleneck datagram loss \(link.bottleneckDroppedDatagrams)/\(sentDatagrams) "
           + String(format: "(%.1f %%)", sentDatagrams == 0 ? 0 : 100 * Double(link.bottleneckDroppedDatagrams) / Double(sentDatagrams))
           + "  video regions formed \(host.stats.videoRegionsFormed) dissolved \(host.stats.videoRegionsDissolved)"
           + "  rung " + (autoScaleUS.map { String(format: "%.1f s (", Double($0) / 1e6) + host.scaleReason + ")" } ?? "never"))
     if let model = link.modelSummary { print(model) }
+    print("  app drain ticks \(opts.has("no-app-drain") ? "off" : "\(drainTicks)")  governor samples ignored as no queue evidence \(host.governorIdleSamplesIgnored)")
     let exact = exactAfterUS.sorted()
     let exactP50 = exact.isEmpty ? "-" : "\(exact[exact.count / 2] / 1000) ms"
     let exactMax = exact.isEmpty ? "-" : "\(exact.last! / 1000) ms"
     print("  time to exact: \(exact.count)/\(stillPeriods) still periods exact  p50 \(exactP50)  max \(exactMax)  "
-          + "after the last frame \(finalExactUS.map { "\($0 / 1000) ms" } ?? "never")")
+          + "after the last frame \(finalExactUS.map { "\($0 / 1000) ms" } ?? "never")"
+          + "  quiet after the last frame \(settledAfterUS.map { "\($0 / 1000) ms" } ?? "never")")
+    if !stillPeriodLog.isEmpty {
+        print("  still periods in order (ms to exact, - not within it): "
+              + stillPeriodLog.map { $0.map { "\($0 / 1000)" } ?? "-" }.joined(separator: " "))
+    }
     func ms(_ ns: UInt64) -> String { String(format: "%.1f ms", Double(ns) / 1e6) }
     let sortedEnc = timings.encodeSamplesUS.sorted()
     func pct(_ p: Double) -> Double {

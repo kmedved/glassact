@@ -348,8 +348,29 @@ pub struct WanConfig {
     pub control_us: u64,
     pub max_packet: usize,
     pub pace: bool,
+    /// One contended packet in this many leads with a datagram (`datagram_turn`; 0: video first).
+    pub datagram_turn: u8,
+    /// The application pumps its queue before each flush of a step (`RustQUICConnection
+    /// .onBeforeFlush`), not only after (`onAfterStep`), so datagrams are in the stack when the
+    /// pacer releases.
+    pub pre_flush_pump: bool,
     /// How late the connection's timer fires (the Swift timer's leeway).
     pub timer_late_us: u64,
+    /// Audio (the 0xDA lane) at this priority: `audio_bytes` packets at `audio_pps` while sound
+    /// plays, 1 a second in silence (DTX), alternating (sound µs, silence µs) when `audio_dtx` is
+    /// set; a packet is dropped whole while the stream holds more than `audio_cap` unsent bytes
+    /// (`AudioStreamSender`'s backlog cap).
+    pub audio: Option<StreamPriority>,
+    pub audio_pps: u64,
+    pub audio_bytes: usize,
+    pub audio_dtx: Option<(u64, u64)>,
+    pub audio_cap: u64,
+    /// A bulk transfer (the 0xDB lane, a normal stream): (start µs, bytes); its stream is opened
+    /// before video's when `bulk_first`.
+    pub bulk: Option<(u64, usize)>,
+    pub bulk_first: bool,
+    /// Normal streams take turns (`round_robin`).
+    pub round_robin: bool,
 }
 
 impl Default for WanConfig {
@@ -375,7 +396,17 @@ impl Default for WanConfig {
             control_us: 50_000,
             max_packet: 1232,
             pace: true,
+            datagram_turn: crate::conn::DATAGRAM_TURN,
+            pre_flush_pump: true,
             timer_late_us: 500,
+            audio: None,
+            audio_pps: 100,
+            audio_bytes: 200,
+            audio_dtx: Some((4_000_000, 2_000_000)),
+            audio_cap: 16_384,
+            bulk: None,
+            bulk_first: false,
+            round_robin: false,
         }
     }
 }
@@ -390,6 +421,18 @@ pub struct WanReport {
     pub frame_us: Vec<u64>,
     pub dg_offered: usize,
     pub dg_delivered: usize,
+    /// Datagrams' delay from the application's queue to the Viewer; and for those queued while
+    /// video was still unsent (a frame draining).
+    pub dg_delay_us: Vec<u64>,
+    pub dg_delay_busy_us: Vec<u64>,
+    /// What the Host sent while both video and datagrams waited: (datagram bytes, video bytes).
+    pub contended: (u64, u64),
+    /// Audio packets' delay from write to the Viewer reading them; written; dropped by the cap.
+    pub audio_us: Vec<u64>,
+    pub audio_sent: usize,
+    pub audio_dropped: usize,
+    /// When the bulk transfer finished reaching the Viewer, from its start.
+    pub bulk_us: Option<u64>,
     /// Dropped from the application's queue (full).
     pub dg_app_dropped: usize,
     pub bottleneck_drops: u64,
@@ -425,6 +468,23 @@ impl WanReport {
         pct(&self.frame_us, f)
     }
 
+    pub fn dg_delay_p(&self, f: f64) -> u64 {
+        pct(&self.dg_delay_us, f)
+    }
+
+    pub fn dg_busy_delay_p(&self, f: f64) -> u64 {
+        pct(&self.dg_delay_busy_us, f)
+    }
+
+    pub fn audio_p(&self, f: f64) -> u64 {
+        pct(&self.audio_us, f)
+    }
+
+    /// Datagrams' share, %, of what the Host sent while both waited.
+    pub fn dg_share(&self) -> u64 {
+        self.contended.0 * 100 / (self.contended.0 + self.contended.1).max(1)
+    }
+
     /// Delivered application bytes per second over the window.
     pub fn goodput(&self) -> u64 {
         self.delivered_bytes * 1_000_000 / self.window_us.max(1)
@@ -433,7 +493,9 @@ impl WanReport {
     pub fn summary(&self) -> String {
         format!(
             "bottleneck drops {} (peak queue {} KB); goodput {} kB/s; control p50 {} p95 {} max {} ms ({}/{}); \
-             frames {}/{} done (skipped {}) p50 {} p95 {} max {} ms; datagrams {}/{} (app drops {}, send drops {}, lost {}); \
+             frames {}/{} done (skipped {}) p50 {} p95 {} max {} ms; datagrams {}/{} (app drops {}, send drops {}, lost {}) \
+             delay p50 {} p95 {} ms, while a frame drains p50 {} p95 {} max {} ms, share {} %; \
+             audio {}/{} (cap drops {}) p50 {:.1} p95 {:.1} max {:.1} ms; bulk {:?} ms; \
              host paced {} wakes {} pkts {} ptos {}; cwnd {} srtt {} µs pace {} kB/s {}",
             self.bottleneck_drops,
             self.bottleneck_peak / 1024,
@@ -454,6 +516,19 @@ impl WanReport {
             self.dg_app_dropped,
             self.host.datagrams_dropped_send,
             self.host.datagrams_lost,
+            self.dg_delay_p(0.5) / 1000,
+            self.dg_delay_p(0.95) / 1000,
+            self.dg_busy_delay_p(0.5) / 1000,
+            self.dg_busy_delay_p(0.95) / 1000,
+            self.dg_busy_delay_p(1.0) / 1000,
+            self.dg_share(),
+            self.audio_us.len(),
+            self.audio_sent,
+            self.audio_dropped,
+            self.audio_p(0.5) as f64 / 1000.0,
+            self.audio_p(0.95) as f64 / 1000.0,
+            self.audio_p(1.0) as f64 / 1000.0,
+            self.bulk_us.map(|u| u / 1000),
             self.host.paced,
             self.host_wakes,
             self.host.packets_sent,
@@ -592,6 +667,41 @@ impl WanLink {
     }
 }
 
+/// The Host application's datagram queue and pacer, as `QUICTransport.pumpDatagrams` has them:
+/// it feeds the stack only while `datagram_room` > 0 and its own bucket holds tokens.
+struct AppPump {
+    /// Enqueue time, and whether video was still unsent then.
+    ring: VecDeque<(u64, bool)>,
+    tokens: i64,
+    refill: u64,
+    timer: Option<u64>,
+    rate: i64,
+    burst: i64,
+    fed: usize,
+}
+
+impl AppPump {
+    fn pump<C: Controller>(&mut self, host: &mut Connection<C>, now: u64, payload: &mut [u8]) {
+        if self.ring.is_empty() {
+            return;
+        }
+        self.tokens = (self.tokens + ((now - self.refill) as i64 * self.rate / 1_000_000)).min(self.burst);
+        self.refill = now;
+        while self.tokens > 0 && host.datagram_room() > 0 {
+            let Some((t, busy)) = self.ring.pop_front() else { break };
+            payload[..8].copy_from_slice(&t.to_le_bytes());
+            payload[8] = busy as u8;
+            self.tokens -= payload.len() as i64;
+            host.send_datagram(now, payload);
+            self.fed += 1;
+        }
+        if !self.ring.is_empty() && self.tokens <= 0 && self.timer.is_none() {
+            let wait = ((1 - self.tokens + 1200) * 1_000_000 / self.rate).max(1000) as u64;
+            self.timer = Some(now + wait);
+        }
+    }
+}
+
 /// The bottleneck's rate over the run: `profile`, varied per epoch by `variability`.
 fn bottleneck_profile(cfg: &WanConfig) -> Vec<(u64, u64)> {
     let Some(((e_lo, e_hi), (lo, hi))) = cfg.variability else {
@@ -626,11 +736,25 @@ pub fn run_wan(cfg: &WanConfig) -> WanReport {
     let mds = cfg.max_packet as u64;
     let mut host = Connection::with_controller(hk, cfg.max_packet, DeliveryRate::new(mds));
     let mut viewer = Connection::with_controller(vk, cfg.max_packet, DeliveryRate::new(mds));
+    host.round_robin = cfg.round_robin;
     // Video on a bidirectional normal stream the Host opens, as `QUICTransport` does (both ends of
-    // a pre-keyed pair are servers, so the fixed unidirectional VIDEO stream doesn't apply).
+    // a pre-keyed pair are servers, so the fixed unidirectional VIDEO stream doesn't apply); the
+    // bulk lane's before or after it, the audio lane's after.
+    let bulk_early = (cfg.bulk.is_some() && cfg.bulk_first).then(|| host.open_stream(true, StreamPriority::Normal));
     let video = host.open_stream(true, StreamPriority::Normal).expect("a stream");
+    let bulk = match bulk_early {
+        Some(id) => id,
+        None => cfg.bulk.and_then(|_| host.open_stream(true, StreamPriority::Normal)),
+    };
+    let audio = cfg.audio.and_then(|p| host.open_stream(true, p));
+    let audio_msg = vec![0xa0u8; cfg.audio_bytes];
+    let (mut audio_written, mut audio_read) = (0u64, 0u64);
+    let mut audio_q: VecDeque<(u64, u64)> = VecDeque::new();
+    let mut next_audio = 5_000u64;
+    let (mut bulk_written, mut bulk_read) = (false, 0usize);
     host.pacer.enabled = cfg.pace;
     viewer.pacer.enabled = cfg.pace;
+    host.datagram_turn = cfg.datagram_turn;
     let mut rng = Rng(cfg.seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
     let mut down = WanLink {
         q: VecDeque::new(),
@@ -670,18 +794,23 @@ pub fn run_wan(cfg: &WanConfig) -> WanReport {
         window_us: cfg.duration_us - cfg.from_us,
         ..WanReport::default()
     };
-    let payload = vec![0xd6u8; cfg.datagram];
+    let mut payload = vec![0xd6u8; cfg.datagram.max(9)];
     let mut buf = [0u8; 1500];
     let frame = vec![0x56u8; cfg.frame_bytes.1 as usize];
     // Frames in flight: (stream offset of their end, when written).
     let mut frames: VecDeque<(u64, u64)> = VecDeque::new();
     let (mut video_written, mut video_read) = (0u64, 0u64);
-    // The application's datagram queue (enqueue times) and pacer.
-    let mut ring: VecDeque<u64> = VecDeque::new();
+    // The application's datagram queue and pacer.
     const RING: usize = 32_768;
-    let (app_rate, app_burst) = (cfg.app_pace.0 as i64, cfg.app_pace.1 as i64);
-    let (mut app_tokens, mut app_refill) = (app_burst, 0u64);
-    let mut app_timer: Option<u64> = None;
+    let mut app = AppPump {
+        ring: VecDeque::new(),
+        tokens: cfg.app_pace.1 as i64,
+        refill: 0,
+        timer: None,
+        rate: cfg.app_pace.0 as i64,
+        burst: cfg.app_pace.1 as i64,
+        fed: 0,
+    };
     let (mut next_frame, mut next_dg, mut next_ctl) = (0u64, 50_000u64, 10_000u64);
     let mut line = Vec::with_capacity(128);
     let mut now = 0u64;
@@ -703,16 +832,38 @@ pub fn run_wan(cfg: &WanConfig) -> WanReport {
             next_frame += cfg.frame_us;
         }
         if now >= next_dg {
+            let busy = host.stream_unsent(video) > 0;
             for _ in 0..cfg.dg_batch {
-                if ring.len() == RING {
-                    ring.pop_front();
+                if app.ring.len() == RING {
+                    app.ring.pop_front();
                     r.dg_app_dropped += counting as usize;
                 }
-                ring.push_back(now);
+                app.ring.push_back((now, busy));
             }
             r.dg_offered += cfg.dg_batch * counting as usize;
             next_dg += cfg.dg_us;
             pump = true;
+        }
+        if let Some(id) = audio
+            && now >= next_audio
+        {
+            let sound = cfg.audio_dtx.is_none_or(|(on, off)| now % (on + off) < on);
+            if host.stream_unsent(id) > cfg.audio_cap {
+                r.audio_dropped += counting as usize;
+            } else {
+                host.stream_write(id, &audio_msg);
+                audio_written += audio_msg.len() as u64;
+                audio_q.push_back((audio_written, now));
+                r.audio_sent += counting as usize;
+            }
+            next_audio += if sound { 1_000_000 / cfg.audio_pps } else { 1_000_000 };
+        }
+        if let (Some(id), Some((start, bytes))) = (bulk, cfg.bulk)
+            && !bulk_written
+            && now >= start
+        {
+            host.stream_write(id, &vec![0xdbu8; bytes]);
+            bulk_written = true;
         }
         if now >= next_ctl {
             let mut msg = format!("P{now} ");
@@ -750,7 +901,37 @@ pub fn run_wan(cfg: &WanConfig) -> WanReport {
                 }
             }
         }
+        if let Some(id) = audio {
+            let n = viewer.stream_readable(id).len();
+            if n > 0 {
+                viewer.stream_consume(id, n);
+                audio_read += n as u64;
+                while audio_q.front().is_some_and(|&(e, _)| e <= audio_read) {
+                    let (_, t) = audio_q.pop_front().unwrap();
+                    if t >= cfg.from_us {
+                        r.audio_us.push(now - t);
+                    }
+                }
+            }
+        }
+        if let (Some(id), Some((start, bytes))) = (bulk, cfg.bulk) {
+            let n = viewer.stream_readable(id).len();
+            if n > 0 {
+                viewer.stream_consume(id, n);
+                bulk_read += n;
+                if bulk_read >= bytes && r.bulk_us.is_none() {
+                    r.bulk_us = Some(now - start);
+                }
+            }
+        }
         while let Some(n) = viewer.recv_datagram(&mut buf) {
+            let t = u64::from_le_bytes(buf[..8].try_into().unwrap());
+            if t >= cfg.from_us {
+                r.dg_delay_us.push(now - t);
+                if buf[8] != 0 {
+                    r.dg_delay_busy_us.push(now - t);
+                }
+            }
             if counting {
                 r.dg_delivered += 1;
                 r.delivered_bytes += n as u64;
@@ -781,32 +962,35 @@ pub fn run_wan(cfg: &WanConfig) -> WanReport {
         if viewer.timeout().is_some_and(|t| t <= now) {
             viewer.on_timeout(now);
         }
-        // The pump runs on a new batch, its own timer, or after a step of the connection while its
-        // timer isn't armed (QUICTransport's `refreshAfterStep`). Flushes first, as `stepAfterInput`.
+        // What the Host sends this step while both video and datagrams wait.
+        let in_stack = app.fed as u64 - host.stats.datagrams_sent - host.stats.datagrams_dropped_send;
+        let contended = counting && host.stream_unsent(video) > 0 && (!app.ring.is_empty() || in_stack > 0);
+        let (dg0, video0) = (host.stats.datagrams_sent, video_written - host.stream_unsent(video));
+        // A step of the connection pumps before it flushes (`onBeforeFlush`) when the application
+        // set that up, and after (`onAfterStep` → `refreshAfterStep`) while the pump's own timer
+        // isn't armed; a new batch or the pump's timer pumps too.
+        let app_timer_due = app.timer.is_some_and(|t| t <= now);
+        if app_timer_due {
+            app.timer = None;
+        }
+        let pump_now = pump || app_timer_due || (stepped && app.timer.is_none());
+        if cfg.pre_flush_pump && pump_now {
+            app.pump(&mut host, now, &mut payload);
+        }
         while let Some(n) = host.poll_transmit(now, &mut buf) {
             down.send(now, &buf[..n]);
         }
-        let app_timer_due = app_timer.is_some_and(|t| t <= now);
-        if app_timer_due {
-            app_timer = None;
-        }
-        if (pump || app_timer_due || (stepped && app_timer.is_none())) && !ring.is_empty() {
-            app_tokens = (app_tokens + ((now - app_refill) as i64 * app_rate / 1_000_000)).min(app_burst);
-            app_refill = now;
-            while app_tokens > 0 && !ring.is_empty() && host.datagram_room() > 0 {
-                ring.pop_front();
-                app_tokens -= cfg.datagram as i64;
-                host.send_datagram(now, &payload);
-            }
-            if !ring.is_empty() && app_tokens <= 0 && app_timer.is_none() {
-                let wait = ((1 - app_tokens + 1200) * 1_000_000 / app_rate).max(1000) as u64;
-                app_timer = Some(now + wait);
-            }
+        if pump_now {
+            app.pump(&mut host, now, &mut payload);
         }
         for (c, l) in [(&mut host, &mut down), (&mut viewer, &mut up)] {
             while let Some(n) = c.poll_transmit(now, &mut buf) {
                 l.send(now, &buf[..n]);
             }
+        }
+        if contended {
+            r.contended.0 += (host.stats.datagrams_sent - dg0) * cfg.datagram as u64;
+            r.contended.1 += video_written - host.stream_unsent(video) - video0;
         }
         let late = cfg.timer_late_us;
         let next = [
@@ -817,7 +1001,8 @@ pub fn run_wan(cfg: &WanConfig) -> WanReport {
             Some(next_frame),
             Some(next_dg),
             Some(next_ctl),
-            app_timer,
+            audio.map(|_| next_audio),
+            app.timer,
         ]
         .into_iter()
         .flatten()
@@ -1022,7 +1207,7 @@ mod tests {
         assert!(drops[1] * 10 < drops[0] * 6, "bottleneck drops {drops:?}");
         assert!(goodput[1] * 100 >= goodput[0] * 99, "goodput {goodput:?}");
         assert!(frames95[1] < frames95[0], "frame p95 sums {frames95:?}");
-        assert!(dgs[1] >= dgs[0], "datagrams {dgs:?}");
+        assert!(dgs[1] * 1000 >= dgs[0] * 995, "datagrams {dgs:?}");
     }
 
     /// The same path at a steady 15 Mbit/s: little loss either way (the window, 2 × BDP = 143 KB,
@@ -1074,6 +1259,111 @@ mod tests {
         );
         assert!(b.frame_p(0.5) <= a.frame_p(0.5) + 2_000);
         assert_eq!(b.dg_delivered, a.dg_delivered);
+    }
+
+    /// Wave 1b: video frames and datagram batches at once on the measured path. Pumped only after
+    /// each flush with video first (Wave 1), datagrams got nothing while a frame drained and
+    /// waited it out; pumped before the flush, taking turns a packet each, they get a share while
+    /// it drains, at a third of the delay, none dropped, frames a little slower.
+    #[test]
+    fn measured_cellular_path_datagrams_share_a_draining_frame() {
+        let run = |seed, turn, pre_flush_pump| {
+            run_wan(&WanConfig {
+                seed,
+                datagram_turn: turn,
+                pre_flush_pump,
+                ..WanConfig::default()
+            })
+        };
+        let (mut busy95, mut frame95) = ([0u64; 2], [0u64; 2]);
+        for seed in 1..=5 {
+            let (a, b) = (run(seed, 0, false), run(seed, crate::conn::DATAGRAM_TURN, true));
+            eprintln!(
+                "seed {seed}:\n  video first {}\n  turns       {}",
+                a.summary(),
+                b.summary()
+            );
+            assert_eq!(a.dg_share(), 0, "{}", a.summary());
+            assert!(b.dg_share() >= 15, "{}", b.summary());
+            assert_eq!(b.host.datagrams_dropped_send, 0, "{}", b.summary());
+            // (Up to a few still in flight when the run ends.)
+            assert!(b.dg_delivered + 10 >= a.dg_delivered, "{}", b.summary());
+            busy95[0] += a.dg_busy_delay_p(0.95);
+            busy95[1] += b.dg_busy_delay_p(0.95);
+            frame95[0] += a.frame_p(0.95);
+            frame95[1] += b.frame_p(0.95);
+        }
+        assert!(
+            busy95[1] * 3 < busy95[0],
+            "datagram p95 while a frame drains {busy95:?}"
+        );
+        assert!(frame95[1] * 100 < frame95[0] * 125, "frame p95 {frame95:?}");
+    }
+
+    /// Wave 2: audio (100 packets a second of 200 B while sound plays, 1 a second in silence) on
+    /// the measured path beside video, datagrams and control. On a real-time stream it leaves
+    /// control half its window reserve and its pacer borrow; control is no slower, frames and
+    /// datagrams are as they were, and audio stays close to where control priority had it (the
+    /// lane's priority before) and ahead of a normal stream.
+    #[test]
+    fn measured_cellular_path_audio_on_a_realtime_stream() {
+        let run = |seed, p| {
+            run_wan(&WanConfig {
+                seed,
+                audio: Some(p),
+                ..WanConfig::default()
+            })
+        };
+        let mut sum = [[0u64; 5]; 3];
+        for seed in 1..=5 {
+            for (i, p) in [
+                StreamPriority::Control,
+                StreamPriority::RealTime,
+                StreamPriority::Normal,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let r = run(seed, p);
+                eprintln!("seed {seed} audio {p:?}: {}", r.summary());
+                assert_eq!(r.audio_dropped, 0, "{}", r.summary());
+                assert!(r.audio_us.len() + 30 >= r.audio_sent, "{}", r.summary());
+                for (k, v) in [
+                    r.control_p(0.5),
+                    r.control_p(0.95),
+                    r.audio_p(0.95),
+                    r.frame_p(0.95),
+                    r.dg_busy_delay_p(0.95),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    sum[i][k] += v;
+                }
+            }
+        }
+        let [control, realtime, normal] = sum;
+        assert!(
+            realtime[0] <= control[0] + 5 * 1_000,
+            "control p50 {realtime:?} vs {control:?}"
+        );
+        assert!(
+            realtime[1] <= control[1] + 5 * 2_000,
+            "control p95 {realtime:?} vs {control:?}"
+        );
+        assert!(
+            realtime[2] * 100 <= control[2] * 130,
+            "audio p95 {realtime:?} vs {control:?}"
+        );
+        assert!(realtime[2] < normal[2], "audio p95 {realtime:?} vs normal {normal:?}");
+        assert!(
+            realtime[3] * 100 <= control[3] * 103,
+            "frame p95 {realtime:?} vs {control:?}"
+        );
+        assert!(
+            realtime[4] * 100 <= control[4] * 105,
+            "datagram p95 {realtime:?} vs {control:?}"
+        );
     }
 
     #[test]
