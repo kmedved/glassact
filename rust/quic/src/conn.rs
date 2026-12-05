@@ -2575,6 +2575,7 @@ impl<C: Controller> Connection<C> {
                 || self
                     .blocked_at
                     .is_some_and(|t| now.saturating_sub(t) <= self.rec.smoothed_rtt);
+            sent.above_base = self.rec.cc.above_base(in_flight);
             if probe {
                 self.spaces[sidx].probes -= 1;
             }

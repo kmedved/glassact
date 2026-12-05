@@ -1565,9 +1565,10 @@ Negotiation is additive (§12):
     base window the pacer sends at the estimate (1.25 × one round in 8, or every round
     while the estimate grows), so the allowance covers held ACKs rather than building a
     queue. A sample above the estimate goes no higher than the ACK rate since its
-    aggregation epoch began (QUICHE's overestimate avoidance). A round losing over 10 %
-    and 8 packets with the allowance in use turns it off for the connection: it
-    overfilled a shallow buffer.
+    aggregation epoch began (QUICHE's overestimate avoidance). A completed round whose
+    loss of packets sent on the allowance (in flight above the base window) comes to
+    over 10 % of what it or the round before resolved, and 8 packets, turns it off for
+    the connection: it overfilled a shallow buffer.
   - Limits: 64 bidirectional streams, 64 MiB of connection data, 24 MiB per stream,
     `maxDatagramFrameSize = 1400` (1200 B default payload until peer params land).
   - Automatic RFC 9001 §6 key updates rotate 1-RTT keys before AES-128-GCM's $2^{23}$

@@ -5,7 +5,8 @@
 //! Host's power save), vdoze (the same on the Viewer's side, 0 for none), train_us (spacing of ACKs
 //! released at a wake), stalls=gap_min,gap_max,len_min,len_max ms (long stalls either way; 0 for
 //! none), ceil=from_ms:B/s,... (the Host's pacing ceiling over time, 0 for none), ceil_stall=B/s,hold_ms
-//! (the ceiling after each stall), loss=fraction (random loss Host → Viewer), series=ms (print the Host's path every ms), frame_min,
+//! (the ceiling after each stall), loss=fraction (random loss Host → Viewer), bursts=gap_min,gap_max,len_min,len_max ms
+//! (interference: everything Host → Viewer lost for U(len) every U(gap)), series=ms (print the Host's path every ms), frame_min,
 //! frame_max, frame_ms, dg_batch, dg_ms, app_rate, app_burst, late_us, profile (stall: 1.5 s at
 //! 8 s; step: half rate 6–12 s; both), var=lo,hi,epoch_min_ms,epoch_max_ms (cellular rate
 //! variability, % of the mean), route=at_ms,rtt_ms (a route change), turn (n: one contended packet
@@ -74,7 +75,7 @@ fn main() {
             }
             "bulk" => {
                 let f = nums(v);
-                cfg.bulk = Some((f[0] * 1000, f[1] as usize));
+                cfg.bulk = (f.len() >= 2).then(|| (f[0] * 1000, f[1] as usize));
                 cfg.bulk_first = f.get(2) == Some(&1);
                 continue;
             }
@@ -105,6 +106,10 @@ fn main() {
                     })
                     .collect();
                 cfg.ceiling = Box::leak(steps.into_boxed_slice());
+                continue;
+            }
+            "bursts" => {
+                cfg.loss_bursts = ranges(v);
                 continue;
             }
             "loss" => {

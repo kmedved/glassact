@@ -177,11 +177,15 @@ reproduces it (`WanConfig::jittery_lan`: both radios dozing, long stalls, a back
   that pace filled the buffer. A sample above the estimate goes no higher than the ACK rate since
   its aggregation epoch began. It never lowers one below the estimate: an epoch a long stall's
   release opened would otherwise anchor every sample behind the stall.
-- **Loss guard:** a round losing more than 10 % and at least 8 packets with the allowance in use
-  overfilled the path's buffer; the allowance is off for the connection. Random loss passes 10 % in
-  a short round with one or two packets, so the count: with it the LAN keeps the allowance at 2 %
-  random loss. On a steady cellular link the guard costs one spill when the rate drops (a stall:
-  36 → 100–121 drops a run; half rate: 14 → 72–106).
+- **Loss guard:** only packets sent on the allowance count (in flight above the base window when
+  they left, `SentPacket::above_base`), and a round is judged once it completes: one whose loss of
+  them comes to more than 10 % of what it, or the round before, resolved, and at least 8 packets,
+  overfilled the path's buffer; the allowance is off for the connection. Loss of packets sent
+  within the base window doesn't count; nor do a burst's first losses after a quiet spell (judged
+  against the whole round), nor a short round a stall's ACK train split off (the round before);
+  the LAN keeps the allowance at 1–3 % random loss. On a steady cellular link the guard costs one
+  spill when the rate drops (a stall: 36 → 100–121 drops a run; half rate: 14 → 78–121).
+  Interference that loses everything for tens of ms reads as a spill and turns it off too.
 - The window falls to a lower target no faster than ACKs free it, and a queued datagram counts
   16 B more (an ACK riding along), so the stack never drops a datagram `datagram_room` admitted.
 
@@ -189,11 +193,14 @@ Jittery LAN (5 seeds, 20 s): 0.13 → 8.7 MB/s overall, 10.8–11.1 MB/s (87–8
 between stalls; the estimate never under 11.3 MB/s after 3 s. Control p50 33 → 56 ms (a queue at
 the estimate, which runs up to ~10 % over the link). Measured cellular path, steady: drops 14 → 11,
 goodput +14 %, frame p95 372 → 304 ms, control p50 61 → 67 ms; datagrams' share while a frame
-drains 23 → 15 % at the same delay (video takes the capacity). With ±50 % epochs: drops 232 → 215,
-the rest within 1 %. Measured and left out: the allowance in startup; a 2 % loss guard (0.5 % random
-loss collapsed the LAN); re-enabling it after 16–1024 rounds of back-off (cellular drops 1.4–2.8×);
-a 100 ms cap (more spill, no LAN gain); sizing it at srtt − 2 × min RTT (the LAN stalled at
-1.4–4.7 MB/s); a drain round after each probe (no effect) (BENCHMARKS, Wave 2c).
+drains 23 → 15 % at the same delay (video takes the capacity). With ±50 % epochs (20 seeds): drops
+234 → 214, the rest within 1 %. Measured and left out: the allowance in startup; a 2 % loss guard
+(0.5 % random loss collapsed the LAN); re-enabling it after 16–1024 rounds of back-off (cellular
+drops 1.4–2.8×); a 100 ms cap (more spill, no LAN gain); sizing it at srtt − 2 × min RTT (the LAN
+stalled at 1.4–4.7 MB/s); a drain round after each probe (no effect); for the guard, a window or
+in-flight denominator, or two lossy rounds in a row (±50 % drops +15–100 %, a stall's spill no
+longer caught), the allowance's own packets as the denominator (2 % random loss turned it off on
+4 of 5 LAN seeds) (BENCHMARKS, Wave 2c).
 
 ```sh
 cargo run --release --manifest-path rust/quic/Cargo.toml --example wan -- pace 5 0 scenario=lan series=500
