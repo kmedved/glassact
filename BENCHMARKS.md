@@ -455,7 +455,10 @@ before. Still over 10 % worse, all InProcLink rows with mock or VT video
 (the same rows through the QUIC model improve): ethernet typing mock 2.70 →
 4.30 s and hotspot typing mock s2 2.30 → 3.20 s (s1 and s3 improve 4.8 → 2.0
 and 5.0 → 1.8); hotspot desk mock 3.25 → 4.05 s; hotspot video mock 12.25 →
-13.95 s. The cause is one: the reform cost now makes these settles costly,
+13.95 s. Single runs the medians hide (also InProcLink): hotspot panel vt
+s1.r2 3200 → 4096 ms and s2.r1 1550 → 2500 ms (the 3.05 → 2.90 median has two
+of three runs worse); hotspot desk mock s2 1700 → 3344 ms and s3 3250 →
+5328 ms; hotspot video vt s1.r2 10350 → 11550 ms. The cause is one: the reform cost now makes these settles costly,
 so records go at 1 s, and InProcLink paces them at the governor's own
 unlearned rate (16 MB/s on a 1.9 MB/s link) while video streams, so they
 fill the 70 ms buffer and take loss cuts (ethernet typing mock: loss cuts
