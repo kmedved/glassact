@@ -132,6 +132,13 @@ pub struct Stats {
     pub paced: u64,
 }
 
+/// What a queued datagram costs the window beyond its payload, in its own packet: the short
+/// header, packet number and tag with an 8-byte CID, its frame header, and an ACK frame riding
+/// along. Without the ACK, `datagram_room` could read a few bytes left after one datagram, the
+/// application's pump (which feeds while it's above 0) added a second, and the first one's packet,
+/// an ACK frame in it, left the second under the reserve, where the window rule drops it (Wave 2c).
+const DGRAM_OVERHEAD: usize = 32 + 16;
+
 /// A ring of fixed-size datagram buffers.
 struct DgRing {
     bufs: Box<[[u8; MAX_DATAGRAM]]>,
@@ -163,7 +170,7 @@ impl DgRing {
         self.lens[i] = d.len() as u16;
         self.times[i] = now;
         self.len += 1;
-        self.queued_bytes += d.len() + 32;
+        self.queued_bytes += d.len() + DGRAM_OVERHEAD;
         true
     }
 
@@ -177,7 +184,7 @@ impl DgRing {
     }
 
     fn pop(&mut self) {
-        let sz = self.lens[self.head] as usize + 32;
+        let sz = self.lens[self.head] as usize + DGRAM_OVERHEAD;
         self.queued_bytes = self.queued_bytes.saturating_sub(sz);
         self.head = (self.head + 1) % self.bufs.len();
         self.len -= 1;
@@ -863,15 +870,18 @@ impl<C: Controller> Connection<C> {
     /// Sets the pacer's rate from the controller and refills it to `now`. Before the controller
     /// has a bandwidth estimate (and for NewReno) the rate is RFC 9002 §7.7's N × cwnd / srtt:
     /// N = 2 in slow start, 1.25 after. It's never slower than half a window per smoothed RTT, so
-    /// an estimate the application held down (app-limited) can't throttle what the window allows.
+    /// an estimate the application held down (app-limited) can't throttle what the window allows;
+    /// that window leaves out `DeliveryRate`'s ACK-aggregation allowance, which covers ACKs held
+    /// back rather than a rate (with it, the floor paced the measured cellular path 45 % over its
+    /// estimate).
     fn pace_update(&mut self, now: u64) {
         if !self.pacer.enabled {
             return;
         }
         let srtt = self.rec.smoothed_rtt.max(GRANULARITY_US);
         let cwnd = self.rec.cc.window();
-        let floor = cwnd * 1_000_000 / (2 * srtt);
-        let rate = self.rec.cc.pacing_rate().unwrap_or_else(|| {
+        let floor = self.rec.cc.pacing_window() * 1_000_000 / (2 * srtt);
+        let rate = self.rec.cc.pacing_rate(self.rec.bytes_in_flight).unwrap_or_else(|| {
             let (n, d) = if self.rec.cc.in_startup() { (2, 1) } else { (5, 4) };
             cwnd * 1_000_000 * n / d / srtt
         });

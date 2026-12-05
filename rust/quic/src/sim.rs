@@ -1484,17 +1484,24 @@ mod tests {
                 b.summary()
             );
             assert_eq!(a.dg_share(), 0, "{}", a.summary());
-            assert!(b.dg_share() >= 15, "{}", b.summary());
+            // 22–24 % at Wave 1b; 14–15 % since the ACK-aggregation allowance (Wave 2c) lets video
+            // use the link through power-save ACK holds (+13 % goodput): the datagrams' delay while
+            // a frame drains is the same (p95 201 → 194 ms over 10 seeds).
+            assert!(b.dg_share() >= 12, "{}", b.summary());
             assert_eq!(b.host.datagrams_dropped_send, 0, "{}", b.summary());
-            // (Up to a few still in flight when the run ends.)
-            assert!(b.dg_delivered + 10 >= a.dg_delivered, "{}", b.summary());
+            assert_eq!(b.dg_app_dropped, 0, "{}", b.summary());
+            // The last batches (40 every 100 ms) can still be queued or in flight when the run
+            // ends; since the window carries an ACK-aggregation allowance (Wave 2c), up to two.
+            assert!(b.dg_delivered + 2 * 40 >= a.dg_delivered, "{}", b.summary());
             busy95[0] += a.dg_busy_delay_p(0.95);
             busy95[1] += b.dg_busy_delay_p(0.95);
             frame95[0] += a.frame_p(0.95);
             frame95[1] += b.frame_p(0.95);
         }
+        // Turns kept their delay with the ACK-aggregation allowance (Wave 2c: 998 → 985 ms over the
+        // 5 seeds), while video first halved (3742 → 1870 ms) as frames drain faster.
         assert!(
-            busy95[1] * 3 < busy95[0],
+            busy95[1] * 3 < busy95[0] * 2 && busy95[1] < 5 * 210_000,
             "datagram p95 while a frame drains {busy95:?}"
         );
         assert!(frame95[1] * 100 < frame95[0] * 125, "frame p95 {frame95:?}");
@@ -1578,5 +1585,145 @@ mod tests {
             (a.control_rtts_us, a.frame_us, a.bottleneck_drops, a.host.packets_sent),
             (b.control_rtts_us, b.frame_us, b.bottleneck_drops, b.host.packets_sent)
         );
+    }
+
+    /// Wave 2c: the jittery Wi-Fi LAN of the 2026-12-05 live run (`WanConfig::jittery_lan`): both
+    /// radios dozing so the smoothed RTT sits at 3–5 × the 8 ms minimum, a 0.4–1.6 s stall every
+    /// 3–8 s, a backlogged sender. With a window of 2 × bandwidth × min RTT the estimate spiralled
+    /// to the 4-packet floor within a second and stayed there (0.12–0.14 MB/s of the 12.5 MB/s
+    /// link, as live); with the ACK-aggregation allowance it holds the link between stalls and
+    /// never falls away.
+    #[test]
+    fn jittery_wifi_lan_holds_the_link() {
+        const LINK: u64 = 12_500_000;
+        let mut sum = 0;
+        for seed in 1..=5 {
+            let cfg = WanConfig {
+                seed,
+                series_us: 500_000,
+                ..WanConfig::jittery_lan()
+            };
+            let r = run_wan(&cfg);
+            // Samples from 3 s on (startup and the ramp are done); for goodput, those clear of a
+            // stall and the 500 ms after it.
+            let (up, down) = stall_schedule(&cfg);
+            let stalled = |t: u64| {
+                up.iter()
+                    .chain(&down)
+                    .any(|&(s, e)| t > s && t - cfg.series_us < e + 500_000)
+            };
+            let after: Vec<&PathSample> = r.series.iter().filter(|p| p.t_us >= 3_000_000).collect();
+            for p in &after {
+                assert!(
+                    p.bw >= LINK / 2 && p.cwnd >= 100 * 1024,
+                    "seed {seed} at {} ms: {p:?}",
+                    p.t_us / 1000
+                );
+            }
+            let clear: Vec<u64> = after.iter().filter(|p| !stalled(p.t_us)).map(|p| p.goodput).collect();
+            let goodput = clear.iter().sum::<u64>() / clear.len() as u64;
+            eprintln!(
+                "seed {seed}: {} kB/s between stalls ({} of {} samples); {} kB/s overall; {}",
+                goodput / 1000,
+                clear.len(),
+                after.len(),
+                r.total_goodput() / 1000,
+                r.summary()
+            );
+            assert!(goodput * 100 >= LINK * 72, "seed {seed}: {goodput} B/s between stalls");
+            sum += goodput;
+        }
+        // Application bytes: packet and frame overhead take another ~5 % of the link.
+        assert!(sum / 5 * 100 >= LINK * 78, "{} B/s between stalls", sum / 5);
+    }
+
+    /// The loss guard reads an overfilled buffer, not Wi-Fi's random loss: with 2 % of the LAN's
+    /// packets lost at random the allowance stays on (with a 10 % threshold alone, short rounds
+    /// after a stall turned it off on 2 of these 5 seeds and they collapsed again).
+    #[test]
+    fn jittery_wifi_lan_keeps_the_allowance_through_random_loss() {
+        for seed in 1..=5 {
+            let r = run_wan(&WanConfig {
+                seed,
+                random_loss: 0.02,
+                ..WanConfig::jittery_lan()
+            });
+            assert!(r.random_drops > 1000, "{}", r.random_drops);
+            assert!(!r.cc_state.contains(", off"), "seed {seed}: {}", r.cc_state);
+            assert!(r.total_goodput() >= 7_000_000, "seed {seed}: {}", r.total_goodput());
+        }
+    }
+
+    /// Wave 2c on the measured cellular path: the ACK-aggregation allowance keeps the link fed
+    /// through power-save ACK holds without more bottleneck drops than Wave 1's window of 2 × BDP
+    /// (14 and 232 a run over these 5 seeds, steady and with ±50 % capacity epochs): steady,
+    /// +14 % goodput and frames' p95 −20 % (control p50 +6 ms, its queue); with ±50 % epochs the
+    /// first lossy round turns it off and the path runs as Wave 1's.
+    #[test]
+    fn measured_cellular_path_aggregation_keeps_wave1_drops() {
+        let var = Some(((10_000, 50_000), (50, 150)));
+        // (variability, Wave 1's drops and goodput (B/s) a run, goodput %, control p50 µs, frame p95 µs)
+        for (variability, drops1, goodput1, gain, ctl50, frame95) in [
+            (None, 14, 1_314_000, 110, 70_000, 330_000),
+            (var, 232, 1_386_000, 98, 75_000, 420_000),
+        ] {
+            let (mut drops, mut goodput, mut c50, mut f95) = (0, 0, 0, 0);
+            for seed in 1..=5 {
+                let r = run_wan(&WanConfig {
+                    seed,
+                    variability,
+                    ..WanConfig::default()
+                });
+                eprintln!("seed {seed} var {}: {}", variability.is_some(), r.summary());
+                drops += r.bottleneck_drops;
+                goodput += r.goodput();
+                c50 += r.control_p(0.5);
+                f95 += r.frame_p(0.95);
+            }
+            let tag = if variability.is_some() { "±50 %" } else { "steady" };
+            assert!(drops <= 5 * drops1, "{tag}: {drops} drops");
+            assert!(goodput * 100 >= 5 * goodput1 * gain, "{tag}: goodput {}", goodput / 5);
+            assert!(c50 <= 5 * ctl50, "{tag}: control p50 {} µs", c50 / 5);
+            assert!(f95 <= 5 * frame95, "{tag}: frame p95 {} µs", f95 / 5);
+        }
+    }
+
+    /// Overestimate avoidance (Wave 2c): power-save ACK trains read, sample by sample, as up to the
+    /// pacing rate; the estimate peaked at 2.04–2.53 MB/s on the 1.875 MB/s path over these seeds.
+    /// A sample above the estimate goes no higher than the ACK rate since its aggregation epoch
+    /// began, so it holds at the link.
+    #[test]
+    fn measured_cellular_path_estimate_holds_at_the_link_through_ack_trains() {
+        for seed in 1..=5 {
+            let r = run_wan(&WanConfig {
+                seed,
+                series_us: 100_000,
+                ..WanConfig::default()
+            });
+            let peak = r.series.iter().map(|p| p.bw).max().unwrap();
+            assert!(peak * 100 <= 1_875_000 * 101, "seed {seed}: peak estimate {peak} B/s");
+        }
+    }
+
+    /// The allowance's cost, pinned: on a steady link, what it has in flight when the rate drops
+    /// (a 1.5 s stall at 8 s, or half rate at 6–12 s) spills from the 128 KB buffer once (Wave 1:
+    /// 36 and 14 drops a run; here 100–121 and 72–106), and the lossy round turns the allowance off
+    /// for the rest of the connection.
+    #[test]
+    fn measured_cellular_path_a_rate_drop_turns_the_allowance_off() {
+        const STALL: &[(u64, u64)] = &[(8_000_000, 0), (9_500_000, 1_875_000)];
+        const STEP: &[(u64, u64)] = &[(6_000_000, 937_500), (12_000_000, 1_875_000)];
+        for (profile, max) in [(STALL, 130), (STEP, 115)] {
+            for seed in 1..=5 {
+                let r = run_wan(&WanConfig {
+                    seed,
+                    profile,
+                    ..WanConfig::default()
+                });
+                eprintln!("seed {seed}: {}", r.summary());
+                assert!(r.bottleneck_drops <= max, "{}", r.summary());
+                assert!(r.cc_state.contains(", off"), "{}", r.cc_state);
+            }
+        }
     }
 }

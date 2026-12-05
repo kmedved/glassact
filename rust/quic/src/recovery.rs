@@ -71,6 +71,9 @@ pub struct SentPacket {
     delivered: u64,
     delivered_time: u64,
     first_sent_time: u64,
+    /// The ACK point (time, delivered) before the ACK-aggregation epoch in effect when it was sent
+    /// began: overestimate avoidance measures its ACK rate from there.
+    a0: (u64, u64),
 }
 
 impl SentPacket {
@@ -92,6 +95,7 @@ impl SentPacket {
             delivered: 0,
             delivered_time: 0,
             first_sent_time: 0,
+            a0: (0, 0),
         }
     }
 
@@ -111,6 +115,9 @@ pub struct RateSample {
     pub delivered: u64,
     /// What the sampled packet saw delivered when it was sent.
     pub prior_delivered: u64,
+    /// ACK aggregation: bytes the current epoch acknowledged beyond what the bandwidth estimate
+    /// expected over it (BBR's `extra_acked`, QUICHE's ack height).
+    pub extra_acked: u64,
 }
 
 /// A congestion controller.
@@ -119,15 +126,23 @@ pub trait Controller {
     fn on_acked(&mut self, now: u64, p: &SentPacket);
     /// One loss event: the largest lost packet's send time.
     fn on_congestion(&mut self, now: u64, sent_time: u64);
+    /// A packet in flight was declared lost, before its loss event's `on_congestion`.
+    fn on_lost(&mut self, _p: &SentPacket) {}
     fn on_rate_sample(&mut self, _now: u64, _s: &RateSample) {}
     /// The controller's state, for logs.
     fn describe(&self) -> String {
         String::new()
     }
-    /// The rate to pace at, bytes/s, from a bandwidth estimate; `None` before there is one (or for
-    /// a window-only controller), when the connection paces at RFC 9002 §7.7's N × cwnd / srtt.
-    fn pacing_rate(&self) -> Option<u64> {
+    /// The rate to pace at, bytes/s, with `in_flight` bytes in flight, from a bandwidth estimate;
+    /// `None` before there is one (or for a window-only controller), when the connection paces at
+    /// RFC 9002 §7.7's N × cwnd / srtt.
+    fn pacing_rate(&self, _in_flight: u64) -> Option<u64> {
         None
+    }
+    /// The window the connection's pacing floor (half a window per smoothed RTT) reads: `window`
+    /// less any allowance for ACK aggregation, which covers ACKs held back, not a rate.
+    fn pacing_window(&self) -> u64 {
+        self.window()
     }
     /// Still in slow start / startup: §7.7's fallback paces at 2 × cwnd / srtt then, not 1.25 ×,
     /// so the window can double each round.
@@ -202,7 +217,7 @@ impl Controller for NewReno {
 }
 
 /// A window from measured delivery rate, after BBRv1's startup and its steady window, without its
-/// pacing or probing cycles (README gate 2, kept after gate 3):
+/// probe cycles (README gate 2, kept after gate 3):
 /// - the window grows on ACKs only while it's below `gain` × bandwidth × min RTT, so it tracks the
 ///   estimate instead of growing without bound;
 /// - the gain is 2.89 in startup, then 2 once the rate stopped growing 25 % a round for 3
@@ -210,6 +225,19 @@ impl Controller for NewReno {
 /// - the bandwidth is the largest sample over the last 10 window-limited rounds: rounds where the
 ///   application, not the window, limited the rate don't age it, so an idle spell keeps it;
 /// - loss doesn't shrink the window (BBRv1 also ignores random loss).
+///
+/// After startup the window also covers ACK aggregation (BBR's `extra_acked`, Wave 2c): the most
+/// a round's ACKs ran ahead of the estimate, over the last 10 rounds, up to 50 ms at the estimate.
+/// Without it, on a path whose round trip is mostly ACKs held back (Wi-Fi power save on both
+/// radios: 8 ms minimum, 20–40 ms typical) a window of 2 × bandwidth × min RTT delivered
+/// window / RTT, under the estimate, every round; the filter aged its high samples out and the
+/// estimate spiralled to the 4-packet floor (0.12–0.35 MB/s on a fast LAN, BENCHMARKS Wave 2c).
+/// - Above the base window the pacer sends at the estimate, not 1.25 ×, so the allowance keeps
+///   the link fed through an ACK hold without building a queue; one round in `PROBE_ROUNDS`
+///   probes at 1.25 ×, and every round does while the estimate grew ≥ 10 % over the last cycle.
+/// - A round that loses more than 10 % and `AGGREGATION_LOSS_PACKETS` with the allowance in use
+///   overfilled the path's buffer (random loss stays under that): the allowance is off for the
+///   rest of the connection.
 pub struct DeliveryRate {
     mds: u64,
     cwnd: u64,
@@ -223,6 +251,19 @@ pub struct DeliveryRate {
     full_bw_rounds: u32,
     filled: bool,
     min_rtt: u64,
+    /// Every round trip, application-limited or not.
+    round: u64,
+    /// The largest ACK-aggregation excess per round, for the last 10: (round, bytes).
+    extra: [(u64, u64); 10],
+    /// Bytes lost this round; delivered this round and the last.
+    round_lost: u64,
+    round_delivered: u64,
+    last_round_delivered: u64,
+    /// A lossy round with the allowance in use turned it off.
+    allowance_off: bool,
+    /// Probing at 1.25 × through this round; the estimate when the current probe cycle began.
+    probe_until: u64,
+    cycle_bw: u64,
 }
 
 /// The window covers at least this long at the estimated rate. On loopback min RTT is 20–110 µs
@@ -231,6 +272,21 @@ pub struct DeliveryRate {
 /// starved there (BENCHMARKS, Wave 1). No WAN path is under it. Linux's BBR has the same headroom
 /// for send and ACK batching (`bbr_quantization_budget`).
 pub const MIN_BDP_RTT_US: u64 = 500;
+
+/// The ACK-aggregation allowance covers at most this long at the estimated rate. Linux's BBR allows
+/// 100 ms (`bbr_extra_acked_max_us`); the jittery LAN needs ~28 ms, and on the measured cellular
+/// path whatever allowance is in flight when the rate drops spills from its 128 KB buffer.
+pub const MAX_AGGREGATION_US: u64 = 50_000;
+
+/// Above the base window one round in this many probes at 1.25 × the estimate (BBR's ProbeBW
+/// cycle length).
+pub const PROBE_ROUNDS: u64 = 8;
+
+/// A round turns the aggregation allowance off only if it lost at least this many packets' worth
+/// as well as 10 %: a buffer the allowance overfilled spills dozens (72–121 on the measured
+/// cellular path), while random loss in a short round (after a stall) can pass 10 % with one or
+/// two. With 2 % random loss on the jittery LAN, 2 of 5 seeds lost the allowance without it.
+pub const AGGREGATION_LOSS_PACKETS: u64 = 8;
 
 impl DeliveryRate {
     pub fn new(max_datagram_size: u64) -> Self {
@@ -248,6 +304,14 @@ impl DeliveryRate {
             full_bw_rounds: 0,
             filled: false,
             min_rtt: 0,
+            round: 0,
+            extra: [(0, 0); 10],
+            round_lost: 0,
+            round_delivered: 0,
+            last_round_delivered: 0,
+            allowance_off: false,
+            probe_until: 0,
+            cycle_bw: 0,
         }
     }
 
@@ -264,11 +328,37 @@ impl DeliveryRate {
             .unwrap_or(0)
     }
 
-    pub fn target(&self) -> u64 {
+    /// gain × bandwidth × min RTT, at least 4 packets.
+    pub fn base_target(&self) -> u64 {
         // Gains as fractions: 2.89 ≈ 2/ln 2 in startup, 2 after.
         let (num, den) = if self.filled { (2, 1) } else { (289, 100) };
         let rtt = self.min_rtt.max(MIN_BDP_RTT_US);
         (self.max_bw() * rtt / 1_000_000 * num / den).max(4 * self.mds)
+    }
+
+    pub fn target(&self) -> u64 {
+        self.base_target() + self.aggregation()
+    }
+
+    /// The window's allowance for ACK aggregation: after startup, the largest excess of the last
+    /// 10 rounds, at most `MAX_AGGREGATION_US` at the estimate; 0 once a lossy round turned it off.
+    pub fn aggregation(&self) -> u64 {
+        if !self.filled || self.allowance_off {
+            return 0;
+        }
+        let extra = self
+            .extra
+            .iter()
+            .filter(|&&(r, _)| r + 10 > self.round)
+            .map(|&(_, b)| b)
+            .max()
+            .unwrap_or(0);
+        extra.min(self.max_bw() * MAX_AGGREGATION_US / 1_000_000)
+    }
+
+    /// A lossy round with the allowance in use turned it off for good.
+    pub fn aggregation_off(&self) -> bool {
+        self.allowance_off
     }
 }
 
@@ -282,22 +372,61 @@ impl Controller for DeliveryRate {
             return;
         }
         self.delivered += p.size as u64;
+        self.round_delivered += p.size as u64;
         let target = self.target();
         if self.filled {
-            self.cwnd = (self.cwnd + p.size as u64).min(target);
+            // Down to a lower target no faster than ACKs free the window: what the connection took
+            // against it (a datagram `datagram_room` admitted) still fits when an aggregation
+            // allowance ages out of its filter.
+            let size = p.size as u64;
+            self.cwnd = (self.cwnd + size).min(target.max(self.cwnd.saturating_sub(size)));
         } else if self.cwnd < target || self.delivered < self.initial {
             self.cwnd += p.size as u64;
         }
         self.cwnd = self.cwnd.max(4 * self.mds);
     }
 
-    fn on_congestion(&mut self, _now: u64, _sent_time: u64) {}
+    fn on_lost(&mut self, p: &SentPacket) {
+        self.round_lost += p.size as u64;
+    }
 
-    /// BBR's pacing gains without its probe cycles: 2.89 in startup, 1.25 after, so a rise in the
-    /// path's rate still shows in the samples (25 % a round) while the window bounds the queue.
-    fn pacing_rate(&self) -> Option<u64> {
+    /// Loss doesn't shrink the window, but a round losing more than 10 % (and at least
+    /// `AGGREGATION_LOSS_PACKETS`) with the aggregation allowance in use turns the allowance off:
+    /// its queue overfilled the path's buffer.
+    fn on_congestion(&mut self, _now: u64, _sent_time: u64) {
+        let delivered = self.round_delivered.max(self.last_round_delivered);
+        if self.round_lost * 10 > delivered
+            && self.round_lost >= AGGREGATION_LOSS_PACKETS * self.mds
+            && self.aggregation() > 0
+        {
+            self.allowance_off = true;
+        }
+    }
+
+    /// BBR's pacing gains: 2.89 in startup, 1.25 after, so a rise in the path's rate still shows
+    /// in the samples (25 % a round) while the window bounds the queue. With the aggregation
+    /// allowance in use (in flight above the base window), the estimate itself, but for a probe
+    /// round in `PROBE_ROUNDS`, or every round while the last cycle grew the estimate ≥ 10 %.
+    fn pacing_rate(&self, in_flight: u64) -> Option<u64> {
         let bw = self.max_bw();
-        (bw > 0).then(|| if self.filled { bw * 5 / 4 } else { bw * 289 / 100 })
+        if bw == 0 {
+            return None;
+        }
+        if !self.filled {
+            return Some(bw * 289 / 100);
+        }
+        let probing = self.round <= self.probe_until || self.round.is_multiple_of(PROBE_ROUNDS);
+        let above_base = self.aggregation() > 0 && in_flight > self.base_target();
+        Some(if above_base && !probing { bw } else { bw * 5 / 4 })
+    }
+
+    /// After startup, the window less its aggregation allowance (startup has none).
+    fn pacing_window(&self) -> u64 {
+        if self.filled {
+            self.cwnd.min(self.base_target())
+        } else {
+            self.cwnd
+        }
     }
 
     fn in_startup(&self) -> bool {
@@ -310,11 +439,13 @@ impl Controller for DeliveryRate {
 
     fn describe(&self) -> String {
         format!(
-            "filled {} max_bw {} B/s min_rtt {} µs target {}",
+            "filled {} max_bw {} B/s min_rtt {} µs target {} (aggregation {}{})",
             self.filled,
             self.max_bw(),
             self.min_rtt,
-            self.target()
+            self.target(),
+            self.aggregation(),
+            if self.allowance_off { ", off" } else { "" }
         )
     }
 
@@ -327,8 +458,19 @@ impl Controller for DeliveryRate {
         let new_round = s.prior_delivered >= self.next_round_delivered;
         if new_round {
             self.next_round_delivered = s.delivered;
+            self.round += 1;
+            self.last_round_delivered = self.round_delivered;
+            self.round_delivered = 0;
+            self.round_lost = 0;
             if !s.app_limited {
                 self.bw_round += 1;
+            }
+            if self.round.is_multiple_of(PROBE_ROUNDS) {
+                let bw = self.max_bw();
+                if self.filled && bw * 10 >= self.cycle_bw * 11 {
+                    self.probe_until = self.round + PROBE_ROUNDS - 1;
+                }
+                self.cycle_bw = bw;
             }
         }
         // An application-limited sample only counts if it raises the estimate.
@@ -339,6 +481,11 @@ impl Controller for DeliveryRate {
             }
             slot.1 = slot.1.max(s.bytes_per_s);
         }
+        let slot = &mut self.extra[(self.round % 10) as usize];
+        if slot.0 != self.round {
+            *slot = (self.round, 0);
+        }
+        slot.1 = slot.1.max(s.extra_acked.min(self.cwnd));
         if new_round && !self.filled && !s.app_limited {
             let bw = self.max_bw();
             if bw >= self.full_bw + self.full_bw / 4 {
@@ -550,6 +697,12 @@ pub struct Recovery<C> {
     delivered: u64,
     delivered_time: u64,
     first_sent_time: u64,
+    /// ACK aggregation (QUICHE's `MaxAckHeightTracker`): an epoch begins at an ACK that finds the
+    /// epoch's ACKs behind the bandwidth estimate, or a round after the last began. Its A0 point,
+    /// the ACK point (time, delivered) before it began; when it began; what it acknowledged.
+    agg_a0: (u64, u64),
+    agg_start: u64,
+    agg_acked: u64,
 }
 
 impl<C: Controller> Recovery<C> {
@@ -574,6 +727,9 @@ impl<C: Controller> Recovery<C> {
             delivered: 0,
             delivered_time: 0,
             first_sent_time: 0,
+            agg_a0: (0, 0),
+            agg_start: 0,
+            agg_acked: 0,
         }
     }
 
@@ -601,10 +757,13 @@ impl<C: Controller> Recovery<C> {
         if self.bytes_in_flight == 0 {
             self.first_sent_time = p.time;
             self.delivered_time = p.time;
+            // An idle spell isn't part of any ACK rate.
+            self.agg_a0 = (p.time, self.delivered);
         }
         p.delivered = self.delivered;
         p.delivered_time = self.delivered_time;
         p.first_sent_time = self.first_sent_time;
+        p.a0 = self.agg_a0;
         sp.next_pn += 1;
         sp.bytes_in_flight += p.size as u64;
         self.bytes_in_flight += p.size as u64;
@@ -652,6 +811,7 @@ impl<C: Controller> Recovery<C> {
         let mut newly_largest: Option<(u64, u64, bool)> = None;
         let mut sample_from: Option<SentPacket> = None;
         let mut any_eliciting = false;
+        let prior_point = (self.delivered_time, self.delivered);
         for range in ack.iter() {
             let (lo, hi) = range?;
             let Some(front) = sp.sent.front().map(|p| p.pn) else {
@@ -702,17 +862,30 @@ impl<C: Controller> Recovery<C> {
             self.update_rtt(now.saturating_sub(time), effective_delay);
         }
         if let Some(p) = sample_from {
+            let bw = self.cc.bandwidth();
+            let extra_acked = self.aggregate(now, prior_point, bw, &p);
             self.first_sent_time = p.time;
             let send_elapsed = p.time.saturating_sub(p.first_sent_time);
             let ack_elapsed = self.delivered_time.saturating_sub(p.delivered_time);
             let interval = send_elapsed.max(ack_elapsed);
             if interval > 0 && self.has_rtt {
+                let mut bytes_per_s = (self.delivered - p.delivered) * 1_000_000 / interval;
+                // Overestimate avoidance (QUICHE's `ChooseA0Point`): ACKs held back and released
+                // at once read as a rate the path never carried. A sample above the estimate goes
+                // no higher than the ACK rate since its aggregation epoch began, the hold included.
+                // It never lowers a sample below the estimate, so a long stall can't anchor it low.
+                let a0_elapsed = self.delivered_time.saturating_sub(p.a0.0);
+                if bytes_per_s > bw && bw > 0 && p.a0.0 < p.delivered_time && a0_elapsed > 0 {
+                    let a0_rate = (self.delivered - p.a0.1) * 1_000_000 / a0_elapsed;
+                    bytes_per_s = bytes_per_s.min(a0_rate.max(bw));
+                }
                 let s = RateSample {
-                    bytes_per_s: (self.delivered - p.delivered) * 1_000_000 / interval,
+                    bytes_per_s,
                     min_rtt_us: self.min_rtt,
                     app_limited: !p.cwnd_limited,
                     delivered: self.delivered,
                     prior_delivered: p.delivered,
+                    extra_acked,
                 };
                 self.cc.on_rate_sample(now, &s);
             }
@@ -725,6 +898,23 @@ impl<C: Controller> Recovery<C> {
         }
         self.spaces[sidx].trim();
         Ok(())
+    }
+
+    /// Follows the ACK-aggregation epoch through an ACK whose most recently sent packet is `p` and
+    /// whose ACK point before it was `prior`; the bytes the epoch acknowledged beyond `bw` over
+    /// its span. An epoch begins when its ACKs fell behind the estimate, or once a packet sent
+    /// after it began is acknowledged (a round: QUICHE's `start_new_aggregation_epoch_after_full_round`),
+    /// so an epoch a long stall's release opened can't keep its A0 point behind the stall.
+    fn aggregate(&mut self, now: u64, prior: (u64, u64), bw: u64, p: &SentPacket) -> u64 {
+        let mut expected = bw * now.saturating_sub(self.agg_start) / 1_000_000;
+        if self.agg_acked <= expected || p.time > self.agg_start {
+            self.agg_a0 = prior;
+            self.agg_start = now;
+            self.agg_acked = 0;
+            expected = 0;
+        }
+        self.agg_acked += self.delivered - prior.1;
+        self.agg_acked.saturating_sub(expected)
     }
 
     fn update_rtt(&mut self, latest: u64, ack_delay: u64) {
@@ -769,6 +959,7 @@ impl<C: Controller> Recovery<C> {
                     sp.ack_eliciting_in_flight -= 1;
                 }
                 self.lost_packets += 1;
+                self.cc.on_lost(&p);
                 if p.size > 0 {
                     // Only in-flight packets make a loss event (§B.8); a lost ACK-only packet doesn't.
                     lost_largest_time = Some(p.time);
@@ -1004,5 +1195,147 @@ mod pacer_tests {
         p.on_sent(1 << 20);
         assert!(p.ready() && p.control_ready());
         assert_eq!((p.available(), p.release_at()), (u64::MAX, None));
+    }
+}
+
+#[cfg(test)]
+mod delivery_rate_tests {
+    use super::*;
+
+    const MDS: u64 = 1200;
+    const BW: u64 = 1_000_000;
+
+    /// One round's rate sample at `bw` (10 ms min RTT), its ACKs `extra` bytes ahead of the estimate.
+    fn round(cc: &mut DeliveryRate, delivered: &mut u64, bw: u64, extra: u64) {
+        let prior = *delivered;
+        *delivered += 10_000;
+        let s = RateSample {
+            bytes_per_s: bw,
+            min_rtt_us: 10_000,
+            app_limited: false,
+            delivered: *delivered,
+            prior_delivered: prior,
+            extra_acked: extra,
+        };
+        cc.on_rate_sample(0, &s);
+    }
+
+    fn ack(cc: &mut DeliveryRate, packets: usize) {
+        for pn in 0..packets {
+            cc.on_acked(0, &SentPacket::new(pn as u64, 0, MDS as u32, true));
+        }
+    }
+
+    /// Paced at 1.25 × the estimate with `in_flight` bytes out?
+    fn probing(cc: &DeliveryRate, in_flight: u64) -> bool {
+        cc.pacing_rate(in_flight) == Some(cc.max_bw() * 5 / 4)
+    }
+
+    #[test]
+    fn aggregation_widens_the_window_after_startup_within_its_caps() {
+        let mut cc = DeliveryRate::new(MDS);
+        let mut d = 0;
+        for _ in 0..3 {
+            round(&mut cc, &mut d, BW, 80_000);
+        }
+        assert!(!cc.filled());
+        assert_eq!((cc.aggregation(), cc.target()), (0, 28_900), "none in startup");
+        round(&mut cc, &mut d, BW, 80_000);
+        assert!(cc.filled());
+        // Base: 2 × 1 MB/s × 10 ms. Measured excess is capped at the window it was measured with
+        // (12 KB, the initial window) …
+        assert_eq!((cc.base_target(), cc.aggregation()), (20_000, 12_000));
+        ack(&mut cc, 40);
+        assert_eq!(cc.window(), 32_000);
+        round(&mut cc, &mut d, BW, 80_000);
+        ack(&mut cc, 40);
+        round(&mut cc, &mut d, BW, 80_000);
+        // … and the allowance at 50 ms of the estimate.
+        assert_eq!((cc.aggregation(), cc.target()), (50_000, 70_000));
+        // It ages out of its 10-round filter; the window follows no faster than ACKs free it.
+        ack(&mut cc, 40);
+        assert_eq!(cc.window(), 70_000);
+        for _ in 0..10 {
+            round(&mut cc, &mut d, BW, 0);
+        }
+        assert_eq!(cc.target(), 20_000);
+        ack(&mut cc, 1);
+        assert_eq!(cc.window(), 70_000 - MDS);
+        ack(&mut cc, 100);
+        assert_eq!(cc.window(), 20_000);
+    }
+
+    /// Above the base window the pacer sends at the estimate, one round in `PROBE_ROUNDS` at
+    /// 1.25 ×; every round while the last cycle grew the estimate ≥ 10 %. Below it, 1.25 × always.
+    #[test]
+    fn above_the_base_window_paced_at_the_estimate_but_for_probes() {
+        let mut cc = DeliveryRate::new(MDS);
+        let mut d = 0;
+        while cc.round < 3 * PROBE_ROUNDS - 1 {
+            round(&mut cc, &mut d, BW, 30_000);
+            ack(&mut cc, 40);
+        }
+        assert!(cc.aggregation() > 0);
+        let (below, above) = (10_000, 40_000);
+        let mut probes = 0;
+        for _ in 0..PROBE_ROUNDS {
+            round(&mut cc, &mut d, BW, 30_000);
+            assert!(probing(&cc, below));
+            probes += probing(&cc, above) as u32;
+        }
+        assert_eq!(probes, 1);
+        // The estimate grows 20 % over a cycle: the next cycle probes every round.
+        for _ in 0..PROBE_ROUNDS {
+            round(&mut cc, &mut d, BW * 6 / 5, 30_000);
+        }
+        for _ in 0..PROBE_ROUNDS {
+            round(&mut cc, &mut d, BW * 6 / 5, 30_000);
+            assert!(probing(&cc, above), "round {}", cc.round);
+        }
+        // Then, flat again, one round in a cycle.
+        let mut probes = 0;
+        for _ in 0..PROBE_ROUNDS {
+            round(&mut cc, &mut d, BW * 6 / 5, 30_000);
+            probes += probing(&cc, above) as u32;
+        }
+        assert_eq!(probes, 1);
+    }
+
+    /// A round losing more than 10 % and at least 8 packets with the allowance in use turns it off
+    /// for good; random loss under either doesn't.
+    #[test]
+    fn a_lossy_round_turns_the_allowance_off() {
+        let mut cc = DeliveryRate::new(MDS);
+        let mut d = 0;
+        for _ in 0..8 {
+            round(&mut cc, &mut d, BW, 30_000);
+            ack(&mut cc, 40);
+        }
+        let lost = |pn| SentPacket::new(pn, 0, MDS as u32, true);
+        let lose = |cc: &mut DeliveryRate, packets: u64| {
+            for pn in 0..packets {
+                cc.on_lost(&lost(pn));
+            }
+            cc.on_congestion(0, 0);
+        };
+        // A short round (20 packets so far, 40 the last; loss reads against the larger): 7 lost
+        // is 17 % but under 8 packets.
+        round(&mut cc, &mut d, BW, 30_000);
+        ack(&mut cc, 20);
+        assert!(cc.aggregation() > 0);
+        lose(&mut cc, 7);
+        assert!(cc.aggregation() > 0 && !cc.aggregation_off(), "7 of 40 packets");
+        // A long one: 9 of 100 is under 10 %; 11 isn't.
+        round(&mut cc, &mut d, BW, 30_000);
+        ack(&mut cc, 100);
+        lose(&mut cc, 9);
+        assert!(cc.aggregation() > 0 && !cc.aggregation_off(), "9 of 100");
+        lose(&mut cc, 2);
+        assert!(cc.aggregation_off() && cc.aggregation() == 0, "11 of 100");
+        assert!(cc.describe().ends_with(", off)"), "{}", cc.describe());
+        for _ in 0..20 {
+            round(&mut cc, &mut d, BW, 30_000);
+        }
+        assert_eq!((cc.aggregation(), cc.target()), (0, cc.base_target()));
     }
 }

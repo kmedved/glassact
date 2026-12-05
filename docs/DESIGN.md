@@ -1514,6 +1514,18 @@ Negotiation is additive (§12):
     tiles share the releases while a video frame drains instead of waiting it out. A
     real-time stream (audio) goes between control and those turns: it borrows one packet
     from the pacer and keeps half of control's window reserve free.
+  - `DeliveryRate`'s window is 2 × bandwidth × min RTT after startup, plus an ACK-
+    aggregation allowance: the most a round's ACKs ran ahead of the estimate over the
+    last 10 rounds, at most 50 ms at the estimate (BBR's `extra_acked`). Without it, a
+    path whose round trip is mostly ACKs held by Wi-Fi power save (min 8 ms, srtt
+    20–40 ms) delivered window / RTT, under the estimate, every round, and the estimate
+    spiralled to the 4-packet floor (BENCHMARKS, Wave 2c). While in flight is above the
+    base window the pacer sends at the estimate (1.25 × one round in 8, or every round
+    while the estimate grows), so the allowance covers held ACKs rather than building a
+    queue. A sample above the estimate goes no higher than the ACK rate since its
+    aggregation epoch began (QUICHE's overestimate avoidance). A round losing over 10 %
+    and 8 packets with the allowance in use turns it off for the connection: it
+    overfilled a shallow buffer.
   - Limits: 64 bidirectional streams, 64 MiB of connection data, 24 MiB per stream,
     `maxDatagramFrameSize = 1400` (1200 B default payload until peer params land).
   - Automatic RFC 9001 §6 key updates rotate 1-RTT keys before AES-128-GCM's $2^{23}$
