@@ -93,9 +93,11 @@ socket in microseconds: on the measured cellular path (15 Mbit/s, ~128 KB bottle
 RTT, Wi-Fi power save on the Host) a video frame or keyframe left as a 150–230 KB burst.
 
 - **Rate:** `DeliveryRate`'s bandwidth estimate × 2.89 in startup, × 1.25 after (BBR's gains
-  without its probe cycles: the window, 2 × BDP, still bounds the queue). Before an estimate, and
+  without its probe cycles: the window, 2 × BDP, still bounds the queue), × 1 while its ACK-
+  aggregation allowance is in use but for probe rounds (Wave 2c, below). Before an estimate, and
   for NewReno, §7.7's N × cwnd / srtt (N = 2 in slow start, 1.25 after). Never under half a window
-  per smoothed RTT, so an estimate the application held down can't throttle the window.
+  (less any aggregation allowance) per smoothed RTT, so an estimate the application held down
+  can't throttle the window.
 - **Burst:** 4 ms of that rate, 16–256 KB: ≤ 24 KB at 15 Mbit/s, while ≥ 64 MB/s gets 256 KB, more
   than a millisecond-granular timer needs. The connection's timer (`timeout`) wakes when the bucket
   holds half a burst again, once, so data goes out in half-burst steps, not a wake per packet.
@@ -149,7 +151,52 @@ frame p95 333 → 378 ms (351 unpaced). Measured and left out: a loss-epoch wind
 estimate (`bw_lo`), a windowed min RTT and a post-startup window gain of 1.5–1.75 (BENCHMARKS,
 Wave 1).
 
+## ACK aggregation (Wave 2c, 2026-12-05)
+
+Live on home Wi-Fi (Mac Studio → MacBook Air over Tailscale, both on 6 GHz; ping min 8 ms, median
+13–50 ms, stalls of 0.4–1.6 s) a tile burst took `DeliveryRate` from 3–5 MB/s to its 4-packet floor
+(4–5 KB, 0.12–0.35 MB/s) for good, on a LAN. The cause is the window, not loss (0 lost): with
+2 × bandwidth × min RTT, a round whose round trip is mostly ACKs held back by power save
+(srtt 2.5–5 × min RTT) delivers window / RTT, under the estimate; the max filter ages the high
+samples out and the next window is smaller. Startup latches low the same way. `sim::run_wan`
+reproduces it (`WanConfig::jittery_lan`: both radios dozing, long stalls, a backlogged sender):
+0.12–0.14 MB/s of a 12.5 MB/s link, paced or not.
+
+- **Allowance:** after startup the window adds the most a round's ACKs ran ahead of the estimate
+  over the last 10 rounds (BBR's `extra_acked`, QUICHE's ack height): at most the window it was
+  measured with and 50 ms at the estimate. The aggregation epoch (`Recovery::aggregate`) begins
+  when ACKs fall behind the estimate, or a round after the last began. Not in startup: there it
+  overfilled the cellular buffer (window 240–300 KB before the estimate reached the link).
+- **No queue from it:** in flight above the base window the pacer sends at the estimate, so the
+  allowance carries the link through an ACK hold instead of filling a buffer at 1.25 ×. One round in
+  8 probes at 1.25 ×, and every round does while the last 8-round cycle grew the estimate ≥ 10 %.
+  The pacing floor reads the window less the allowance (with it, the floor paced 45 % over the
+  estimate).
+- **Overestimate avoidance** (QUICHE's A0 point): ACK trains read, sample by sample, as up to the
+  send rate (on the measured path the estimate peaked 9–35 % over the link); with a wider window
+  that pace filled the buffer. A sample above the estimate goes no higher than the ACK rate since
+  its aggregation epoch began. It never lowers one below the estimate: an epoch a long stall's
+  release opened would otherwise anchor every sample behind the stall.
+- **Loss guard:** a round losing more than 10 % and at least 8 packets with the allowance in use
+  overfilled the path's buffer; the allowance is off for the connection. Random loss passes 10 % in
+  a short round with one or two packets, so the count: with it the LAN keeps the allowance at 2 %
+  random loss. On a steady cellular link the guard costs one spill when the rate drops (a stall:
+  36 → 100–121 drops a run; half rate: 14 → 72–106).
+- The window falls to a lower target no faster than ACKs free it, and a queued datagram counts
+  16 B more (an ACK riding along), so the stack never drops a datagram `datagram_room` admitted.
+
+Jittery LAN (5 seeds, 20 s): 0.13 → 8.7 MB/s overall, 10.8–11.1 MB/s (87–89 % of the link)
+between stalls; the estimate never under 11.3 MB/s after 3 s. Control p50 33 → 56 ms (a queue at
+the estimate, which runs up to ~10 % over the link). Measured cellular path, steady: drops 14 → 11,
+goodput +14 %, frame p95 372 → 304 ms, control p50 61 → 67 ms; datagrams' share while a frame
+drains 23 → 15 % at the same delay (video takes the capacity). With ±50 % epochs: drops 232 → 215,
+the rest within 1 %. Measured and left out: the allowance in startup; a 2 % loss guard (0.5 % random
+loss collapsed the LAN); re-enabling it after 16–1024 rounds of back-off (cellular drops 1.4–2.8×);
+a 100 ms cap (more spill, no LAN gain); sizing it at srtt − 2 × min RTT (the LAN stalled at
+1.4–4.7 MB/s); a drain round after each probe (no effect) (BENCHMARKS, Wave 2c).
+
 ```sh
+cargo run --release --manifest-path rust/quic/Cargo.toml --example wan -- pace 5 0 scenario=lan series=500
 cargo run --release --manifest-path rust/quic/Cargo.toml --example wan -- pace 5 0 var=50,150,10,50   # or nopace
 cargo run --release --manifest-path rust/quic/Cargo.toml --example loopflood -- pace 40000 100000000 0 3
 SIM_PACE=0 cargo run --release --manifest-path rust/quic/Cargo.toml --example sim -- 0.01 50000000 12000 0 3 rate warm

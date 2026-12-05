@@ -371,6 +371,22 @@ pub struct WanConfig {
     pub bulk_first: bool,
     /// Normal streams take turns (`round_robin`).
     pub round_robin: bool,
+    /// Power save on the Viewer's receive side (its access point holds what arrives meanwhile):
+    /// awake U(awake) µs, then dozing U(doze) µs. Held data is released at the bottleneck's rate.
+    pub viewer_doze: Option<((u64, u64), (u64, u64))>,
+    /// Long Wi-Fi stalls: one every U(gap) µs lasting U(len) µs, holding ACKs (the Host's radio),
+    /// data (the Viewer's) or both, at random; what arrives meanwhile is released at the end.
+    pub stalls: Option<((u64, u64), (u64, u64))>,
+    /// The Host application's ceiling on the stack's pacing rate (`Pacer::set_max_rate`, the C
+    /// API's `gq_set_max_pacing_rate`) over time, in time order: (from µs, bytes/s; 0 is none).
+    pub ceiling: &'static [(u64, u64)],
+    /// After each long stall the ceiling drops to (bytes/s) for (µs), as a loss-based pace that
+    /// reads the stall as loss would.
+    pub stall_ceiling: Option<(u64, u64)>,
+    /// Sample the Host's path every this many µs into `WanReport::series` (0: none).
+    pub series_us: u64,
+    /// Independent random loss Host → Viewer, after the bottleneck (Wi-Fi), as a fraction.
+    pub random_loss: f64,
 }
 
 impl Default for WanConfig {
@@ -407,8 +423,60 @@ impl Default for WanConfig {
             bulk: None,
             bulk_first: false,
             round_robin: false,
+            viewer_doze: None,
+            stalls: None,
+            ceiling: &[],
+            stall_ceiling: None,
+            series_us: 0,
+            random_loss: 0.0,
         }
     }
+}
+
+impl WanConfig {
+    /// A jittery Wi-Fi LAN, as measured live on 2026-12-05 (Mac Studio Host → MacBook Air Viewer
+    /// over Tailscale, both on 6 GHz Wi-Fi): ping min 8–9 ms, median 13–50 ms, p95 35–400 ms, and
+    /// stalls of 0.4–1.6 s every few seconds. Here: 8 ms base RTT, a 100 Mbit/s link with a 4 MB
+    /// buffer, power save on both radios (awake 2–10 ms, dozing 10–40 ms: control's median round
+    /// trip is ~33 ms and the smoothed RTT 3–5 × the minimum), a long stall every 3–8 s, and a
+    /// backlogged sender (video frames, datagram batches and a bulk transfer).
+    pub fn jittery_lan() -> Self {
+        WanConfig {
+            one_way_us: 4_000,
+            wifi_bytes_s: 50_000_000,
+            bottleneck: (12_500_000, 4 << 20),
+            doze: Some(((2_000, 10_000), (10_000, 40_000))),
+            viewer_doze: Some(((2_000, 10_000), (10_000, 40_000))),
+            stalls: Some(((3_000_000, 8_000_000), (400_000, 1_600_000))),
+            train_gap_us: 20,
+            frame_bytes: (200_000, 600_000),
+            frame_us: 100_000,
+            dg_batch: 200,
+            dg_us: 50_000,
+            app_pace: (50_000_000, 256 * 1024),
+            bulk: Some((1_000_000, 1 << 30)),
+            ..WanConfig::default()
+        }
+    }
+}
+
+/// The Host's path at one moment of a `run_wan`, for a time series.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PathSample {
+    pub t_us: u64,
+    /// The controller's bandwidth estimate (`gq_path_stats`' bandwidth), bytes/s.
+    pub bw: u64,
+    pub cwnd: u64,
+    pub in_flight: u64,
+    pub srtt_us: u64,
+    pub min_rtt_us: u64,
+    pub pacing_rate: u64,
+    /// The application's ceiling then (0: none).
+    pub ceiling: u64,
+    /// Application bytes (video, datagrams, bulk) the Viewer read since the last sample, per second.
+    pub goodput: u64,
+    /// Bottleneck drops since the last sample.
+    pub drops: u64,
 }
 
 #[derive(Debug, Default)]
@@ -436,9 +504,17 @@ pub struct WanReport {
     /// Dropped from the application's queue (full).
     pub dg_app_dropped: usize,
     pub bottleneck_drops: u64,
+    /// Packets `random_loss` dropped.
+    pub random_drops: u64,
     pub bottleneck_peak: u64,
     /// Application bytes the Viewer read (video and datagram payloads).
     pub delivered_bytes: u64,
+    /// Bulk bytes the Viewer read (not in `delivered_bytes`).
+    pub bulk_bytes: u64,
+    /// Every `series_us`: the Host's path (`WanConfig::series_us`).
+    pub series: Vec<PathSample>,
+    /// Long stalls that started in the window.
+    pub stalls: usize,
     pub window_us: u64,
     pub host: Stats,
     /// Times the Host's timer fired.
@@ -488,6 +564,11 @@ impl WanReport {
     /// Delivered application bytes per second over the window.
     pub fn goodput(&self) -> u64 {
         self.delivered_bytes * 1_000_000 / self.window_us.max(1)
+    }
+
+    /// The same with the bulk lane's bytes.
+    pub fn total_goodput(&self) -> u64 {
+        (self.delivered_bytes + self.bulk_bytes) * 1_000_000 / self.window_us.max(1)
     }
 
     pub fn summary(&self) -> String {
@@ -612,11 +693,18 @@ struct WanLink {
     delay: u64,
     route_change: Option<(u64, u64)>,
     doze: Option<Doze>,
+    /// Long stalls at the receiving end, [start, end) in time order: what arrives is held to the end.
+    stalls: Vec<(u64, u64)>,
     train_gap: u64,
+    /// Held packets are released at this rate (bytes/s) when it isn't 0, else `train_gap` apart.
+    train_rate: u64,
     rng: Rng,
+    /// Random loss: its generator, and the threshold a draw drops a packet under.
+    loss: Option<(Rng, u64)>,
     last_at: u64,
     from: u64,
     drops: u64,
+    random_drops: u64,
     peak: u64,
 }
 
@@ -641,19 +729,25 @@ impl WanLink {
             }
             t = at;
         }
+        if let Some((rng, threshold)) = &mut self.loss
+            && rng.next() < *threshold
+        {
+            if now >= self.from {
+                self.random_drops += 1;
+            }
+            return;
+        }
         let delay = match self.route_change {
             Some((from, d)) if now >= from => d,
             _ => self.delay,
         };
         let mut at = t + delay;
-        if let Some(d) = &mut self.doze {
-            while at >= d.end {
-                d.start = d.end + Self::uniform(&mut self.rng, d.awake);
-                d.end = d.start + Self::uniform(&mut self.rng, d.doze);
-            }
-            if at >= d.start {
-                at = d.end.max(self.last_at + self.train_gap);
-            }
+        let gap = (len * 1_000_000).checked_div(self.train_rate).unwrap_or(self.train_gap);
+        at = self.dozed(at, gap);
+        // A doze's release can land in a stall, and a stall's in a doze.
+        let i = self.stalls.partition_point(|&(s, _)| s <= at);
+        if i > 0 && at < self.stalls[i - 1].1 {
+            at = self.dozed(self.stalls[i - 1].1.max(self.last_at + gap), gap);
         }
         at = at.max(self.last_at);
         self.last_at = at;
@@ -664,6 +758,20 @@ impl WanLink {
 
     fn next_at(&self) -> Option<u64> {
         self.q.front().map(|p| p.0)
+    }
+
+    /// When a packet reaching the receiver at `at` is delivered, given power save.
+    fn dozed(&mut self, at: u64, gap: u64) -> u64 {
+        let Some(d) = &mut self.doze else { return at };
+        while at >= d.end {
+            d.start = d.end + Self::uniform(&mut self.rng, d.awake);
+            d.end = d.start + Self::uniform(&mut self.rng, d.doze);
+        }
+        if at >= d.start {
+            d.end.max(self.last_at + gap)
+        } else {
+            at
+        }
     }
 }
 
@@ -699,6 +807,51 @@ impl AppPump {
             let wait = ((1 - self.tokens + 1200) * 1_000_000 / self.rate).max(1000) as u64;
             self.timer = Some(now + wait);
         }
+    }
+}
+
+/// The long stalls over the run (`WanConfig::stalls`): [start, end) holding (ACKs to the Host, data
+/// to the Viewer).
+type Spans = Vec<(u64, u64)>;
+
+fn stall_schedule(cfg: &WanConfig) -> (Spans, Spans) {
+    let (mut up, mut down) = (Vec::new(), Vec::new());
+    let Some((gap, len)) = cfg.stalls else {
+        return (up, down);
+    };
+    let mut rng = Rng(cfg.seed ^ 0x057a_11ed);
+    let mut t = WanLink::uniform(&mut rng, gap);
+    while t < cfg.duration_us {
+        let end = t + WanLink::uniform(&mut rng, len);
+        match rng.next() % 3 {
+            0 => up.push((t, end)),
+            1 => down.push((t, end)),
+            _ => {
+                up.push((t, end));
+                down.push((t, end));
+            }
+        }
+        t = end + WanLink::uniform(&mut rng, gap);
+    }
+    (up, down)
+}
+
+/// The application's ceiling at `t`: `ceiling`'s, or a lower one after a stall (`stall_ceiling`).
+fn ceiling_at(cfg: &WanConfig, stalls: &[(u64, u64)], t: u64) -> u64 {
+    let base = cfg
+        .ceiling
+        .iter()
+        .take_while(|&&(from, _)| from <= t)
+        .last()
+        .map_or(0, |c| c.1);
+    let after_stall = cfg.stall_ceiling.and_then(|(rate, hold)| {
+        let i = stalls.partition_point(|&(_, end)| end <= t);
+        (i > 0 && t < stalls[i - 1].1 + hold).then_some(rate)
+    });
+    match (base, after_stall) {
+        (0, Some(r)) => r,
+        (b, Some(r)) => b.min(r),
+        (b, None) => b,
     }
 }
 
@@ -756,6 +909,18 @@ pub fn run_wan(cfg: &WanConfig) -> WanReport {
     viewer.pacer.enabled = cfg.pace;
     host.datagram_turn = cfg.datagram_turn;
     let mut rng = Rng(cfg.seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
+    let doze = |d: Option<((u64, u64), (u64, u64))>| {
+        d.map(|(awake, doze)| Doze {
+            awake,
+            doze,
+            start: 0,
+            end: 0,
+        })
+    };
+    let (up_stalls, down_stalls) = stall_schedule(cfg);
+    let mut all_stalls: Vec<(u64, u64)> = up_stalls.iter().chain(&down_stalls).copied().collect();
+    all_stalls.sort_unstable();
+    all_stalls.dedup();
     let mut down = WanLink {
         q: VecDeque::new(),
         hops: vec![
@@ -764,12 +929,16 @@ pub fn run_wan(cfg: &WanConfig) -> WanReport {
         ],
         delay: cfg.one_way_us,
         route_change: cfg.route_change,
-        doze: None,
+        doze: doze(cfg.viewer_doze),
+        stalls: down_stalls,
         train_gap: 0,
+        train_rate: cfg.bottleneck.0,
         rng: Rng(cfg.seed ^ 0x5eed),
+        loss: (cfg.random_loss > 0.0).then_some((Rng(cfg.seed ^ 0x1055), (cfg.random_loss * u64::MAX as f64) as u64)),
         last_at: 0,
         from: cfg.from_us,
         drops: 0,
+        random_drops: 0,
         peak: 0,
     };
     let mut up = WanLink {
@@ -777,23 +946,25 @@ pub fn run_wan(cfg: &WanConfig) -> WanReport {
         hops: Vec::new(),
         delay: cfg.one_way_us,
         route_change: cfg.route_change,
-        doze: cfg.doze.map(|(awake, doze)| Doze {
-            awake,
-            doze,
-            start: 0,
-            end: 0,
-        }),
+        doze: doze(cfg.doze),
+        stalls: up_stalls,
         train_gap: cfg.train_gap_us,
+        train_rate: 0,
         rng: Rng(cfg.seed ^ 0xd02e),
+        loss: None,
         last_at: 0,
         from: u64::MAX,
         drops: 0,
+        random_drops: 0,
         peak: 0,
     };
     let mut r = WanReport {
         window_us: cfg.duration_us - cfg.from_us,
+        stalls: all_stalls.iter().filter(|s| s.0 >= cfg.from_us).count(),
         ..WanReport::default()
     };
+    let mut ceiling = 0u64;
+    let (mut next_sample, mut sampled_bytes, mut sampled_drops) = (cfg.series_us, 0u64, 0u64);
     let mut payload = vec![0xd6u8; cfg.datagram.max(9)];
     let mut buf = [0u8; 1500];
     let frame = vec![0x56u8; cfg.frame_bytes.1 as usize];
@@ -919,6 +1090,9 @@ pub fn run_wan(cfg: &WanConfig) -> WanReport {
             if n > 0 {
                 viewer.stream_consume(id, n);
                 bulk_read += n;
+                if counting {
+                    r.bulk_bytes += n as u64;
+                }
                 if bulk_read >= bytes && r.bulk_us.is_none() {
                     r.bulk_us = Some(now - start);
                 }
@@ -962,6 +1136,12 @@ pub fn run_wan(cfg: &WanConfig) -> WanReport {
         if viewer.timeout().is_some_and(|t| t <= now) {
             viewer.on_timeout(now);
         }
+        // The application's pacing ceiling.
+        let c = ceiling_at(cfg, &all_stalls, now);
+        if c != ceiling {
+            ceiling = c;
+            host.pacer.set_max_rate(c);
+        }
         // What the Host sends this step while both video and datagrams wait.
         let in_stack = app.fed as u64 - host.stats.datagrams_sent - host.stats.datagrams_dropped_send;
         let contended = counting && host.stream_unsent(video) > 0 && (!app.ring.is_empty() || in_stack > 0);
@@ -992,6 +1172,24 @@ pub fn run_wan(cfg: &WanConfig) -> WanReport {
             r.contended.0 += (host.stats.datagrams_sent - dg0) * cfg.datagram as u64;
             r.contended.1 += video_written - host.stream_unsent(video) - video0;
         }
+        if cfg.series_us > 0 && now >= next_sample {
+            let bytes = r.delivered_bytes + r.bulk_bytes;
+            r.series.push(PathSample {
+                t_us: now,
+                bw: host.rec.cc.bandwidth(),
+                cwnd: host.rec.cc.window(),
+                in_flight: host.rec.bytes_in_flight,
+                srtt_us: host.rec.smoothed_rtt,
+                min_rtt_us: host.rec.min_rtt,
+                pacing_rate: host.pacer.rate(),
+                ceiling,
+                goodput: (bytes - sampled_bytes) * 1_000_000 / cfg.series_us,
+                drops: down.drops - sampled_drops,
+            });
+            sampled_bytes = bytes;
+            sampled_drops = down.drops;
+            next_sample += cfg.series_us;
+        }
         let late = cfg.timer_late_us;
         let next = [
             down.next_at(),
@@ -1003,6 +1201,7 @@ pub fn run_wan(cfg: &WanConfig) -> WanReport {
             Some(next_ctl),
             audio.map(|_| next_audio),
             app.timer,
+            (cfg.series_us > 0).then_some(next_sample),
         ]
         .into_iter()
         .flatten()
@@ -1011,6 +1210,7 @@ pub fn run_wan(cfg: &WanConfig) -> WanReport {
         now = next.max(now + 1);
     }
     r.bottleneck_drops = down.drops;
+    r.random_drops = down.random_drops;
     r.bottleneck_peak = down.peak;
     r.host = host.stats;
     r.cwnd = host.rec.cc.window();
@@ -1284,17 +1484,24 @@ mod tests {
                 b.summary()
             );
             assert_eq!(a.dg_share(), 0, "{}", a.summary());
-            assert!(b.dg_share() >= 15, "{}", b.summary());
+            // 22–24 % at Wave 1b; 14–15 % since the ACK-aggregation allowance (Wave 2c) lets video
+            // use the link through power-save ACK holds (+13 % goodput): the datagrams' delay while
+            // a frame drains is the same (p95 201 → 194 ms over 10 seeds).
+            assert!(b.dg_share() >= 12, "{}", b.summary());
             assert_eq!(b.host.datagrams_dropped_send, 0, "{}", b.summary());
-            // (Up to a few still in flight when the run ends.)
-            assert!(b.dg_delivered + 10 >= a.dg_delivered, "{}", b.summary());
+            assert_eq!(b.dg_app_dropped, 0, "{}", b.summary());
+            // The last batches (40 every 100 ms) can still be queued or in flight when the run
+            // ends; since the window carries an ACK-aggregation allowance (Wave 2c), up to two.
+            assert!(b.dg_delivered + 2 * 40 >= a.dg_delivered, "{}", b.summary());
             busy95[0] += a.dg_busy_delay_p(0.95);
             busy95[1] += b.dg_busy_delay_p(0.95);
             frame95[0] += a.frame_p(0.95);
             frame95[1] += b.frame_p(0.95);
         }
+        // Turns kept their delay with the ACK-aggregation allowance (Wave 2c: 998 → 985 ms over the
+        // 5 seeds), while video first halved (3742 → 1870 ms) as frames drain faster.
         assert!(
-            busy95[1] * 3 < busy95[0],
+            busy95[1] * 3 < busy95[0] * 2 && busy95[1] < 5 * 210_000,
             "datagram p95 while a frame drains {busy95:?}"
         );
         assert!(frame95[1] * 100 < frame95[0] * 125, "frame p95 {frame95:?}");
@@ -1378,5 +1585,145 @@ mod tests {
             (a.control_rtts_us, a.frame_us, a.bottleneck_drops, a.host.packets_sent),
             (b.control_rtts_us, b.frame_us, b.bottleneck_drops, b.host.packets_sent)
         );
+    }
+
+    /// Wave 2c: the jittery Wi-Fi LAN of the 2026-12-05 live run (`WanConfig::jittery_lan`): both
+    /// radios dozing so the smoothed RTT sits at 3–5 × the 8 ms minimum, a 0.4–1.6 s stall every
+    /// 3–8 s, a backlogged sender. With a window of 2 × bandwidth × min RTT the estimate spiralled
+    /// to the 4-packet floor within a second and stayed there (0.12–0.14 MB/s of the 12.5 MB/s
+    /// link, as live); with the ACK-aggregation allowance it holds the link between stalls and
+    /// never falls away.
+    #[test]
+    fn jittery_wifi_lan_holds_the_link() {
+        const LINK: u64 = 12_500_000;
+        let mut sum = 0;
+        for seed in 1..=5 {
+            let cfg = WanConfig {
+                seed,
+                series_us: 500_000,
+                ..WanConfig::jittery_lan()
+            };
+            let r = run_wan(&cfg);
+            // Samples from 3 s on (startup and the ramp are done); for goodput, those clear of a
+            // stall and the 500 ms after it.
+            let (up, down) = stall_schedule(&cfg);
+            let stalled = |t: u64| {
+                up.iter()
+                    .chain(&down)
+                    .any(|&(s, e)| t > s && t - cfg.series_us < e + 500_000)
+            };
+            let after: Vec<&PathSample> = r.series.iter().filter(|p| p.t_us >= 3_000_000).collect();
+            for p in &after {
+                assert!(
+                    p.bw >= LINK / 2 && p.cwnd >= 100 * 1024,
+                    "seed {seed} at {} ms: {p:?}",
+                    p.t_us / 1000
+                );
+            }
+            let clear: Vec<u64> = after.iter().filter(|p| !stalled(p.t_us)).map(|p| p.goodput).collect();
+            let goodput = clear.iter().sum::<u64>() / clear.len() as u64;
+            eprintln!(
+                "seed {seed}: {} kB/s between stalls ({} of {} samples); {} kB/s overall; {}",
+                goodput / 1000,
+                clear.len(),
+                after.len(),
+                r.total_goodput() / 1000,
+                r.summary()
+            );
+            assert!(goodput * 100 >= LINK * 72, "seed {seed}: {goodput} B/s between stalls");
+            sum += goodput;
+        }
+        // Application bytes: packet and frame overhead take another ~5 % of the link.
+        assert!(sum / 5 * 100 >= LINK * 78, "{} B/s between stalls", sum / 5);
+    }
+
+    /// The loss guard reads an overfilled buffer, not Wi-Fi's random loss: with 2 % of the LAN's
+    /// packets lost at random the allowance stays on (with a 10 % threshold alone, short rounds
+    /// after a stall turned it off on 2 of these 5 seeds and they collapsed again).
+    #[test]
+    fn jittery_wifi_lan_keeps_the_allowance_through_random_loss() {
+        for seed in 1..=5 {
+            let r = run_wan(&WanConfig {
+                seed,
+                random_loss: 0.02,
+                ..WanConfig::jittery_lan()
+            });
+            assert!(r.random_drops > 1000, "{}", r.random_drops);
+            assert!(!r.cc_state.contains(", off"), "seed {seed}: {}", r.cc_state);
+            assert!(r.total_goodput() >= 7_000_000, "seed {seed}: {}", r.total_goodput());
+        }
+    }
+
+    /// Wave 2c on the measured cellular path: the ACK-aggregation allowance keeps the link fed
+    /// through power-save ACK holds without more bottleneck drops than Wave 1's window of 2 × BDP
+    /// (14 and 232 a run over these 5 seeds, steady and with ±50 % capacity epochs): steady,
+    /// +14 % goodput and frames' p95 −20 % (control p50 +6 ms, its queue); with ±50 % epochs the
+    /// first lossy round turns it off and the path runs as Wave 1's.
+    #[test]
+    fn measured_cellular_path_aggregation_keeps_wave1_drops() {
+        let var = Some(((10_000, 50_000), (50, 150)));
+        // (variability, Wave 1's drops and goodput (B/s) a run, goodput %, control p50 µs, frame p95 µs)
+        for (variability, drops1, goodput1, gain, ctl50, frame95) in [
+            (None, 14, 1_314_000, 110, 70_000, 330_000),
+            (var, 232, 1_386_000, 98, 75_000, 420_000),
+        ] {
+            let (mut drops, mut goodput, mut c50, mut f95) = (0, 0, 0, 0);
+            for seed in 1..=5 {
+                let r = run_wan(&WanConfig {
+                    seed,
+                    variability,
+                    ..WanConfig::default()
+                });
+                eprintln!("seed {seed} var {}: {}", variability.is_some(), r.summary());
+                drops += r.bottleneck_drops;
+                goodput += r.goodput();
+                c50 += r.control_p(0.5);
+                f95 += r.frame_p(0.95);
+            }
+            let tag = if variability.is_some() { "±50 %" } else { "steady" };
+            assert!(drops <= 5 * drops1, "{tag}: {drops} drops");
+            assert!(goodput * 100 >= 5 * goodput1 * gain, "{tag}: goodput {}", goodput / 5);
+            assert!(c50 <= 5 * ctl50, "{tag}: control p50 {} µs", c50 / 5);
+            assert!(f95 <= 5 * frame95, "{tag}: frame p95 {} µs", f95 / 5);
+        }
+    }
+
+    /// Overestimate avoidance (Wave 2c): power-save ACK trains read, sample by sample, as up to the
+    /// pacing rate; the estimate peaked at 2.04–2.53 MB/s on the 1.875 MB/s path over these seeds.
+    /// A sample above the estimate goes no higher than the ACK rate since its aggregation epoch
+    /// began, so it holds at the link.
+    #[test]
+    fn measured_cellular_path_estimate_holds_at_the_link_through_ack_trains() {
+        for seed in 1..=5 {
+            let r = run_wan(&WanConfig {
+                seed,
+                series_us: 100_000,
+                ..WanConfig::default()
+            });
+            let peak = r.series.iter().map(|p| p.bw).max().unwrap();
+            assert!(peak * 100 <= 1_875_000 * 101, "seed {seed}: peak estimate {peak} B/s");
+        }
+    }
+
+    /// The allowance's cost, pinned: on a steady link, what it has in flight when the rate drops
+    /// (a 1.5 s stall at 8 s, or half rate at 6–12 s) spills from the 128 KB buffer once (Wave 1:
+    /// 36 and 14 drops a run; here 100–121 and 72–106), and the lossy round turns the allowance off
+    /// for the rest of the connection.
+    #[test]
+    fn measured_cellular_path_a_rate_drop_turns_the_allowance_off() {
+        const STALL: &[(u64, u64)] = &[(8_000_000, 0), (9_500_000, 1_875_000)];
+        const STEP: &[(u64, u64)] = &[(6_000_000, 937_500), (12_000_000, 1_875_000)];
+        for (profile, max) in [(STALL, 130), (STEP, 115)] {
+            for seed in 1..=5 {
+                let r = run_wan(&WanConfig {
+                    seed,
+                    profile,
+                    ..WanConfig::default()
+                });
+                eprintln!("seed {seed}: {}", r.summary());
+                assert!(r.bottleneck_drops <= max, "{}", r.summary());
+                assert!(r.cc_state.contains(", off"), "{}", r.cc_state);
+            }
+        }
     }
 }

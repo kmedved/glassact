@@ -17,7 +17,7 @@ impl Controller for Fixed {
     }
     fn on_acked(&mut self, _: u64, _: &SentPacket) {}
     fn on_congestion(&mut self, _: u64, _: u64) {}
-    fn pacing_rate(&self) -> Option<u64> {
+    fn pacing_rate(&self, _: u64) -> Option<u64> {
         Some(self.rate)
     }
 }
