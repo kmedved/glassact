@@ -48,11 +48,17 @@ import GlassActTestSupport
         #expect(stripOnVideo == 40, "the moving strip stays on video (\(stripOnVideo)/40)", sourceLocation: sourceLocation)
     }
 
-    /// Formation claims the whole screen; the canvas under the still part is
-    /// already exact, so it comes back by REVEAL — no pixels resent.
-    @Test(.tags(.slow), .notInFastLane) func stillTilesRevealWhileRegionAnimates() {
+    /// The canvas under the still part is already exact. With selective
+    /// initial claims (Wave 6B) the formation claims only the strip, and the
+    /// still part never leaves its canvas: nothing to reveal or resend.
+    /// Without them (`selectiveInitialClaims` off) the formation claims the
+    /// whole screen, and the still part comes back by REVEAL — no pixels
+    /// resent either.
+    @Test(.tags(.slow), .notInFastLane, arguments: [true, false])
+    func stillTilesRevealWhileRegionAnimates(selective: Bool) {
         var rng = SplitMix64(seed: 9201)
         let h = Harness(width: Self.width, height: Self.height, video: true)
+        h.host.selectiveInitialClaims = selective
         h.frame.fillRandom(&rng)
         h.encodeFrame()
         #expect(h.settle(maxSimMS: 120_000), "setup: an exact canvas to start from")
@@ -61,7 +67,12 @@ import GlassActTestSupport
         let reveals = h.host.stats.overlayHandoffReveals, records = h.host.stats.overlayHandoffRecords
         animateStrip(h, &rng, seconds: 3)
         expectStillTilesExact(h)
-        #expect(h.host.stats.overlayHandoffReveals - reveals >= 160, "the still 160 tiles came back by REVEAL")
+        if selective {
+            #expect(h.host.stats.formationTilesLeftExact >= 160, "the still 160 tiles were never claimed")
+            #expect(h.host.stats.overlayHandoffReveals - reveals < 160, "nothing of theirs to reveal")
+        } else {
+            #expect(h.host.stats.overlayHandoffReveals - reveals >= 160, "the still 160 tiles came back by REVEAL")
+        }
         // Only the strip's own formation-tick records may count: with this
         // synchronous mock encoder the first frame shares that tick's seq,
         // and records win ties.

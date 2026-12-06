@@ -536,7 +536,72 @@ extension HostEngine {
         traceDrag("region form tick=\(videoTickCounter) box=(\(c0),\(r0))-(\(c1),\(r1)) bytesOut=\(stats.bytesOut)")
         extractRegion(frame: frame, bytesPerRow: bytesPerRow, into: regionPixels!)
         refreshQuietSinceUS = 0
+        // Mid-session (the canvas already holds exact tiles): the first
+        // frame claims only what isn't exact (`computeFormationClaims`).
+        // At cold start nothing is, so it claims everything as before.
+        if handoffActive && firstBatchSent && selectiveInitialClaims {
+            computeFormationClaims(frame: frame, bytesPerRow: bytesPerRow)
+            regionSelectiveClaims = true
+        }
         submitRegionFrame(forceSync: true)
+    }
+
+    /// The region's tiles its first frame must claim (`formationClaims`,
+    /// ascending): every tile not provably exact on the viewer's canvas —
+    /// never ACKed (`ackedHash` 0), its current content (hashed from `frame`)
+    /// not the ACKed one, a send still in flight (`inflightSeq` ≠ 0: an
+    /// A→B→A revert — B may land after A was ACKed, so the canvas can't be
+    /// trusted to show A), or a claim already pending. Every other tile
+    /// shows its exact canvas copy and stays off the overlay: text and code
+    /// on a still part of the screen never soften, not for one frame, when
+    /// motion elsewhere forms the full-screen region. A tile that changes
+    /// later is claimed by the frame that carries the change (the region
+    /// diff), as before.
+    func computeFormationClaims(frame: UnsafeRawBufferPointer, bytesPerRow: Int) {
+        formationClaims.removeAll(keepingCapacity: true)
+        formationHashTiles.removeAll(keepingCapacity: true)
+        let (c0, r0, c1, r1) = regionTileBox
+        for row in r0...r1 {
+            for col in c0...c1 {
+                let idx = row * grid.cols + col
+                let t = ledger[idx]
+                if t.ackedHash != 0 && t.inflightSeq == 0 && !claimPending[idx] {
+                    formationHashTiles.append(Int32(idx))
+                }
+            }
+        }
+        let n = formationHashTiles.count
+        if n > 0 {
+            formationHashTiles.withUnsafeBufferPointer { tiles in
+                formationHashes.withUnsafeMutableBufferPointer { all in
+                    let results = UnsafeMutableBufferPointer(rebasing: all[0..<n])
+                    let job = HashJob(frame: frame, bytesPerRow: bytesPerRow, grid: grid,
+                                      candidates: tiles, results: results, chunkSize: Self.hashChunkSize)
+                    let chunks = (n + Self.hashChunkSize - 1) / Self.hashChunkSize
+                    if n >= Self.parallelHashThreshold {
+                        DispatchQueue.concurrentPerform(iterations: chunks) { job.run($0) }
+                    } else {
+                        for c in 0..<chunks { job.run(c) }
+                    }
+                }
+            }
+            for i in 0..<n { formationHashByTile[Int(formationHashTiles[i])] = formationHashes[i] }
+        }
+        var exact = 0
+        for row in r0...r1 {
+            for col in c0...c1 {
+                let idx = row * grid.cols + col
+                let t = ledger[idx]
+                if t.ackedHash != 0 && t.inflightSeq == 0 && !claimPending[idx]
+                    && formationHashByTile[idx] == t.ackedHash {
+                    exact += 1
+                } else {
+                    formationClaims.append(Int32(idx))
+                }
+            }
+        }
+        stats.selectiveFormations += 1
+        stats.formationTilesLeftExact += exact
     }
 
     /// A new stream for the region (`regionTileBox`, `regionPixelRect`): `encoder`, already
@@ -552,6 +617,7 @@ extension HostEngine {
         if smoothFloor { encoder.setSmoothMotion(true) }
         encoder.setReducedFrames(reducedFramesNegotiated && codec == VideoCodec.av1)
         regionStartSent = false
+        regionSelectiveClaims = false // (`formRegion` turns it on for a mid-session formation)
         regionFrameSeq = 0
         regionFramesPending = 0
         regionPendingSinceUS = 0
@@ -1321,7 +1387,16 @@ extension HostEngine {
         var claims = VideoClaims.all
         if handoffActive {
             let (c0, r0, c1, r1) = regionTileBox
-            if claimAll {
+            if claimAll && regionSelectiveClaims {
+                // A mid-session formation: only the tiles not exact on the
+                // canvas (`computeFormationClaims`), and what changed since
+                // (this frame's own claims: the formation's first frame may
+                // have failed and this be a later one).
+                var first = formationClaims
+                if let claimed { first.append(contentsOf: claimed) }
+                claims = .runs(claimRuns(first))
+                for t in first { claimTile(Int(t), stamp: regionFrameSeq) }
+            } else if claimAll {
                 for row in r0...r1 {
                     for col in c0...c1 { claimTile(row * grid.cols + col, stamp: regionFrameSeq) }
                 }

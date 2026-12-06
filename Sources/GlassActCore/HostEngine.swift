@@ -80,6 +80,10 @@ public struct HostStats: Sendable {
     /// Tiles a dissolve revealed for free (unchanged under the video)
     /// instead of repainting.
     public var overlayTilesRevealed = 0
+    /// Regions formed mid-session whose first frame claimed only the tiles
+    /// not exact on the viewer's canvas, and the exact tiles left unclaimed.
+    public var selectiveFormations = 0
+    public var formationTilesLeftExact = 0
     /// Encode ticks skipped because the viewer paused content.
     public var ticksPaused = 0
     public var keyframesSent = 0
@@ -480,6 +484,20 @@ public final class HostEngine: @unchecked Sendable {
     /// changing) doubles it — the record was bytes thrown away.
     var recordHandoffUS = ContiguousArray<UInt64>()
     var handoffBackoffUS = ContiguousArray<UInt64>()
+    /// Selective initial claims (§4.6, Wave 6B): a region formed mid-session
+    /// claims, with its first frame, only the tiles not already exact on the
+    /// viewer's canvas (`computeFormationClaims`); one formed at cold start
+    /// (or a new stream for a live region: a codec upgrade) claims them all.
+    /// Off: every first frame claims the whole region, as before.
+    public var selectiveInitialClaims = true
+    var regionSelectiveClaims = false
+    /// The formation's claims (ascending tile indices), and the scratch its
+    /// hashes go through: settled tiles to hash, their hashes, and each by
+    /// tile. Sized from the grid at init.
+    var formationClaims = ContiguousArray<Int32>()
+    var formationHashTiles = ContiguousArray<Int32>()
+    var formationHashes = ContiguousArray<UInt64>()
+    var formationHashByTile = ContiguousArray<UInt64>()
     /// Changed since the last submitted frame: claims ride the next one.
     var claimPending = ContiguousArray<Bool>()
     var claimPendingTiles = ContiguousArray<Int32>()
@@ -946,6 +964,10 @@ public final class HostEngine: @unchecked Sendable {
         recordHandoffUS = ContiguousArray(repeating: 0, count: grid.count)
         handoffBackoffUS = ContiguousArray(repeating: 0, count: grid.count)
         claimPending = ContiguousArray(repeating: false, count: grid.count)
+        formationClaims.reserveCapacity(grid.count)
+        formationHashTiles.reserveCapacity(grid.count)
+        formationHashes = ContiguousArray(repeating: 0, count: grid.count)
+        formationHashByTile = ContiguousArray(repeating: 0, count: grid.count)
         claimPendingTiles = ContiguousArray()
         claimPendingTiles.reserveCapacity(grid.count)
         diffBandScratch = ContiguousArray(repeating: false, count: grid.cols)

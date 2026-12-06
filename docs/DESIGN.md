@@ -884,7 +884,14 @@ latency only while the encoder is behind.
   tiles that changed, not the whole region.
 
 **Per-tile handoff:**
-- Frames carry claims (§3.7). A generation's first frame claims every tile.
+- Frames carry claims (§3.7). A generation's first frame claims every tile —
+  except for a region formed mid-session (`computeFormationClaims`), whose
+  first frame claims only the tiles not provably exact on the canvas: never
+  ACKed, its current content not the ACKed one, a send still in flight (an
+  A→B→A revert), or a claim already pending. The rest show their exact canvas
+  copy and never go to video unless they change, so still text beside the
+  motion never softens. A cold start's region and a new stream for a live
+  region (a codec upgrade) claim every tile.
 - A claimed tile that has been still for 1 s hands back in one of two ways:
   - **REVEAL**, which is free when the canvas already holds its hash;
   - or a **lossless record** through the tile path, whose seq beats the claim
