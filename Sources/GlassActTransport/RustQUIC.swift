@@ -372,7 +372,34 @@ final class UDPSocket: @unchecked Sendable {
                 }
             }
         }
+        // A/B (`RuntimeToggle.wifiVideoServiceType`, off by default): Wi-Fi's
+        // WMM video access category for every packet of the session — the
+        // Host's shared listener and the Viewer's dialed socket alike. Ahead
+        // of best-effort traffic on the Mac's own radio (Diag 3, 2026-12-06:
+        // one-way p95 38.7 → 21.1 ms under a competing TCP stream at 40
+        // Mbit/s); its shorter transmit opportunities may cap a 4K stream's
+        // throughput, unmeasured at 80–120 Mbit/s. Inside a VPN tunnel only
+        // the inner packets carry it.
+        if RuntimeToggle.wifiVideoServiceType.isOn { markVideoServiceType(fd) }
     }
+
+    /// Puts `fd`'s packets in Wi-Fi's WMM video access category
+    /// (`SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI`); true if the kernel took it.
+    @discardableResult
+    static func markVideoServiceType(_ fd: Int32) -> Bool {
+        var serviceType: Int32 = NET_SERVICE_TYPE_VI
+        return setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &serviceType, socklen_t(MemoryLayout<Int32>.size)) == 0
+    }
+
+    /// The socket's `SO_NET_SERVICE_TYPE` (`NET_SERVICE_TYPE_BE`, 0, unless set).
+    static func serviceType(of fd: Int32) -> Int32 {
+        var value: Int32 = -1
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        return getsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &value, &len) == 0 ? value : -1
+    }
+
+    /// This socket's `SO_NET_SERVICE_TYPE` (tests, logs).
+    var serviceType: Int32 { Self.serviceType(of: fd) }
 
     /// Dual-stack (`[::]` with `IPV6_V6ONLY = 0`) UDP listener accepting both IPv4 and IPv6.
     static func listen(port: UInt16, queue: DispatchQueue) throws -> UDPSocket {

@@ -1,0 +1,41 @@
+import Foundation
+
+/// An experimental knob for paired A/Bs (darko-display Wave 6): off unless
+/// turned on, by its UserDefaults key in the app's own domain
+/// (`defaults write <bundle id> <key> -bool YES`; a sandboxed app reads its
+/// container's) or by its environment variable, which wins whenever it's set
+/// (`1`, `true`, `yes`, `on` or `0`, `false`, `no`, `off`; anything else is
+/// ignored). Read where it's used, so a change takes effect on the next
+/// socket or session, without a rebuild.
+public struct RuntimeToggle: Sendable, Equatable {
+    public let defaultsKey: String
+    public let environmentVariable: String
+
+    public init(defaultsKey: String, environmentVariable: String) {
+        self.defaultsKey = defaultsKey
+        self.environmentVariable = environmentVariable
+    }
+
+    public var isOn: Bool {
+        Self.resolve(environment: ProcessInfo.processInfo.environment[environmentVariable],
+                     defaults: UserDefaults.standard.bool(forKey: defaultsKey))
+    }
+
+    /// The environment's word when it's one, else the defaults bool.
+    public static func resolve(environment: String?, defaults: Bool) -> Bool {
+        switch environment?.trimmingCharacters(in: .whitespaces).lowercased() {
+        case "1", "true", "yes", "on": true
+        case "0", "false", "no", "off": false
+        default: defaults
+        }
+    }
+
+    /// "name on/off" for a session's log line.
+    public var logField: String { "\(defaultsKey)=\(isOn ? "on" : "off")" }
+
+    /// `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI` on the QUIC UDP sockets
+    /// (the Host's shared listener and the Viewer's dialed socket): Wi-Fi's
+    /// WMM video queue ahead of best-effort traffic.
+    public static let wifiVideoServiceType = RuntimeToggle(defaultsKey: "glassact.transport.wifiVideoServiceType",
+                                                           environmentVariable: "GLASSACT_WIFI_VIDEO_SERVICE_TYPE")
+}

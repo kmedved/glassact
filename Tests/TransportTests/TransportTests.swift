@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-import GlassActTransport
+@testable import GlassActTransport
 
 @Suite struct InProcTransportTests {
     private func faultyConfig(seed: UInt64) -> FaultConfig {
@@ -217,5 +217,29 @@ import GlassActTransport
         e.note(EHOSTUNREACH)
         #expect(e.wouldBlock == 2 && e.noBuffers == 1 && e.other == 1 && e.total == 4)
         #expect(e.lastErrno == EHOSTUNREACH)
+    }
+}
+
+/// Wave 6's A/B knobs: a UserDefaults bool the environment overrides.
+@Suite struct RuntimeToggleTests {
+    @Test func theEnvironmentWinsWhenItSaysSomething() {
+        for word in ["1", "true", "YES", " on "] {
+            #expect(RuntimeToggle.resolve(environment: word, defaults: false), "\(word)")
+        }
+        for word in ["0", "false", "No", "off"] {
+            #expect(!RuntimeToggle.resolve(environment: word, defaults: true), "\(word)")
+        }
+        #expect(RuntimeToggle.resolve(environment: nil, defaults: true))
+        #expect(!RuntimeToggle.resolve(environment: nil, defaults: false))
+        #expect(RuntimeToggle.resolve(environment: "maybe", defaults: true), "an unknown word is ignored")
+    }
+
+    @Test func theVideoServiceTypeMarksASocket() {
+        let fd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
+        #expect(fd >= 0)
+        defer { close(fd) }
+        #expect(UDPSocket.serviceType(of: fd) == NET_SERVICE_TYPE_BE, "best effort unless marked")
+        #expect(UDPSocket.markVideoServiceType(fd))
+        #expect(UDPSocket.serviceType(of: fd) == NET_SERVICE_TYPE_VI)
     }
 }
