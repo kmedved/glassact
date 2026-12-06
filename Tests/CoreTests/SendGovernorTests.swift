@@ -582,4 +582,32 @@ import Testing
         g.shareCeiling = 11_000_000
         #expect(g.rate(.auto) == min(peak, 11_000_000))
     }
+
+    /// After an early hiccup exits slowStart, a clean path well below a proven
+    /// stack `shareCeiling` doubles back up after `fastCatchUpQuietUS` instead
+    /// of crawling at 1.25× per burst, while staying bounded by `shareCeiling`.
+    @Test func fastCatchUpTowardProvenStackShareAfterQuietStretch() {
+        var g = SendGovernor()
+        var t: UInt64 = 0
+        for _ in 0..<8 { t += 25_000; g.notePathDelay(10_000, nowUS: t) }
+        // Trigger a single queue cut to exit slowStart.
+        t += 500_000
+        g.noteDeferred()
+        g.notePathDelay(90_000, nowUS: t)
+        g.notePathDelay(90_000, nowUS: t + 25_000)
+        g.adapt(nowUS: t + 25_000, ceiling: G.maxAutoRate)
+        #expect(!g.slowStart, "setup: slowStart exited")
+        let afterCut = g.autoRate
+        // Wait past fastCatchUpQuietUS with a clean path and a proven 30 MB/s stack share.
+        g.shareCeiling = 30_000_000
+        t += G.fastCatchUpQuietUS + 500_000
+        for _ in 0..<4 {
+            t += 250_000
+            g.notePathDelay(10_000, nowUS: t)
+        }
+        g.noteDeferred()
+        g.adapt(nowUS: t, ceiling: G.maxAutoRate)
+        #expect(g.autoRate == min(afterCut * 2, 30_000_000),
+                "expected fast 2× catch-up toward shareCap: \(afterCut) → \(g.autoRate)")
+    }
 }

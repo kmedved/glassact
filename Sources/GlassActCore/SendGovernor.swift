@@ -102,6 +102,10 @@ struct SendGovernor {
     /// while it drained.
     static let growthIntervalUS: UInt64 = 200_000
     static let decreaseHoldUS: UInt64 = 400_000
+    /// Under a congestion-controlled stack pacer (`shareCeiling`), how long
+    /// after the last decrease before a clean path well below `shareCap` may
+    /// double back up instead of crawling at `growthFactor` per burst.
+    static let fastCatchUpQuietUS: UInt64 = 2_000_000
 
     /// Slow start: 2 MB/s, doubling per growth step until the first
     /// backoff, then ×`growthFactor`. Starting at 8.4 MB/s with a full 16 MB
@@ -579,7 +583,13 @@ struct SendGovernor {
                     && !(slowStart && (recentUnproven || previousRecentUnproven))
                     && (lastLossEventUS == 0 || nowUS &- lastLossEventUS >= Self.growthQuietAfterLossUS)
                     && (lastGrowthUS == 0 || nowUS &- lastGrowthUS >= max(Self.growthIntervalUS, pathDelayUS)) {
-            autoRate = Int(Double(autoRate) * (slowStart ? Self.slowStartFactor : Self.growthFactor))
+            let fastCatchUp = shareCeiling != Int.max
+                && autoRate <= shareCap / 2
+                && (lastDecreaseUS == 0 || nowUS &- lastDecreaseUS >= Self.fastCatchUpQuietUS)
+                && !(recentUnproven || previousRecentUnproven)
+            let factor = (slowStart || fastCatchUp) ? Self.slowStartFactor : Self.growthFactor
+            let grown = Int(Double(autoRate) * factor)
+            autoRate = fastCatchUp && !slowStart ? min(grown, shareCap) : grown
             lastGrowthUS = nowUS
         }
         autoRate = max(Self.minAutoRate, min(cap, autoRate))

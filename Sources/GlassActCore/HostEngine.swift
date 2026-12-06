@@ -512,9 +512,16 @@ public final class HostEngine: @unchecked Sendable {
     /// re-form that wasn't quick resets it.
     static let videoQuietTicksMax = 270
     static let videoReformWindowTicks = 120 // ~6 s at 20 fps
+    /// Wall-time bound matching `videoReformWindowTicks`: ScreenCaptureKit
+    /// stops emitting frames on a static desktop, so tick count alone stays
+    /// under 120 even minutes later and locks every subsequent region into
+    /// `videoQuietTicksMax` (6.3 s). 4 s still catches ~2 s slideshow paging
+    /// while letting real pauses reset to 2.1 s.
+    static let videoReformWindowUS: UInt64 = 4_000_000
     var regionQuietLimit = HostEngine.videoQuietTicksLimit
     var videoTickCounter = 0
     var lastDissolveTick = Int.min / 2
+    var lastDissolveUS: UInt64 = 0
     /// Wall-time quiet limit at `videoQuietTicksLimit`, scaled with the
     /// adaptive limit (captures may stop entirely on a static screen).
     static let videoQuietUSLimit: UInt64 = 2_100_000
@@ -1147,7 +1154,7 @@ public final class HostEngine: @unchecked Sendable {
                                              smoothedUS: videoSmoothedQueueUS, videoBacklogged: videoBacklogged)
                     && hostLimited(nowUS: nowUS)
                 linkEstimate.noteReceived(bytes: bytes, viewerTUS: tUS, nowUS: nowUS, queued: queued,
-                                          limitedSinceUS: limitedSinceUS)
+                                          limitedSinceUS: limitedSinceUS, stallEndedUS: stallEndedUS)
             case let .syncRequest(region, generation):
                 noteSyncRequest(region: region, generation: generation)
             case let .darkoExtension(sub, body):
@@ -1288,7 +1295,7 @@ public final class HostEngine: @unchecked Sendable {
         // contentPaused: quiet is expected (nothing is fed to the encoder) —
         // dissolving would queue a settle repaint for a window nobody sees.
         if regionActive && !contentPaused && nowUS &- regionLastChangeUS >= quietUS {
-            dissolveRegion()
+            dissolveRegion(nowUS: nowUS)
         }
         // No application keepalive datagrams (INV-10 holds exactly): QUIC's
         // own keepalive on both tunnels (QUICTransport.keepAliveS) keeps an

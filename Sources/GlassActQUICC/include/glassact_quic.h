@@ -104,6 +104,8 @@ size_t gq_max_datagram_payload(const gq_conn_t *conn);
 /// queue: the connection's timer (`gq_timeout`) wakes when the pacer releases more.
 uint64_t gq_datagram_room(const gq_conn_t *conn);
 bool gq_rtt(const gq_conn_t *conn, uint64_t *smoothed_us, uint64_t *min_us);
+/// The most recent RTT sample (µs), or 0 before the first sample.
+uint64_t gq_latest_rtt_us(const gq_conn_t *conn);
 /// Fills `out`; false for a NULL connection or `out`.
 bool gq_path_stats(const gq_conn_t *conn, gq_path_stats_t *out);
 /// The stack paces its 1-RTT packets by default; false sends as the congestion window allows.

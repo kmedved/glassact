@@ -352,11 +352,12 @@ public struct VideoRateController: Sendable {
         }
         // What the viewer has actually received bounds every reading taken
         // here: on a deep buffer, bytes leave the host faster than the link
-        // carries them. Do not clamp during a clean app-limited probe, or a
-        // stale 60 s queued span holds video below 0.9× itself for a full
-        // minute even when the path is empty (live R4: scroll stuck at
-        // 10 Mbit/s with netq 1–9 ms).
-        if rate > 0, linkCapacity > 0, !cleanProbe {
+        // carries them. Do not clamp during a clean app-limited probe or a
+        // quiet, queue-free window, or a stale 60 s queued span holds video
+        // below 0.9× itself for a full minute (or snaps a 34 Mbit/s Wi-Fi
+        // stream down to 5 Mbit/s on a 250 ms pause) even when the path is
+        // empty (live R4/R5).
+        if rate > 0, linkCapacity > 0, !cleanProbe, (backlogged || growthQueue >= Self.queueLowUS) {
             rate = min(rate, Int(Double(linkCapacity) * Self.linkHeadroom))
         }
         if rate == 0, linkCapacity > 0 {

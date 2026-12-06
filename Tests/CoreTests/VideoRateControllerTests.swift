@@ -142,6 +142,33 @@ import GlassActTestSupport
         #expect(c.rate <= 1_350_000, "queued path must clamp to 0.9 × linkCapacity, got \(c.rate)")
     }
 
+    /// A quiet (idle/paused) window with an empty queue (< queueLowUS) must not
+    /// snap a high Wi-Fi rate back down to 0.9 × a stale `linkCapacity`.
+    @Test func quietQueueFreeWindowDoesNotSnapDownToStaleLinkCapacity() {
+        var c = VideoRateController()
+        var now: UInt64 = 1_000_000
+        for _ in 0..<24 {
+            now += 16_667
+            c.noteHanded(21_000)
+            c.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 100_000, linkCapacity: 800_000)
+        }
+        // Climb cleanly past 25 Mbit/s.
+        for _ in 0..<320 {
+            now += 16_667
+            let perTick = max(1_000, (c.bitrateCap ?? 36_000_000) / 8 / 60)
+            c.noteHanded(perTick)
+            c.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 5_000, linkCapacity: 800_000)
+        }
+        let peak = c.rate
+        #expect(peak >= 3_000_000, "expected >= 24 Mbit/s, got \(peak)")
+        // Screen goes quiet for 1 s with empty queue (5 ms): rate must hold, not snap to 0.9 × 800 KB/s.
+        for _ in 0..<60 {
+            now += 16_667
+            c.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 5_000, linkCapacity: 800_000)
+        }
+        #expect(c.rate == peak, "quiet queue-free window snapped rate \(peak) → \(c.rate)")
+    }
+
     @Test func idleScreenDoesNotInflateTheEstimate() {
         var (c, _) = simulate(offered: 1_250_000, link: 312_500, frameBytes: 20_000, seconds: 5)
         let measured = c.rate

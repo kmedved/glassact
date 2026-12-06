@@ -29,6 +29,11 @@ struct LinkEstimate {
     /// datagrams), and over one 250 ms report a burst reads as up to twice
     /// the link.
     static let spanUS: UInt64 = 1_000_000
+    /// Contiguous unqueued delivery over at least this span proves the link
+    /// carries that rate cleanly now, superseding any older, lower queued
+    /// capacity sample (e.g. a momentary Wi-Fi spike that otherwise pins
+    /// video for 60 s).
+    static let sustainedCleanSpanUS: UInt64 = 2_000_000
 
     /// `atUS`: when it reached the host (the host's clock).
     private struct Report { var tUS: UInt64 = 0, atUS: UInt64 = 0, bytes: UInt64 = 0, queued = false }
@@ -54,13 +59,14 @@ struct LinkEstimate {
     /// nothing: a capacity that would floor the video ceiling and fire the
     /// resolution rung on a LAN (#144).
     mutating func noteReceived(bytes: UInt64, viewerTUS: UInt64, nowUS: UInt64, queued: Bool,
-                               limitedSinceUS: UInt64 = 0) {
+                               limitedSinceUS: UInt64 = 0, stallEndedUS: UInt64 = 0) {
         reports += 1
         let last = reportsRing[(reportsNext + reportsRing.count - 1) % reportsRing.count]
         if last.tUS != 0, bytes < last.bytes || viewerTUS < last.tUS { // a new session's counters
             for i in reportsRing.indices { reportsRing[i] = Report() }
         }
-        reportsRing[reportsNext] = Report(tUS: viewerTUS, atUS: nowUS, bytes: bytes, queued: queued)
+        let newestSlot = reportsNext
+        reportsRing[newestSlot] = Report(tUS: viewerTUS, atUS: nowUS, bytes: bytes, queued: queued)
         reportsNext = (reportsNext + 1) % reportsRing.count
         // The newest report at least `spanUS` older than this one.
         var base: Report?
@@ -69,10 +75,35 @@ struct LinkEstimate {
         }
         guard let base, bytes >= base.bytes else { return }
         let rate = Int((bytes - base.bytes) &* 1_000_000 / (viewerTUS - base.tUS))
-        let spanQueued = queued && base.queued && base.atUS >= limitedSinceUS
+        // A span crossing a Wi-Fi stall (base left before the stall ended)
+        // under-reads the link by the silence and is not a capacity reading.
+        let crossedStall = stallEndedUS != 0 && base.atUS < stallEndedUS && nowUS >= stallEndedUS
+        let spanQueued = queued && base.queued && base.atUS >= limitedSinceUS && !crossedStall
         samples[next] = Sample(atUS: max(nowUS, 1), rate: rate, queued: spanQueued)
         next = (next + 1) % samples.count
         if spanQueued { queuedSamples += 1 }
+        // Sustained unqueued delivery above an older queued cap disproves that
+        // cap: walk backward through contiguous unqueued reports to find a
+        // >= sustainedCleanSpanUS span.
+        if !queued {
+            var cleanBase: Report?
+            let n = reportsRing.count
+            for step in 1..<n {
+                let r = reportsRing[(newestSlot + n - step) % n]
+                guard r.tUS != 0, !r.queued, viewerTUS > r.tUS, bytes >= r.bytes else { break }
+                if viewerTUS - r.tUS >= Self.sustainedCleanSpanUS {
+                    cleanBase = r
+                    break
+                }
+            }
+            if let cleanBase {
+                let cleanRate = Int((bytes - cleanBase.bytes) &* 1_000_000 / (viewerTUS - cleanBase.tUS))
+                for i in samples.indices where samples[i].queued && samples[i].atUS <= cleanBase.atUS
+                    && samples[i].rate < cleanRate {
+                    samples[i].queued = false
+                }
+            }
+        }
     }
 
     /// Bytes/s; 0 with no reading in the window.

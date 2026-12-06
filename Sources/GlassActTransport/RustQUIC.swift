@@ -840,6 +840,12 @@ final class RustQUICConnection: @unchecked Sendable {
         return (smoothed, minRTT)
     }
 
+    var latestRTTUS: UInt64? {
+        guard let raw else { return nil }
+        let v = gq_latest_rtt_us(raw)
+        return v > 0 ? v : nil
+    }
+
     /// The stack's pacer and congestion state (`gq_path_stats`), for telemetry.
     var pathStats: gq_path_stats_t? {
         guard let raw else { return nil }

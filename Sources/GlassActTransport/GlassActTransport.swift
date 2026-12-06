@@ -40,6 +40,10 @@ public protocol GlassActTransport: AnyObject {
     /// minimum is the standing queue in the network — the signal PING (1/s,
     /// EWMA over 8 samples) sees ~8 s late. Readable from any queue.
     var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? { get }
+    /// The transport's most recent unsmoothed RTT sample (µs), or nil if
+    /// unavailable. Drops back to baseline on the first post-stall ACK
+    /// instead of lagging behind the smoothed EWMA. Readable from any queue.
+    var transportLatestRTTUS: UInt64? { get }
     /// What the transport's stack meters its own 1-RTT packets at now
     /// (bytes/s; video, control and datagrams alike), or nil if it doesn't
     /// pace them. Datagrams leave no faster than this, whatever
@@ -70,6 +74,7 @@ public extension GlassActTransport {
     var pacesDatagrams: Bool { false }
     func setDatagramPaceRate(bytesPerSecond: Int) {}
     var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? { nil }
+    var transportLatestRTTUS: UInt64? { nil }
     var stackPacingRate: Int? { nil }
     func datagramHandoffUS(index: UInt64) -> UInt64? { nil }
     var stackLostPackets: Int? { nil }

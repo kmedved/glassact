@@ -337,4 +337,24 @@ import GlassActTestSupport
         #expect(h.settle(maxSimMS: 60_000))
         #expect(h.canvasMatchesFrame())
     }
+
+    /// A static desktop emits no captures while idle, so tick count alone
+    /// stays under `videoReformWindowTicks` even minutes after a dissolve.
+    /// Re-forming after a wall-time calm (> 4 s) must reset the quiet limit
+    /// to 2.1 s instead of locking into the 6.3 s paging limit.
+    @Test func wallTimePauseResetsQuickReformEscalation() {
+        var rng = SplitMix64(seed: 2502)
+        let h = settledSession(&rng)
+        // Form and dissolve once, then wait 5 s of wall time with NO captures.
+        churnTicks(h, &rng, ticks: 5)
+        #expect(h.settle(maxSimMS: 60_000))
+        h.run(untilUS: h.now + 5_000_000)
+        // Re-form after the 5 s calm: must dissolve within ~2.5 s, not 6.3 s.
+        let dissolvedBefore = h.host.stats.videoRegionsDissolved
+        churnTicks(h, &rng, ticks: 5)
+        #expect(h.host.activeVideoRegionCount == 1)
+        h.run(untilUS: h.now + 2_500_000)
+        #expect(h.host.stats.videoRegionsDissolved == dissolvedBefore + 1,
+                "expected 2.1 s quiet limit after a 5 s calm, not 6.3 s escalation")
+    }
 }

@@ -560,6 +560,20 @@ pub unsafe extern "C" fn gq_rtt(conn: *const GqConn, smoothed_us: *mut u64, min_
     true
 }
 
+/// The most recent RTT sample (µs), or 0 before the first sample.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_latest_rtt_us(conn: *const GqConn) -> u64 {
+    if conn.is_null() {
+        return 0;
+    }
+    // SAFETY: `conn` is valid.
+    let c = unsafe { &(*conn).0 };
+    if !c.rec.has_rtt() {
+        return 0;
+    }
+    c.rec.latest_rtt
+}
+
 /// Fills `out` with the path's telemetry; false for a NULL connection or `out`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gq_path_stats(conn: *const GqConn, out: *mut GqPathStats) -> bool {
@@ -926,6 +940,18 @@ mod tests {
                 id,
                 GQ_PRIORITY_CONTROL
             ));
+        }
+    }
+
+    #[test]
+    fn latest_rtt_null_and_unmeasured_is_zero() {
+        let (keys, _) = test_keys(b"capi-rtt").unwrap();
+        let c = GqConn(Connection::with_controller(keys, 1452, DeliveryRate::new(1452)));
+        let conn: *const GqConn = &c;
+        // SAFETY: `conn` is valid; null is handled explicitly.
+        unsafe {
+            assert_eq!(gq_latest_rtt_us(core::ptr::null()), 0);
+            assert_eq!(gq_latest_rtt_us(conn), 0);
         }
     }
 }

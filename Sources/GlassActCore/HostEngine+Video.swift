@@ -304,7 +304,7 @@ extension HostEngine {
         }
         serviceRegion(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects, nowUS: nowUS)
         if regionActive && regionQuietTicks >= regionQuietLimit {
-            dissolveRegion()
+            dissolveRegion(nowUS: nowUS)
         }
     }
 
@@ -420,7 +420,7 @@ extension HostEngine {
         if regionActive {
             serviceRegion(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects, nowUS: nowUS)
             if regionActive && regionQuietTicks >= regionQuietLimit {
-                dissolveRegion()
+                dissolveRegion(nowUS: nowUS)
             }
         }
     }
@@ -472,12 +472,13 @@ extension HostEngine {
         let w = min((c1 + 1) * ts, grid.width) - x
         let h = min((r1 + 1) * ts, grid.height) - y
         guard c1 >= c0, r1 >= r0, w >= ts, h >= ts else { return }
-        // Paging anti-thrash: re-forming shortly after a dissolve means the
-        // quiet limit undershot the workload's gaps — escalate it so the
-        // region survives them (each avoided dissolve saves a lossless
-        // repaint); a re-form after a long calm resets the limit.
-        regionQuietLimit = max(videoTickCounter - lastDissolveTick <= Self.videoReformWindowTicks
-            ? Self.videoQuietTicksMax : Self.videoQuietTicksLimit, regionQuietFloor)
+        // Paging anti-thrash: re-forming shortly after a dissolve (both in
+        // ticks AND wall time) means the quiet limit undershot the workload's
+        // gaps — escalate it so the region survives them (each avoided dissolve
+        // saves a lossless repaint); a re-form after a real calm resets it.
+        let quickReform = videoTickCounter - lastDissolveTick <= Self.videoReformWindowTicks
+            && lastDissolveUS != 0 && Self.elapsedUS(nowUS, since: lastDissolveUS) <= Self.videoReformWindowUS
+        regionQuietLimit = max(quickReform ? Self.videoQuietTicksMax : Self.videoQuietTicksLimit, regionQuietFloor)
         // Try negotiated codecs in preference order; a codec whose encoder
         // won't start simply yields to the next.
         regionGeneration &+= 1
@@ -670,7 +671,7 @@ extension HostEngine {
                 if regionExact(besidesChangesAt: nowUS) || held && (regionQuietTicks >= regionQuietLimit
                     || Self.elapsedUS(nowUS, since: regionLastChangeUS)
                         >= Self.videoQuietUSLimit &* UInt64(regionQuietLimit) / UInt64(Self.videoQuietTicksLimit)) {
-                    dissolveRegion()
+                    dissolveRegion(nowUS: nowUS)
                     return
                 }
             } else {
@@ -1021,7 +1022,7 @@ extension HostEngine {
         // lag at the 2.5 Mbps a remote Wi-Fi link carries.
         let backlog = transport.videoBacklogBytes
         if videoRate.observe(nowUS: lastEncodeNowUS, backlogBytes: backlog, networkQueueUS: videoSmoothedQueueUS,
-                             freshQueueUS: freshQueueSignal ? videoPingQueueUS : nil,
+                             freshQueueUS: freshQueueSignal ? videoFreshQueueUS : nil,
                              linkCapacity: linkCapacityBytesPerSecond) {
             regionEncoder?.setBitrateCap(videoRate.bitrateCap)
         }
@@ -1029,11 +1030,15 @@ extension HostEngine {
         guard videoRate.allowsFrame(backlogBytes: backlog) else {
             stats.videoBacklogSkips += 1
             noteLimited(nowUS: lastEncodeNowUS)
-            // Bandwidth pressure: backlog is full. If the encoder is NOT also
-            // full, this is the NETWORK, not the CPU → step quality down
-            // (cheaper bytes). If the encoder IS full too, it's CPU pressure,
-            // which newest-wins skipping already absorbs.
-            notePressure(bandwidth: true, cpu: encoderFull)
+            // Bandwidth pressure: backlog is full, the path is queued, or the
+            // link cap is below the quality ladder's lowest tier. On a clean,
+            // unqueued fast link (backlog under limit, netq low, cap >= 12 Mbps),
+            // transient token-bucket payback must not slam qualityLevel to 3
+            // (11.9 Mbps ceiling for seconds while the link carries 34 Mbps).
+            let transportBacked = backlog >= videoRate.queueLimitBytes
+            let netQueued = videoNetworkQueueUS.map { $0 > Self.videoQualityQueueUS } ?? (srttUS > Self.videoQualitySrttUS)
+            let capBelowLadder = videoRate.bitrateCap.map { $0 < 12_000_000 } ?? false
+            notePressure(bandwidth: transportBacked || netQueued || capBelowLadder, cpu: encoderFull)
             evaluateQualityPressure()
             return false
         }
@@ -1098,11 +1103,31 @@ extension HostEngine {
         return pingRTTLatestUS &- pingRTTMinUS
     }
 
+    /// The transport's latest unsmoothed RTT over its minimum (nil without
+    /// both): drops back to baseline on the first post-stall ACK (~15 ms)
+    /// instead of waiting up to 1 s for the next PING while `smoothed_rtt`
+    /// decays. Cuts only (`freshQueueUS`), never growth.
+    var videoLatestQueueUS: UInt64? {
+        guard let latest = transport.transportLatestRTTUS, let minUS = transport.transportRTT?.minUS else { return nil }
+        return latest > minUS ? latest - minUS : 0
+    }
+
+    /// Freshest queue reading available for cuts: the smaller of the latest
+    /// PING queue and the transport's latest ACK RTT queue.
+    var videoFreshQueueUS: UInt64? {
+        switch (videoPingQueueUS, videoLatestQueueUS) {
+        case let (p?, l?): min(p, l)
+        case let (p?, nil): p
+        case let (nil, l?): l
+        case (nil, nil): nil
+        }
+    }
+
     /// The smaller of the two: is a queue standing now?
     public var videoNetworkQueueUS: UInt64? {
         guard let smoothed = videoSmoothedQueueUS else { return nil }
-        guard freshQueueSignal, let ping = videoPingQueueUS else { return smoothed }
-        return min(smoothed, ping)
+        guard freshQueueSignal, let fresh = videoFreshQueueUS else { return smoothed }
+        return min(smoothed, fresh)
     }
 
     func notePressure(bandwidth: Bool, cpu: Bool) {
@@ -1344,13 +1369,13 @@ extension HostEngine {
         videoStalled = negotiatedVideoCodecs.isEmpty
         stats.videoEncoderStalls += 1
         onVideoEncoderStalled?(codec, !videoStalled)
-        dissolveRegion(revealUnchanged: false)
+        dissolveRegion(revealUnchanged: false, nowUS: nowUS)
     }
 
     /// `revealUnchanged: false` repaints the whole region — for a lost video
     /// stream, where the STOP carrying the reveal bitmap may never arrive
     /// and only newer records are sure to clear the overlay.
-    func dissolveRegion(revealUnchanged: Bool = true) {
+    func dissolveRegion(revealUnchanged: Bool = true, nowUS: UInt64? = nil) {
         guard regionActive else { return }
         let (c0, r0, c1, r1) = regionTileBox
         // The viewer's canvas under the video still holds each
@@ -1472,6 +1497,7 @@ extension HostEngine {
         }
         regionSettle = RegionSettle()
         lastDissolveTick = videoTickCounter
+        lastDissolveUS = max(nowUS ?? max(lastEncodeNowUS, lastControlNowUS), 1)
         qualityLevel = 0
         qualityWindowAttempts = 0
         qualityWindowPressure = 0

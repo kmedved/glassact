@@ -82,4 +82,40 @@ import Testing
         _ = feed(&e, from: 0, reports: 8, bytesPerReport: [62_500])
         #expect(e.deliveredBytesPerSecond(nowUS: t) == 250_000)
     }
+
+    /// A span crossing a Wi-Fi stall (`stallEndedUS`) under-reads the link by
+    /// the silence and must not be recorded as a queued capacity ceiling.
+    @Test func aSpanCrossingAStallIsNotCapacity() {
+        var e = LinkEstimate()
+        var bytes: UInt64 = 0
+        var t: UInt64 = 0
+        for _ in 0..<4 {
+            t += 250_000
+            bytes += 200_000
+            e.noteReceived(bytes: bytes, viewerTUS: t, nowUS: t, queued: true, limitedSinceUS: 1)
+        }
+        #expect(e.capacityBytesPerSecond(nowUS: t) == 0, "first 4 reports span 750 ms < 1 s")
+        // Stall ends right before the 5th report, whose 1 s base predates the stall.
+        t += 250_000
+        bytes += 50_000
+        let stallEnded = t - 10_000
+        e.noteReceived(bytes: bytes, viewerTUS: t, nowUS: t, queued: true,
+                       limitedSinceUS: 1, stallEndedUS: stallEnded)
+        #expect(e.capacityBytesPerSecond(nowUS: t) == 0, "stalled span must not install a cap")
+    }
+
+    /// Sustained unqueued delivery (>= 2 s) above an older, lower queued cap
+    /// disproves that cap and clears it; a short 1 s burst does not.
+    @Test func sustainedCleanDeliveryClearsOlderLowerCapacity() {
+        var e = LinkEstimate()
+        // Momentary queued dip records ~6 Mbit/s (750 KB/s).
+        var (bytes, t) = feed(&e, from: 0, reports: 8, bytesPerReport: [187_500], queued: true, limitedSinceUS: 1)
+        #expect(e.capacityBytesPerSecond(nowUS: t) == 750_000)
+        // 1 s of unqueued delivery at 24 Mbit/s (3 MB/s) is not yet enough.
+        (bytes, t) = feed(&e, from: t, reports: 4, bytesPerReport: [750_000], startBytes: bytes, queued: false)
+        #expect(e.capacityBytesPerSecond(nowUS: t) == 750_000, "1 s clean span should not clear yet")
+        // Continuing to >= 2.25 s of contiguous unqueued 24 Mbit/s clears the stale 6 Mbit/s cap.
+        (bytes, t) = feed(&e, from: t, reports: 6, bytesPerReport: [750_000], startBytes: bytes, queued: false)
+        #expect(e.capacityBytesPerSecond(nowUS: t) == 0, "sustained clean delivery above stale cap must clear it")
+    }
 }

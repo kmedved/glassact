@@ -249,8 +249,18 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         var target = Int(Double(baseBitrate) * factor)
         if let cap = bitrateCap { target = max(300_000, min(target, cap)) }
         if pinnedFrameQP != nil { target = 500_000_000 }
-        // Re-setting VT's rate costs a rate-control reset; skip < 5% moves.
-        guard appliedBitrate == 0 || abs(target - appliedBitrate) * 20 > appliedBitrate else { return }
+        // Re-setting VT's rate costs a rate-control reset: apply cuts (> 5%)
+        // promptly, but require >= 15% on upward ramps (unless lifting to
+        // uncapped) so probing does not reset VT's RC four times a second.
+        if appliedBitrate != 0 {
+            if target < appliedBitrate {
+                guard (appliedBitrate - target) * 20 > appliedBitrate else { return }
+            } else if bitrateCap != nil {
+                guard (target - appliedBitrate) * 100 >= appliedBitrate * 15 else { return }
+            } else if target == appliedBitrate {
+                return
+            }
+        }
         appliedBitrate = target
         let vbv = capWithVBV, limits = bitrateCap != nil, rate = target
         nonisolated(unsafe) let s = session

@@ -191,6 +191,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     // Path RTT updated on every ACK from `rust/quic`'s RFC 9002 recovery estimator.
     private let rttSmoothedUS = Atomic<UInt64>(0)
     private let rttMinUS = Atomic<UInt64>(0)
+    private let rttLatestUS = Atomic<UInt64>(0)
     private let pathStatsState = Mutex<QUICPathStats?>(nil)
     /// `stackLostPackets` (−1: none to report).
     private let stackLostAtomic = Atomic<Int>(-1)
@@ -670,6 +671,11 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         let smoothed = rttSmoothedUS.load(ordering: .relaxed)
         guard smoothed > 0 else { return nil }
         return (smoothed, rttMinUS.load(ordering: .relaxed))
+    }
+
+    public var transportLatestRTTUS: UInt64? {
+        let latest = rttLatestUS.load(ordering: .relaxed)
+        return latest > 0 ? latest : nil
     }
 
     /// Tests only: reset the host's video stream as a mid-session stream failure would.
@@ -1252,6 +1258,9 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         if let rtt = conn.rtt {
             rttSmoothedUS.store(rtt.smoothedUS, ordering: .relaxed)
             rttMinUS.store(rtt.minUS, ordering: .relaxed)
+        }
+        if let latest = conn.latestRTTUS {
+            rttLatestUS.store(latest, ordering: .relaxed)
         }
         if let p = conn.pathStats {
             let stats = QUICPathStats(pacingRate: Int(p.pacing_rate), pacingBurst: Int(p.pacing_burst),
