@@ -1261,6 +1261,27 @@ public final class ViewerEngine: @unchecked Sendable {
                            a: Int32(clamping: a), b: Int32(clamping: b)))
     }
 
+    /// An input and the Darko extension that qualifies it (its prefix), as
+    /// ONE control write, the prefix first: one transport send, one flush,
+    /// so both leave in one packet. Sent as two (`sendDarkoExtension`, then
+    /// `sendInput`), each was its own write and flush: two packets for one
+    /// keystroke, the second waiting on the first's pacing. A prefix too big
+    /// to send is dropped and the input goes alone, as before.
+    public func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int, afterDarkoExtension sub: UInt8, body: [UInt8]) {
+        guard state == .running else { return }
+        let input = ControlMessage.input(kind: kind, x: UInt16(clamping: x), y: UInt16(clamping: y),
+                                         a: Int32(clamping: a), b: Int32(clamping: b))
+        guard let inputBytes = input.encodedForSend() else { return }
+        guard let prefix = ControlMessage.darkoExtension(sub: sub, body: body).encodedForSend() else {
+            transport.sendControl(Data(inputBytes))
+            return
+        }
+        var data = Data(capacity: prefix.count + inputBytes.count)
+        data.append(contentsOf: prefix)
+        data.append(contentsOf: inputBytes)
+        transport.sendControl(data)
+    }
+
     /// Pause content entirely (keep-alives only — the viewer can't be seen)
     /// or resume it. Call on the engine's confining queue.
     public func setContentPaused(_ paused: Bool) {

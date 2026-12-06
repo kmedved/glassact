@@ -302,8 +302,8 @@ public final class ViewerController: @unchecked Sendable {
         case let .allowWithPrefixExtension(sub, body):
             queue.async { [weak session] in
                 guard let engine = session?.engine, engine.state == .running else { return }
-                engine.sendDarkoExtension(sub: sub, body: body)
-                engine.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b)
+                // One control write: the prefix and its input leave in one packet.
+                engine.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b, afterDarkoExtension: sub, body: body)
             }
         }
         return true

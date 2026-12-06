@@ -40,4 +40,33 @@ import GlassActWire
         frame.encode(host: host, dirtyRects: nil, nowUS: 200_000 + HostEngine.inputUpdateGiveUpUS + 10_000)
         #expect(host.stats.inputUpdateCount == 0, "nothing followed within the give-up time")
     }
+
+    /// An input and the Darko extension that prefixes it go out as one
+    /// control write (one transport send, so one flush and one packet), the
+    /// prefix first; a prefix too big to send leaves the input to go alone.
+    @Test func aPrefixedInputIsOneControlWrite() {
+        let (viewer, capture) = makeRunningViewer(width: 256, height: 192)
+        #expect(viewer.state == .running)
+        let sends = capture.sentControl.count
+        viewer.sendInput(kind: 4, x: 12, y: 34, a: 0x61, b: 1, afterDarkoExtension: 0x21, body: [1, 2, 3])
+        #expect(capture.sentControl.count == sends + 1, "one write for the prefix and its input")
+        let messages = controlMessages(Array(capture.sentControl[sends...]))
+        #expect(messages.count == 2)
+        if case let .darkoExtension(sub, body) = messages.first {
+            #expect(sub == 0x21 && body == [1, 2, 3])
+        } else {
+            Issue.record("the prefix must come first: \(messages)")
+        }
+        if case let .input(kind, x, y, a, b) = messages.last {
+            #expect(kind == 4 && x == 12 && y == 34 && a == 0x61 && b == 1)
+        } else {
+            Issue.record("the input must follow its prefix: \(messages)")
+        }
+
+        let oversize = [UInt8](repeating: 0, count: Int(ControlMessage.maxBodyLength) + 1)
+        viewer.sendInput(kind: 4, x: 1, y: 1, a: 0x62, b: 1, afterDarkoExtension: 0x21, body: oversize)
+        let alone = controlMessages([capture.sentControl.last!])
+        #expect(capture.sentControl.count == sends + 2 && alone.count == 1)
+        if case .input = alone.first {} else { Issue.record("an unsendable prefix leaves the input alone") }
+    }
 }
