@@ -59,6 +59,13 @@ public struct VideoRateController: Sendable {
     public static let capFraction = 0.85
     public static let burstUS = 100_000
     public static let probeFactor = 1.03
+    /// Consecutive clean, in-use probe windows before accelerating from the
+    /// gentle `probeFactor` to `cleanProbeFactor`: 8 windows (2 s, 1.03^8 =
+    /// 1.27×) exceeds a normal 0.85× saw-tooth cycle (6 windows) so thin links
+    /// stay identical while a fast link held well below its capacity climbs to
+    /// full speed in ~4 s instead of ~10 s.
+    public static let cleanProbeRampWindows = 8
+    public static let cleanProbeFactor = 1.12
     /// CUBIC-style recovery: without it, after a brief network hiccup the
     /// cap sits at 0.3 Mbit/s and takes ~60 s to climb back to 2.6 at the
     /// gentle 1.03/window. `pushbackRate` (CUBIC's W_max) is the
@@ -83,8 +90,9 @@ public struct VideoRateController: Sendable {
     public static let backoffHoldUS: UInt64 = 300_000
     /// 300 kbps: below this HEVC screen content is not worth showing.
     public static let minRate = 37_500
-    /// The encoder's own ceiling (20 Mbps) — no point estimating past it.
-    public static let maxRate = 2_500_000
+    /// The encoder's high-bitrate ceiling (34 Mbps — 4K scrolling video on
+    /// fast Wi-Fi/LAN; startup ramp 3 × 1.25^11 = 34.9 Mbps clears it in 2.75 s).
+    public static let maxRate = 4_250_000
     /// Startup: until the link is measured, the encoder is capped here
     /// instead of running at its 20 Mbps base (on a phone tether, a first
     /// keyframe and the frames behind it sized for 20 Mbps queue in the path
@@ -117,6 +125,8 @@ public struct VideoRateController: Sendable {
     /// The rate grew (a probe) since the last backoff — so a backoff now is
     /// the link pushing back on a probe, not the old queue still draining.
     private var grewSinceBackoff = false
+    /// Consecutive clean (`growthQueue < queueLowUS`), in-use probe windows.
+    private var cleanProbeWindows = 0
     /// What was being sent in the last app-limited window (bytes/s).
     private var lastSentRate = 0
     /// Encoder cap before the first measurement (bits/s); nil once the
@@ -272,6 +282,7 @@ public struct VideoRateController: Sendable {
         offeredRing[offeredRingNext] = offered
         offeredRingNext = (offeredRingNext + 1) % offeredRing.count
         let notOurs = rate > 0 && !backlogged && offeredRing.max()! * 2 < rate
+        var cleanProbe = false
         if cutQueue > Self.queueHighUS, rate > 0 || sample > 0, !notOurs {
             guard nowUS &- lastBackoffUS >= Self.backoffHoldUS else {
                 startWindow(nowUS, backlogBytes)
@@ -294,14 +305,17 @@ public struct VideoRateController: Sendable {
             // memory the recovery needs.
             if grewSinceBackoff || pushbackRate == 0 { pushbackRate = Double(base) }
             grewSinceBackoff = false
+            cleanProbeWindows = 0
             rate = Int(Double(base) * max(Self.minBackoffFactor, Self.backoffFactor - excess * 2))
             if old == 0 { tokens = 0 }
             backoffs += 1
         } else if stalled {
             stalledWindows += 1
+            cleanProbeWindows = 0
         } else if backlogged {
             linkMeasurements += 1
             lastLinkDrain = sample
+            cleanProbeWindows = 0
             rate = rate == 0 ? sample : (rate * 3 + sample) / 4
             if old == 0 { tokens = 0 }
             // A first measurement (or a drain that halves the rate) taken in
@@ -320,18 +334,39 @@ public struct VideoRateController: Sendable {
             rate = max(rate, sample)
             lastSentRate = sample
             if used, growthQueue < Self.queueLowUS {
-                rate = Int(Double(rate) * (recovering ? Self.recoveryProbeFactor : Self.probeFactor))
+                cleanProbeWindows += 1
+                let factor: Double
+                if recovering {
+                    factor = Self.recoveryProbeFactor
+                } else if cleanProbeWindows > Self.cleanProbeRampWindows {
+                    factor = Self.cleanProbeFactor
+                } else {
+                    factor = Self.probeFactor
+                }
+                rate = Int(Double(rate) * factor)
                 grewSinceBackoff = true
+                cleanProbe = true
+            } else if growthQueue >= Self.queueLowUS {
+                cleanProbeWindows = 0
             }
         }
         // What the viewer has actually received bounds every reading taken
         // here: on a deep buffer, bytes leave the host faster than the link
-        // carries them.
-        if rate > 0, linkCapacity > 0 { rate = min(rate, Int(Double(linkCapacity) * Self.linkHeadroom)) }
+        // carries them. Do not clamp during a clean app-limited probe, or a
+        // stale 60 s queued span holds video below 0.9× itself for a full
+        // minute even when the path is empty (live R4: scroll stuck at
+        // 10 Mbit/s with netq 1–9 ms).
+        if rate > 0, linkCapacity > 0, !cleanProbe {
+            rate = min(rate, Int(Double(linkCapacity) * Self.linkHeadroom))
+        }
         if rate == 0, linkCapacity > 0 {
             // The startup ramp too: on clean readings it grows to uncapped,
             // past a link that has shown its size.
-            startupCap = min(startupCap ?? Int.max, Int(Double(linkCapacity * 8) * Self.linkHeadroom))
+            let startupClean = !backlogged && growthQueue < Self.queueLowUS
+                && (startupCap.map { sample * 8 * 2 >= $0 } ?? false)
+            if !startupClean {
+                startupCap = min(startupCap ?? Int.max, Int(Double(linkCapacity * 8) * Self.linkHeadroom))
+            }
         }
         if rate > 0 { rate = min(Self.maxRate, max(Self.minRate, rate)) }
         // Recovery mode: entered by a cut deep below the pushback rate (a

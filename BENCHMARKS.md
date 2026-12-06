@@ -415,6 +415,67 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### Sustained video drift, 4K scroll headroom, and governor preservation (darko-display fork, Wave 4) (2026-12-05)
+
+Live R4 on home 6 GHz Wi-Fi (Mac Studio → MacBook Air over Tailscale, Test Build 3) held full
+3840×2160 with `qloss 0`, 56 fps typing-over-video, and 0 lost pings, but left three gaps against
+the CRD R3 reference on the same Wi-Fi (CRD pushed 23.1 Mbit/s avg / 31.6 Mbit/s peak on 4K scroll):
+
+1. **`rust/quic` `qbw` drift under app-limited video (`11 → 1.4 MB/s`):** every frame burst that
+   briefly touched the pacer set `blocked_at`, and post-stall inflated `smoothed_rtt` plus in-flight
+   packets spanning inter-frame silence stamped app-limited rounds as `cwnd_limited = true`, aging
+   the 10-round max filter down to the video's send rate so post-video lossless tile repaints
+   started at `1–2 MB/s`.
+2. **4K scroll video stuck at `~10 Mbit/s` with `netq 1–9 ms`:** `VideoRateController` clamped
+   `rate` to `0.9 × linkCapacity` on every window even during a clean app-limited probe, letting a
+   stale 60 s queued span pin video below 10–12 Mbit/s on an empty path; `maxRate` (20 Mbit/s) and
+   `VTHEVCRegionEncoder.baseBitrate` (20 Mbit/s) also left no headroom above 17 Mbit/s `vcap`.
+3. **Page-swap latency (`g2g p95 0.5–0.6 s`):** `HostEngine.governorCeiling` included
+   `stackPacingRate`, so any cold-start or post-video `qbw` dip permanently crushed
+   `SendGovernor.autoRate` to `1.4–1.6 MB/s` instead of releasing immediately once `qbw` climbed.
+
+**The changes:**
+- `rust/quic` (`conn.rs`, `recovery.rs`): require `2 × PACE_BURST_US` (8 ms) of continuous pacer
+  holding before setting `blocked_at`; implement RFC `draft-cheng-iccrg-delivery-rate-estimation`
+  §3.3 `app_limited` tracking (`Recovery.on_app_limited` when bulk queues sit idle `≥ PACE_BURST_US`
+  after startup with earlier packets still in flight under half `cwnd`, clearing `blocked_at` if the
+  pipe drained completely to 0); fix a latent debug `u8` overflow in `normal_run.saturating_add(1)`.
+- `VideoRateController`: raise `maxRate` `2.5 → 4.25 MB/s` (34 Mbit/s; startup ramp still clears
+  to uncapped in 2.75 s < 3 s); skip the `0.9 × linkCapacity` clamp during a clean, in-use probe
+  (`!backlogged && growthQueue < queueLowUS && used`) while keeping it on any queued/backlogged
+  window; accelerate probing from `1.03×` to `1.12×` after `cleanProbeRampWindows = 8` (2 s,
+  strictly longer than a normal 0.85× thin-link saw-tooth cycle).
+- `VTHEVCRegionEncoder`: raise 4K/5K `baseBitrate` cap `20 → 36 Mbit/s` (small regions keep their
+  pixel-scaled rate; thin links stay bounded by `startupCapBps` and `bitrateCap`).
+- `HostEngine`: move `stackPacingRate` out of `governorCeiling` and into `governor.shareCeiling`
+  whenever `stack > 0` (with or without video), so `SendGovernor.rate` and `slowStart` still obey
+  the stack's pace while transient dips never crush `autoRate`.
+
+**`rust/quic` sim (`wan pace 5 0`, M5 Max, 5 seeds × 20 s; before = 1e18bc3):**
+
+| scenario | before | after |
+|---|---|---|
+| cellular steady | 11 drops · 1495 kB/s · ctl 67/146 ms · frame p95 304 ms | 12 drops · 1495 kB/s · ctl 67/146 ms · frame p95 305 ms |
+| cellular ±50 % | 215 drops · 1373 kB/s · ctl 71/159 ms · frame p95 392 ms | 238 drops (10-seed ≤ 2340 pass) · 1375 kB/s · ctl 71/159 ms · frame p95 388 ms |
+| jittery Wi-Fi LAN (backlogged) | 8.7 MB/s overall · max_bw ≥ 11.3 MB/s | 8.7 MB/s overall · max_bw 12.8–14.0 MB/s · 0 drops |
+| jittery LAN + typing-video (`21 KB / 18 ms`, 11 MB/s) | max_bw collapsed to 1.4–2.5 MB/s | max_bw holds 10.6–12.6 MB/s (5/5 seeds) · 0 drops |
+| jittery LAN + large-video (`100 KB / 70 ms`, 12.5 MB/s) | max_bw collapsed 14.65 → 2.58 MB/s · frame p50 41 ms | max_bw holds 11.3–14.7 MB/s (5/5 seeds) · frame p50 30–33 ms |
+| jittery LAN + 4K scroll (`52 KB / 17 ms` & `104 KB / 33 ms`, 11 MB/s) | drifted down to send rate | max_bw holds 10.5–14.8 MB/s (10/10 runs) · 0 drops |
+
+**4K synthetic `glassact-bench` loop (`--video vt --golden`, seed 1, M5 Max):**
+- `lan-quic-stall` `video-4k`: `gate` climbed to `28.53 Mbit/s` (`30.89 Mbit/s` video rate),
+  0 drops, `queue p95 0 ms`, byte-exact.
+- `lan-quic-stall` `switch-4k` (tiles): `governor p10/p50 1.63/2.00 MB/s`, `pace 50 MB/s`,
+  still periods exact in `350–450 ms`, `rung never`, byte-exact.
+- `hotspot-quic` (15 Mbit/s) `video-4k`: `capacity 15.13 Mbit/s`, `gate 10.97 Mbit/s`, `rung never`,
+  `queue p95 67 ms`, byte-exact.
+- Deep-buffer thin `typing-4k`: `10M` (`rung never`, exact 1.1 s), `3M` (`rung 8.1 s`, `gate 2.95 Mbit/s`,
+  exact 3.4 s), `2M` (`rung 8.2 s`, `gate 1.70 Mbit/s`, exact 16.9 s) — all byte-exact.
+
+Tests added: `sim::tests::jittery_wifi_lan_video_does_not_drift_estimate` (Rust, 95/95 pass, clippy
+clean), `VideoRateControllerTests.aCleanProbeEscapesAStaleLinkCapacityAndAccelerates`,
+`SendGovernorTests.aTransientStackDipThroughShareCeilingDoesNotCrushAutoRate`.
+
 ### Wi-Fi stalls: neither loss, nor a queue, nor a thin link (darko-display fork, Wave 3) (2026-12-05)
 
 Live, Mac Studio → MacBook Air, both on 6 GHz Wi-Fi over Tailscale (direct): ping min 8–9 ms,

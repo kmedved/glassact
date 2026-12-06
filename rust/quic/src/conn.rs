@@ -332,6 +332,12 @@ pub struct Connection<C = NewReno> {
 
     /// When the window last held back stream data or a datagram.
     blocked_at: Option<u64>,
+    /// When the pacer began continuously holding back data without the send queues emptying.
+    pace_blocked_since: Option<u64>,
+    /// When the bulk send queues (datagrams and non-control streams) last drained empty while
+    /// neither window- nor pacer-blocked; an idle gap of at least `PACE_BURST_US` marks the next
+    /// burst application-limited so its delivery-rate samples don't average over the silence.
+    app_idle_since: Option<u64>,
     /// How long a queued datagram may wait for the window before it's dropped; 0 drops at once.
     /// A datagram the pacer holds isn't dropped: `datagram_room` keeps the application holding
     /// the rest.
@@ -547,6 +553,8 @@ impl<C: Controller> Connection<C> {
             close_reason: None,
             last_activity: None,
             blocked_at: None,
+            pace_blocked_since: None,
+            app_idle_since: None,
             dg_max_wait_us: 0,
             pacer: Pacer::default(),
             datagram_turn: DATAGRAM_TURN,
@@ -661,6 +669,8 @@ impl<C: Controller> Connection<C> {
             close_reason: None,
             last_activity: None,
             blocked_at: None,
+            pace_blocked_since: None,
+            app_idle_since: None,
             dg_max_wait_us: 0,
             pacer: Pacer::default(),
             datagram_turn: DATAGRAM_TURN,
@@ -771,6 +781,8 @@ impl<C: Controller> Connection<C> {
             close_reason: None,
             last_activity: None,
             blocked_at: None,
+            pace_blocked_since: None,
+            app_idle_since: None,
             dg_max_wait_us: 0,
             pacer: Pacer::default(),
             datagram_turn: DATAGRAM_TURN,
@@ -2422,6 +2434,20 @@ impl<C: Controller> Connection<C> {
         // The pacer (§7.7): datagrams and normal streams wait for tokens; control streams may run
         // a burst ahead; a probe goes regardless. Each debits what it sends.
         self.pace_update(now);
+        if self.has_bulk_data()
+            && let Some(since) = self.app_idle_since.take()
+            && !self.rec.cc.in_startup()
+            && now.saturating_sub(since) >= crate::recovery::PACE_BURST_US
+        {
+            if self.rec.bytes_in_flight == 0 {
+                // Pipe completely drained during the idle gap: a prior window/pace block is stale.
+                self.blocked_at = None;
+            } else if 2 * self.rec.bytes_in_flight < self.rec.cc.window() {
+                // Earlier packets are still in flight across the idle gap, so rate samples taken
+                // before they're acked would average over the application silence.
+                self.rec.on_app_limited();
+            }
+        }
         let pace_ok = probe || self.pacer.ready();
         let control_ok = probe || self.pacer.control_ready();
         let mut paced = false;
@@ -2517,7 +2543,7 @@ impl<C: Controller> Connection<C> {
         // packet each: on a paced path normal streams would otherwise take every release while a
         // frame drains, and datagrams wait it out (DESIGN §6).
         let window_ok = room > res;
-        if self.datagram_turn > 0 && self.normal_run + 1 >= self.datagram_turn {
+        if self.datagram_turn > 0 && self.normal_run.saturating_add(1) >= self.datagram_turn {
             let (b, p) = self.pack_datagram(now, &mut w, &mut sent, window_ok, pace_ok);
             (blocked, paced) = (blocked | b, paced | p);
         }
@@ -2548,12 +2574,24 @@ impl<C: Controller> Connection<C> {
         if paced {
             self.stats.paced += 1;
         }
-        // Pacing-limited isn't application-limited (the next packets' rate samples count), unless
-        // the application's own ceiling is what holds them.
+        // Pacing-limited isn't application-limited (the next packets' rate samples count) once
+        // the pacer has been continuously holding data back for at least two burst intervals —
+        // not for a short frame burst that drains in a few ms and leaves the send queues empty.
         let pace_limited = paced && !self.pacer.capped();
+        let sustained_pace = if pace_limited {
+            let since = *self.pace_blocked_since.get_or_insert(now);
+            now.saturating_sub(since) >= crate::recovery::PACE_BURST_US * 2
+        } else {
+            false
+        };
         if !sent.ack_eliciting && !wrote_ack {
-            if pace_limited {
+            if sustained_pace {
                 self.blocked_at = Some(now);
+            } else if !pace_limited && !self.has_app_data() {
+                self.pace_blocked_since = None;
+            }
+            if !blocked && !pace_limited && !self.has_bulk_data() {
+                self.app_idle_since.get_or_insert(now);
             }
             return None;
         }
@@ -2564,7 +2602,7 @@ impl<C: Controller> Connection<C> {
             .as_mut()
             .unwrap()
             .protect(out, 1 + cid_len, PN_LEN, pn, payload);
-        if blocked || pace_limited {
+        if blocked || sustained_pace {
             self.blocked_at = Some(now);
         }
         if sent.ack_eliciting {
@@ -2581,8 +2619,26 @@ impl<C: Controller> Connection<C> {
             }
         }
         self.rec.on_sent(Space::App, sent);
+        if !pace_limited && !self.has_app_data() {
+            self.pace_blocked_since = None;
+        }
+        if !blocked && !pace_limited && !self.has_bulk_data() {
+            self.app_idle_since.get_or_insert(now);
+        }
         self.stats.packets_sent += 1;
         Some(n)
+    }
+
+    fn has_app_data(&self) -> bool {
+        self.dg_out.queued_bytes > 0 || self.streams.iter().any(|s| s.send.has_data())
+    }
+
+    fn has_bulk_data(&self) -> bool {
+        self.dg_out.queued_bytes > 0
+            || self
+                .streams
+                .iter()
+                .any(|s| s.priority != StreamPriority::Control && s.send.has_data())
     }
 
     fn has_stream_data(&self, prio: StreamPriority) -> bool {

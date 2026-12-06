@@ -2260,11 +2260,18 @@ public final class HostEngine: @unchecked Sendable {
         if stack != nil { noteVideoSendRate(nowUS: nowUS) }
         let set = pace.pace(governorRate: governorRate)
         let modeled = Self.datagramPace(lossPace: set, stackPacingRate: stack, videoSendRate: videoSendRate)
-        // (Only while video sends: the stack's own rate, which wavers tick to
-        // tick, already bounds the estimate at each decision.)
-        governor.shareCeiling = videoSendRate > 0
-            ? stack.map { Self.datagramPace(lossPace: .max, stackPacingRate: $0, videoSendRate: videoSendRate) } ?? .max
-            : .max
+        // Under a stack that paces its own packets, cap the governor's rate
+        // (and slow-start growth) via `shareCeiling` rather than crushing its
+        // own `autoRate` estimate via `governorCeiling`: transient stack dips
+        // (cold start, video pauses) otherwise pin `autoRate` low and slow
+        // post-video repaints and page swaps while the stack climbs back.
+        if let stack, stack > 0 {
+            governor.shareCeiling = videoSendRate > 0
+                ? Self.datagramPace(lossPace: .max, stackPacingRate: stack, videoSendRate: videoSendRate)
+                : stack
+        } else {
+            governor.shareCeiling = .max
+        }
         paceModeled = modeled
         stats.datagramPaceRate = modeled
         guard set != paceApplied else { return }
@@ -2310,23 +2317,15 @@ public final class HostEngine: @unchecked Sendable {
         ptsGapCapApplied = want
     }
 
-    /// The governor's ceiling: the loss controller's rate, and under a stack
-    /// that paces its own packets no more than that stack's rate (it carries
-    /// the stack's own probing gain, 1.25–2.89× its estimate, so it doesn't
-    /// hold the stack's measurement down). Over it, a quarter-second bucket
-    /// waits in the transport: on 15 Mbit/s the governor reached 8 MB/s
-    /// against 2.4, and 2 MB batches waited a second. What video takes of
-    /// the stack's rate caps the governor's rate too, but not its estimate
-    /// (`SendGovernor.shareCeiling`, set in `applyPace`): video comes and
-    /// goes, and clamped to its quarter while video sent, the estimate
-    /// regrew ×1.25 a step for the dissolve's repaint. (Clamped to neither,
-    /// slow start doubled on the stack's startup rate, 2.89× its estimate,
-    /// and a 15 Mbit/s link's queue cut it to 0.26 MB/s once the stack
-    /// settled.)
+    /// The governor's ceiling: the loss controller's rate. Under a stack that
+    /// paces its own packets, the stack's rate (and what video leaves of it)
+    /// bounds `SendGovernor.rate` and slow-start growth via `shareCeiling`
+    /// (set in `applyPace`) without overwriting `autoRate`: a transient dip
+    /// in the stack's pacing rate then caps sending while it lasts, and
+    /// releases back to `autoRate` immediately once the stack climbs.
     var governorCeiling: Int {
         guard transport.pacesDatagrams else { return SendGovernor.maxAutoRate }
-        guard let stack = transport.stackPacingRate, stack > 0 else { return pace.rate }
-        return min(pace.rate, stack)
+        return pace.rate
     }
 
     /// `videoSendRate` from `stats.videoBytesSent`.

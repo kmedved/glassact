@@ -110,6 +110,38 @@ import GlassActTestSupport
         }
     }
 
+    /// A stale 60 s `linkCapacity` from an earlier stall must not hold a clean,
+    /// actively probing link below 0.9× itself for a full minute (live R4:
+    /// 4K scroll pinned at ~10 Mbit/s with netq 1–9 ms). Once the path shows a
+    /// real queue, `linkCapacity` clamps again.
+    @Test func aCleanProbeEscapesAStaleLinkCapacityAndAccelerates() {
+        var c = VideoRateController()
+        var now: UInt64 = 1_000_000
+        // Establish a measured rate around 10 Mbit/s (1.25 MB/s) via a brief queue cut.
+        for _ in 0..<24 {
+            now += 16_667
+            c.noteHanded(21_000)
+            c.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 100_000, linkCapacity: 1_500_000)
+        }
+        #expect(c.rate > 0 && c.rate <= 1_350_000, "initial rate \(c.rate)")
+        // Path is now clean (5 ms queue) while stale linkCapacity = 12 Mbit/s lingers.
+        // Actively sending at the cap climbs past 0.9 × 12 = 10.8 Mbit/s and accelerates to ≥ 28 Mbit/s in 4.5 s.
+        for _ in 0..<270 {
+            now += 16_667
+            let perTick = max(1_000, (c.bitrateCap ?? 36_000_000) / 8 / 60)
+            c.noteHanded(perTick)
+            c.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 5_000, linkCapacity: 1_500_000)
+        }
+        #expect(c.rate >= 3_500_000, "expected >= 28 Mbit/s after 4.5 s clean probe, got \(c.rate * 8 / 1_000_000) Mbit/s")
+        // Once a real standing queue appears (40 ms ≥ queueLowUS), linkCapacity clamps again.
+        for _ in 0..<30 {
+            now += 16_667
+            c.noteHanded(c.rate / 60)
+            c.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 40_000, linkCapacity: 1_500_000)
+        }
+        #expect(c.rate <= 1_350_000, "queued path must clamp to 0.9 × linkCapacity, got \(c.rate)")
+    }
+
     @Test func idleScreenDoesNotInflateTheEstimate() {
         var (c, _) = simulate(offered: 1_250_000, link: 312_500, frameBytes: 20_000, seconds: 5)
         let measured = c.rate

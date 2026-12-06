@@ -80,6 +80,8 @@ pub struct SentPacket {
     delivered: u64,
     delivered_time: u64,
     first_sent_time: u64,
+    /// The connection was application-limited when this packet was sent (§3.3).
+    app_limited: bool,
     /// The ACK point (time, delivered) before the ACK-aggregation epoch in effect when it was sent
     /// began: overestimate avoidance measures its ACK rate from there.
     a0: (u64, u64),
@@ -105,6 +107,7 @@ impl SentPacket {
             delivered: 0,
             delivered_time: 0,
             first_sent_time: 0,
+            app_limited: false,
             a0: (0, 0),
         }
     }
@@ -731,6 +734,9 @@ pub struct Recovery<C> {
     delivered: u64,
     delivered_time: u64,
     first_sent_time: u64,
+    /// `delivered` mark until which delivery-rate samples span an application-idle gap
+    /// (draft-cheng-iccrg-delivery-rate-estimation §3.3); 0 when not app-limited.
+    app_limited: u64,
     /// ACK aggregation (QUICHE's `MaxAckHeightTracker`): an epoch begins at an ACK that finds the
     /// epoch's ACKs behind the bandwidth estimate, or a round after the last began. Its A0 point,
     /// the ACK point (time, delivered) before it began; when it began; what it acknowledged.
@@ -761,6 +767,7 @@ impl<C: Controller> Recovery<C> {
             delivered: 0,
             delivered_time: 0,
             first_sent_time: 0,
+            app_limited: 0,
             agg_a0: (0, 0),
             agg_start: 0,
             agg_acked: 0,
@@ -784,6 +791,12 @@ impl<C: Controller> Recovery<C> {
         self.cc.window().saturating_sub(self.bytes_in_flight)
     }
 
+    /// Marks the connection application-limited until all bytes currently in flight have been
+    /// acknowledged (draft-cheng-iccrg-delivery-rate-estimation §3.3).
+    pub fn on_app_limited(&mut self) {
+        self.app_limited = (self.delivered + self.bytes_in_flight).max(1);
+    }
+
     pub fn on_sent(&mut self, space: Space, mut p: SentPacket) {
         let sp = &mut self.spaces[space as usize];
         debug_assert!(!sp.discarded);
@@ -797,6 +810,7 @@ impl<C: Controller> Recovery<C> {
         p.delivered = self.delivered;
         p.delivered_time = self.delivered_time;
         p.first_sent_time = self.first_sent_time;
+        p.app_limited = self.app_limited != 0;
         p.a0 = self.agg_a0;
         sp.next_pn += 1;
         sp.bytes_in_flight += p.size as u64;
@@ -875,6 +889,9 @@ impl<C: Controller> Recovery<C> {
                 if p.size > 0 {
                     self.delivered += p.size as u64;
                     self.delivered_time = now;
+                    if self.app_limited != 0 && self.delivered > self.app_limited {
+                        self.app_limited = 0;
+                    }
                     if space == Space::App && sample_from.is_none_or(|q| p.time >= q.time) {
                         sample_from = Some(p);
                     }
@@ -916,7 +933,7 @@ impl<C: Controller> Recovery<C> {
                 let s = RateSample {
                     bytes_per_s,
                     min_rtt_us: self.min_rtt,
-                    app_limited: !p.cwnd_limited,
+                    app_limited: !p.cwnd_limited || p.app_limited,
                     delivered: self.delivered,
                     prior_delivered: p.delivered,
                     extra_acked,

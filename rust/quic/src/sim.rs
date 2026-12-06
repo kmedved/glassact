@@ -1703,6 +1703,42 @@ mod tests {
         }
     }
 
+    /// Sustained app-limited video on a jittery Wi-Fi LAN (live R4: typing over video at ~1.2 MB/s
+    /// after an 11 MB/s bulk phase) must not age the bandwidth estimate down to the video's send
+    /// rate. Previously, every frame burst that briefly touched the pacer stamped `blocked_at`, and
+    /// stale `blocked_at` + in-flight pre-idle packets marked app-limited rounds as `cwnd_limited`,
+    /// collapsing `max_bw` from ~11 MB/s to ~1.4–2.5 MB/s within seconds.
+    #[test]
+    fn jittery_wifi_lan_video_does_not_drift_estimate() {
+        for (label, frame_bytes, frame_us) in [("typing_video", 21_000, 18_000), ("large_video", 100_000, 70_000)] {
+            for seed in 1..=5 {
+                let r = run_wan(&WanConfig {
+                    seed,
+                    duration_us: 20_000_000,
+                    bottleneck: (11_000_000, 4 << 20),
+                    bulk: Some((1_000_000, 10_000_000)),
+                    dg_batch: 0,
+                    frame_bytes: (frame_bytes, frame_bytes),
+                    frame_us,
+                    series_us: 500_000,
+                    ..WanConfig::jittery_lan()
+                });
+                let late_min = r
+                    .series
+                    .iter()
+                    .filter(|p| p.t_us >= 6_000_000)
+                    .map(|p| p.bw)
+                    .min()
+                    .unwrap();
+                assert!(
+                    late_min >= 8_000_000,
+                    "{label} seed {seed}: max_bw drifted down to {late_min} B/s ({})",
+                    r.summary()
+                );
+            }
+        }
+    }
+
     /// Wave 2c on the measured cellular path: the ACK-aggregation allowance keeps the link fed
     /// through power-save ACK holds without more bottleneck drops than Wave 1's window of 2 × BDP
     /// (12 and 234 a run over these 10 seeds, steady and with ±50 % capacity epochs): steady,

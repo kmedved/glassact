@@ -548,4 +548,38 @@ import Testing
         for k in 1...20 { p.notePathDelay(700_000 + UInt64(k) * 1_000, nowUS: 1_000_000 + UInt64(k) * 50_000) }
         #expect(p.autoRate == G.initialWindowBytes * 1_000_000 / 700_000)
     }
+
+    /// Moving the stack's pacing rate into `shareCeiling` (rather than
+    /// `governorCeiling`) caps sends while the stack dips, keeps `slowStart`
+    /// from doubling past it, and releases immediately to `autoRate` once the
+    /// stack climbs back (live R4: cold-start / post-video `qbw` dips no longer
+    /// crush `autoRate` down to 1.4 MB/s for subsequent page swaps).
+    @Test func aTransientStackDipThroughShareCeilingDoesNotCrushAutoRate() {
+        var g = SendGovernor()
+        var t: UInt64 = 0
+        for _ in 0..<8 { t += 25_000; g.notePathDelay(10_000, nowUS: t) }
+        // Grow autoRate past 8 MB/s on a clean link.
+        for _ in 0..<8 {
+            t += 250_000
+            g.noteDeferred()
+            g.notePathDelay(10_000, nowUS: t)
+            g.adapt(nowUS: t, ceiling: G.maxAutoRate)
+        }
+        let peak = g.autoRate
+        #expect(peak >= 8_000_000, "expected >= 8 MB/s, got \(peak)")
+        // Stack dips to 1.4 MB/s for 2 s with clean path: effective rate obeys 1.4 MB/s,
+        // autoRate is preserved intact.
+        g.shareCeiling = 1_400_000
+        #expect(g.rate(.auto) == 1_400_000)
+        for _ in 0..<8 {
+            t += 250_000
+            g.noteDeferred()
+            g.notePathDelay(10_000, nowUS: t)
+            g.adapt(nowUS: t, ceiling: G.maxAutoRate)
+        }
+        #expect(g.autoRate == peak, "dip crushed autoRate: \(peak) → \(g.autoRate)")
+        // Stack climbs back to 11 MB/s: effective rate recovers immediately.
+        g.shareCeiling = 11_000_000
+        #expect(g.rate(.auto) == min(peak, 11_000_000))
+    }
 }
