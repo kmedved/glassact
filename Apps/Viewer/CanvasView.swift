@@ -382,6 +382,7 @@ final class CanvasView: NSView {
         let flippedUS = SurfacePresenter.uptimeUS()
         controller.recordPresent(blitUS: frame.blitUS,
                                  flipDelayUS: flippedUS > frame.completedUptimeUS ? flippedUS - frame.completedUptimeUS : 0)
+        if controller.inputProbeActive { controller.probePresented(surface: frame.surface) } // opt-in diagnostic
         layoutContent()
         updateCursorLayer()
         if !frame.captureTimestampsUS.isEmpty {

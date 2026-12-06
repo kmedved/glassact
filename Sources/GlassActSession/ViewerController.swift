@@ -3,6 +3,7 @@ public import Foundation
 public import GlassActCore
 public import GlassActTransport
 public import GlassActWire
+public import IOSurface
 import os
 public import Security
 
@@ -113,6 +114,9 @@ public final class ViewerController: @unchecked Sendable {
     private var telemetryG2G: [UInt64] = []
     private var telemetryBlits: [UInt64] = []
     private var telemetryFlipDelays: [UInt64] = []
+    /// The opt-in input → changed pixel probe (`InputProbe`): nil unless the
+    /// Viewer was launched with `--input-probe` / `GLASSACT_INPUT_PROBE`. Main thread.
+    private var inputProbe: InputProbe?
     /// A/B (`RuntimeToggle.viewerGatewayKeepAwake`, off by default): keeps
     /// this device's Wi-Fi radio out of power save while its window is
     /// visible and the session is in use (`GatewayKeepAwake`). Thread-safe.
@@ -559,6 +563,17 @@ public final class ViewerController: @unchecked Sendable {
         let keepAwakeOn = RuntimeToggle.viewerGatewayKeepAwake.isOn
         SessionLog.shared.write("experiments", "\(RuntimeToggle.viewerGatewayKeepAwake.logField)"
             + " \(RuntimeToggle.wifiVideoServiceType.logField) \(RuntimeToggle.probedPMTU1452.logField)")
+        if let point = InputProbe.configured() {
+            inputProbe = InputProbe(
+                point: point,
+                clock: { SurfacePresenter.uptimeUS() },
+                after: { delayUS, work in
+                    nonisolated(unsafe) let work = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .microseconds(Int(delayUS))) { work() }
+                },
+                send: { [weak self] kind, x, y, a, b in self?.sendInput(kind: kind, x: x, y: y, a: a, b: b) },
+                log: { kind, fields in SessionLog.shared.write(kind, fields) })
+        }
         if keepAwakeOn {
             keepAwake.setStatusHandler { line in SessionLog.shared.write("keep_awake", line) }
             keepAwake.setEnabled(true)
@@ -652,6 +667,7 @@ public final class ViewerController: @unchecked Sendable {
     /// `bye`: why, for the host (`ViewerBye`).
     public func stop(bye: UInt8 = ViewerBye.disconnected) {
         keepAwake.stop()
+        inputProbe?.stop()
         stopTelemetry(reason: "stopped")
         clipboardTimer?.invalidate(); clipboardTimer = nil
         queue.async { [self] in
@@ -824,6 +840,25 @@ public final class ViewerController: @unchecked Sendable {
     }
 
     // MARK: - Session log telemetry (main thread)
+
+    /// Main thread: whether the input probe runs (`InputProbe`) — the canvas
+    /// view then hands each landed present's surface to `probePresented`.
+    public var inputProbeActive: Bool { inputProbe != nil }
+
+    /// Main thread, only while `inputProbeActive`: a present landed on
+    /// `surface` (the canvas's size, BGRA); the probe reads its one pixel.
+    public func probePresented(surface: IOSurface) {
+        guard let probe = inputProbe, !probe.isFinished else { return }
+        let width = IOSurfaceGetWidth(surface), height = IOSurfaceGetHeight(surface)
+        guard width > 0, height > 0 else { return }
+        let x = min(width - 1, Int(probe.point.nx * Double(width)))
+        let y = min(height - 1, Int(probe.point.ny * Double(height)))
+        IOSurfaceLock(surface, .readOnly, nil)
+        let base = IOSurfaceGetBaseAddress(surface)
+        let pixel = base.advanced(by: y * IOSurfaceGetBytesPerRow(surface) + x * 4).loadUnaligned(as: UInt32.self)
+        IOSurfaceUnlock(surface, .readOnly, nil)
+        probe.presented(pixelValue: pixel, width: width, height: height)
+    }
 
     /// Main thread: a landed present — its blit cost and blit→flip delay,
     /// and the gap since the previous present (judder, `present_gap`).

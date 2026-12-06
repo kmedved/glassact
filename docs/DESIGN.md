@@ -1787,6 +1787,19 @@ handoff is what converges.
 `SessionTelemetry` keeps counters for bytes, tiles, dropped batches and lost
 datagrams.
 
+**Input probe** (Mac Viewer, opt-in: `--input-probe <nx,ny>` or
+`GLASSACT_INPUT_PROBE=<nx,ny>`, normalized canvas coordinates; absent, the
+probe isn't created and the present path checks one nil). Click → changed
+pixel latency on the Viewer's own clock, so neither Mac needs a shared
+clock, screen recording or event posting. 3 s after the first present, it
+clicks the point through the normal input path, on a fixed schedule (20 clicks
+after 250 ms idle, 10 after 0.5 s, 6 after 2 s, 3 after 10 s). The answer is
+the first present whose pixel there differs from the pre-click pixel by
+|dR| + |dG| + |dB| ≥ 40, and no answer within 2 s is a timeout. The session
+log gets `input_probe seq=… idle_ms=… latency_ms=…` per click and an
+`input_probe_summary` (p50/p95/max, stalls over 250 ms, timeouts) at the end.
+Aim it at something a click visibly toggles (`InputProbe`).
+
 ---
 
 ## 8. Swift performance rules
