@@ -3010,10 +3010,15 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                                q.cwnd / 1024, q.bytesInFlight / 1024, lost, sent, lossPct)
                 // Sends the UDP socket refused since the last line (each a
                 // packet the stack will think the path lost).
+                // Path MTU probing (`RuntimeToggle.probedPMTU1452`): the size packets go out at.
+                if q.mtuState != 0 {
+                    let state = ["", "probing", "validated", "failed"][min(q.mtuState, 3)]
+                    line += " · mtu \(q.maxPacket) (\(state))"
+                }
                 let e = q.sendErrors, pe = prev?.sendErrors ?? UDPSendErrors()
                 if e.total > pe.total {
                     line += " · send-err EAGAIN \(e.wouldBlock - pe.wouldBlock) ENOBUFS \(e.noBuffers - pe.noBuffers)"
-                        + " other \(e.other - pe.other) (errno \(e.lastErrno))"
+                        + " EMSGSIZE \(e.messageTooBig - pe.messageTooBig) other \(e.other - pe.other) (errno \(e.lastErrno))"
                 }
                 telePrevPath = q
             }
@@ -3696,7 +3701,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // as a thin link (Diag 4, 2026-12-06).
         let keepAwakeOn = RuntimeToggle.hostGatewayKeepAwake.isOn
         onStatus("darko: experiments \(RuntimeToggle.hostGatewayKeepAwake.logField) "
-                 + "\(RuntimeToggle.wifiVideoServiceType.logField)")
+                 + "\(RuntimeToggle.wifiVideoServiceType.logField) \(RuntimeToggle.probedPMTU1452.logField)")
         keepAwake.setEnabled(keepAwakeOn)
         if keepAwakeOn {
             keepAwake.setStatusHandler { [weak self] line in self?.onStatus("darko: \(line)") }

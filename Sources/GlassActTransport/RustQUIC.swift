@@ -206,15 +206,18 @@ struct UDPAddress: Sendable {
 
     /// Updates `self` only when `raw` differs, avoiding a 128-byte copy on steady-state packets.
     @inline(__always)
-    mutating func updateIfDifferent(from raw: UnsafePointer<sockaddr_storage>, length newLen: socklen_t) {
+    /// True if it changed.
+    @discardableResult
+    mutating func updateIfDifferent(from raw: UnsafePointer<sockaddr_storage>, length newLen: socklen_t) -> Bool {
         if self.length == newLen {
             let same = withUnsafePointer(to: &self.storage) { cur in
                 memcmp(cur, raw, Int(newLen)) == 0
             }
-            if same { return }
+            if same { return false }
         }
         self.storage = raw.pointee
         self.length = newLen
+        return true
     }
 
     static func parseLiteral(host: String, port: UInt16) -> UDPAddress? {
@@ -316,6 +319,9 @@ final class UDPSocket: @unchecked Sendable {
     private var started = false
     private var closed = false
     private let connected: Bool
+    /// "Don't fragment" is set on it (`RuntimeToggle.probedPMTU1452`): a packet too big for the route
+    /// fails to send (`EMSGSIZE`) instead of leaving in fragments, so a path MTU probe proves the path.
+    let dontFragment: Bool
     /// Sends the kernel refused (`send`/`sendto` < 0), by kind. Nothing is
     /// retried here (QUIC's loss recovery repairs a dropped packet), but a
     /// steady count says the socket buffer or the interface queue overflowed
@@ -336,8 +342,10 @@ final class UDPSocket: @unchecked Sendable {
     var onPathChange: ((PacketPathInfo) -> Void)?
     var onFailure: ((String) -> Void)?
 
-    private init(fd: Int32, boundPort: UInt16, connected: Bool, queue: DispatchQueue, peerDescription: String = "") {
+    private init(fd: Int32, boundPort: UInt16, connected: Bool, queue: DispatchQueue, peerDescription: String = "",
+                 dontFragment: Bool = false) {
         self.fd = fd
+        self.dontFragment = dontFragment
         self.boundPort = boundPort
         self.peerDescription = peerDescription
         self.connected = connected
@@ -391,6 +399,31 @@ final class UDPSocket: @unchecked Sendable {
         return setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &serviceType, socklen_t(MemoryLayout<Int32>.size)) == 0
     }
 
+    /// Sets "don't fragment" on `fd` for its family: `IPV6_DONTFRAG` on an IPv6 socket (a dual-stack
+    /// listener's IPv4-mapped packets too — `IP_DONTFRAG` is refused there, EINVAL), `IP_DONTFRAG` on an
+    /// IPv4 one. True if the kernel took it.
+    @discardableResult
+    static func setDontFragment(_ fd: Int32, family: Int32) -> Bool {
+        var one: Int32 = 1
+        let size = socklen_t(MemoryLayout<Int32>.size)
+        return family == AF_INET6
+            ? setsockopt(fd, IPPROTO_IPV6, ipv6DontFrag, &one, size) == 0
+            : setsockopt(fd, IPPROTO_IP, ipDontFrag, &one, size) == 0
+    }
+    /// `IPV6_DONTFRAG` and `IP_DONTFRAG` (Darwin's headers keep them from Swift).
+    static let ipv6DontFrag: Int32 = 62
+    static let ipDontFrag: Int32 = 28
+
+    /// Whether "don't fragment" is set on `fd` (tests).
+    static func dontFragment(of fd: Int32, family: Int32) -> Bool {
+        var value: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        let rc = family == AF_INET6
+            ? getsockopt(fd, IPPROTO_IPV6, ipv6DontFrag, &value, &len)
+            : getsockopt(fd, IPPROTO_IP, ipDontFrag, &value, &len)
+        return rc == 0 && value != 0
+    }
+
     /// The socket's `SO_NET_SERVICE_TYPE` (`NET_SERVICE_TYPE_BE`, 0, unless set).
     static func serviceType(of fd: Int32) -> Int32 {
         var value: Int32 = -1
@@ -442,7 +475,10 @@ final class UDPSocket: @unchecked Sendable {
             Darwin.close(fd)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
-        return UDPSocket(fd: fd, boundPort: UInt16(bigEndian: actual.sin6_port), connected: false, queue: queue)
+        // A/B (`RuntimeToggle.probedPMTU1452`): "don't fragment", so a path MTU probe proves the path.
+        let dontFragment = RuntimeToggle.probedPMTU1452.isOn && setDontFragment(fd, family: AF_INET6)
+        return UDPSocket(fd: fd, boundPort: UInt16(bigEndian: actual.sin6_port), connected: false, queue: queue,
+                         dontFragment: dontFragment)
     }
 
     /// Client UDP socket bound to an ephemeral port and associated with `address`.
@@ -465,7 +501,9 @@ final class UDPSocket: @unchecked Sendable {
         }
         let host = address.hostString
         let peer = host.contains(":") ? "[\(host)]:\(address.port)" : "\(host):\(address.port)"
-        return UDPSocket(fd: fd, boundPort: 0, connected: true, queue: queue, peerDescription: peer)
+        let dontFragment = RuntimeToggle.probedPMTU1452.isOn && setDontFragment(fd, family: Int32(address.family))
+        return UDPSocket(fd: fd, boundPort: 0, connected: true, queue: queue, peerDescription: peer,
+                         dontFragment: dontFragment)
     }
 
     func start() {
@@ -612,6 +650,9 @@ public struct UDPSendErrors: Sendable, Equatable {
     public var wouldBlock = 0
     /// `ENOBUFS`: the interface's output queue (or the kernel's buffers) was full.
     public var noBuffers = 0
+    /// `EMSGSIZE`: too big for the route with "don't fragment" set (a validated path MTU that no longer
+    /// holds: the connection goes back to its base packet size).
+    public var messageTooBig = 0
     /// Anything else (no route, the interface went down, …).
     public var other = 0
     /// The latest refusal's `errno` (0: none yet).
@@ -619,13 +660,14 @@ public struct UDPSendErrors: Sendable, Equatable {
 
     public init() {}
 
-    public var total: Int { wouldBlock + noBuffers + other }
+    public var total: Int { wouldBlock + noBuffers + messageTooBig + other }
 
     /// Counts one refused send by its `errno`.
     public mutating func note(_ code: Int32) {
         switch code {
         case EAGAIN: wouldBlock += 1 // (EWOULDBLOCK is EAGAIN on Darwin)
         case ENOBUFS: noBuffers += 1
+        case EMSGSIZE: messageTooBig += 1
         default: other += 1
         }
         lastErrno = code
@@ -771,7 +813,8 @@ final class RustQUICConnection: @unchecked Sendable {
                         initial_max_stream_data_uni: 0,
                         initial_max_streams_bidi: 0,
                         initial_max_streams_uni: 0,
-                        max_datagram_frame_size: UInt64(QUICTransport.requestedDatagramFrameSize)
+                        max_datagram_frame_size: UInt64(QUICTransport.requestedDatagramFrameSize),
+                        max_udp_payload_receive: QUICTransport.receiveMaxUDPPayload
                     )
                     return gq_client_new(&cfg, callbacks)
                 }
@@ -818,7 +861,8 @@ final class RustQUICConnection: @unchecked Sendable {
                     initial_max_stream_data_uni: 0,
                     initial_max_streams_bidi: 0,
                     initial_max_streams_uni: 0,
-                    max_datagram_frame_size: UInt64(QUICTransport.requestedDatagramFrameSize)
+                    max_datagram_frame_size: UInt64(QUICTransport.requestedDatagramFrameSize),
+                    max_udp_payload_receive: QUICTransport.receiveMaxUDPPayload
                 )
                 return gq_server_new(&cfg, callbacks)
             }
@@ -904,6 +948,34 @@ final class RustQUICConnection: @unchecked Sendable {
         guard let raw else { return nil }
         let v = gq_latest_rtt_us(raw)
         return v > 0 ? v : nil
+    }
+
+    /// The packet size a path MTU probe tries (`RuntimeToggle.probedPMTU1452`): a 1500-byte link's,
+    /// for IPv6 and IPv4 alike.
+    static let probedMaxPacket = 1452
+    private var mtuProbeStarted = false
+    private var tooBigSeen = 0
+
+    /// The UDP socket this connection sends on, if it's one (a listener's, or a dialed socket).
+    private var egressSocket: UDPSocket? { socket ?? (path as? UDPSocket) }
+
+    /// A/B: once the handshake is confirmed, one 1452-byte probe (`gq_probe_mtu`) on a UDP socket with
+    /// "don't fragment" set — never on another kind of path (AWDL, a relay) or without the flag, where
+    /// a fragmented probe would prove nothing. On its ACK packets go out at 1452.
+    private func probeMTUIfEligible() {
+        guard let raw, !mtuProbeStarted, egressSocket?.dontFragment == true,
+              RuntimeToggle.probedPMTU1452.isOn else { return }
+        mtuProbeStarted = gq_probe_mtu(raw, Self.probedMaxPacket)
+    }
+
+    /// A send too big for the route (`EMSGSIZE`, with "don't fragment" set): the validated size no
+    /// longer holds (the route changed), so back to the base size; QUIC recovers what was refused.
+    private func noteTooBigSends(_ raw: OpaquePointer) {
+        guard let sock = egressSocket, sock.dontFragment else { return }
+        let tooBig = sock.sendErrors.messageTooBig
+        guard tooBig != tooBigSeen else { return }
+        tooBigSeen = tooBig
+        gq_reset_mtu(raw)
     }
 
     /// Sends the egress socket refused (a listener's, or a dialed socket's
@@ -1049,8 +1121,12 @@ final class RustQUICConnection: @unchecked Sendable {
         let result = gq_recv_ex(raw, nowUS, bytes, count)
         let accepted = result & GQ_RECV_ACCEPTED != 0
         if Self.adoptsSource(accepted: accepted, highest: result & GQ_RECV_MAY_MIGRATE != 0,
-                             confirmed: accepted && gq_is_confirmed(raw)) {
-            peerAddress.updateIfDifferent(from: from, length: fromLen)
+                             confirmed: accepted && gq_is_confirmed(raw)),
+           peerAddress.updateIfDifferent(from: from, length: fromLen) {
+            // A new path (NAT rebinding): its MTU is unproven.
+            gq_reset_mtu(raw)
+            mtuProbeStarted = false
+            probeMTUIfEligible()
         }
         if accepted { stepOrBatch(raw, nowUS: nowUS) }
         return accepted
@@ -1087,6 +1163,7 @@ final class RustQUICConnection: @unchecked Sendable {
                 sock.send(txBuf, count: n, toAddress: &peerAddress)
             }
         }
+        noteTooBigSends(raw)
         updateTimer(nowUS: nowUS)
     }
 
@@ -1156,6 +1233,7 @@ final class RustQUICConnection: @unchecked Sendable {
         if !notifiedConfirmed && gq_is_confirmed(raw) {
             notifiedConfirmed = true
             onConfirmed?()
+            probeMTUIfEligible()
         }
         guard self.raw != nil else { return }
         drainStreamsAndDatagrams()

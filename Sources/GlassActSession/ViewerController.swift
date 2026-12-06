@@ -558,7 +558,7 @@ public final class ViewerController: @unchecked Sendable {
         startTelemetry()
         let keepAwakeOn = RuntimeToggle.viewerGatewayKeepAwake.isOn
         SessionLog.shared.write("experiments", "\(RuntimeToggle.viewerGatewayKeepAwake.logField)"
-            + " \(RuntimeToggle.wifiVideoServiceType.logField)")
+            + " \(RuntimeToggle.wifiVideoServiceType.logField) \(RuntimeToggle.probedPMTU1452.logField)")
         if keepAwakeOn {
             keepAwake.setStatusHandler { line in SessionLog.shared.write("keep_awake", line) }
             keepAwake.setEnabled(true)

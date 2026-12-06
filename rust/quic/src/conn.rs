@@ -37,6 +37,34 @@ pub const PN_LEN: usize = 4;
 pub const HEADER_LEN: usize = 1 + CID_LEN + PN_LEN;
 pub const TAG_LEN: usize = 16;
 pub const MAX_DATAGRAM: usize = 1400;
+/// The largest path MTU probe (`Connection::probe_mtu`): a 1500-byte IPv4 link's UDP payload.
+pub const MAX_MTU_PROBE: usize = 1472;
+/// A probe neither acknowledged nor declared lost this long (or three PTOs, if longer) failed.
+const MTU_PROBE_TIMEOUT_US: u64 = 1_000_000;
+
+/// Path MTU probing (RFC 9000 §14.3, a one-step DPLPMTUD): where the connection's packet size stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MtuState {
+    /// The size it was made with (`max_packet`), not probed.
+    #[default]
+    Base,
+    /// A probe is due or in flight.
+    Probing,
+    /// A probe of the larger size was acknowledged: packets go out at that size.
+    Validated,
+    /// The probe was lost or timed out: the size stays as it was.
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct MtuProbe {
+    state: MtuState,
+    size: usize,
+    pn: Option<u64>,
+    sent_at: u64,
+    /// Set by the ACK and loss events (`Ev`): acknowledged (true) or lost (false).
+    outcome: Option<bool>,
+}
 const MIN_INITIAL_UDP: usize = 1200;
 
 /// Legacy Gate 2/3 fixed stream IDs (Host-initiated bidirectional control, Host-initiated uni video).
@@ -287,6 +315,9 @@ pub struct Connection<C = NewReno> {
     peer_tp: Option<TransportParams>,
     peer_tp_applied: bool,
     max_packet: usize,
+    /// The packet size the connection was made with: a path change returns to it (`reset_mtu`).
+    base_max_packet: usize,
+    mtu: MtuProbe,
     peer_max_udp: usize,
     peer_max_datagram_frame: usize,
     peer_ack_delay_exponent: u32,
@@ -393,10 +424,15 @@ struct Ev<'a> {
     local_max_data: u64,
     acked_max_data: &'a mut u64,
     send_max_data: &'a mut bool,
+    /// A path MTU probe's fate (`MtuProbe::outcome`).
+    mtu_outcome: &'a mut Option<bool>,
 }
 
 impl Events for Ev<'_> {
     fn acked(&mut self, space: Space, p: &SentPacket) {
+        if p.mtu_probe {
+            *self.mtu_outcome = Some(true);
+        }
         for c in p.chunks() {
             if c.stream == STREAM_CRYPTO {
                 self.spaces[space as usize].crypto_send.on_acked(c.offset, c.len as u64);
@@ -425,6 +461,9 @@ impl Events for Ev<'_> {
     }
 
     fn lost(&mut self, space: Space, p: &SentPacket) {
+        if p.mtu_probe {
+            *self.mtu_outcome = Some(false);
+        }
         for c in p.chunks() {
             if c.stream == STREAM_CRYPTO {
                 self.spaces[space as usize]
@@ -518,6 +557,8 @@ impl<C: Controller> Connection<C> {
             peer_tp: None,
             peer_tp_applied: true,
             max_packet,
+            base_max_packet: max_packet,
+            mtu: MtuProbe::default(),
             peer_max_udp: max_packet,
             peer_max_datagram_frame: MAX_DATAGRAM + 8,
             peer_ack_delay_exponent: LOCAL_ACK_DELAY_EXPONENT,
@@ -634,6 +675,8 @@ impl<C: Controller> Connection<C> {
             peer_tp: None,
             peer_tp_applied: false,
             max_packet: cfg.max_packet.max(MIN_INITIAL_UDP),
+            base_max_packet: cfg.max_packet.max(MIN_INITIAL_UDP),
+            mtu: MtuProbe::default(),
             peer_max_udp: MIN_INITIAL_UDP,
             peer_max_datagram_frame: 0,
             peer_ack_delay_exponent: 3,
@@ -742,6 +785,8 @@ impl<C: Controller> Connection<C> {
             peer_tp: None,
             peer_tp_applied: false,
             max_packet: cfg.max_packet.max(MIN_INITIAL_UDP),
+            base_max_packet: cfg.max_packet.max(MIN_INITIAL_UDP),
+            mtu: MtuProbe::default(),
             peer_max_udp: MIN_INITIAL_UDP,
             peer_max_datagram_frame: 0,
             peer_ack_delay_exponent: 3,
@@ -831,6 +876,97 @@ impl<C: Controller> Connection<C> {
 
     pub fn peer_transport_params(&self) -> Option<&TransportParams> {
         self.peer_tp.as_ref()
+    }
+
+    /// Starts a path MTU probe (RFC 9000 §14.3): one ack-eliciting packet (PING and PADDING) of exactly
+    /// `size` bytes; once it's acknowledged, packets go out at that size (`max_packet`). Only once the
+    /// handshake is confirmed, above the current size, within what the peer accepts
+    /// (`max_udp_payload_size`) and `MAX_MTU_PROBE`, and with no probe already under way; false
+    /// otherwise. The caller sends it with "don't fragment" set, or a fragmented probe proves nothing.
+    /// It travels outside the congestion window, and its loss is no congestion event and no counted
+    /// loss: the size simply stays (`MtuState::Failed`).
+    pub fn probe_mtu(&mut self, size: usize) -> bool {
+        if !self.rec.handshake_confirmed
+            || self.app_keys.is_none()
+            || self.closing.is_some()
+            || size <= self.max_packet
+            || size > self.peer_max_udp
+            || size > MAX_MTU_PROBE
+            || self.mtu.state == MtuState::Probing
+        {
+            return false;
+        }
+        self.mtu = MtuProbe {
+            state: MtuState::Probing,
+            size,
+            ..MtuProbe::default()
+        };
+        true
+    }
+
+    pub fn mtu_state(&self) -> MtuState {
+        self.mtu.state
+    }
+
+    /// The largest packet the connection sends now (before the peer's own limit).
+    pub fn max_packet(&self) -> usize {
+        self.max_packet
+    }
+
+    /// A new path: back to the size the connection was made with, unprobed (a probe in flight is
+    /// forgotten; its ACK, if one comes, changes nothing).
+    pub fn reset_mtu(&mut self) {
+        self.max_packet = self.base_max_packet;
+        self.mtu = MtuProbe::default();
+    }
+
+    fn apply_mtu_outcome(&mut self) {
+        match self.mtu.outcome.take() {
+            Some(true) if self.mtu.state == MtuState::Probing && self.mtu.pn.is_some() => {
+                self.max_packet = self.mtu.size;
+                self.mtu.state = MtuState::Validated;
+                self.mtu.pn = None;
+            }
+            Some(false) if self.mtu.state == MtuState::Probing && self.mtu.pn.is_some() => {
+                self.mtu.state = MtuState::Failed;
+                self.mtu.pn = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// The probe packet: PING, then PADDING to exactly `mtu.size` bytes, recorded at size 0.
+    fn poll_transmit_mtu_probe(&mut self, now: u64, out: &mut [u8]) -> Option<usize> {
+        let size = self.mtu.size;
+        let cid_len = self.tx_cid.len();
+        let hdr_end = 1 + cid_len + PN_LEN;
+        if out.len() < size || size < hdr_end + TAG_LEN + 1 {
+            self.mtu.state = MtuState::Failed;
+            return None;
+        }
+        let out = &mut out[..size];
+        let pn = self.rec.next_pn(Space::App);
+        out[0] = 0x40 | (PN_LEN as u8 - 1);
+        out[1..1 + cid_len].copy_from_slice(self.tx_cid.as_slice());
+        out[1 + cid_len..hdr_end].copy_from_slice(&(pn as u32).to_be_bytes());
+        let limit = size - TAG_LEN;
+        let mut w = Writer::new(&mut out[..limit], hdr_end);
+        w.varint(frame::PING);
+        let left = w.left();
+        w.pad_zeros(left);
+        let payload = w.pos - hdr_end;
+        let n = self
+            .app_keys
+            .as_mut()
+            .unwrap()
+            .protect(out, 1 + cid_len, PN_LEN, pn, payload);
+        let mut sent = SentPacket::new(pn, now, 0, true);
+        sent.mtu_probe = true;
+        self.rec.on_sent(Space::App, sent);
+        self.stats.packets_sent += 1;
+        self.mtu.pn = Some(pn);
+        self.mtu.sent_at = now;
+        Some(n)
     }
 
     /// Effective maximum outbound DATAGRAM payload size (0 if peer didn't negotiate RFC 9221).
@@ -1500,11 +1636,13 @@ impl<C: Controller> Connection<C> {
                         local_max_data: self.local_max_data,
                         acked_max_data: &mut self.acked_max_data,
                         send_max_data: &mut self.send_max_data,
+                        mtu_outcome: &mut self.mtu.outcome,
                     };
                     if self.rec.on_ack(space, now, &a, delay, &mut ev).is_err() {
                         self.abort_transport(ERR_PROTOCOL_VIOLATION, frame::ACK, b"bad ack");
                         return Err(Malformed);
                     }
+                    self.apply_mtu_outcome();
                 }
                 Frame::Crypto { offset, data } => {
                     // Cap CRYPTO reassembly at 64 KiB per space (INV-6).
@@ -2028,11 +2166,13 @@ impl<C: Controller> Connection<C> {
                 local_max_data: self.local_max_data,
                 acked_max_data: &mut self.acked_max_data,
                 send_max_data: &mut self.send_max_data,
+                mtu_outcome: &mut self.mtu.outcome,
             };
             if let Some(space) = self.rec.on_timeout(now, is_client, has_hs, &mut ev) {
                 self.stats.ptos += 1;
                 self.spaces[space as usize].probes = 2;
             }
+            self.apply_mtu_outcome();
         }
     }
 
@@ -2076,6 +2216,20 @@ impl<C: Controller> Connection<C> {
         let closing_app = self.closing.as_ref().is_some_and(|c| !c.sent && c.space == Space::App);
         if !self.established && !closing_app {
             return None;
+        }
+        if self.mtu.state == MtuState::Probing && self.closing.is_none() && self.addr_validated {
+            if self.mtu.pn.is_some() {
+                let limit = MTU_PROBE_TIMEOUT_US.max(3 * self.rec.pto_period());
+                if now.saturating_sub(self.mtu.sent_at) > limit {
+                    self.mtu.state = MtuState::Failed;
+                    self.mtu.pn = None;
+                }
+            } else if let Some(n) = self.poll_transmit_mtu_probe(now, out) {
+                if self.last_activity.is_none() {
+                    self.last_activity = Some(now);
+                }
+                return Some(n);
+            }
         }
         let n = self.poll_transmit_app(now, &mut out[..amp_cap])?;
         if !self.addr_validated {

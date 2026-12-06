@@ -55,6 +55,7 @@ typedef struct {
     uint64_t initial_max_streams_bidi;
     uint64_t initial_max_streams_uni;
     uint64_t max_datagram_frame_size;
+    size_t max_udp_payload_receive; ///< advertised max_udp_payload_size; 0: max_packet
 } gq_config_t;
 
 typedef struct {
@@ -73,6 +74,8 @@ typedef struct {
     uint64_t bytes_in_flight;
     uint64_t lost_packets;    ///< cumulative; in-flight (data-carrying) packets only
     uint64_t packets_sent;    ///< cumulative
+    uint64_t max_packet;      ///< the largest packet it sends now
+    uint64_t mtu_state;       ///< path MTU probe: 0 not probed, 1 probing, 2 validated, 3 failed
 } gq_path_stats_t;
 
 bool gq_has_hardware_crypto(void);
@@ -106,6 +109,10 @@ uint64_t gq_datagram_room(const gq_conn_t *conn);
 bool gq_rtt(const gq_conn_t *conn, uint64_t *smoothed_us, uint64_t *min_us);
 /// The most recent RTT sample (µs), or 0 before the first sample.
 uint64_t gq_latest_rtt_us(const gq_conn_t *conn);
+/// Start a path MTU probe of `size` bytes (send with "don't fragment" set); false if it can't.
+bool gq_probe_mtu(gq_conn_t *conn, size_t size);
+/// The path changed: packets go back to the size the connection was made with.
+void gq_reset_mtu(gq_conn_t *conn);
 /// Fills `out`; false for a NULL connection or `out`.
 bool gq_path_stats(const gq_conn_t *conn, gq_path_stats_t *out);
 /// The stack paces its 1-RTT packets by default; false sends as the congestion window allows.

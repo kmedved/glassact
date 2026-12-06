@@ -68,6 +68,9 @@ pub struct SentPacket {
     /// loss counts toward the allowance's loss guard.
     pub above_base: bool,
     pub has_datagram: bool,
+    /// A path MTU probe (`Connection::probe_mtu`): sent with size 0, so it's outside the window, and
+    /// its loss is neither a congestion event nor a counted loss (RFC 9000 §14.4).
+    pub mtu_probe: bool,
     pub has_handshake_done: bool,
     pub max_data_sent: u64,
     pub max_stream_data_sent: Option<(u64, u64)>,
@@ -97,6 +100,7 @@ impl SentPacket {
             cwnd_limited: false,
             above_base: false,
             has_datagram: false,
+            mtu_probe: false,
             has_handshake_done: false,
             max_data_sent: 0,
             max_stream_data_sent: None,

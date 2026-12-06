@@ -2,7 +2,9 @@
 //! wrapping `Connection<DeliveryRate>` for Swift without per-packet heap allocation.
 #![allow(clippy::missing_safety_doc)]
 
-use crate::conn::{ClientConfig, CloseReason, Connection, PeerVerifyFn, ServerConfig, StreamPriority, peek_dcid};
+use crate::conn::{
+    ClientConfig, CloseReason, Connection, MtuState, PeerVerifyFn, ServerConfig, StreamPriority, peek_dcid,
+};
 use crate::crypto::aes;
 use crate::recovery::{Controller, DeliveryRate};
 use crate::tls::{Crypto, CryptoError};
@@ -50,6 +52,9 @@ pub struct GqConfig {
     pub initial_max_streams_bidi: u64,
     pub initial_max_streams_uni: u64,
     pub max_datagram_frame_size: u64,
+    /// The largest UDP payload this end receives (`max_udp_payload_size`, advertised); 0: `max_packet`.
+    /// Separate from what it sends (`max_packet`, raised only by a validated probe, `gq_probe_mtu`).
+    pub max_udp_payload_receive: usize,
 }
 
 /// `gq_path_stats`: what the path and the stack's pacer look like (bytes and bytes/s).
@@ -68,6 +73,10 @@ pub struct GqPathStats {
     /// counted.
     pub lost_packets: u64,
     pub packets_sent: u64,
+    /// The largest packet the connection sends now, and its path MTU probe's state: 0 not probed,
+    /// 1 probing, 2 validated, 3 failed (`gq_probe_mtu`).
+    pub max_packet: u64,
+    pub mtu_state: u64,
 }
 
 #[repr(C)]
@@ -189,7 +198,7 @@ fn parse_alpns_wire(mut buf: &[u8]) -> Option<Vec<Vec<u8>>> {
 }
 
 fn build_tp(cfg: &GqConfig, max_packet: usize) -> TransportParams {
-    let mut tp = TransportParams::glassact(max_packet as u64);
+    let mut tp = TransportParams::glassact(cfg.max_udp_payload_receive.max(max_packet) as u64);
     if cfg.max_idle_timeout_ms > 0 {
         tp.max_idle_timeout = cfg.max_idle_timeout_ms;
     }
@@ -561,6 +570,28 @@ pub unsafe extern "C" fn gq_rtt(conn: *const GqConn, smoothed_us: *mut u64, min_
     true
 }
 
+/// Starts a path MTU probe of `size` bytes (`Connection::probe_mtu`): false if it can't (a NULL
+/// connection, the handshake not confirmed, not above the current size, over the peer's limit, or a
+/// probe under way). Send with "don't fragment" set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_probe_mtu(conn: *mut GqConn, size: usize) -> bool {
+    if conn.is_null() {
+        return false;
+    }
+    // SAFETY: `conn` is valid.
+    unsafe { (*conn).0.probe_mtu(size) }
+}
+
+/// The path changed: packets go back to the size the connection was made with (`reset_mtu`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_reset_mtu(conn: *mut GqConn) {
+    if conn.is_null() {
+        return;
+    }
+    // SAFETY: `conn` is valid.
+    unsafe { (*conn).0.reset_mtu() }
+}
+
 /// The most recent RTT sample (µs), or 0 before the first sample.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gq_latest_rtt_us(conn: *const GqConn) -> u64 {
@@ -592,6 +623,13 @@ pub unsafe extern "C" fn gq_path_stats(conn: *const GqConn, out: *mut GqPathStat
         bytes_in_flight: c.rec.bytes_in_flight,
         lost_packets: c.rec.lost_packets,
         packets_sent: c.stats.packets_sent,
+        max_packet: c.max_packet() as u64,
+        mtu_state: match c.mtu_state() {
+            MtuState::Base => 0,
+            MtuState::Probing => 1,
+            MtuState::Validated => 2,
+            MtuState::Failed => 3,
+        },
     };
     // SAFETY: caller owns `out`.
     unsafe { *out = stats };

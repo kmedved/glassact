@@ -69,7 +69,11 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     static let alpn = "glassact"
     /// §3.9 — the sign-in connection's ALPN (same port as the session port).
     static let signInALPN = "glassact-signin"
-    static let requestedDatagramFrameSize = 1400
+    static let requestedDatagramFrameSize = 1452
+    /// The largest UDP payload this end accepts (`max_udp_payload_size`, advertised): a 1500-byte
+    /// link's for IPv6 and IPv4. What it sends stays at the path's base size (1232 direct) unless a
+    /// path MTU probe proves more (`RuntimeToggle.probedPMTU1452`); a peer never sends past this.
+    static let receiveMaxUDPPayload = 1452
 
     enum Role { case host, viewer }
 
@@ -1279,7 +1283,8 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
                                       pacedPolls: Int(p.paced), bandwidth: Int(p.bandwidth),
                                       cwnd: Int(p.cwnd), bytesInFlight: Int(p.bytes_in_flight),
                                       lostPackets: Int(p.lost_packets), packetsSent: Int(p.packets_sent),
-                                      sendErrors: conn.socketSendErrors ?? UDPSendErrors())
+                                      sendErrors: conn.socketSendErrors ?? UDPSendErrors(),
+                                      maxPacket: Int(p.max_packet), mtuState: Int(p.mtu_state))
             pathStatsState.withLock { $0 = stats }
             stackLostAtomic.store(oneConnection ? stats.lostPackets : -1, ordering: .relaxed)
         }
@@ -2311,4 +2316,8 @@ public struct QUICPathStats: Sendable, Equatable {
     /// Sends the UDP socket refused (cumulative over the socket; a listener
     /// shared by connections counts them all). Zero on a path with no count.
     public var sendErrors = UDPSendErrors()
+    /// The largest packet the connection sends now, and its path MTU probe: 0 not probed, 1 probing,
+    /// 2 validated, 3 failed.
+    public var maxPacket = 0
+    public var mtuState = 0
 }

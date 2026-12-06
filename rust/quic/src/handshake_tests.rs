@@ -4,7 +4,7 @@
 #![cfg(target_os = "macos")]
 
 use crate::apple_crypto::AppleCrypto;
-use crate::conn::{ClientConfig, CloseReason, Connection, ServerConfig, StreamPriority};
+use crate::conn::{ClientConfig, CloseReason, Connection, MtuState, ServerConfig, StreamPriority};
 use crate::recovery::DeliveryRate;
 use crate::transport_params::TransportParams;
 use std::collections::VecDeque;
@@ -36,6 +36,8 @@ struct Pair {
     largest_c2s: usize,
     largest_s2c: usize,
     first_c2s: usize,
+    /// The path's MTU as a UDP payload: anything larger is dropped (counted in `largest_*` first).
+    path_mtu: usize,
 }
 
 impl Pair {
@@ -120,6 +122,7 @@ impl Pair {
             largest_c2s: 0,
             largest_s2c: 0,
             first_c2s: 0,
+            path_mtu: usize::MAX,
         }
     }
 
@@ -132,7 +135,7 @@ impl Pair {
         } else {
             self.largest_s2c = self.largest_s2c.max(pkt.len());
         }
-        if self.loss_pct > 0 && (self.rng.next() % 100) < self.loss_pct {
+        if pkt.len() > self.path_mtu || (self.loss_pct > 0 && (self.rng.next() % 100) < self.loss_pct) {
             return;
         }
         let extra = if self.reorder_pct > 0 && (self.rng.next() % 100) < self.reorder_pct {
@@ -977,4 +980,122 @@ fn post_blackout_3s_recovers_within_bounded_pto_without_client_wake() {
     let elapsed_ms = (p.now - restore_at) / 1000;
     assert!(elapsed_ms < 650, "silent-client 3 s blackout recovery took {elapsed_ms} ms (expected < 650 ms)");
     assert!(got_ctrl.ends_with(b"FINAL_OK_16BYTES"));
+}
+
+/// Path MTU probing (darko-display Wave 6A-2): both ends accept 1452-byte packets (advertised) and send
+/// 1232 until one probe of 1452 proves the path.
+fn mtu_pair(client_accepts: u64, path_mtu: usize) -> Pair {
+    let mut p = Pair::with_max_packets(
+        TransportParams::glassact(client_accepts),
+        TransportParams::glassact(1452),
+        vec![b"glassact-2".to_vec()],
+        vec![b"glassact-2".to_vec()],
+        true,
+        true,
+        1232,
+        1232,
+    );
+    p.path_mtu = path_mtu;
+    p.drive(2_000_000, |p| p.client.is_confirmed() && p.server.is_confirmed());
+    assert!(p.client.is_confirmed() && p.server.is_confirmed());
+    p
+}
+
+/// 256 KiB from the server on a stream, delivered whole.
+fn bulk_s2c(p: &mut Pair) {
+    let payload: Vec<u8> = (0..256 * 1024u32).map(|i| (i.wrapping_mul(97) >> 3) as u8).collect();
+    let s = p.server.open_stream(true, StreamPriority::Normal).unwrap();
+    p.server.stream_write(s, &payload);
+    p.server.stream_finish(s);
+    let mut received = Vec::with_capacity(payload.len());
+    p.drive(20_000_000, |p| {
+        let r = p.client.stream_readable(s);
+        if !r.is_empty() {
+            received.extend_from_slice(r);
+            let n = r.len();
+            p.client.stream_consume(s, n);
+        }
+        p.client.stream_finished(s)
+    });
+    assert_eq!(received, payload, "stream incomplete");
+}
+
+#[test]
+fn an_acknowledged_probe_raises_the_packet_size() {
+    let mut p = mtu_pair(1452, usize::MAX);
+    assert_eq!((p.server.max_packet(), p.server.mtu_state()), (1232, MtuState::Base));
+    assert!(!p.server.probe_mtu(1232), "not above the current size");
+    assert!(!p.server.probe_mtu(1500), "over the peer's limit");
+    assert!(p.server.probe_mtu(1452));
+    assert!(!p.server.probe_mtu(1452), "one at a time");
+    p.largest_s2c = 0;
+    p.drive(2_000_000, |p| p.server.mtu_state() != MtuState::Probing);
+    assert_eq!(
+        (p.server.mtu_state(), p.server.max_packet()),
+        (MtuState::Validated, 1452)
+    );
+    assert_eq!(p.largest_s2c, 1452, "the probe is exactly its size");
+    assert!(p.server.max_datagram_payload() > 1200);
+    p.largest_s2c = 0;
+    bulk_s2c(&mut p);
+    assert!(
+        p.largest_s2c > 1232 && p.largest_s2c <= 1452,
+        "bulk packets up to the validated size: {}",
+        p.largest_s2c
+    );
+    assert_eq!(p.client.max_packet(), 1232, "the other direction isn't probed");
+}
+
+#[test]
+fn a_probe_the_path_drops_leaves_the_size_and_no_loss_counted() {
+    let mut p = mtu_pair(1452, 1300); // a 1300-byte path: a VPN tunnel, say
+    let lost = p.server.rec.lost_packets;
+    let bytes_in_flight = p.server.rec.bytes_in_flight;
+    assert!(p.server.probe_mtu(1452));
+    p.drive(10_000, |_| false); // it goes out
+    assert_eq!(
+        p.server.rec.bytes_in_flight, bytes_in_flight,
+        "outside the congestion window"
+    );
+    p.drive(3_000_000, |p| p.server.mtu_state() != MtuState::Probing);
+    assert_eq!((p.server.mtu_state(), p.server.max_packet()), (MtuState::Failed, 1232));
+    assert_eq!(p.server.rec.lost_packets, lost, "a lost probe is no counted loss");
+    p.largest_s2c = 0;
+    bulk_s2c(&mut p);
+    assert!(
+        p.largest_s2c <= 1232,
+        "packets stay at the base size: {}",
+        p.largest_s2c
+    );
+}
+
+#[test]
+fn a_lost_probe_amid_traffic_is_found_lost_without_a_congestion_event() {
+    let mut p = mtu_pair(1452, 1300);
+    let lost = p.server.rec.lost_packets;
+    assert!(p.server.probe_mtu(1452));
+    bulk_s2c(&mut p); // later packets acknowledged: the probe is declared lost
+    assert_eq!((p.server.mtu_state(), p.server.max_packet()), (MtuState::Failed, 1232));
+    assert_eq!(p.server.rec.lost_packets, lost);
+}
+
+#[test]
+fn the_peers_advertised_limit_caps_the_probe() {
+    let mut p = mtu_pair(1232, usize::MAX); // an older Viewer: it accepts 1232
+    assert!(!p.server.probe_mtu(1452), "the peer's max_udp_payload_size");
+    assert_eq!((p.server.mtu_state(), p.server.max_packet()), (MtuState::Base, 1232));
+}
+
+#[test]
+fn a_path_change_returns_to_the_base_size() {
+    let mut p = mtu_pair(1452, usize::MAX);
+    assert!(p.server.probe_mtu(1452));
+    p.drive(2_000_000, |p| p.server.mtu_state() != MtuState::Probing);
+    assert_eq!(p.server.max_packet(), 1452);
+    p.server.reset_mtu();
+    assert_eq!((p.server.mtu_state(), p.server.max_packet()), (MtuState::Base, 1232));
+    p.largest_s2c = 0;
+    bulk_s2c(&mut p);
+    assert!(p.largest_s2c <= 1232);
+    assert!(p.server.probe_mtu(1452), "the new path can be probed again");
 }

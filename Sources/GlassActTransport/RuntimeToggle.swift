@@ -39,6 +39,12 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let wifiVideoServiceType = RuntimeToggle(defaultsKey: "glassact.transport.wifiVideoServiceType",
                                                            environmentVariable: "GLASSACT_WIFI_VIDEO_SERVICE_TYPE")
 
+    /// Path MTU probing (`RustQUICConnection.probeMTUIfEligible`): "don't fragment" on the QUIC UDP
+    /// sockets and, once the handshake is confirmed, one 1452-byte probe; on its ACK packets go out at
+    /// 1452 instead of 1232 (the tile budget stays 1200). Each end probes what it sends.
+    public static let probedPMTU1452 = RuntimeToggle(defaultsKey: "glassact.transport.probedPMTU1452",
+                                                     environmentVariable: "GLASSACT_PROBED_PMTU_1452")
+
     /// The Host's gateway keep-awake (`GatewayKeepAwake`, role host).
     public static let hostGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.host.gatewayKeepAwake",
                                                            environmentVariable: "GLASSACT_HOST_GATEWAY_KEEP_AWAKE")

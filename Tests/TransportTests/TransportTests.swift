@@ -214,8 +214,9 @@ import Testing
         e.note(EAGAIN)
         e.note(EWOULDBLOCK) // the same errno on Darwin
         e.note(ENOBUFS)
+        e.note(EMSGSIZE)
         e.note(EHOSTUNREACH)
-        #expect(e.wouldBlock == 2 && e.noBuffers == 1 && e.other == 1 && e.total == 4)
+        #expect(e.wouldBlock == 2 && e.noBuffers == 1 && e.messageTooBig == 1 && e.other == 1 && e.total == 5)
         #expect(e.lastErrno == EHOSTUNREACH)
     }
 }
@@ -241,5 +242,42 @@ import Testing
         #expect(UDPSocket.serviceType(of: fd) == NET_SERVICE_TYPE_BE, "best effort unless marked")
         #expect(UDPSocket.markVideoServiceType(fd))
         #expect(UDPSocket.serviceType(of: fd) == NET_SERVICE_TYPE_VI)
+    }
+}
+
+/// Path MTU probing's socket side (`RuntimeToggle.probedPMTU1452`): "don't fragment", so a probe too
+/// big for the route fails to send instead of leaving in fragments.
+@Suite struct DontFragmentTests {
+    @Test func bothFamiliesTakeIt() {
+        for family in [AF_INET6, AF_INET] {
+            let fd = socket(family, SOCK_DGRAM, IPPROTO_UDP)
+            #expect(fd >= 0)
+            defer { close(fd) }
+            #expect(!UDPSocket.dontFragment(of: fd, family: family), "off by default")
+            #expect(UDPSocket.setDontFragment(fd, family: family))
+            #expect(UDPSocket.dontFragment(of: fd, family: family))
+        }
+    }
+
+    /// A dual-stack listener's IPv4-mapped packets honor it too: an oversize send fails (on loopback,
+    /// whose MTU is 16 KB, a 20 KB datagram).
+    @Test func aDualStackSocketRefusesAnOversizeMappedSend() {
+        let fd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
+        defer { close(fd) }
+        var zero: Int32 = 0
+        _ = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, socklen_t(MemoryLayout<Int32>.size))
+        #expect(UDPSocket.setDontFragment(fd, family: AF_INET6))
+        var addr = sockaddr_in6()
+        addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        addr.sin6_family = sa_family_t(AF_INET6)
+        addr.sin6_port = UInt16(9).bigEndian
+        _ = inet_pton(AF_INET6, "::ffff:127.0.0.1", &addr.sin6_addr)
+        let big = [UInt8](repeating: 0, count: 20_000)
+        let sent = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                sendto(fd, big, big.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        }
+        #expect(sent < 0 && errno == EMSGSIZE, "sent \(sent), errno \(errno)")
     }
 }
