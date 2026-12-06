@@ -415,6 +415,79 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### Wi-Fi polish: stall-proof LinkEstimate, `latest_rtt` cuts, pre-encode large-churn video, and 2 s reform window (darko-display fork, Wave 5 / 5b) (2026-12-06)
+
+Live R5 on home 6 GHz Wi-Fi (Mac Studio M5 Max → MacBook Air M4 over Tailscale, Test Build 4 /
+Wave 4 `0b97ca200eca`) validated Wave 4's fixes (`qbw` flat at `41.8–42.4 MB/s`, P2 scroll
+`19.04 Mbit/s` avg / `37.01 Mbit/s` peak with `0/143` lost pings, `0` input pauses, `qloss 0/73,461`),
+and exposed six remaining Wi-Fi bottlenecks across R5 and R6:
+
+1. **Stall-poisoned `LinkEstimate` & stale 60 s caps:** spans crossing a Wi-Fi stall were stamped
+   `queued`, pinning `linkCapacity` to `5–6 Mbit/s` for 60 s; quiet, queue-free ticks in
+   `VideoRateController` then snapped `vlink` straight back down (`34 → 5.72 Mbit/s`) on a 250 ms pause.
+2. **Stale 1 Hz PING delay on cuts:** `videoPingQueueUS` held a post-stall RTT spike for up to 1 s
+   until the next 1 Hz PING, charging 3× cascaded backoffs (`34 → 1.03 Mbit/s`) after Wi-Fi had
+   already cleared on the first post-stall QUIC ACK.
+3. **Token-bucket skips slamming `qualityLevel = 3` and VT RC resets:** unqueued `allowsFrame`
+   skips drove `qualityLevel` to 3 (`11.88 Mbit/s` cap for 8 s), and `VTVideo.applyBitrate()` reset
+   VideoToolbox rate control on every 5 % upward ramp step.
+4. **Slow governor recovery & wall-time dissolve lock:** `SendGovernor` crawled at `1.25×` per page
+   swap below `shareCap`, and `videoReformWindowTicks` (120 ticks) had no wall-time bound so a
+   static macOS desktop (0 captures/s) stayed locked into `videoQuietTicksMax` (`6.36–6.45 s`).
+5. **Forming-tick LZ4 flood on large fresh changes (found in R6):** when `!regionActive` and a
+   capture changed `> webpTileLimit` (320) fresh tiles (`P1` 2,040 tiles, `P2 scroll` 2,001 tiles,
+   `P6 drag` 2,060 tiles), `encodeTick` packed `3.6–4.0 MB` of un-VP8L'd LZ4 datagrams right before
+   `formRegion` started HEVC, saturating Wi-Fi (`P2` start `831 ms` g2g / `719 ms` path / `73` vskips;
+   `P6` start `672 ms` g2g / `584 ms` path; `P1 page 3` `548 ms` g2g / `421 ms` path).
+6. **Reform window too wide at 4 s (found in R6):** `P1 page 3` dissolved `3.96 s` before `P2 scroll`
+   formed, still tripping `quickReform` and holding `P3 stop` in video for `6.36 s`.
+
+**The changes (Wave 5 `a3ee831c2853` + Wave 5b `2e1def272082`):**
+- `rust/quic` (`capi.rs:gq_latest_rtt_us`) + `GlassActTransport` (`transportLatestRTTUS`) +
+  `HostEngine.videoFreshQueueUS`: feed `min(videoPingQueueUS, videoLatestQueueUS)` for cuts only
+  (never growth) so cleared Wi-Fi stalls stop cutting within ~15 ms of the first post-stall ACK.
+- `LinkEstimate`: spans crossing `stallEndedUS` set `spanQueued = false`; contiguous unqueued
+  delivery `≥ 2.0 s` clears older lower queued capacity samples.
+- `VideoRateController`: only clamp `rate` to `0.9 × linkCapacity` when `backlogged || growthQueue ≥ queueLowUS`.
+- `HostEngine+Video` & `VTVideo`: unqueued token-bucket skips signal bandwidth pressure only when
+  `backlog ≥ queueLimitBytes || netQueued || bitrateCap < 12_000_000`; `VTVideo.applyBitrate()`
+  requires `≥ 15 %` change for upward steps (5 % kept for cuts, immediate when uncapping).
+- `SendGovernor`: under `shareCeiling`, when `autoRate ≤ shareCap / 2`, path is clean (`< 20 ms`),
+  proven awake, and `≥ 2 s` since the last decrease, double (`2.0×`, capped at `shareCap`).
+- `HostEngine`: on real captures (`dirtyRects != nil`) with `> webpTileLimit` (320) qualifying fresh
+  tiles and `≥ 32` churning (`seen != 0`), run `formRegion` before tile encoding/packing (like cold
+  start) so one `~200 KB` sync frame paints immediately and dissolve/settle repaints losslessly with
+  VP8L; bound `quickReform` by `videoReformWindowUS = 2_000_000` (2 s wall time alongside 120 ticks).
+
+**4K synthetic `glassact-bench` loop (`--video vt --golden`, seed 1, M5 Max, Wave 5 vs Wave 4):**
+- `lan-quic-stall` `switch-4k` (14 stalls up to 1,147 ms): governor p10/p50 `1.63/2.00 → 11.35/16.00 MB/s`,
+  still periods exact `300 ms` (`96 ms` after last frame), `capacity 0.00 Mbit/s`, `queue p95 0 ms`, 0/13,488 dropped, byte-exact.
+- `lan-quic-stall` `video-4k`: `gate 28.53 → 34.00 Mbit/s`, 0 backoffs, `governor 16.50 MB/s`, 0/5,644 dropped, byte-exact.
+- `hotspot-quic` (15 Mbit/s) `video-4k`: `capacity 15.05 Mbit/s`, `gate 10.97 → 15.34 Mbit/s`,
+  `queue p95 67 → 45 ms`, 0/5,636 dropped, byte-exact.
+- Deep-buffer thin `typing-4k` (`3M`, `2M`): `2M capacity 1.98 Mbit/s`, both settled byte-exact.
+
+**Live 6 GHz Wi-Fi progression (Mac Studio M5 Max → MacBook Air M4 over Tailscale, 3840×2160 held 100 %):**
+
+| phase / metric | R4 (Build 3) | R5 (Build 4 / W4) | R6 (Build 5 / W5) | R7 (Build 6 / W5b) | R3 (CRD ref, 30 fps cap) |
+|---|---|---|---|---|---|
+| P2 4K scroll throughput (avg / peak) | 11.28 / 14.87 Mbit/s | 19.04 / 37.01 Mbit/s | 16.48 / 36.49 Mbit/s | **23.20 / 35.89 Mbit/s** | 23.08 / 31.57 Mbit/s |
+| P2 scroll ping p50 / p95 (lost) | 15.6 / 231.3 ms (0/143) | 11.0 / 66.8 ms (0/143) | 38.5 / 299.7 ms (0/139) | **18.4 / 280.4 ms (0/138)** | 13.1 / 22.6 ms (**16/143 lost**) |
+| P2 scroll start Viewer g2g p50 / p95 | — | 70.8 / 164.1 ms (4 fps) | 348.0 / 830.8 ms (17 fps) | **37.5 / 145.9 ms (30→57 fps)** | n/a |
+| P3 stop dissolve → `video off` (ping p95 / lost) | — (72.9 ms / 0) | 6.45 s (90.0 ms / 1) | 6.36 s (20.7 ms / 0) | **2.16 s (65.8 ms / 0/109)** | n/a (776.5 ms / **12/115 lost**) |
+| P4 typing over video (avg / peak) | 9.47 / 11.00 Mbit/s | 6.28 / 10.22 Mbit/s | 12.59 / 15.09 Mbit/s | **11.75 / 13.02 Mbit/s** | 2.01 / 2.69 Mbit/s |
+| P4 Viewer fps · g2g p50 / p95 · ping p95 | 56 fps · 32–42 / 78–96 ms · 91.5 ms | 37–46 fps · 42–171 / 107–435 ms · 226.1 ms | 56–57 fps · 32–34 / 91–125 ms · 99.6 ms | **56–57 fps · 29 / 91–105 ms · 73.1 ms** | n/a · n/a · 631.8 ms |
+| P6 drag start Viewer fps · g2g p50 / p95 · path | — · 2.1 s spike | 7 fps · 479.7 / 546.7 ms · 398 ms | 44 fps · 331.0 / 672.1 ms · 584 ms | **51→57 fps · 33.4 / 149.4 ms · 18 ms** | n/a (ping p50 73.6 / p95 774.3 ms) |
+| Session `qloss` · input pauses · ping loss | 0 · 5 pauses · 0/975 | 0/73,461 · 0 · 1/1,005 | 0 · 0 · 0/1,070 | **0/94,178 · 0 · 0/1,070** | n/a · 0 · 28/975 lost |
+
+Tests added: `capi::tests::latest_rtt_null_and_unmeasured_is_zero` (96/96 Rust, clippy clean),
+`LinkEstimateTests.{aSpanCrossingAStallIsNotCapacity,sustainedCleanDeliveryClearsOlderLowerCapacity}`,
+`VideoRateControllerTests.quietQueueFreeWindowDoesNotSnapDownToStaleLinkCapacity`,
+`SendGovernorTests.fastCatchUpTowardProvenStackShareAfterQuietStretch`,
+`VideoRegionTests.{wallTimePauseResetsQuickReformEscalation,largeFreshChurnFormsRegionWithoutTileFlood}`.
+All unit/QUIC/slow-lane video/handoff/INV-7 zero-alloc (`just test-alloc`) and `darko-display`
+(`just test-logic`) suites pass.
+
 ### Sustained video drift, 4K scroll headroom, and governor preservation (darko-display fork, Wave 4) (2026-12-05)
 
 Live R4 on home 6 GHz Wi-Fi (Mac Studio → MacBook Air over Tailscale, Test Build 3) held full
