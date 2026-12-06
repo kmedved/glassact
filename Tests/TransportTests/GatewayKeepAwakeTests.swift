@@ -55,6 +55,20 @@ import GlassActSync
         }
     }
 
+    /// Activity stamped by another thread after the clock was read (`noteActivity` racing `reevaluate`
+    /// or the timer) is fresh: a wrapping `now - stamp` read it as ~2^64 µs old and put the keep-awake
+    /// to sleep on fresh activity.
+    @Test func activityNewerThanTheClockReadIsFresh() {
+        var p = KeepAwakePolicy(idleTimeoutUS: KeepAwakePolicy.hostIdleTimeoutUS)
+        p.enabled = true
+        p.sessionLive = true
+        p.lastActivityUS = 5_000_100
+        #expect(p.armed(nowUS: 5_000_000, path: wifi()), "stamped 100 µs after now was read")
+        #expect(KeepAwakePolicy.elapsed(since: 5_000_100, nowUS: 5_000_000) == 0)
+        #expect(KeepAwakePolicy.elapsed(since: 1_000_000, nowUS: 5_000_000) == 4_000_000)
+        #expect(KeepAwakePolicy.elapsed(since: 0, nowUS: 5_000_000) == 5_000_000)
+    }
+
     /// A UDP socket on loopback standing in for the router.
     private final class Receiver {
         let fd: Int32
@@ -142,6 +156,12 @@ import GlassActSync
         usleep(100_000)
         #expect(receiver.drain().isEmpty, "the session's own traffic keeps the radio awake")
         #expect(keep.currentStats.skippedRecentTraffic > skipped)
+        // Our own send stamped just after the tick read its clock (another queue): recent, not ~2^64 µs old.
+        keep.setTrafficSource { now.load(ordering: .relaxed) + 1_000 }
+        usleep(20_000)
+        _ = receiver.drain()
+        usleep(100_000)
+        #expect(receiver.drain().isEmpty, "a send newer than the clock read keeps the radio awake too")
 
         keep.stop()
         usleep(20_000)

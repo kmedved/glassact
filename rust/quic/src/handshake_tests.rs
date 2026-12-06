@@ -5,7 +5,7 @@
 
 use crate::apple_crypto::AppleCrypto;
 use crate::conn::{ClientConfig, CloseReason, Connection, MtuState, ServerConfig, StreamPriority};
-use crate::recovery::DeliveryRate;
+use crate::recovery::{DeliveryRate, Space};
 use crate::transport_params::TransportParams;
 use std::collections::VecDeque;
 
@@ -1098,4 +1098,66 @@ fn a_path_change_returns_to_the_base_size() {
     bulk_s2c(&mut p);
     assert!(p.largest_s2c <= 1232);
     assert!(p.server.probe_mtu(1452), "the new path can be probed again");
+}
+
+/// The old path's probe, ACKed after a `reset_mtu` and a new probe: it proves nothing about the new
+/// path, so the new probe stays under way and the size at the base until the new probe itself resolves
+/// (here, dropped by the new path: `Failed`). Matched on the ACK's packet number alone, the old probe's
+/// ACK would validate 1452 on a path that drops it.
+#[test]
+fn an_old_paths_probe_acked_late_decides_nothing_on_the_new_path() {
+    let mut p = mtu_pair(1452, usize::MAX);
+    let mut buf = [0u8; 2048];
+    assert!(p.server.probe_mtu(1452));
+    let probe1_pn = p.server.rec.next_pn(Space::App);
+    let n = p.server.poll_transmit(p.now, &mut buf).expect("probe 1");
+    assert_eq!(n, 1452);
+    let mut old_probe = buf[..n].to_vec(); // held: it reaches the client late
+    p.server.reset_mtu(); // a NAT rebinding onto a path that drops 1452-byte packets
+    p.path_mtu = 1300;
+    assert!(p.server.probe_mtu(1452));
+    let n = p.server.poll_transmit(p.now, &mut buf).expect("probe 2");
+    assert_eq!(n, 1452, "probe 2 goes out (and the new path drops it: never enqueued)");
+    p.client.recv(p.now, &mut old_probe); // the client ACKs the old probe
+    p.drive(100_000, |p| {
+        p.server.rec.largest_acked(Space::App).is_some_and(|l| l >= probe1_pn)
+    });
+    assert!(
+        p.server.rec.largest_acked(Space::App) >= Some(probe1_pn),
+        "the old probe's ACK arrived"
+    );
+    assert_eq!(
+        (p.server.mtu_state(), p.server.max_packet()),
+        (MtuState::Probing, 1232),
+        "the old probe's ACK leaves the new one under way"
+    );
+    p.drive(3_000_000, |p| p.server.mtu_state() != MtuState::Probing);
+    assert_eq!((p.server.mtu_state(), p.server.max_packet()), (MtuState::Failed, 1232));
+}
+
+/// The old path's probe, declared lost after a `reset_mtu` (by the ACK that acknowledges the new
+/// probe): the loss is the old path's, so the new probe's ACK still validates the new path.
+#[test]
+fn an_old_paths_probe_lost_late_doesnt_fail_the_new_one() {
+    let mut p = mtu_pair(1452, usize::MAX);
+    let mut buf = [0u8; 2048];
+    assert!(p.server.probe_mtu(1452));
+    let n = p.server.poll_transmit(p.now, &mut buf).expect("probe 1");
+    assert_eq!(n, 1452); // never delivered: the old path lost it
+    // Three packets after it, so the ACK that covers them declares it lost (the packet threshold).
+    let s = p.server.open_stream(true, StreamPriority::Normal).unwrap();
+    for _ in 0..3 {
+        p.server.stream_write(s, &[7u8; 900]);
+        let n = p.server.poll_transmit(p.now, &mut buf).expect("data");
+        let pkt = buf[..n].to_vec();
+        p.enqueue(false, pkt);
+    }
+    p.server.reset_mtu(); // a new path; it carries 1452
+    assert!(p.server.probe_mtu(1452));
+    p.drive(2_000_000, |p| p.server.mtu_state() != MtuState::Probing);
+    assert_eq!(
+        (p.server.mtu_state(), p.server.max_packet()),
+        (MtuState::Validated, 1452),
+        "the new probe's own ACK decides it"
+    );
 }

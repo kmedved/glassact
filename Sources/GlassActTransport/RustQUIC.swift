@@ -954,7 +954,6 @@ final class RustQUICConnection: @unchecked Sendable {
     /// for IPv6 and IPv4 alike.
     static let probedMaxPacket = 1452
     private var mtuProbeStarted = false
-    private var tooBigSeen = 0
 
     /// The UDP socket this connection sends on, if it's one (a listener's, or a dialed socket).
     private var egressSocket: UDPSocket? { socket ?? (path as? UDPSocket) }
@@ -968,13 +967,13 @@ final class RustQUICConnection: @unchecked Sendable {
         mtuProbeStarted = gq_probe_mtu(raw, Self.probedMaxPacket)
     }
 
-    /// A send too big for the route (`EMSGSIZE`, with "don't fragment" set): the validated size no
-    /// longer holds (the route changed), so back to the base size; QUIC recovers what was refused.
-    private func noteTooBigSends(_ raw: OpaquePointer) {
-        guard let sock = egressSocket, sock.dontFragment else { return }
-        let tooBig = sock.sendErrors.messageTooBig
-        guard tooBig != tooBigSeen else { return }
-        tooBigSeen = tooBig
+    /// A send of this connection's too big for the route (`EMSGSIZE`, with "don't fragment" set): the
+    /// validated size no longer holds (the route changed), so back to the base size; QUIC recovers what
+    /// was refused. Only refusals during this connection's own flush count (`tooBigBefore`, the socket's
+    /// count as the flush began): a Host's listener is shared, and its count runs across every
+    /// connection it has served, a previous session's or another peer's refusals included.
+    private func noteTooBigSends(_ raw: OpaquePointer, sock: UDPSocket?, tooBigBefore: Int) {
+        guard let sock, sock.dontFragment, sock.sendErrors.messageTooBig != tooBigBefore else { return }
         gq_reset_mtu(raw)
     }
 
@@ -1150,6 +1149,8 @@ final class RustQUICConnection: @unchecked Sendable {
 
     func flush(nowUS: UInt64 = MonotonicClock.nowUS) {
         guard let raw else { return }
+        let egress = egressSocket
+        let tooBigBefore = egress?.sendErrors.messageTooBig ?? 0
         if let path {
             while true {
                 let n = gq_poll_transmit(raw, nowUS, txBuf, Self.txBufferSize)
@@ -1163,7 +1164,7 @@ final class RustQUICConnection: @unchecked Sendable {
                 sock.send(txBuf, count: n, toAddress: &peerAddress)
             }
         }
-        noteTooBigSends(raw)
+        noteTooBigSends(raw, sock: egress, tooBigBefore: tooBigBefore)
         updateTimer(nowUS: nowUS)
     }
 

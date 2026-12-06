@@ -426,11 +426,14 @@ struct Ev<'a> {
     send_max_data: &'a mut bool,
     /// A path MTU probe's fate (`MtuProbe::outcome`).
     mtu_outcome: &'a mut Option<bool>,
+    /// The probe under way (`MtuProbe::pn`): only its own ACK or loss decides it. One sent before a
+    /// `reset_mtu` (the old path's) resolves nothing on the new path.
+    mtu_pn: Option<u64>,
 }
 
 impl Events for Ev<'_> {
     fn acked(&mut self, space: Space, p: &SentPacket) {
-        if p.mtu_probe {
+        if p.mtu_probe && self.mtu_pn == Some(p.pn) {
             *self.mtu_outcome = Some(true);
         }
         for c in p.chunks() {
@@ -461,7 +464,7 @@ impl Events for Ev<'_> {
     }
 
     fn lost(&mut self, space: Space, p: &SentPacket) {
-        if p.mtu_probe {
+        if p.mtu_probe && self.mtu_pn == Some(p.pn) {
             *self.mtu_outcome = Some(false);
         }
         for c in p.chunks() {
@@ -913,8 +916,9 @@ impl<C: Controller> Connection<C> {
         self.max_packet
     }
 
-    /// A new path: back to the size the connection was made with, unprobed (a probe in flight is
-    /// forgotten; its ACK, if one comes, changes nothing).
+    /// A new path: back to the size the connection was made with, unprobed. A probe in flight is
+    /// forgotten: its ACK or loss, if one comes, decides nothing, a later probe's included (`Ev`
+    /// matches the probe's packet number).
     pub fn reset_mtu(&mut self) {
         self.max_packet = self.base_max_packet;
         self.mtu = MtuProbe::default();
@@ -1637,6 +1641,7 @@ impl<C: Controller> Connection<C> {
                         acked_max_data: &mut self.acked_max_data,
                         send_max_data: &mut self.send_max_data,
                         mtu_outcome: &mut self.mtu.outcome,
+                        mtu_pn: self.mtu.pn,
                     };
                     if self.rec.on_ack(space, now, &a, delay, &mut ev).is_err() {
                         self.abort_transport(ERR_PROTOCOL_VIOLATION, frame::ACK, b"bad ack");
@@ -2167,6 +2172,7 @@ impl<C: Controller> Connection<C> {
                 acked_max_data: &mut self.acked_max_data,
                 send_max_data: &mut self.send_max_data,
                 mtu_outcome: &mut self.mtu.outcome,
+                mtu_pn: self.mtu.pn,
             };
             if let Some(space) = self.rec.on_timeout(now, is_client, has_hs, &mut ev) {
                 self.stats.ptos += 1;

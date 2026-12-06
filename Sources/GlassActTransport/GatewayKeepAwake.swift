@@ -118,10 +118,17 @@ public struct KeepAwakePolicy: Sendable, Equatable {
     public static let hostIdleTimeoutUS: UInt64 = 10_000_000
     public static let viewerIdleTimeoutUS: UInt64 = 30_000_000
 
-    /// Whether to keep the radio awake now, on `path`.
+    /// Whether to keep the radio awake now, on `path`. Activity stamped after `nowUS` was read (another
+    /// thread's `noteActivity`) is fresh, not 2^64 µs old.
     public func armed(nowUS: UInt64, path: KeepAwakePath) -> Bool {
         enabled && sessionLive && !paused && foreground && !onBattery && path.eligible
-            && lastActivityUS != 0 && nowUS &- lastActivityUS < idleTimeoutUS
+            && lastActivityUS != 0 && KeepAwakePolicy.elapsed(since: lastActivityUS, nowUS: nowUS) < idleTimeoutUS
+    }
+
+    /// `nowUS - thenUS`, 0 when `thenUS` is later: a stamp another thread stored after `nowUS` was read.
+    @inline(__always)
+    public static func elapsed(since thenUS: UInt64, nowUS: UInt64) -> UInt64 {
+        nowUS > thenUS ? nowUS - thenUS : 0
     }
 }
 
@@ -268,7 +275,7 @@ public final class GatewayKeepAwake: @unchecked Sendable {
         let now = clock()
         policy.lastActivityUS = activityUS.load(ordering: .relaxed)
         #if os(macOS)
-        if role == .host && (lastBatteryCheckUS == 0 || now &- lastBatteryCheckUS >= 2_000_000) {
+        if role == .host && (lastBatteryCheckUS == 0 || KeepAwakePolicy.elapsed(since: lastBatteryCheckUS, nowUS: now) >= 2_000_000) {
             lastBatteryCheckUS = max(now, 1)
             policy.onBattery = Self.onBatteryPower()
         }
@@ -304,12 +311,14 @@ public final class GatewayKeepAwake: @unchecked Sendable {
 
     private func fire() {
         let now = clock()
-        // Asleep once activity is older than the idle timeout.
-        if now &- activityUS.load(ordering: .relaxed) >= policy.idleTimeoutUS || (role == .host && now &- lastBatteryCheckUS >= 2_000_000) {
+        // Asleep once activity is older than the idle timeout (none at all: idle).
+        let activity = activityUS.load(ordering: .relaxed)
+        let idle = activity == 0 || KeepAwakePolicy.elapsed(since: activity, nowUS: now) >= policy.idleTimeoutUS
+        if idle || (role == .host && KeepAwakePolicy.elapsed(since: lastBatteryCheckUS, nowUS: now) >= 2_000_000) {
             reevaluate()
             guard timer != nil else { return }
         }
-        if let lastTrafficUS, now &- lastTrafficUS() < Self.intervalUS {
+        if let lastTrafficUS, KeepAwakePolicy.elapsed(since: lastTrafficUS(), nowUS: now) < Self.intervalUS {
             stats.skippedRecentTraffic += 1
             return
         }
