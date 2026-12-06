@@ -515,9 +515,9 @@ public final class HostEngine: @unchecked Sendable {
     /// Wall-time bound matching `videoReformWindowTicks`: ScreenCaptureKit
     /// stops emitting frames on a static desktop, so tick count alone stays
     /// under 120 even minutes later and locks every subsequent region into
-    /// `videoQuietTicksMax` (6.3 s). 4 s still catches ~2 s slideshow paging
-    /// while letting real pauses reset to 2.1 s.
-    static let videoReformWindowUS: UInt64 = 4_000_000
+    /// `videoQuietTicksMax` (6.3 s). 2 s catches ~2–4 s slideshow paging
+    /// (2.1 s dissolve + 2.0 s window) while letting real pauses reset to 2.1 s.
+    static let videoReformWindowUS: UInt64 = 2_000_000
     var regionQuietLimit = HostEngine.videoQuietTicksLimit
     var videoTickCounter = 0
     var lastDissolveTick = Int.min / 2
@@ -1663,6 +1663,45 @@ public final class HostEngine: @unchecked Sendable {
         // shadow/acked maps shift, and qualification sees most tiles already
         // satisfied.
         maybeEmitScroll(frame: frame, bytesPerRow: bytesPerRow)
+
+        // Large fresh churn with video negotiated (§4.6): when a single
+        // capture invalidates more fresh tiles than the 60 Hz VP8L budget
+        // (`webpTileLimit`), packing them on the forming tick would dump
+        // megabytes of un-VP8L'd LZ4 datagrams right alongside the new
+        // region's sync frame — saturating Wi-Fi for ~500–800 ms on scroll or
+        // window-drag start and full-screen page swaps. Form the region first
+        // (like cold start above) so one streaming-sized sync frame paints the
+        // screen immediately; if motion stops, dissolve/settle paints the
+        // lossless copy with VP8L behind the already-shown picture. Smaller
+        // changes (≤ `webpTileLimit`) keep the normal forming-tick tile path.
+        if videoNegotiated, !regionActive, dirtyRects != nil,
+           worklistFresh > Self.webpTileLimit,
+           videoEncoderFactory != nil, !videoStalled, !videoSuppressed,
+           (videoTickCounter + 1) - lastDissolveTick >= Self.videoReformGuardTicks {
+            var freshDemand = 0, freshChurning = 0
+            for i in 0..<worklistFresh {
+                let idx = Int(worklist[i])
+                let h = hashResults[i]
+                if ledger.qualifies(idx, hash: h) { freshDemand += 1 }
+                let seen = lastObservedHash[idx]
+                if seen != 0 && h != seen && h != ledger[idx].ackedHash { freshChurning += 1 }
+            }
+            if freshDemand > Self.webpTileLimit && freshChurning >= Self.pinnedFormMinTiles {
+                videoTickCounter += 1
+                formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
+                if regionActive {
+                    for i in 0..<worklist.count {
+                        let idx = Int(worklist[i])
+                        if !inRegion[idx] && ledger.qualifies(idx, hash: hashResults[i]) {
+                            deferQualifiedTile(idx)
+                        }
+                    }
+                    stats.lastTickQualifiedTiles = 0
+                    return
+                }
+                videoTickCounter -= 1
+            }
+        }
 
         // The batch seq is claimed AFTER any scroll emission: the scroll
         // consumes a seq of its own, and the residual batch must be strictly

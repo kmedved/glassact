@@ -340,21 +340,49 @@ import GlassActTestSupport
 
     /// A static desktop emits no captures while idle, so tick count alone
     /// stays under `videoReformWindowTicks` even minutes after a dissolve.
-    /// Re-forming after a wall-time calm (> 4 s) must reset the quiet limit
+    /// Re-forming after a wall-time calm (> 2 s) must reset the quiet limit
     /// to 2.1 s instead of locking into the 6.3 s paging limit.
     @Test func wallTimePauseResetsQuickReformEscalation() {
         var rng = SplitMix64(seed: 2502)
         let h = settledSession(&rng)
-        // Form and dissolve once, then wait 5 s of wall time with NO captures.
+        // Form and dissolve once, then wait 3 s of wall time with NO captures.
         churnTicks(h, &rng, ticks: 5)
         #expect(h.settle(maxSimMS: 60_000))
-        h.run(untilUS: h.now + 5_000_000)
-        // Re-form after the 5 s calm: must dissolve within ~2.5 s, not 6.3 s.
+        h.run(untilUS: h.now + 3_000_000)
+        // Re-form after the 3 s calm: must dissolve within ~2.5 s, not 6.3 s.
         let dissolvedBefore = h.host.stats.videoRegionsDissolved
         churnTicks(h, &rng, ticks: 5)
         #expect(h.host.activeVideoRegionCount == 1)
         h.run(untilUS: h.now + 2_500_000)
         #expect(h.host.stats.videoRegionsDissolved == dissolvedBefore + 1,
-                "expected 2.1 s quiet limit after a 5 s calm, not 6.3 s escalation")
+                "expected 2.1 s quiet limit after a 3 s calm, not 6.3 s escalation")
+    }
+
+    /// Large fresh churn (> webpTileLimit = 320 tiles) forms the video region
+    /// before tile encoding/packing so a scroll start, drag start, or 4K page
+    /// swap sends one sync frame instead of dumping megabytes of un-VP8L'd LZ4
+    /// datagrams alongside video, and still settles byte-exact once still.
+    @Test func largeFreshChurnFormsRegionWithoutTileFlood() {
+        var rng = SplitMix64(seed: 2503)
+        // 1280×1280 = 20×20 = 400 tiles (> webpTileLimit = 320).
+        let h = Harness(width: 1280, height: 1280, video: true, fastLink: true)
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()
+        #expect(h.settle(maxSimMS: 120_000))
+        #expect(h.host.activeVideoRegionCount == 0, "setup: cold start dissolved")
+        // Observe the settled canvas on a normal tick (ensuring lastObservedHash != 0).
+        h.encodeFrame(dirtyRects: [])
+        h.run(untilUS: h.now + 20_000)
+        let tilesBefore = h.host.stats.tilesSent
+        let dgramsBefore = h.host.stats.datagramsSent
+        h.frame.fillRandom(&rng)
+        h.encodeFrame(dirtyRects: [DirtyRect(x: 0, y: 0, width: 1280, height: 1280)])
+        #expect(h.host.activeVideoRegionCount == 1, "large churn must form the video region")
+        #expect(h.host.stats.tilesSent == tilesBefore,
+                "large churn must not encode/ship LZ4 tiles alongside the forming sync frame")
+        #expect(h.host.stats.datagramsSent == dgramsBefore,
+                "large churn must ship zero tile datagrams on the forming tick")
+        #expect(h.settle(maxSimMS: 120_000), "must dissolve and settle losslessly")
+        #expect(h.canvasMatchesFrame(), "must converge byte-exact after settle")
     }
 }
