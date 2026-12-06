@@ -888,10 +888,30 @@ latency only while the encoder is behind.
   except for a region formed mid-session (`computeFormationClaims`), whose
   first frame claims only the tiles not provably exact on the canvas: never
   ACKed, its current content not the ACKed one, a send still in flight (an
-  A→B→A revert), or a claim already pending. The rest show their exact canvas
-  copy and never go to video unless they change, so still text beside the
-  motion never softens. A cold start's region and a new stream for a live
-  region (a codec upgrade) claim every tile.
+  A→B→A revert), or a claim already pending. Two more are claimed whatever
+  their hash: a tile the viewer may still show an earlier region's video on
+  (`overlayUnrevealed`, below), and a tile an unacknowledged SCROLL wrote
+  (its ACKed hash is the host's mirror of the op until the SCROLL_ACK
+  verifies it). The rest show their exact canvas copy and never go to video
+  unless they change, so still text beside the motion never softens. A cold
+  start's region claims every tile. A new stream for a live region (a codec
+  upgrade, `collectUpgradeClaims`) claims what the old stream still shows or
+  owes: tiles that may show video, pending claims, the claims of frames left
+  in the old encoder, and the formation's own claims if its first frame never
+  went.
+- `overlayUnrevealed` is the viewer's side of a claim, which outlives the
+  region: set by every claim, cleared only when the overlay is known gone
+  there (a REVEAL or a STOP's reveal bit sent, or a confirmed lossless copy
+  at least as new as the claim). A dissolve leaves a tile that changed under
+  the video on its last frame until a newer record lands. If the tile reverts
+  to its ACKed content before that record goes, it no longer qualifies, so it
+  is marked cold (`reclaimOverlaidTile`) and an absolute copy goes out. A
+  region whose START never went sends no STOP, so it reveals none of these
+  tiles by matching.
+- A scroll repair (a SCROLL_ACK that skipped tiles or fails its digest, or
+  an entry evicted unacknowledged) that makes an unclaimed region tile
+  unknown gives it a pending claim (`claimRepairedRegionTile`): the region
+  would otherwise hold its cold repaint off until the dissolve.
 - A claimed tile that has been still for 1 s hands back in one of two ways:
   - **REVEAL**, which is free when the canvas already holds its hash;
   - or a **lossless record** through the tile path, whose seq beats the claim

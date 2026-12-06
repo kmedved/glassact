@@ -557,22 +557,43 @@ extension HostEngine {
     /// never ACKed (`ackedHash` 0), its current content (hashed from `frame`)
     /// not the ACKed one, a send still in flight (`inflightSeq` ≠ 0: an
     /// A→B→A revert — B may land after A was ACKed, so the canvas can't be
-    /// trusted to show A), or a claim already pending. Every other tile
-    /// shows its exact canvas copy and stays off the overlay: text and code
-    /// on a still part of the screen never soften, not for one frame, when
-    /// motion elsewhere forms the full-screen region. A tile that changes
-    /// later is claimed by the frame that carries the change (the region
-    /// diff), as before.
+    /// trusted to show A), or a claim already pending. And, whatever their
+    /// hash, the tiles the viewer may still show video on (`overlayUnrevealed`:
+    /// an earlier region's dissolve left them unrevealed, their repaint not
+    /// confirmed yet) and the tiles a SCROLL not yet acknowledged wrote
+    /// (`recentScrolls`: their ACKed hash is the host's mirror of the op, and
+    /// a SCROLL_ACK that skipped tiles or fails its digest makes them
+    /// unknown, which the region would then hold off the tile path). Every
+    /// other tile shows its exact canvas copy and stays off the overlay:
+    /// text and code on a still part of the screen never soften, not for one
+    /// frame, when motion elsewhere forms the full-screen region. A tile that
+    /// changes later is claimed by the frame that carries the change (the
+    /// region diff), as before.
     func computeFormationClaims(frame: UnsafeRawBufferPointer, bytesPerRow: Int) {
         formationClaims.removeAll(keepingCapacity: true)
         formationHashTiles.removeAll(keepingCapacity: true)
         let (c0, r0, c1, r1) = regionTileBox
+        let ts = TileGrid.tileSize
+        for scroll in recentScrolls {
+            let tr0 = max(r0, scroll.rectY / ts), tr1 = min(r1, (scroll.rectY + scroll.rectH - 1) / ts)
+            let tc0 = max(c0, scroll.rectX / ts), tc1 = min(c1, (scroll.rectX + scroll.rectW - 1) / ts)
+            guard tr0 <= tr1, tc0 <= tc1 else { continue }
+            for tr in tr0...tr1 {
+                for tc in tc0...tc1 { claimMarks[tr * grid.cols + tc] = true }
+            }
+        }
+        var forced = 0
         for row in r0...r1 {
             for col in c0...c1 {
                 let idx = row * grid.cols + col
+                if overlayUnrevealed[idx] { claimMarks[idx] = true }
                 let t = ledger[idx]
                 if t.ackedHash != 0 && t.inflightSeq == 0 && !claimPending[idx] {
-                    formationHashTiles.append(Int32(idx))
+                    if claimMarks[idx] {
+                        forced += 1
+                    } else {
+                        formationHashTiles.append(Int32(idx))
+                    }
                 }
             }
         }
@@ -598,7 +619,9 @@ extension HostEngine {
             for col in c0...c1 {
                 let idx = row * grid.cols + col
                 let t = ledger[idx]
-                if t.ackedHash != 0 && t.inflightSeq == 0 && !claimPending[idx]
+                let marked = claimMarks[idx]
+                claimMarks[idx] = false
+                if !marked && t.ackedHash != 0 && t.inflightSeq == 0 && !claimPending[idx]
                     && formationHashByTile[idx] == t.ackedHash {
                     exact += 1
                 } else {
@@ -608,6 +631,7 @@ extension HostEngine {
         }
         stats.selectiveFormations += 1
         stats.formationTilesLeftExact += exact
+        stats.formationClaimsForced += forced
     }
 
     /// A new stream for the region (`regionTileBox`, `regionPixelRect`): `encoder`, already
@@ -658,6 +682,32 @@ extension HostEngine {
     /// keeps showing video and nothing is repainted. Only upward: on a link that lost its room
     /// the region keeps AV1 until it dissolves, since a whole-screen sync frame mid-motion costs
     /// most there (BENCHMARKS "AV1 only while the link has room"). Judged once a second.
+    /// What a codec upgrade's first frame claims (`formationClaims`, ascending), read before
+    /// `beginRegionStream` forgets the old stream's claims: every tile the viewer may show video
+    /// on (`overlayUnrevealed`, which every claim sets: the shown tiles, and any an earlier
+    /// region left), every pending claim, the claims of frames still in the old encoder (dropped
+    /// with its generation, their changes on no frame the viewer gets), and — the old stream's
+    /// own first frame not sent yet — its formation claims. Every other region tile is back on
+    /// its exact canvas copy (revealed, or a confirmed record) or never left it, and any change
+    /// since would be one of the claims above.
+    func collectUpgradeClaims() {
+        if regionStartSent || !regionSelectiveClaims { formationClaims.removeAll(keepingCapacity: true) }
+        for t in formationClaims { claimMarks[Int(t)] = true }
+        for buffer in claimsInFlight {
+            for t in buffer where inRegion[Int(t)] { claimMarks[Int(t)] = true }
+        }
+        for t in claimPendingTiles where inRegion[Int(t)] { claimMarks[Int(t)] = true }
+        formationClaims.removeAll(keepingCapacity: true)
+        let (c0, r0, c1, r1) = regionTileBox
+        for row in r0...r1 {
+            for col in c0...c1 {
+                let idx = row * grid.cols + col
+                if claimMarks[idx] || overlayUnrevealed[idx] { formationClaims.append(Int32(idx)) }
+                claimMarks[idx] = false
+            }
+        }
+    }
+
     func upgradeRegionCodec(nowUS: UInt64) {
         guard upgradesLiveRegions, regionActive, !regionUpgradeFailed, let factory = videoEncoderFactory,
               let best = allowedVideoCodecs.first, best != regionCodec,
@@ -675,9 +725,20 @@ extension HostEngine {
         // The old stream's frames still in its encoder come back under the old generation and
         // are dropped (`videoEncoderDelivered`); its frames in flight are older than the START.
         regionEncoder?.stop()
+        // Mid-session, the new stream's first frame claims only what the old one still shows or
+        // owes (`collectUpgradeClaims`), not the whole region: an upgrade a second after a
+        // selective formation would otherwise soften every still tile it left exact. A region
+        // whose own first frame never went and claims everything (cold start) still does.
+        let selective = handoffActive && firstBatchSent && selectiveInitialClaims
+            && (regionStartSent || regionSelectiveClaims)
+        if selective { collectUpgradeClaims() }
         if regionStartSent { regionShownGeneration = regionGeneration }  // (else still the one before)
         regionGeneration = generation
         beginRegionStream(encoder, codec: best, nowUS: nowUS)
+        if selective {
+            regionSelectiveClaims = true
+            stats.selectiveCodecUpgrades += 1
+        }
         stats.videoCodecUpgrades += 1
         onVideoCodecChanged?(best)
         traceDrag("region codec upgrade tick=\(videoTickCounter) codec=\(best) bytesOut=\(stats.bytesOut)")
@@ -853,6 +914,7 @@ extension HostEngine {
                     if reveal.isEmpty { reveal = [UInt8](repeating: 0, count: (grid.count + 7) / 8) }
                     reveal[idx >> 3] |= 1 << UInt8(idx & 7)
                     videoShown[idx] = false
+                    overlayUnrevealed[idx] = false
                     handoffDue[idx] = false
                     revealed += 1
                     pass.worked = true
@@ -891,11 +953,13 @@ extension HostEngine {
         if handoffDue[idx] && regionSettle.heldFromLimit != 0 {
             regionSettle.progressUS = max(regionSettle.progressUS, lastControlNowUS)
         }
-        if videoShown[idx] && !Serial.newer(videoClaimSeq[idx], than: seq) {
+        let asNewAsTheClaim = !Serial.newer(videoClaimSeq[idx], than: seq)
+        if videoShown[idx] && asNewAsTheClaim {
             videoShown[idx] = false
             recordHandoffUS[idx] = max(lastEncodeNowUS, 1)
             stats.overlayHandoffRecords += 1
         }
+        if asNewAsTheClaim { overlayUnrevealed[idx] = false } // (LWW: the copy beats any overlay there)
         handoffDue[idx] = false // still owed? the next handoff pass re-decides
     }
 
@@ -1535,7 +1599,10 @@ extension HostEngine {
                 for col in c0...c1 {
                     let idx = row * grid.cols + col
                     let t = ledger[idx]
+                    // With no STOP to carry a reveal (a region never shown), a tile an earlier
+                    // region left on video isn't revealed by matching: it needs a send.
                     let revealable = compare && t.ackedHash != 0 && t.inflightSeq == 0
+                        && (shown != nil || !overlayUnrevealed[idx])
                     // (with no overlay to beat, any send of the current content lands exact)
                     let keepable = !keepBits.isEmpty && t.inflightSeq != 0
                         && (neverShown || !Serial.newer(videoClaimSeq[idx], than: t.inflightSeq))
@@ -1572,7 +1639,9 @@ extension HostEngine {
                 videoShown[idx] = false
                 handoffDue[idx] = false
                 if compare {
-                    if revealBits[idx >> 3] & (1 << UInt8(idx & 7)) == 0 {
+                    let revealedHere = revealBits[idx >> 3] & (1 << UInt8(idx & 7)) != 0
+                    if revealedHere && shown != nil { overlayUnrevealed[idx] = false } // (the STOP's reveal)
+                    if !revealedHere {
                         // Changed under the video. A pre-formation send
                         // still in flight carries an older seq than the
                         // video and can't clear the overlay: go cold for a
@@ -1616,6 +1685,22 @@ extension HostEngine {
         onVideoCodecChanged?(nil)
     }
 
+    /// A tile outside any region back to its ACKed content (`hash`) while the
+    /// viewer may still show an old region's video there (`overlayUnrevealed`):
+    /// a dissolve left it unrevealed (it had changed under the video) and it
+    /// reverted before its repaint went. It no longer qualifies, so nothing
+    /// would ever replace that video: marked cold, it goes out afresh, newer
+    /// than the claim, which drops the overlay. (A send in flight decides
+    /// first; in a region, the region's handoff does.)
+    @inline(__always)
+    func reclaimOverlaidTile(_ idx: Int, hash: UInt64) {
+        guard overlayUnrevealed[idx], !inRegion[idx], hash != 0 else { return }
+        let t = ledger[idx]
+        guard hash == t.ackedHash, t.inflightSeq == 0 else { return }
+        ledger.markCold(idx)
+        stats.overlayRevertRepaints += 1
+    }
+
     /// The viewer will show video on `idx` from the frame stamped `stamp`.
     @inline(__always)
     func claimTile(_ idx: Int, stamp: UInt32) {
@@ -1631,6 +1716,7 @@ extension HostEngine {
         }
         videoShown[idx] = true
         videoClaimSeq[idx] = stamp
+        overlayUnrevealed[idx] = true
         handoffDue[idx] = false
     }
 

@@ -750,6 +750,22 @@ extension HostEngine {
     /// viewer's pre-scroll snapshot (and thus every destination that sourced
     /// from those tiles) may not match the host's shifted shadow. Invalidate
     /// those destinations; the hash gate re-verifies and residuals repair.
+    /// A tile a scroll repair (or an unverifiable eviction) just made unknown
+    /// inside a live region, with no frame claiming it: the viewer shows its
+    /// canvas copy, which may be wrong now, and the region holds the tile
+    /// path off it (`videoHolds`), so the cold repaint would wait for the
+    /// dissolve. A pending claim instead: the next frame shows it on video
+    /// (current content), and the handoff hands it back with a record — or,
+    /// if no frame comes first, sends that record (`handOffStillTiles` takes
+    /// pending claims). Formation already claims an unacknowledged scroll's
+    /// tiles; this is the repair arriving after.
+    func claimRepairedRegionTile(_ idx: Int) {
+        guard regionActive, handoffActive, inRegion[idx], !videoShown[idx], !claimPending[idx] else { return }
+        claimPending[idx] = true
+        claimPendingTiles.append(Int32(idx))
+        stats.scrollRepairClaims += 1
+    }
+
     func repairAfterScrollAck(frameSeq: UInt32, skipped: [UInt16], digest: UInt64) {
         guard let at = recentScrolls.firstIndex(where: { $0.frameSeq == frameSeq }) else { return }
         let scroll = recentScrolls.remove(at: at)
@@ -766,6 +782,7 @@ extension HostEngine {
                 if dstRow >= 0 && dstRow < grid.height && dstCol >= 0 && dstCol < grid.width {
                     let dstIdx = (dstRow / ts) * grid.cols + dstCol / ts
                     ledger.markCold(dstIdx)
+                    claimRepairedRegionTile(dstIdx)
                     traceTile(dstIdx, "host scrollAck-repair-invalidate (skipped source \(idx), scroll seq=\(frameSeq))")
                 }
             }
@@ -801,6 +818,7 @@ extension HostEngine {
                 for tc in tc0...tc1 {
                     let idx = tr * grid.cols + tc
                     ledger.markCold(idx)
+                    claimRepairedRegionTile(idx)
                     traceTile(idx, "host scrollDigest-demote seq=\(frameSeq)")
                 }
             }
@@ -943,6 +961,7 @@ extension HostEngine {
             for tr in (evicted.rectY / ts)...((evicted.rectY + evicted.rectH - 1) / ts) {
                 for tc in (evicted.rectX / ts)...((evicted.rectX + evicted.rectW - 1) / ts) {
                     ledger.markCold(tr * grid.cols + tc)
+                    claimRepairedRegionTile(tr * grid.cols + tc)
                 }
             }
             scrollMarksPool.append(evicted.marks)

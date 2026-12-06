@@ -84,6 +84,20 @@ public struct HostStats: Sendable {
     /// not exact on the viewer's canvas, and the exact tiles left unclaimed.
     public var selectiveFormations = 0
     public var formationTilesLeftExact = 0
+    /// Formation tiles claimed although their content hash matched: the
+    /// viewer may still show an old region's video there
+    /// (`overlayUnrevealed`), or an unacknowledged SCROLL wrote them.
+    public var formationClaimsForced = 0
+    /// Codec upgrades whose first frame claimed only what still shows (or
+    /// owes) video, not the whole region (`collectUpgradeClaims`).
+    public var selectiveCodecUpgrades = 0
+    /// Tiles outside any region back to their ACKed content while the viewer
+    /// may still show video there: marked cold, so a fresh copy newer than
+    /// the claim goes out (`reclaimOverlaidTile`).
+    public var overlayRevertRepaints = 0
+    /// Tiles a scroll repair made unknown inside a live region, unclaimed:
+    /// claimed, so video shows them until their handoff.
+    public var scrollRepairClaims = 0
     /// The lossless scroll lease: scrolls that granted (or renewed) it, the
     /// formations it held off, and its releases — a search that found no
     /// scroll, residual work piling up (deferred tiles, a saturated tick, a
@@ -482,6 +496,21 @@ public final class HostEngine: @unchecked Sendable {
     var videoShown = ContiguousArray<Bool>()
     /// Stamp of the frame that last claimed the tile.
     var videoClaimSeq = ContiguousArray<UInt32>()
+    /// The viewer may still present video on the tile: set by every claim
+    /// (`claimTile`) and kept past the region's end, cleared only once the
+    /// overlay is known gone there (a REVEAL or a STOP's reveal bit sent, or
+    /// a lossless copy at least as new as the claim confirmed,
+    /// `noteExactCopyConfirmed`). `videoShown` is the live region's view and
+    /// is reset with each region; this is the viewer's: a tile a dissolve
+    /// left unrevealed keeps its last video frame there until a newer record
+    /// lands, so it is neither "exact" to a later formation
+    /// (`computeFormationClaims` claims it) nor done when its content goes
+    /// back to the ACKed copy (`reclaimOverlaidTile` sends it afresh).
+    var overlayUnrevealed = ContiguousArray<Bool>()
+    /// Scratch marks (grid-sized, all false between uses): the formation's
+    /// tiles claimed without a hash (`computeFormationClaims`), and the
+    /// tiles a codec upgrade's first frame claims (`collectUpgradeClaims`).
+    var claimMarks = ContiguousArray<Bool>()
     /// Still and owed a lossless record: the tile path may send it although
     /// it lies in the region.
     var handoffDue = ContiguousArray<Bool>()
@@ -495,9 +524,10 @@ public final class HostEngine: @unchecked Sendable {
     var handoffBackoffUS = ContiguousArray<UInt64>()
     /// Selective initial claims (§4.6, Wave 6B): a region formed mid-session
     /// claims, with its first frame, only the tiles not already exact on the
-    /// viewer's canvas (`computeFormationClaims`); one formed at cold start
-    /// (or a new stream for a live region: a codec upgrade) claims them all.
-    /// Off: every first frame claims the whole region, as before.
+    /// viewer's canvas (`computeFormationClaims`), and a codec upgrade's new
+    /// stream only what the old one still shows or owes (`collectUpgradeClaims`);
+    /// one formed at cold start claims them all. Off: every first frame
+    /// claims the whole region, as before.
     public var selectiveInitialClaims = true
     /// The lossless scroll lease (A/B, `RuntimeToggle.hostLosslessScrollLease`,
     /// off by default): a verified scroll that explains ≥ 70 % of the fresh
@@ -984,6 +1014,8 @@ public final class HostEngine: @unchecked Sendable {
         regionTileChangedUS = ContiguousArray(repeating: 0, count: grid.count)
         videoShown = ContiguousArray(repeating: false, count: grid.count)
         videoClaimSeq = ContiguousArray(repeating: 0, count: grid.count)
+        overlayUnrevealed = ContiguousArray(repeating: false, count: grid.count)
+        claimMarks = ContiguousArray(repeating: false, count: grid.count)
         handoffDue = ContiguousArray(repeating: false, count: grid.count)
         stillHash = ContiguousArray(repeating: 0, count: grid.count)
         recordHandoffUS = ContiguousArray(repeating: 0, count: grid.count)
@@ -1823,6 +1855,7 @@ public final class HostEngine: @unchecked Sendable {
                 if regionActive {
                     for i in 0..<worklist.count {
                         let idx = Int(worklist[i])
+                        reclaimOverlaidTile(idx, hash: hashResults[i])
                         if !inRegion[idx] && ledger.qualifies(idx, hash: hashResults[i]) {
                             deferQualifiedTile(idx)
                         }
@@ -1899,6 +1932,7 @@ public final class HostEngine: @unchecked Sendable {
             let i = lo + (start + n) % span
             let idx = Int(worklist[i])
             let h = hashResults[i]
+            reclaimOverlaidTile(idx, hash: h)
             if ledger.qualifies(idx, hash: h) {
                 if pass == 0 { freshDemand += 1 }
                 let owedSpent = passBudgetStart - governorBudget
