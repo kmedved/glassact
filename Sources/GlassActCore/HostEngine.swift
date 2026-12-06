@@ -110,6 +110,8 @@ public struct HostStats: Sendable {
     /// codec ran on them, they went to packing as REFs; and those whose
     /// verified lookup then missed (LZ4'd at packing).
     public var cacheEncodesSkipped = 0
+    /// Qualifying tiles hot enough to skip VP8L (`hotTileFastCodec`).
+    public var hotTileBypasses = 0
     public var cacheCandidateMisses = 0
     /// Scrolls dropped from the SCROLL_ACK repair list before their ACK.
     public var scrollsEvictedUnacked = 0
@@ -301,6 +303,13 @@ public final class HostEngine: @unchecked Sendable {
     // content is then provably the ACKed shadow, which the encoder holds
     // pixel-for-pixel.
     private var deltaBases: ContiguousArray<UInt64>
+    /// Hot tiles (`hotTileFastCodec`): each tile's last `hotChanges` change
+    /// times (a ring per tile, `hotChanges` slots each) and its next slot.
+    /// Fixed size from the grid (INV-7).
+    var hotChangeUS: ContiguousArray<UInt64>
+    var hotChangeNext: ContiguousArray<UInt8>
+    /// Qualifying tiles a second, smoothed over ~`sustainedRateWindowUS`.
+    var sustainedTileRate = 0.0
     static let webpBackoffInitial: UInt8 = 8
     static let webpBackoffMax: UInt8 = 64
 
@@ -925,6 +934,8 @@ public final class HostEngine: @unchecked Sendable {
         webpBackoff = ContiguousArray(repeating: 0, count: grid.count)
         webpTryFlags = ContiguousArray(repeating: 0, count: grid.count)
         deltaBases = ContiguousArray(repeating: 0, count: grid.count)
+        hotChangeUS = ContiguousArray(repeating: 0, count: grid.count * Self.hotChanges)
+        hotChangeNext = ContiguousArray(repeating: 0, count: grid.count)
         lastObservedHash = ContiguousArray(repeating: 0, count: grid.count)
         inRegion = ContiguousArray(repeating: false, count: grid.count)
         regionTileChangedUS = ContiguousArray(repeating: 0, count: grid.count)
@@ -1889,6 +1900,13 @@ public final class HostEngine: @unchecked Sendable {
         // bytes on text; measured in BENCHMARKS.md "Settle coalescing").
         // A full 5K settle (3,600 tiles) fits the 4096 cap ≈ 100 ms fanned
         // out — a one-time stall on a quiet queue.
+        // The sustained tile rate (`tileEffortNow`): qualifying tiles a
+        // second, smoothed over ~half a second of ticks.
+        if encodeIntervalUS > 0 {
+            let alpha = min(1.0, Double(encodeIntervalUS) / Double(Self.sustainedRateWindowUS))
+            let sample = Double(qualCount) * 1_000_000 / Double(encodeIntervalUS)
+            sustainedTileRate += alpha * (sample - sustainedTileRate)
+        }
         let settleDrain = (!regionActive || regionSettling) && tickSettleVolunteers > 0
         let webpLimit = settleDrain ? Self.webpTileLimitSettleCap : Self.webpTileLimit
         let tryWebP = qualCount > 0 && qualCount <= webpLimit
@@ -1907,10 +1925,17 @@ public final class HostEngine: @unchecked Sendable {
                 // lose to an 11-byte REF anyway (Diag 4, 2026-12-06: VP8L
                 // was 22 % of an idle desktop's encode, 25–30 % of its tiles
                 // cache hits).
+                let changed = qualHashes[q] != lastObservedHash[idx]
+                let hot = changed ? noteTileChange(idx, nowUS: nowUS) : tileIsHot(idx, nowUS: nowUS)
                 let (_, _, tw, th) = grid.rect(of: idx)
                 if tw == TileGrid.tileSize && th == TileGrid.tileSize && cache.hasStored(hash: qualHashes[q]) {
                     webpTryFlags[q] = Self.webpTryCacheCandidate
                     stats.cacheEncodesSkipped += 1
+                    continue
+                }
+                if hot && hotTileFastCodec {
+                    webpTryFlags[q] = Self.webpTryHot
+                    stats.hotTileBypasses += 1
                     continue
                 }
                 if tryWebP {
@@ -1942,7 +1967,7 @@ public final class HostEngine: @unchecked Sendable {
                                 count: qualCount, workers: encodeWorkers, webpTry: flagsBuf,
                                 deltaBases: basesBuf,
                                 shadow: UnsafeRawBufferPointer(shadow), canvasWidth: grid.width,
-                                vp8lEffort: tileEffort(qualifiedTiles: qualCount))
+                                vp8lEffort: tileEffortNow(qualifiedTiles: qualCount))
                             if qualCount >= 8 {
                                 DispatchQueue.concurrentPerform(iterations: encodeWorkers.count) { job.run($0) }
                             } else {
@@ -2196,6 +2221,51 @@ public final class HostEngine: @unchecked Sendable {
     /// This tick's tile effort.
     func tileEffort(qualifiedTiles: Int) -> Int32 {
         vp8lEffort ?? (qualifiedTiles > Self.vp8lBurstTiles ? Self.vp8lBurstEffort : Self.vp8lSmallTickEffort)
+    }
+
+    /// `tileEffort`, and with `hotTileFastCodec` the burst effort too while
+    /// the sustained tile rate stays past `vp8lSustainedTilesPerSecond`: 60
+    /// small ticks a second each at effort 4 cost what one burst's do at 1
+    /// (Diag 4, 2026-12-06: an idle desktop's ~1,000 animating tiles a
+    /// second, 15–20 a tick — VP8L at effort 4 the most of its encode).
+    func tileEffortNow(qualifiedTiles: Int) -> Int32 {
+        if vp8lEffort == nil, hotTileFastCodec, sustainedTileRate > Self.vp8lSustainedTilesPerSecond {
+            return Self.vp8lBurstEffort
+        }
+        return tileEffort(qualifiedTiles: qualifiedTiles)
+    }
+    static let vp8lSustainedTilesPerSecond = 300.0
+    static let sustainedRateWindowUS: UInt64 = 500_000
+
+    /// Hot tiles (A/B, `RuntimeToggle.hostHotTileFastCodec`, on by default):
+    /// a tile that changed `hotChanges` times within `hotWindowUS` skips VP8L
+    /// — full-tile and a DELTA's sub-rect alike — and ships LZ4, LZBITMAP
+    /// or their DELTAs (and REFs: `webpTryCacheCandidate`): a spinner, a
+    /// progress bar or an animating ad recodes 20–60 times a second, and a
+    /// ~240 µs VP8L encode a time is the bill. All lossless: nothing is
+    /// re-sent later (an LZ4 tile is byte-exact; a VP8L copy would cost the
+    /// bytes again for nothing). Read from the toggle when the engine is made.
+    public var hotTileFastCodec = RuntimeToggle.hostHotTileFastCodec.isOn
+    static let hotChanges = 4
+    static let hotWindowUS: UInt64 = 500_000
+
+    /// A change to `idx` at `nowUS`; true if the tile is hot now (its last
+    /// `hotChanges` changes, this one included, within `hotWindowUS`).
+    func noteTileChange(_ idx: Int, nowUS: UInt64) -> Bool {
+        let base = idx * Self.hotChanges
+        let slot = Int(hotChangeNext[idx])
+        hotChangeUS[base + slot] = max(nowUS, 1)
+        let next = (slot + 1) % Self.hotChanges
+        hotChangeNext[idx] = UInt8(next)
+        let oldest = hotChangeUS[base + next] // the slot written `hotChanges` changes ago
+        return oldest != 0 && nowUS &- oldest <= Self.hotWindowUS
+    }
+
+    /// Whether `idx` is hot without a new change (its last changes recent).
+    func tileIsHot(_ idx: Int, nowUS: UInt64) -> Bool {
+        let base = idx * Self.hotChanges
+        let oldest = hotChangeUS[base + Int(hotChangeNext[idx])]
+        return oldest != 0 && nowUS &- oldest <= Self.hotWindowUS
     }
 
     /// The effort for a keyframe sent now.

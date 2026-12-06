@@ -10,15 +10,18 @@ import Foundation
 public struct RuntimeToggle: Sendable, Equatable {
     public let defaultsKey: String
     public let environmentVariable: String
+    /// On unless turned off (a shipped behavior kept switchable for an A/B).
+    public let defaultOn: Bool
 
-    public init(defaultsKey: String, environmentVariable: String) {
+    public init(defaultsKey: String, environmentVariable: String, defaultOn: Bool = false) {
         self.defaultsKey = defaultsKey
         self.environmentVariable = environmentVariable
+        self.defaultOn = defaultOn
     }
 
     public var isOn: Bool {
         Self.resolve(environment: ProcessInfo.processInfo.environment[environmentVariable],
-                     defaults: UserDefaults.standard.bool(forKey: defaultsKey))
+                     defaults: UserDefaults.standard.object(forKey: defaultsKey) as? Bool ?? defaultOn)
     }
 
     /// The environment's word when it's one, else the defaults bool.
@@ -44,6 +47,11 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// 1452 instead of 1232 (the tile budget stays 1200). Each end probes what it sends.
     public static let probedPMTU1452 = RuntimeToggle(defaultsKey: "glassact.transport.probedPMTU1452",
                                                      environmentVariable: "GLASSACT_PROBED_PMTU_1452")
+
+    /// Hot tiles skip VP8L (`HostEngine.hotTileFastCodec`): on by default, off for the A/B's other arm.
+    public static let hostHotTileFastCodec = RuntimeToggle(defaultsKey: "glassact.host.hotTileFastCodec",
+                                                           environmentVariable: "GLASSACT_HOST_HOT_TILE_FAST_CODEC",
+                                                           defaultOn: true)
 
     /// The Host's gateway keep-awake (`GatewayKeepAwake`, role host).
     public static let hostGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.host.gatewayKeepAwake",

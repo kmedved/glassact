@@ -21,6 +21,7 @@ import GlassActTestSupport
     @Test func hostileTilesBackOffAndDouble() {
         var rng = SplitMix64(seed: 401)
         let (host, capture) = makeRunningHost(width: 128, height: 128) // 4 tiles
+        host.hotTileFastCodec = false // every tile churns every tick: the routing memory alone, not the hot-tile bypass
         var frame = TestFrame(width: 128, height: 128)
         var now: UInt64 = 10_000
 
@@ -57,6 +58,7 @@ import GlassActTestSupport
     @Test func classChangeRecoversAfterBackoffWindow() {
         var rng = SplitMix64(seed: 402)
         let (host, capture) = makeRunningHost(width: 128, height: 128)
+        host.hotTileFastCodec = false // every tile churns every tick: the routing memory alone, not the hot-tile bypass
         var frame = TestFrame(width: 128, height: 128)
         var now: UInt64 = 10_000
 

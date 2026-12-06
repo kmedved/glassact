@@ -67,6 +67,9 @@ extension HostEngine {
     static let webpTryNo: UInt8 = 0
     static let webpTryProbe: UInt8 = 1
     static let webpTryCacheCandidate: UInt8 = 2
+    /// A hot tile (`hotTileFastCodec`): no VP8L at all, a DELTA's sub-rect
+    /// included — LZ4, LZBITMAP and their DELTAs only.
+    static let webpTryHot: UInt8 = 3
     static let webpTileLimitSettleCap = 4096 // ~100 ms fanned out: a one-time stall on a quiet queue
     /// DELTA — per-worker per-tick pixel budget for VP8L sub-rect trials
     /// (~250k px ≈ 4–8 ms of VP8L per worker, in parallel).
@@ -213,8 +216,9 @@ extension HostEngine {
                 // (measured 8.5 → 5.4 MB/s), but unbounded they double the
                 // tick p95. Tiny rects ride free.
                 let subPx = sw * sh
-                var allowWebp = webpTry[q] == HostEngine.webpTryProbe || subPx <= 1024
-                if !allowWebp && ctx.webpSubPixelBudget >= subPx {
+                let hot = webpTry[q] == HostEngine.webpTryHot
+                var allowWebp = !hot && (webpTry[q] == HostEngine.webpTryProbe || subPx <= 1024)
+                if !allowWebp && !hot && ctx.webpSubPixelBudget >= subPx {
                     ctx.webpSubPixelBudget -= subPx
                     allowWebp = true
                 }
