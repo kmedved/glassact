@@ -256,6 +256,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// is up right now.
     private var pendingLock: DispatchWorkItem?
     private var viewerSessionLive = false
+    /// A/B (`RuntimeToggle.hostGatewayKeepAwake`, off by default): keeps
+    /// this Mac's Wi-Fi radio out of power save while a session is live, by
+    /// 28-byte datagrams to the router every 10 ms (`GatewayKeepAwake`).
+    /// One for the app's life (touched from main, capture and engine
+    /// queues; thread-safe); each session turns it on and off.
+    private let keepAwake = GatewayKeepAwake(role: .host, enabled: false)
     /// main-thread: the current session's VIEWER_BYE reason, if it said one.
     private var viewerBye: UInt8?
     /// main-thread: the screen was locked when the current run of viewer
@@ -2698,6 +2704,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // Heartbeat: makes "is capture alive?" and rect-hint health visible.
         frameCount += 1
         if rects != nil { framesWithRects += 1 }
+        // Damage keeps the gateway keep-awake from its idle sleep.
+        if let rects, !rects.isEmpty { keepAwake.noteActivity() }
         if frameCount == 1 || frameCount % 120 == 0 {
             let recording = recorder != nil ? ", recording \(recordName) (\(recorder!.frameCount) frames)" : ""
             onStatus("capturing \(width)×\(height) — \(frameCount) frames, rects on \(framesWithRects), "
@@ -3370,6 +3378,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         lastCursorY = Int.min
         lastCursorVisible = false
         engine.onInput = { [weak self] kind, cx, cy, a, b in
+            self?.keepAwake.noteActivity()
             self?.injectInput(kind: kind, canvasX: cx, canvasY: cy, a: a, b: b)
         }
         engine.onClipboard = { [weak self] format, data in
@@ -3496,6 +3505,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
         }
         engine.onPausedChanged = { [weak self] paused in
+            self?.keepAwake.setPaused(paused)
             self?.applyCaptureRate(paused: paused)
             self?.onStatus(paused ? "viewer occluded — content paused (keep-alives only)"
                                   : "viewer visible — capture at full rate")
@@ -3673,6 +3683,21 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         refreshScreenLockState()
         self.transport = transport
         endedHere = false
+        // At the session's adoption, before the engine's HELLO: a radio
+        // dozing through the first round trips made a cold LAN connect read
+        // as a thin link (Diag 4, 2026-12-06).
+        let keepAwakeOn = RuntimeToggle.hostGatewayKeepAwake.isOn
+        onStatus("darko: experiments \(RuntimeToggle.hostGatewayKeepAwake.logField) "
+                 + "\(RuntimeToggle.wifiVideoServiceType.logField)")
+        keepAwake.setEnabled(keepAwakeOn)
+        if keepAwakeOn {
+            keepAwake.setStatusHandler { [weak self] line in self?.onStatus("darko: \(line)") }
+            keepAwake.setTrafficSource { [weak transport] in transport?.lastPacketSentUS ?? 0 }
+            keepAwake.setPaused(false)
+            keepAwake.start()
+            keepAwake.setSessionLive(true)
+            keepAwake.noteActivity()
+        }
         // Capture starts with the session (it's idle while nobody watches); a viewer back
         // within the grace finds it still running.
         pendingCaptureStop?.cancel()
@@ -3909,6 +3934,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
 
     /// Main thread. Drop the current session's transport, timer, and engine.
     private func endSession() {
+        keepAwake.stop()
         viewerWantsDisplayList = false
         displaySwitchInProgress = false
         tickTimer?.cancel()

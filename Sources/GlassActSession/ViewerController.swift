@@ -113,6 +113,10 @@ public final class ViewerController: @unchecked Sendable {
     private var telemetryG2G: [UInt64] = []
     private var telemetryBlits: [UInt64] = []
     private var telemetryFlipDelays: [UInt64] = []
+    /// A/B (`RuntimeToggle.viewerGatewayKeepAwake`, off by default): keeps
+    /// this device's Wi-Fi radio out of power save while its window is
+    /// visible and the session is in use (`GatewayKeepAwake`). Thread-safe.
+    private let keepAwake = GatewayKeepAwake(role: .viewer, enabled: false)
     /// Present-to-present gaps within runs of presents (`PresentGapTracker`).
     private var telemetryPresentGaps: [UInt64] = []
     private var presentGaps = PresentGapTracker()
@@ -126,6 +130,8 @@ public final class ViewerController: @unchecked Sendable {
 
     /// Main thread (AppKit) → engine queue. Debounced on hide, instant on show.
     public func windowVisibilityChanged(visible: Bool) {
+        keepAwake.setForeground(visible)
+        if visible { keepAwake.noteActivity() }
         queue.async { [self] in
             let newOccluded = !visible
             guard pauseEnabled, occluded != newOccluded else { return }
@@ -292,6 +298,7 @@ public final class ViewerController: @unchecked Sendable {
     /// Main thread: one input through `onPrepareInput` onto the engine queue; false if dropped.
     @discardableResult
     private func prepareAndSend(_ e: HeldInput.Event) -> Bool {
+        keepAwake.noteActivity()
         let action = onPrepareInput?(e.kind, Int32(clamping: e.x), Int32(clamping: e.y),
                                      Int32(clamping: e.a), Int32(clamping: e.b)) ?? .allow
         switch action {
@@ -549,6 +556,16 @@ public final class ViewerController: @unchecked Sendable {
             + " viewer_fp=\(session.viewerFingerprint.prefix(16))"
             + " cursor=\(cursorMode)")
         startTelemetry()
+        let keepAwakeOn = RuntimeToggle.viewerGatewayKeepAwake.isOn
+        SessionLog.shared.write("experiments", "\(RuntimeToggle.viewerGatewayKeepAwake.logField)"
+            + " \(RuntimeToggle.wifiVideoServiceType.logField)")
+        if keepAwakeOn {
+            keepAwake.setStatusHandler { line in SessionLog.shared.write("keep_awake", line) }
+            keepAwake.setEnabled(true)
+            keepAwake.start()
+            keepAwake.setSessionLive(true)
+            keepAwake.noteActivity()
+        }
         session.onStatus = { [weak self] text in self?.onStatus(text) }
         session.onTransportReady = { [weak self] in // queue
             guard let self else { return }
@@ -634,6 +651,7 @@ public final class ViewerController: @unchecked Sendable {
     /// Main thread. Deliberate end of the session: no onConnectionFailed.
     /// `bye`: why, for the host (`ViewerBye`).
     public func stop(bye: UInt8 = ViewerBye.disconnected) {
+        keepAwake.stop()
         stopTelemetry(reason: "stopped")
         clipboardTimer?.invalidate(); clipboardTimer = nil
         queue.async { [self] in
@@ -812,6 +830,7 @@ public final class ViewerController: @unchecked Sendable {
     public func recordPresent(blitUS: UInt64, flipDelayUS: UInt64) {
         telemetryBlits.append(blitUS)
         telemetryFlipDelays.append(flipDelayUS)
+        keepAwake.noteActivity() // stream traffic
         if let gap = presentGaps.note(nowUS: SurfacePresenter.uptimeUS()) {
             telemetryPresentGaps.append(gap)
         }

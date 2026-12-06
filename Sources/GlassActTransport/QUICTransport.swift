@@ -115,6 +115,11 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     public var darkoStreamBacklogBytes: Int {
         max(0, pendingDarkoBytesAtomic.load(ordering: .relaxed) + streamUnsentDarkoAtomic.load(ordering: .relaxed))
     }
+    /// When the connection last put a packet on the wire (any thread; read
+    /// after each step, so per step, not per packet) and the count it saw.
+    private let lastPacketSentAtomic = Atomic<UInt64>(0)
+    private var packetsSentSeen: UInt64 = 0 // queue
+    public var lastPacketSentUS: UInt64 { lastPacketSentAtomic.load(ordering: .relaxed) }
     private let pendingDarkoBytesAtomic = Atomic<Int>(0)
     private let streamUnsentDarkoAtomic = Atomic<Int>(0)
 
@@ -1263,6 +1268,10 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             rttLatestUS.store(latest, ordering: .relaxed)
         }
         if let p = conn.pathStats {
+            if p.packets_sent != packetsSentSeen {
+                packetsSentSeen = p.packets_sent
+                lastPacketSentAtomic.store(MonotonicClock.nowUS, ordering: .relaxed)
+            }
             let stats = QUICPathStats(pacingRate: Int(p.pacing_rate), pacingBurst: Int(p.pacing_burst),
                                       pacedPolls: Int(p.paced), bandwidth: Int(p.bandwidth),
                                       cwnd: Int(p.cwnd), bytesInFlight: Int(p.bytes_in_flight),

@@ -38,4 +38,11 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// WMM video queue ahead of best-effort traffic.
     public static let wifiVideoServiceType = RuntimeToggle(defaultsKey: "glassact.transport.wifiVideoServiceType",
                                                            environmentVariable: "GLASSACT_WIFI_VIDEO_SERVICE_TYPE")
+
+    /// The Host's gateway keep-awake (`GatewayKeepAwake`, role host).
+    public static let hostGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.host.gatewayKeepAwake",
+                                                           environmentVariable: "GLASSACT_HOST_GATEWAY_KEEP_AWAKE")
+    /// The Viewer's gateway keep-awake (`GatewayKeepAwake`, role viewer).
+    public static let viewerGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.viewer.gatewayKeepAwake",
+                                                             environmentVariable: "GLASSACT_VIEWER_GATEWAY_KEEP_AWAKE")
 }
