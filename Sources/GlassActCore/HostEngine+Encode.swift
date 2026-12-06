@@ -60,6 +60,13 @@ extension HostEngine {
     // MARK: - Per-tile codec limits
 
     static let webpTileLimit = 320 // z4 ≈ 240 µs/tile serial; fanned out across workers ≈ 8 ms worst case
+    /// `PayloadEncodeJob.webpTry` per tile: no full-tile VP8L (a DELTA's
+    /// sub-rect may still draw on the budget), a VP8L probe, or a cache
+    /// candidate — an ACKed cache entry holds its hash, so it's only
+    /// extracted (RAW in its meta) and packing verifies it into a REF.
+    static let webpTryNo: UInt8 = 0
+    static let webpTryProbe: UInt8 = 1
+    static let webpTryCacheCandidate: UInt8 = 2
     static let webpTileLimitSettleCap = 4096 // ~100 ms fanned out: a one-time stall on a quiet queue
     /// DELTA — per-worker per-tick pixel budget for VP8L sub-rect trials
     /// (~250k px ≈ 4–8 ms of VP8L per worker, in parallel).
@@ -110,6 +117,13 @@ extension HostEngine {
             let tight = UnsafeRawBufferPointer(start: tightDst.baseAddress!, count: tightLen)
             let out = UnsafeMutableRawBufferPointer(
                 start: outBase.advanced(by: q * HostEngine.tileBytes), count: HostEngine.tileBytes)
+            // A cache candidate ships as an 11-byte REF: no codec runs (on an
+            // animation's repeating frames, its whole encode cost). Its RAW
+            // meta stands only if packing's verified lookup misses.
+            if webpTry[q] == HostEngine.webpTryCacheCandidate {
+                meta[q] = EncodedMeta(opcode: Opcode.raw, length: Int32(tightLen), webpOutcome: 0)
+                return
+            }
 
             // INV-1: every candidate fully defines the tile. Best-of wins.
             var bestOp = Opcode.raw
@@ -199,7 +213,7 @@ extension HostEngine {
                 // (measured 8.5 → 5.4 MB/s), but unbounded they double the
                 // tick p95. Tiny rects ride free.
                 let subPx = sw * sh
-                var allowWebp = webpTry[q] != 0 || subPx <= 1024
+                var allowWebp = webpTry[q] == HostEngine.webpTryProbe || subPx <= 1024
                 if !allowWebp && ctx.webpSubPixelBudget >= subPx {
                     ctx.webpSubPixelBudget -= subPx
                     allowWebp = true
@@ -242,7 +256,7 @@ extension HostEngine {
             }
 
             var webpOutcome: UInt8 = 0
-            if webpTry[q] != 0 {
+            if webpTry[q] == HostEngine.webpTryProbe {
                 let webpLen = WebPTile.encodeLossless(src: tight, width: tw, height: th,
                                                       effort: vp8lEffort, dst: ctx.scratch)
                 if webpLen > 0 && webpLen < bestLen {

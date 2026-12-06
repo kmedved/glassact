@@ -138,6 +138,61 @@ import GlassActTestSupport
         #expect(host.stats.bytesOut - bytesBefore < 4 * 64, "four REFs are ~11 B each")
     }
 
+    /// Exact repeats of ACKed cache entries (an animation's frames, a revert)
+    /// skip the codec entirely: no LZ4, no VP8L probe, no DELTA trial — they
+    /// were going to lose to an 11-byte REF (Diag 4, 2026-12-06: an idle
+    /// desktop's animating tabs, 25–30 % of their tiles cache hits). Content
+    /// whose STORE isn't ACKed yet is never REF'd, and is encoded as before.
+    @Test func ackedRepeatsSkipTheCodecAndUnackedOnesAreNeverReferenced() {
+        let (host, capture) = makeRunningHost(width: 128, height: 128) // 4 tiles
+        // Flat, compressible tiles (VP8L would win, so the old path probed it every time).
+        func flat(_ value: UInt8) -> TestFrame {
+            var f = TestFrame(width: 128, height: 128)
+            for i in stride(from: 0, to: f.bytes.count, by: 4) {
+                let tile = (i / 4 % 128) / 64 + 2 * ((i / 4 / 128) / 64)
+                f.bytes[i] = value; f.bytes[i + 1] = UInt8(tile * 40); f.bytes[i + 2] = value &+ 7; f.bytes[i + 3] = 0xFF
+            }
+            return f
+        }
+        let frameA = flat(10), frameB = flat(200)
+        var acked = 0
+        func ackAll(_ nowUS: UInt64) {
+            let acks = fullAcks(for: Array(capture.sentDatagrams[acked...]))
+            acked = capture.sentDatagrams.count
+            for ack in acks { host.handleControl(ack, nowUS: nowUS) }
+        }
+        func codecRuns() -> Int { host.stats.webpProbes + host.stats.webpProbesSkipped }
+        frameA.encode(host: host, nowUS: 10_000)
+        ackAll(20_000)
+        frameB.encode(host: host, nowUS: 30_000)
+        ackAll(40_000)
+        #expect(host.stats.cacheRefsSent == 0)
+
+        // Back to A, its STOREs ACKed: four REFs, and not one codec run.
+        let runs = codecRuns()
+        frameA.encode(host: host, nowUS: 50_000)
+        #expect(host.stats.cacheRefsSent == 4)
+        #expect(host.stats.cacheEncodesSkipped == 4)
+        #expect(codecRuns() == runs, "a cached repeat ran the codec \(codecRuns() - runs)×")
+        ackAll(60_000)
+
+        // New frames C then D; D's batch ACKed, C's not (its STOREs in flight).
+        // C again before C's ACK: C is encoded, never REF'd.
+        let frameC = flat(90), frameD = flat(150)
+        frameC.encode(host: host, nowUS: 70_000)
+        acked = capture.sentDatagrams.count // C's datagrams: never ACKed
+        frameD.encode(host: host, nowUS: 80_000)
+        ackAll(85_000)
+        let refs = host.stats.cacheRefsSent
+        let skipped = host.stats.cacheEncodesSkipped
+        let runsBeforeC = codecRuns()
+        frameC.encode(host: host, nowUS: 90_000)
+        #expect(host.stats.cacheRefsSent == refs, "an un-ACKed STORE was referenced")
+        #expect(host.stats.cacheEncodesSkipped == skipped)
+        #expect(codecRuns() == runsBeforeC + 4, "un-ACKed content is encoded as before")
+        #expect(host.stats.cacheCandidateMisses == 0)
+    }
+
     /// Full-loop golden with blink/revert content — cache refs under faults
     /// must stay byte-exact.
     @Test(arguments: [UInt64(21), 22])

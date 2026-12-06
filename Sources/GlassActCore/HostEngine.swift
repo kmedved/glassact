@@ -106,6 +106,11 @@ public struct HostStats: Sendable {
     public var receivedSpansUnderUsed = 0
     /// Cache slots dropped after a viewer REF miss (DELTA_NACK on a REF).
     public var cacheSlotsPoisoned = 0
+    /// Tiles an ACKed cache entry held (by hash) when they qualified: no
+    /// codec ran on them, they went to packing as REFs; and those whose
+    /// verified lookup then missed (LZ4'd at packing).
+    public var cacheEncodesSkipped = 0
+    public var cacheCandidateMisses = 0
     /// Scrolls dropped from the SCROLL_ACK repair list before their ACK.
     public var scrollsEvictedUnacked = 0
     /// Regions dissolved because the encoder kept delivering nothing.
@@ -1896,17 +1901,29 @@ public final class HostEngine: @unchecked Sendable {
                 let idx = Int(qualTiles[q])
                 deltaBases[q] = deltaRecords && ledger[idx].inflightSeq == 0
                     ? ledger[idx].ackedHash : 0
+                // An ACKed cache entry holds this content (a repeating
+                // animation frame, a revert): it becomes a REF at packing,
+                // so no codec runs on it — LZ4, VP8L and DELTA trials all
+                // lose to an 11-byte REF anyway (Diag 4, 2026-12-06: VP8L
+                // was 22 % of an idle desktop's encode, 25–30 % of its tiles
+                // cache hits).
+                let (_, _, tw, th) = grid.rect(of: idx)
+                if tw == TileGrid.tileSize && th == TileGrid.tileSize && cache.hasStored(hash: qualHashes[q]) {
+                    webpTryFlags[q] = Self.webpTryCacheCandidate
+                    stats.cacheEncodesSkipped += 1
+                    continue
+                }
                 if tryWebP {
                     if webpSkips[idx] > 0 {
                         webpSkips[idx] -= 1
-                        webpTryFlags[q] = 0
+                        webpTryFlags[q] = Self.webpTryNo
                         stats.webpProbesSkipped += 1
                     } else {
-                        webpTryFlags[q] = 1
+                        webpTryFlags[q] = Self.webpTryProbe
                         stats.webpProbes += 1
                     }
                 } else {
-                    webpTryFlags[q] = 0
+                    webpTryFlags[q] = Self.webpTryNo
                 }
             }
             qualTiles.withUnsafeBufferPointer { tilesBuf in
@@ -1964,7 +1981,6 @@ public final class HostEngine: @unchecked Sendable {
             }
             let idx = Int(qualTiles[q])
             let hash = qualHashes[q]
-            let meta = encodeMeta[q]
             let (_, _, tw, th) = grid.rect(of: idx)
             let tight = UnsafeRawBufferPointer(
                 start: retention[slot].baseAddress!.advanced(by: q * Self.tileBytes),
@@ -1981,12 +1997,25 @@ public final class HostEngine: @unchecked Sendable {
             // ship the larger DELTA.
             var cacheKind: UInt8 = 0
             var cacheSlot: UInt16 = 0
+            var meta = encodeMeta[q]
             if tw == TileGrid.tileSize && th == TileGrid.tileSize {
                 if let hit = cache.lookup(hash: hash, tight: tight) {
                     cacheKind = 2
                     cacheSlot = UInt16(hit)
                     cache.pinRef(hit)
                     stats.cacheRefsSent += 1
+                } else if webpTryFlags[q] == Self.webpTryCacheCandidate {
+                    // A candidate whose verified lookup missed (its slot was
+                    // reused for a STORE earlier in this pack, or a hash
+                    // collision): LZ4 it here rather than ship 16 KB RAW.
+                    stats.cacheCandidateMisses += 1
+                    let out = UnsafeMutableRawBufferPointer(
+                        start: encodeOut.baseAddress!.advanced(by: q * Self.tileBytes), count: Self.tileBytes)
+                    let n = encodeWorkers[0].codec.encode(src: tight, dst: out)
+                    if n > 0 && n < tight.count {
+                        meta = EncodedMeta(opcode: Opcode.lz4, length: Int32(n), webpOutcome: 0)
+                        encodeMeta[q] = meta
+                    }
                 } else if meta.opcode != Opcode.delta, let slot = cache.beginStore(hash: hash) {
                     cacheKind = 1
                     cacheSlot = UInt16(slot)

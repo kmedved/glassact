@@ -55,6 +55,14 @@ struct HostTileCache: ~Copyable {
         return slot
     }
 
+    /// Whether a slot holds `hash` and is REF-able now (its STORE ACKed: the
+    /// viewer has it) — the hash alone, before the tile's pixels are at hand
+    /// to verify (`lookup` does that).
+    func hasStored(hash: UInt64) -> Bool {
+        guard let slot = index[hash] else { return false }
+        return slots[Int(slot)].state == .stored && slots[Int(slot)].hash == hash
+    }
+
     /// A REF to `slot` is going out: pin it against reuse until resolved.
     mutating func pinRef(_ slot: Int) {
         slots[slot].refInflight += 1
