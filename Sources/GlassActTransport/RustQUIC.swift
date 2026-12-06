@@ -961,6 +961,12 @@ final class RustQUICConnection: @unchecked Sendable {
     /// A/B: once the handshake is confirmed, one 1452-byte probe (`gq_probe_mtu`) on a UDP socket with
     /// "don't fragment" set — never on another kind of path (AWDL, a relay) or without the flag, where
     /// a fragmented probe would prove nothing. On its ACK packets go out at 1452.
+    ///
+    /// Not handled yet, one reason the A/B stays off by default: black-hole detection (RFC 9000
+    /// §14.4, RFC 8899 §4.3). A route that starts silently dropping packets above 1232 after the
+    /// probe validated 1452, with no NAT rebinding or `EMSGSIZE` to reset it, keeps losing every
+    /// full-size packet. The fallback would be: several consecutive lost packets over 1232 while
+    /// smaller ones are ACKed → `gq_reset_mtu` and a fresh probe later.
     private func probeMTUIfEligible() {
         guard let raw, !mtuProbeStarted, egressSocket?.dontFragment == true,
               RuntimeToggle.probedPMTU1452.isOn else { return }

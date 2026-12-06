@@ -585,6 +585,10 @@ public final class ViewerController: @unchecked Sendable {
         session.onTransportReady = { [weak self] in // queue
             guard let self else { return }
             if self.transportReadyUS == 0 { self.transportReadyUS = MonotonicClock.nowUS }
+            if keepAwakeOn { // (a redial's transport: live again)
+                self.keepAwake.setSessionLive(true)
+                self.keepAwake.noteActivity()
+            }
             if self.sessionActivity == nil, !self.pausedNow {
                 self.sessionActivity = ProcessInfo.processInfo.beginActivity(
                     options: [.userInitiated, .latencyCritical],
@@ -592,11 +596,15 @@ public final class ViewerController: @unchecked Sendable {
             }
         }
         session.onTransportEnded = { [weak self] in // queue
+            // Nothing to keep awake for a dead transport (a redial's `onTransportReady` re-arms it),
+            // and nothing for the input probe to click at: its summary goes out now.
+            self?.keepAwake.setSessionLive(false)
             DispatchQueue.main.async { [weak self] in // nothing to pick until the next session's list
                 guard let self else { return }
                 self.sessionRunning = false
                 self.displayPicker.sessionEnded()
                 self.onDisplayPickerChanged?()
+                self.inputProbe?.stop()
             }
             guard let self, let token = self.sessionActivity else { return }
             ProcessInfo.processInfo.endActivity(token)
