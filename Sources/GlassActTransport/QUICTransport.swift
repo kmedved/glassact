@@ -663,6 +663,9 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     public var pathStats: QUICPathStats? { pathStatsState.withLock { $0 } }
     /// rust/quic's pacer rate (`gq_path_stats`), as of the last step.
     public var stackPacingRate: Int? { pathStats.flatMap { $0.pacingRate > 0 ? $0.pacingRate : nil } }
+    public var stackWindow: (cwnd: Int, bytesInFlight: Int)? {
+        pathStats.flatMap { $0.cwnd > 0 ? ($0.cwnd, $0.bytesInFlight) : nil }
+    }
     public func datagramHandoffUS(index: UInt64) -> UInt64? { handoffLog.withLock { $0.handoffUS(index: index) } }
     /// rust/quic's declared-lost count (`gq_path_stats`), as of the last
     /// step: on one connection only, where it is the datagrams' own (the

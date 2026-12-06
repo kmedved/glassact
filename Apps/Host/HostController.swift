@@ -2981,6 +2981,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             if nacks > 0 { line += " · nack-repairs \(nacks)" }
             if digests > 0 { line += " · digest-repairs \(digests)" }
             if deferred > 0 { line += " · gov-deferred \(deferred)" }
+            // The governor's cuts since the last line (queue, severe, loss),
+            // and RECEIVED spans not read as capacity because the stack's
+            // window stood mostly empty (`receivedSpanQueued`).
+            let cuts = (s.governorQueueCuts - p.governorQueueCuts, s.governorSevereCuts - p.governorSevereCuts,
+                        s.governorLossCuts - p.governorLossCuts)
+            if cuts.0 + cuts.1 + cuts.2 > 0 { line += " · gov-cuts q\(cuts.0) s\(cuts.1) l\(cuts.2)" }
+            let underUsed = s.receivedSpansUnderUsed - p.receivedSpansUnderUsed
+            if underUsed > 0 { line += " · spans-underused \(underUsed)" }
             // Stalls (§4.9): silences from the viewer while its re-ACKs were
             // due, and batches the pace held because the stack lost nothing.
             let stalls = s.pathStalls - p.pathStalls

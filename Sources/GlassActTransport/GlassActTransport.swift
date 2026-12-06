@@ -63,6 +63,9 @@ public protocol GlassActTransport: AnyObject {
     /// within a round trip or two) or is late (a stall), which the stack
     /// doesn't count. Readable from any queue.
     var stackLostPackets: Int? { get }
+    /// The stack's congestion window and the bytes it has in flight on the
+    /// connection now (bytes), or nil if it keeps none. Readable from any queue.
+    var stackWindow: (cwnd: Int, bytesInFlight: Int)? { get }
 }
 
 public extension GlassActTransport {
@@ -78,6 +81,7 @@ public extension GlassActTransport {
     var stackPacingRate: Int? { nil }
     func datagramHandoffUS(index: UInt64) -> UInt64? { nil }
     var stackLostPackets: Int? { nil }
+    var stackWindow: (cwnd: Int, bytesInFlight: Int)? { nil }
 }
 
 /// When datagrams left a transport for the wire (`datagramHandoffUS`), as

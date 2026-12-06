@@ -560,3 +560,73 @@ import GlassActTestSupport
         #expect(p.heldSeconds == ScalePressure.maxHeldSeconds)
     }
 }
+
+/// A cold LAN connect over Wi-Fi (live 2026-12-06): the Host's radio dozed
+/// between sparse sends, every round trip carried its wakes (srtt 114–176 ms)
+/// with 0–5 KB in flight of a 99–144 KB window, and what arrived — the
+/// governor's own starved rate — read as the link's capacity: the rung
+/// halved a 4K capture 10 s in. A RECEIVED span is a capacity reading only
+/// when some of what the host held back was on the path
+/// (`HostEngine.receivedSpanQueued`).
+@Suite struct ColdConnectRungTests {
+    static let capture = 3840 * 2160 // the bar: 4 Mbit/s
+
+    @Test func anUnderUsedWindowIsNoCapacityReading() {
+        func queued(cwnd: Int, inFlight: Int, video: Int = 0, pacer: Int = 0, batches: Int = 1,
+                    path: Bool = true, limited: Bool = true) -> Bool {
+            HostEngine.receivedSpanQueued(pathQueued: path, hostLimited: limited, stack: (cwnd, inFlight),
+                                          videoBacklogBytes: video, queuedDatagramBytes: pacer, openBatches: batches)
+        }
+        #expect(!queued(cwnd: 120_000, inFlight: 3_000), "a dozing radio: the window nearly empty")
+        #expect(queued(cwnd: 8_000, inFlight: 7_500), "a saturated thin link keeps its window full")
+        #expect(queued(cwnd: 120_000, inFlight: 60_000), "half the window in flight")
+        #expect(queued(cwnd: 120_000, inFlight: 3_000, video: 40_000), "video backed up behind it")
+        #expect(queued(cwnd: 120_000, inFlight: 3_000, pacer: 12_000), "datagrams waiting in the pacer")
+        #expect(queued(cwnd: 120_000, inFlight: 3_000, batches: 2), "both batch slots open")
+        #expect(!queued(cwnd: 8_000, inFlight: 7_500, path: false), "no queue on the path")
+        #expect(!queued(cwnd: 8_000, inFlight: 7_500, limited: false), "the host held nothing back")
+        #expect(HostEngine.receivedSpanQueued(pathQueued: true, hostLimited: true, stack: nil, videoBacklogBytes: 0,
+                                              queuedDatagramBytes: 0, openBatches: 1),
+                "a transport that keeps no window: the rule as before")
+    }
+
+    /// 20 s of RECEIVED reports every 250 ms at `rate` B/s, each reading the
+    /// path queued with the host held back, the stack's window as given:
+    /// when the rung fired (seconds), if it did.
+    static func run(rate: Int, stack: (cwnd: Int, bytesInFlight: Int)?) -> Int? {
+        var estimate = LinkEstimate()
+        var p = ScalePressure()
+        var delivered: UInt64 = 0
+        var now: UInt64 = 1_000_000
+        let start = now
+        for tick in 0..<80 {
+            now += 250_000
+            delivered += UInt64(rate / 4)
+            let queued = HostEngine.receivedSpanQueued(pathQueued: true, hostLimited: true, stack: stack,
+                                                       videoBacklogBytes: 0, queuedDatagramBytes: 0, openBatches: 1)
+            estimate.noteReceived(bytes: delivered, viewerTUS: now, nowUS: now, queued: queued, limitedSinceUS: start)
+            if tick % 4 == 3 {
+                let capacity = estimate.recentCapacityBytesPerSecond(nowUS: now)
+                let evidence = capacity == 0 ? 0 : max(capacity, estimate.deliveredBytesPerSecond(nowUS: now))
+                if p.noteSecond(ackSampleUS: 0, ackDelayUS: 0, severeAckDelayUS: ScalePressureTests.severe,
+                                videoLinkMeasurements: 0, videoRateBytesPerSecond: 0, videoLastDrainBytesPerSecond: 0,
+                                linkCapacityBytesPerSecond: evidence, linkCapacityReadings: estimate.queuedSamples,
+                                pixels: capture, measurable: true) {
+                    return tick / 4 + 1
+                }
+            }
+        }
+        return nil
+    }
+
+    @Test func aDozingColdConnectKeepsItsCapture() {
+        #expect(Self.run(rate: 425_000, stack: (120_000, 3_000)) == nil, "3.4 Mbit/s with the window nearly empty")
+        #expect(Self.run(rate: 425_000, stack: nil) != nil,
+                "control: the same reports counted as capacity halve the capture")
+    }
+
+    @Test func aSaturatedThinLinkStillFires() {
+        let fired = Self.run(rate: 250_000, stack: (8_000, 7_600)) // 2 Mbit/s, the window full
+        #expect(fired.map { $0 >= 5 && $0 <= 8 } == true, "fired at \(fired.map { "\($0) s" } ?? "never")")
+    }
+}

@@ -130,6 +130,8 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
         func datagramHandoffUS(index: UInt64) -> UInt64? { isHost ? link?.handoffLog.handoffUS(index: index) : nil }
         /// Packets the stack has declared lost so far, as QUICTransport reports rust/quic's.
         var stackLostPackets: Int? { isHost ? link?.stackLostPackets : nil }
+        /// The stack's window and bytes in flight, as QUICTransport reports rust/quic's.
+        var stackWindow: (cwnd: Int, bytesInFlight: Int)? { isHost ? link?.stackWindow : nil }
     }
 
     /// `--stall-ms` / `--stall-every-ms`: when the path stalls (host time, µs). Stalls follow
@@ -484,6 +486,8 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     }
 
     private var cwnd: Int { fixedCwnd ?? cc.cwnd }
+    /// The sender's congestion window and bytes in flight (`stackWindow`).
+    var stackWindow: (cwnd: Int, bytesInFlight: Int)? { (cwnd, inFlight) }
     private var meanLatencyUS: UInt64 { (faults.latencyMinUS + faults.latencyMaxUS) / 2 }
 
     // MARK: ReplayLink

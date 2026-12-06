@@ -100,6 +100,10 @@ public struct HostStats: Sendable {
     /// link had room.
     public var videoPTSGapCapOn = 0
     public var governorDeferredTiles = 0
+    /// RECEIVED reports whose path read queued while the host held back, not
+    /// counted as capacity readings: the stack had over half its window
+    /// free and nothing of ours waited (`receivedSpanQueued`).
+    public var receivedSpansUnderUsed = 0
     /// Cache slots dropped after a viewer REF miss (DELTA_NACK on a REF).
     public var cacheSlotsPoisoned = 0
     /// Scrolls dropped from the SCROLL_ACK repair list before their ACK.
@@ -1175,11 +1179,18 @@ public final class HostEngine: @unchecked Sendable {
                 // slow spans, which the max filter passes over.
                 // Queued: a standing queue on the path, and the host holding
                 // back what it had to send (§4.9, #144).
-                let videoBacklogged = transport.videoBacklogBytes > 0
+                let videoBacklog = transport.videoBacklogBytes
+                let videoBacklogged = videoBacklog > 0
                 if videoBacklogged { noteLimited(nowUS: nowUS) }
-                let queued = Self.pathQueued(standingUS: pathStandingQueueUS(nowUS: nowUS),
-                                             smoothedUS: videoSmoothedQueueUS, videoBacklogged: videoBacklogged)
-                    && hostLimited(nowUS: nowUS)
+                let pathQueued = Self.pathQueued(standingUS: pathStandingQueueUS(nowUS: nowUS),
+                                                 smoothedUS: videoSmoothedQueueUS, videoBacklogged: videoBacklogged)
+                let queued = Self.receivedSpanQueued(pathQueued: pathQueued, hostLimited: hostLimited(nowUS: nowUS),
+                                                     stack: transport.stackWindow, videoBacklogBytes: videoBacklog,
+                                                     queuedDatagramBytes: transport.queuedDatagramBytes,
+                                                     openBatches: openBatchCount)
+                if pathQueued && !queued && transport.stackWindow != nil && hostLimited(nowUS: nowUS) {
+                    stats.receivedSpansUnderUsed += 1
+                }
                 linkEstimate.noteReceived(bytes: bytes, viewerTUS: tUS, nowUS: nowUS, queued: queued,
                                           limitedSinceUS: limitedSinceUS, stallEndedUS: stallEndedUS)
             case let .syncRequest(region, generation):
@@ -1489,6 +1500,32 @@ public final class HostEngine: @unchecked Sendable {
             || (videoBacklogged && (smoothedUS ?? 0) >= VideoRateController.queueLowUS)
     }
 
+    /// Is a RECEIVED report a capacity reading (`LinkEstimate`, queued)? The
+    /// path read queued and the host was holding back (§4.9, #144), and
+    /// some of what it held was on the path: not when the stack had over
+    /// half its congestion window free (`stack`: its window and bytes in
+    /// flight; nil, a transport that keeps none, leaves the rule as before)
+    /// while nothing of ours waited anywhere — no video backlog, nothing in
+    /// the datagram pacer, the batch slots not both open. Then the delay the
+    /// path showed isn't a queue we built: a radio dozing between sparse
+    /// sends delays every round trip by its wakes. Live (2026-12-06, a cold
+    /// LAN connect over 6 GHz Wi-Fi): srtt 114–176 ms with 0–5 KB in flight
+    /// of a 99–144 KB window; what arrived (the governor's own starved rate)
+    /// read as the link's capacity, 1.56–3.4 Mbit/s, and the rung halved a
+    /// 4K capture 10 s in. A saturated thin link keeps its window full
+    /// (300 kbit/s–2 Mbit/s cellular: a 4.9–10 KB window, all in flight) or
+    /// its video backed up, and its readings stand.
+    static func receivedSpanQueued(pathQueued: Bool, hostLimited: Bool,
+                                   stack: (cwnd: Int, bytesInFlight: Int)?, videoBacklogBytes: Int,
+                                   queuedDatagramBytes: Int, openBatches: Int) -> Bool {
+        guard pathQueued, hostLimited else { return false }
+        if let stack, stack.cwnd > 0, 2 * stack.bytesInFlight < stack.cwnd,
+           videoBacklogBytes == 0, queuedDatagramBytes == 0, openBatches < 2 {
+            return false
+        }
+        return true
+    }
+
     /// Can what arrives now measure the link, for the resolution rung's
     /// capacity rules (`ScalePressure.evidenceMeasurable`)? Not while a
     /// sender holds back only under its own startup limit below the rung's
@@ -1526,6 +1563,7 @@ public final class HostEngine: @unchecked Sendable {
         case .thinLink?:
             scaleReason = "the viewer received \(Self.mbit(evidence)) while the path was queued, "
                 + "under the \(bar) bar, \(ScalePressure.thinVideoSeconds) s in a row"
+                + (transport.stackWindow.map { " (stack: \($0.bytesInFlight / 1024) KB in flight of a \($0.cwnd / 1024) KB window)" } ?? "")
         case .thinVideo?:
             scaleReason = "video drained \(Self.mbit(max(videoRate.rate, videoRate.lastLinkDrain))), "
                 + "under the \(bar) bar, \(ScalePressure.thinVideoSeconds) s in a row"
