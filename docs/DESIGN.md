@@ -1023,6 +1023,15 @@ paint. They blit without advancing `tileSeq` and are never ACKed.
     a hit, or a heavy tick after 250 ms without one, starts it over.
 - **Verification:** every destination is memcmp-verified against the ACKed
   shadow, and the sources must be settled (INV-3).
+- **Lossless scroll lease** (an A/B, `losslessScrollLease`, off by default): a
+  verified scroll explaining ≥ 70 % of the fresh damage, its residual within
+  33 ms of the tile governor's rate and VP8L's per-tick limit, holds video
+  formation off for 250 ms (each such scroll renews it), so the uncovered
+  strip ships as tiles and scrolled text stays exact. It ends on a search
+  that finds no scroll, fresh tiles deferred or a saturated tick, a residual
+  over budget, or a SCROLL_ACK skipping more than 8 tiles or failing its
+  digest; video then forms as usual. The large-fresh-churn formation (more
+  than `webpTileLimit` fresh tiles) is unaffected.
 - **Emission:**
   - SCROLL goes on **control**, with its own seq. The residual batch gets a
     strictly newer seq.

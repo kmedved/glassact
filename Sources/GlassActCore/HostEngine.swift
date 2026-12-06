@@ -84,6 +84,15 @@ public struct HostStats: Sendable {
     /// not exact on the viewer's canvas, and the exact tiles left unclaimed.
     public var selectiveFormations = 0
     public var formationTilesLeftExact = 0
+    /// The lossless scroll lease: scrolls that granted (or renewed) it, the
+    /// formations it held off, and its releases — a search that found no
+    /// scroll, residual work piling up (deferred tiles, a saturated tick, a
+    /// residual over budget), or a SCROLL_ACK needing a large repair.
+    public var scrollLeasesGranted = 0
+    public var scrollLeaseFormationsHeld = 0
+    public var scrollLeaseReleasesMiss = 0
+    public var scrollLeaseReleasesResidual = 0
+    public var scrollLeaseReleasesRepair = 0
     /// Encode ticks skipped because the viewer paused content.
     public var ticksPaused = 0
     public var keyframesSent = 0
@@ -490,6 +499,17 @@ public final class HostEngine: @unchecked Sendable {
     /// (or a new stream for a live region: a codec upgrade) claims them all.
     /// Off: every first frame claims the whole region, as before.
     public var selectiveInitialClaims = true
+    /// The lossless scroll lease (A/B, `RuntimeToggle.hostLosslessScrollLease`,
+    /// off by default): a verified scroll that explains ≥ 70 % of the fresh
+    /// damage, its residual within one or two refreshes of the tile budget,
+    /// holds video formation off for `scrollLeaseUS` (renewed by each such
+    /// scroll): the uncovered strip ships as lossless tiles and the scrolled
+    /// text stays exact, instead of the strip's ≥ 32 tiles forming the
+    /// full-screen region on the first tick. It ends — video forms on the
+    /// next tick that would form it — on a search that finds no scroll,
+    /// residual work piling up, or a SCROLL_ACK needing a large repair. Read
+    /// from the toggle when the engine is made.
+    public var losslessScrollLease = RuntimeToggle.hostLosslessScrollLease.isOn
     var regionSelectiveClaims = false
     /// The formation's claims (ascending tile indices), and the scratch its
     /// hashes go through: settled tiles to hash, their hashes, and each by
@@ -676,6 +696,11 @@ public final class HostEngine: @unchecked Sendable {
     /// heavy ticks whose probe found no verified shift, the backoff they
     /// earned, and until when the probe is skipped. When the last heavy tick
     /// was (a new burst of motion after a pause resets the backoff).
+    /// The lossless scroll lease (`HostEngine+Scroll`): until when a
+    /// verified scroll holds off video formation (0: none), and whether this
+    /// tick's search emitted one.
+    var scrollLeaseUntilUS: UInt64 = 0
+    var scrollEmittedThisTick = false
     var scroll2DMisses = 0
     var scroll2DBackoffUS: UInt64 = 0
     var scroll2DSkipUntilUS: UInt64 = 0
@@ -1692,6 +1717,9 @@ public final class HostEngine: @unchecked Sendable {
             // batches) — and motion under this capture's own dirty rects
             // can form one (`formOnSaturatedTick`, §4.6). No batch goes out
             // either way.
+            // Both batches open or the pacer backed up: residual work piles
+            // up under a lossless scroll — let video form.
+            releaseScrollLease(.residual)
             if videoNegotiated {
                 videoSaturatedTick(frame: frame, bytesPerRow: bytesPerRow,
                                    dirtyRects: dirtyRects, nowUS: nowUS)
@@ -1842,6 +1870,7 @@ public final class HostEngine: @unchecked Sendable {
         // owed tiles — a dissolve's cold repaint, governor-starved carry —
         // could re-form the region from its own repaint.
         var freshDemand = 0
+        var freshDeferred = 0
         let estimate = governor.admissionEstimate
         qualTiles.removeAll(keepingCapacity: true)
         qualHashes.removeAll(keepingCapacity: true)
@@ -1875,6 +1904,7 @@ public final class HostEngine: @unchecked Sendable {
                 let owedSpent = passBudgetStart - governorBudget
                 guard governorBudget > 0, pass == 0 || owedSpent < owedCap else {
                     governorDeferred += 1
+                    if pass == 0 { freshDeferred += 1 }
                     if exhaustedAt < 0 { exhaustedAt = idx }
                     // A deferred tile is owed a send that dirty rects may
                     // never volunteer again: capture only reports tiles whose
@@ -1905,6 +1935,9 @@ public final class HostEngine: @unchecked Sendable {
         }
         if governorDeferred > 0 { lastGovernorDeferUS = max(nowUS, 1) }
         stats.governorDeferredTiles += governorDeferred
+        // Fresh tiles the governor couldn't take: the lossless scroll's
+        // residual is piling up — video carries the motion from here.
+        if freshDeferred > 0 { releaseScrollLease(.residual) }
         let qualCount = qualTiles.count
 
         // Per-tile codec choice (§4.3 step 6): parallel per-tile payload

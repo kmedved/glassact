@@ -414,8 +414,14 @@ extension HostEngine {
             && demandCount >= Self.pinnedFormMinTiles
             && videoTickCounter - lastDissolveTick >= Self.videoReformGuardTicks
             && churningCandidateCount(atLeast: Self.pinnedFormMinTiles) {
-            formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
-            if regionActive { return }
+            if scrollLeaseHolds(nowUS: nowUS) {
+                // A verified scroll's residual fits the tile budget: the
+                // scrolled content stays exact (the lossless scroll lease).
+                stats.scrollLeaseFormationsHeld += 1
+            } else {
+                formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
+                if regionActive { return }
+            }
         }
         noteObservedHashes()
         if regionActive {

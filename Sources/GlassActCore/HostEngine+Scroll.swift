@@ -139,8 +139,58 @@ extension HostEngine {
     static let scroll2DMinBackoffUS: UInt64 = 100_000
     static let scroll2DMaxBackoffUS: UInt64 = 800_000
 
+    // MARK: Lossless scroll lease
+
+    /// How long one verified scroll holds off video formation (each verified
+    /// scroll within it renews it): a gesture's frames 16–33 ms apart keep it.
+    static let scrollLeaseUS: UInt64 = 250_000
+    /// A scroll must explain at least this share of the tiles it searched.
+    static let scrollLeaseMinExplained = 0.7
+    /// Its residual (the uncovered strip and anything else that changed)
+    /// must fit this long of the tile governor's rate, and VP8L's per-tick
+    /// limit: one refresh or two, so no tile of it ages past a frame.
+    static let scrollLeaseResidualUS = 33_000
+    /// A SCROLL_ACK that skipped more tiles than this (or failed its digest)
+    /// ends the lease: the shift isn't holding on the viewer.
+    static let scrollLeaseMaxSkipped = 8
+
+    enum ScrollLeaseRelease { case miss, residual, repair }
+
+    /// The lease holds a formation off now (`losslessScrollLease`).
+    func scrollLeaseHolds(nowUS: UInt64) -> Bool {
+        losslessScrollLease && scrollLeaseUntilUS != 0 && nowUS < scrollLeaseUntilUS
+    }
+
+    func releaseScrollLease(_ why: ScrollLeaseRelease) {
+        guard scrollLeaseUntilUS != 0 else { return }
+        scrollLeaseUntilUS = 0
+        switch why {
+        case .miss: stats.scrollLeaseReleasesMiss += 1
+        case .residual: stats.scrollLeaseReleasesResidual += 1
+        case .repair: stats.scrollLeaseReleasesRepair += 1
+        }
+    }
+
+    /// A verified scroll just shipped (`satisfied` of the `searched` fresh
+    /// tiles explained): grant or renew the lease when it explained enough
+    /// and its residual fits the budget; else end it.
+    func considerScrollLease(satisfied: Int, searched: Int, nowUS: UInt64) {
+        guard losslessScrollLease, searched > 0 else { return }
+        let residual = max(0, searched - satisfied)
+        let budget = governor.rate(rateLimit) * Self.scrollLeaseResidualUS / 1_000_000
+        let explained = Double(satisfied) / Double(searched)
+        guard explained >= Self.scrollLeaseMinExplained, residual <= Self.webpTileLimit,
+              residual * governor.admissionEstimate <= budget else {
+            releaseScrollLease(.residual)
+            return
+        }
+        scrollLeaseUntilUS = max(nowUS &+ Self.scrollLeaseUS, 1)
+        stats.scrollLeasesGranted += 1
+    }
+
     func maybeEmitScroll(frame: UnsafeRawBufferPointer, bytesPerRow: Int) {
         guard state == .running else { return }
+        scrollEmittedThisTick = false
         // Only bother on heavy ticks of fresh damage: this tick's own
         // candidates (`worklist[0..<worklistFresh]`: its dirty rects, damage
         // from skipped ticks, a full scan) whose pixels changed since they
@@ -207,6 +257,9 @@ extension HostEngine {
         }
         guard settled >= scrollMinSatisfied else { return }
         stats.scrollSearches += 1
+        // A heavy tick of fresh damage no shift explained: what moves isn't
+        // a scroll (any more) — video may carry it.
+        defer { if !scrollEmittedThisTick { releaseScrollLease(.miss) } }
 
         let shadowBase = shadow.baseAddress!
         let frameBase = frame.baseAddress!
@@ -685,6 +738,8 @@ extension HostEngine {
         emitScroll(dx: dx, dy: dy, rectX: minX, rectY: minY,
                    rectW: maxX - minX, rectH: maxY - minY,
                    satisfiedCount: satisfiedCount, frame: frame, bytesPerRow: bytesPerRow)
+        scrollEmittedThisTick = true
+        considerScrollLease(satisfied: satisfiedCount, searched: qualifyCount, nowUS: lastEncodeNowUS)
         return true
     }
 
@@ -738,6 +793,8 @@ extension HostEngine {
         }
         for s in skipped where Int(s) < grid.count { skippedMark[Int(s)] = false }
         scrollMarksPool.append(scroll.marks)
+        // A large repair: the shift isn't holding on the viewer — video.
+        if expected != digest || skipped.count > Self.scrollLeaseMaxSkipped { releaseScrollLease(.repair) }
         if expected != digest {
             stats.scrollDigestRepairs += 1
             for tr in tr0...tr1 {

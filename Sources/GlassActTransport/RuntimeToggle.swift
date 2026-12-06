@@ -53,6 +53,11 @@ public struct RuntimeToggle: Sendable, Equatable {
                                                            environmentVariable: "GLASSACT_HOST_HOT_TILE_FAST_CODEC",
                                                            defaultOn: true)
 
+    /// The lossless scroll lease (`HostEngine.losslessScrollLease`): a verified scroll whose residual fits
+    /// the tile budget holds off video, so scrolled text stays exact.
+    public static let hostLosslessScrollLease = RuntimeToggle(defaultsKey: "glassact.host.losslessScrollLease",
+                                                              environmentVariable: "GLASSACT_HOST_LOSSLESS_SCROLL_LEASE")
+
     /// The Host's gateway keep-awake (`GatewayKeepAwake`, role host).
     public static let hostGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.host.gatewayKeepAwake",
                                                            environmentVariable: "GLASSACT_HOST_GATEWAY_KEEP_AWAKE")
