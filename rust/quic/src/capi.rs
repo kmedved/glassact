@@ -64,7 +64,8 @@ pub struct GqPathStats {
     pub bandwidth: u64,
     pub cwnd: u64,
     pub bytes_in_flight: u64,
-    /// Packets declared lost (cumulative).
+    /// In-flight packets (carrying data) declared lost, cumulative; lost ACK-only packets aren't
+    /// counted.
     pub lost_packets: u64,
     pub packets_sent: u64,
 }

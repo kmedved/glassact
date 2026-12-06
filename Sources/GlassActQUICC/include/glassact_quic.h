@@ -71,7 +71,7 @@ typedef struct {
     uint64_t bandwidth;       ///< the congestion controller's bandwidth estimate (0 before one)
     uint64_t cwnd;
     uint64_t bytes_in_flight;
-    uint64_t lost_packets;    ///< cumulative
+    uint64_t lost_packets;    ///< cumulative; in-flight (data-carrying) packets only
     uint64_t packets_sent;    ///< cumulative
 } gq_path_stats_t;
 

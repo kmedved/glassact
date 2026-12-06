@@ -730,6 +730,9 @@ pub struct Recovery<C> {
     pub max_ack_delay: u64,
     pub handshake_confirmed: bool,
     pub cc: C,
+    /// In-flight packets (`size > 0`) declared lost. A lost ACK-only packet carries no data and
+    /// makes no loss event (§B.8), so it isn't counted: the Host reads this count as the stack's
+    /// own loss (`stackLostPackets`), and a counted one cut the pace and the tile governor.
     pub lost_packets: u64,
     delivered: u64,
     delivered_time: u64,
@@ -1009,11 +1012,11 @@ impl<C: Controller> Recovery<C> {
                 if p.ack_eliciting {
                     sp.ack_eliciting_in_flight -= 1;
                 }
-                self.lost_packets += 1;
                 self.cc.on_lost(&p);
                 if p.size > 0 {
                     // Only in-flight packets make a loss event (§B.8); a lost ACK-only packet doesn't.
                     lost_largest_time = Some(p.time);
+                    self.lost_packets += 1;
                 }
                 ev.lost(space, &p);
             } else {
@@ -1449,5 +1452,46 @@ mod delivery_rate_tests {
         let p = SentPacket::new(0, 0, MDS as u32, true);
         let extra = rec.aggregate(ten_hours, (0, rec.delivered), 10_000_000_000, &p);
         assert_eq!((extra, rec.agg_start, rec.agg_acked), (0, ten_hours, 0));
+    }
+
+    /// Every packet declared lost, as the connection hears of it.
+    #[derive(Default)]
+    struct LostLog(Vec<u64>);
+
+    impl Events for LostLog {
+        fn acked(&mut self, _space: Space, _p: &SentPacket) {}
+        fn lost(&mut self, _space: Space, p: &SentPacket) {
+            self.0.push(p.pn);
+        }
+    }
+
+    /// `lost_packets` (the Host's `stackLostPackets`) counts lost packets that carried data, never
+    /// a lost ACK-only one: those are no loss event (§B.8), and counted, one dropped on Wi-Fi read
+    /// as the stack's own loss and cut the pace and the tile governor (Wave 3's corroboration).
+    /// The connection still hears of every loss, ACK-only ones included.
+    #[test]
+    fn a_lost_ack_only_packet_isnt_counted_lost() {
+        let mut rec = Recovery::new(DeliveryRate::new(MDS), 25_000);
+        let sent_at = 1_000;
+        // 0, 2: ACK-only (no ack-eliciting frames: sent with size 0); 1, 3: data; 4–6: data, recent.
+        for pn in 0..7u64 {
+            let ack_only = pn == 0 || pn == 2;
+            let time = if pn >= 4 { 100_000 } else { sent_at };
+            let p = if ack_only {
+                SentPacket::new(pn, time, 0, false)
+            } else {
+                SentPacket::new(pn, time, MDS as u32, true)
+            };
+            rec.on_sent(Space::App, p);
+        }
+        let in_flight = rec.bytes_in_flight;
+        assert_eq!(in_flight, 5 * MDS, "ACK-only packets aren't in flight");
+        // Packet 6 acknowledged: 0–3 are 3 or more numbers behind it (packet threshold).
+        rec.spaces[Space::App as usize].largest_acked = Some(6);
+        let mut log = LostLog::default();
+        rec.detect_lost(Space::App, 100_000, &mut log);
+        assert_eq!(log.0, vec![0, 1, 2, 3], "every one is reported lost");
+        assert_eq!(rec.lost_packets, 2, "only the two that carried data are counted");
+        assert_eq!(rec.bytes_in_flight, in_flight - 2 * MDS);
     }
 }
