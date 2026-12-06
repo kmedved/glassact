@@ -2938,6 +2938,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             line += " · tiles \(tiles)"
             if refs > 0 { line += " · cache-refs \(refs)" }
             if scrolls > 0 { line += " · scrolls \(scrolls)" }
+            // Shift searches on heavy ticks of fresh damage, the 2-D probes
+            // among them, and probes its miss backoff skipped (§4.8).
+            let searches = s.scrollSearches - p.scrollSearches
+            if searches > 0 {
+                line += " · scroll-search \(searches) (2d \(s.scroll2DProbes - p.scroll2DProbes),"
+                    + " backoff \(s.scroll2DBackoffSkips - p.scroll2DBackoffSkips))"
+            }
             if dropped > 0 { line += " · capture-drops \(dropped)" }
             let qdown = s.qualityDowngrades - p.qualityDowngrades
             let qup = s.qualityUpgrades - p.qualityUpgrades
@@ -2985,6 +2992,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 line += String(format: " · qpace %.2f MB/s burst %d KB · qbw %.2f MB/s · cwnd %d KB · inflight %d KB · qloss %d/%d (%.1f%%)",
                                Double(q.pacingRate) / 1e6, q.pacingBurst / 1024, Double(q.bandwidth) / 1e6,
                                q.cwnd / 1024, q.bytesInFlight / 1024, lost, sent, lossPct)
+                // Sends the UDP socket refused since the last line (each a
+                // packet the stack will think the path lost).
+                let e = q.sendErrors, pe = prev?.sendErrors ?? UDPSendErrors()
+                if e.total > pe.total {
+                    line += " · send-err EAGAIN \(e.wouldBlock - pe.wouldBlock) ENOBUFS \(e.noBuffers - pe.noBuffers)"
+                        + " other \(e.other - pe.other) (errno \(e.lastErrno))"
+                }
                 telePrevPath = q
             }
             // The link as the viewer reports it (RECEIVED, §4.9): the most
@@ -3015,6 +3029,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     ? Double(s.videoEncodeUSSum &- p.videoEncodeUSSum) / Double(encoded) / 1000 : 0
                 line += String(format: " · vfull %d · venc %.1f ms",
                                s.videoEncoderFullSkips - p.videoEncoderFullSkips, encodeMS)
+                // Capture → handed to the transport, per frame: the Host's
+                // share of glass-to-glass (capture wait, extract, encode).
+                let aged = s.videoFrameAgeCount - p.videoFrameAgeCount
+                if aged > 0 {
+                    line += String(format: " · vage %.1f ms",
+                                   Double(s.videoFrameAgeUSSum &- p.videoFrameAgeUSSum) / Double(aged) / 1000)
+                }
             }
             line += " · " + changeHotspots.summaryAndReset()
             onStatus(line)

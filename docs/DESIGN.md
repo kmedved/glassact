@@ -595,10 +595,13 @@ side.
 **Formation:**
 - A full-screen region forms on the very first tick (the cold start, §4.3).
 - After that it forms when both demand and genuinely churning candidates are
-  ≥ 32 tiles, at least 3 ticks after a dissolve. *Churning* means the hash
-  changed since the tile's last observation (`lastObservedHash`), not merely
-  that it differs from `ackedHash`: a dissolve repaint's cold tiles stay
-  un-ACKed for a round trip and must not re-form the region.
+  ≥ 32 tiles, at least 3 ticks after a dissolve. Both count the tick's fresh
+  candidates only (its dirty rects, damage from skipped ticks, a full scan),
+  never owed tiles (repaint, carry): debt isn't motion. *Churning* means the
+  hash changed since the tile's last observation (`lastObservedHash`), not
+  merely that it differs from `ackedHash`: a dissolve repaint's cold tiles
+  stay un-ACKed for a round trip and must not re-form the region. A tile
+  never observed isn't churn, as on a skipped tick below.
 - An INV-4-skipped tick forms one by the same rule, on a bounded look
   (`formOnSaturatedTick`): it hashes only the tiles under its own dirty rects
   — at most 256, sampled evenly, ≥ 32 of those sampled must churn — and
@@ -1001,10 +1004,16 @@ paint. They blit without advancing `tileSeq` and are never ACKed.
 ### 4.8 Scroll, cache and DELTA
 
 **SCROLL** (`HostEngine+Scroll`):
-- **Detection** runs on heavy ticks only, over the churn bbox:
+- **Detection** runs on heavy ticks of fresh damage only: ≥ 64 of the tick's
+  own candidates (never owed tiles) that qualify *and* changed since their
+  last observation (`lastObservedHash`, kept for lossless-only peers too).
+  It searches the bbox of those tiles, and only when the bbox holds a
+  scroll's minimum of settled tiles to verify against:
   - vertical: row-signature votes;
   - horizontal: column signatures;
-  - 2-D drag: a 128×128 anchor probe, ±640 px.
+  - 2-D drag: a 128×128 anchor probe, ±640 px. Not while a region is
+    active. Three misses in a row back it off (100 ms, doubling to 800 ms);
+    a hit, or a heavy tick after 250 ms without one, starts it over.
 - **Verification:** every destination is memcmp-verified against the ACKed
   shadow, and the sources must be settled (INV-3).
 - **Emission:**

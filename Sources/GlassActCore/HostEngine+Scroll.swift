@@ -130,20 +130,49 @@ extension HostEngine {
         return state.finalize()
     }
 
+    /// A heavy tick this long after the last one starts a new burst of
+    /// motion: the 2-D probe's miss backoff starts over.
+    static let scrollBurstGapUS: UInt64 = 250_000
+    /// Consecutive 2-D misses before the probe backs off, and the backoff's
+    /// bounds (it doubles per further miss, up to the cap).
+    static let scroll2DMissesBeforeBackoff = 3
+    static let scroll2DMinBackoffUS: UInt64 = 100_000
+    static let scroll2DMaxBackoffUS: UInt64 = 800_000
+
     func maybeEmitScroll(frame: UnsafeRawBufferPointer, bytesPerRow: Int) {
         guard state == .running else { return }
-        // Only bother on heavy ticks.
+        // Only bother on heavy ticks of fresh damage: this tick's own
+        // candidates (`worklist[0..<worklistFresh]`: its dirty rects, damage
+        // from skipped ticks, a full scan) whose pixels changed since they
+        // were last observed. Owed tiles (repaint, carry) qualify for as long
+        // as they're owed — a dissolve's cold repaint for its whole ACK round
+        // trip, a governor-starved tile for seconds — and so do fresh ones
+        // that didn't change (inside a coalesced rect): counted, a still
+        // screen with 64 owed tiles searched for a shift on every tick (live,
+        // 2026-12-06: 65 % of `encodeTick`, `probe2DShift`'s memmem and the
+        // row signatures, on an idle 4K desktop). A shift moves pixels, so
+        // the tiles it explains changed this tick. (A tile never observed
+        // has no baseline: its damage counts.)
         for i in 0..<scrollQualified.count { scrollQualified[i] = false }
         var qualifyCount = 0
-        for i in 0..<worklist.count {
+        for i in 0..<worklistFresh {
             let idx = Int(worklist[i])
             let h = hashResults[i]
-            if ledger.qualifies(idx, hash: h) {
+            if h != lastObservedHash[idx] && ledger.qualifies(idx, hash: h) {
                 scrollQualified[idx] = true
                 qualifyCount += 1
             }
         }
         guard qualifyCount >= scrollMinQualified else { return }
+        let nowUS = lastEncodeNowUS
+        if lastHeavyScrollTickUS == 0 || nowUS &- lastHeavyScrollTickUS >= Self.scrollBurstGapUS {
+            // A new burst of motion: an earlier one's misses (an animation
+            // no shift explains) don't delay this one's drag.
+            scroll2DMisses = 0
+            scroll2DBackoffUS = 0
+            scroll2DSkipUntilUS = 0
+        }
+        lastHeavyScrollTickUS = max(nowUS, 1)
 
         // Scope detection to the churn bounding box: terminal/window scrolls
         // — measured at 95 % of the typing trace's bytes — move a sub-rect,
@@ -166,6 +195,18 @@ extension HostEngine {
         let by1 = min((br1 + 1) * ts, height)
         let bw = bx1 - bx0
         let bh = by1 - by0
+        // Verification promotes only from settled shadow tiles: a box with
+        // fewer than a scroll's minimum of them (a cold start, a dissolve's
+        // repaint still in flight) can't verify one, so it isn't searched.
+        var settled = 0
+        search: for row in br0...br1 {
+            for col in bc0...bc1 where ledger.isSettled(row * grid.cols + col) {
+                settled += 1
+                if settled >= scrollMinSatisfied { break search }
+            }
+        }
+        guard settled >= scrollMinSatisfied else { return }
+        stats.scrollSearches += 1
 
         let shadowBase = shadow.baseAddress!
         let frameBase = frame.baseAddress!
@@ -237,10 +278,22 @@ extension HostEngine {
         if dx != 0 || dy != 0 {
             if verifyAndEmitScroll(dx: dx, dy: dy, qualifyCount: qualifyCount,
                                    frame: frame, bytesPerRow: bytesPerRow) {
+                noteScrollHit()
                 return
             }
         }
         guard bw >= 192, bh >= 192 else { return }
+        // No 2-D search while a region's video carries the motion (a scroll
+        // overlapping it can't ship, `verifyAndEmitScroll`), nor while the
+        // probe backs off a run of misses: heavy motion no shift explains (an
+        // animation, video in a page) otherwise pays the probe's memmem scan
+        // on every tick of it.
+        guard !regionActive else { return }
+        if nowUS < scroll2DSkipUntilUS {
+            stats.scroll2DBackoffSkips += 1
+            return
+        }
+        stats.scroll2DProbes += 1
         let probeStart = glassactDragDebug ? DispatchTime.now().uptimeNanoseconds : 0
         defer {
             if glassactDragDebug {
@@ -257,9 +310,22 @@ extension HostEngine {
             if verifyAndEmitScroll(dx: candidate.dx, dy: candidate.dy,
                                    qualifyCount: qualifyCount, relaxed: true,
                                    frame: frame, bytesPerRow: bytesPerRow) {
+                noteScrollHit()
                 return
             }
         }
+        scroll2DMisses += 1
+        if scroll2DMisses >= Self.scroll2DMissesBeforeBackoff {
+            scroll2DBackoffUS = min(Self.scroll2DMaxBackoffUS, max(Self.scroll2DMinBackoffUS, scroll2DBackoffUS * 2))
+            scroll2DSkipUntilUS = nowUS &+ scroll2DBackoffUS
+        }
+    }
+
+    /// A shift verified and shipped: the 2-D probe's backoff starts over.
+    private func noteScrollHit() {
+        scroll2DMisses = 0
+        scroll2DBackoffUS = 0
+        scroll2DSkipUntilUS = 0
     }
 
     /// The winning 1-D shift in `votes` (indexed by shift + scrollMaxDy, for

@@ -22,4 +22,16 @@ import Testing
         #expect(line.hasPrefix("rx_mbps=10.0 rx_bytes=2500000"))
         #expect(line.contains("records_applied=7") && line.contains("video_frames=120") && line.contains("malformed=0"))
     }
+
+    /// Present gaps count within a run of presents only: a pause longer than
+    /// `activeGapUS` is a still screen, not a late frame.
+    @Test func presentGapsWithinARunOnly() {
+        var t = PresentGapTracker()
+        #expect(t.note(nowUS: 1_000_000) == nil, "the first present has no gap")
+        #expect(t.note(nowUS: 1_016_667) == 16_667)
+        #expect(t.note(nowUS: 1_100_000) == 83_333, "a late frame is a gap")
+        #expect(t.note(nowUS: 3_000_000) == nil, "a pause starts a new run")
+        #expect(t.note(nowUS: 3_016_000) == 16_000)
+        #expect(t.note(nowUS: 3_016_000) == nil, "no time passed")
+    }
 }

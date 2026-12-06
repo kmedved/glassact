@@ -142,4 +142,47 @@ import GlassActTestSupport
         #expect(h.host.activeVideoRegionCount == 0)
         #expect(h.canvasMatchesFrame(), "a tile stranded after the dissolve")
     }
+
+    /// Scroll detection reads fresh damage only (`maybeEmitScroll`): a
+    /// scroll whose frames were skipped — INV-4-dropped on a slow path
+    /// (both batch slots open), or superseded before the engine saw them,
+    /// their rects folded into the next capture's as the app does — still
+    /// converges byte-exact, by ops and tiles, under explicit rects alone.
+    @Test func aScrollAcrossSkippedFramesConvergesUnderRectsAlone() {
+        var faults = FaultConfig()
+        faults.latencyMinUS = 60_000
+        faults.latencyMaxUS = 90_000
+        faults.seed = 2121
+        var rng = SplitMix64(seed: 2121)
+        let side = 640
+        let h = Harness(width: side, height: side, faults: faults)
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()
+        #expect(h.settle(maxSimMS: 120_000), "setup: the cold start settles")
+        h.encodeFrame(dirtyRects: [])
+        h.run(untilUS: h.now + 16_000)
+
+        // A window's content scrolls up 24 px a frame (not tile-aligned),
+        // new rows below; every third frame is superseded.
+        let win = DirtyRect(x: 64, y: 64, width: 448, height: 512)
+        let dropped = h.host.stats.batchesDropped
+        for frame in 0..<36 {
+            var next = h.frame.bytes
+            let dy = 24
+            for row in win.y..<(win.y + win.height - dy) {
+                let dst = (row * side + win.x) * 4, src = ((row + dy) * side + win.x) * 4
+                next.replaceSubrange(dst..<(dst + win.width * 4), with: h.frame.bytes[src..<(src + win.width * 4)])
+            }
+            h.frame.bytes = next
+            h.frame.fillRect(x: win.x, y: win.y + win.height - dy, w: win.width, h: dy, &rng)
+            if frame % 3 != 2 { h.encodeFrame(dirtyRects: [win]) } // (superseded: its rect is the next one's)
+            h.run(untilUS: h.now + 16_000)
+        }
+        #expect(h.host.stats.batchesDropped > dropped, "the slow path must skip ticks for this test to mean anything")
+        for _ in 0..<400 { // still: captures that report nothing changed
+            h.encodeFrame(dirtyRects: [])
+            h.run(untilUS: h.now + 16_000)
+        }
+        #expect(h.canvasMatchesFrame(), "a scrolled tile stranded")
+    }
 }

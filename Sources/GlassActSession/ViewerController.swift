@@ -113,6 +113,9 @@ public final class ViewerController: @unchecked Sendable {
     private var telemetryG2G: [UInt64] = []
     private var telemetryBlits: [UInt64] = []
     private var telemetryFlipDelays: [UInt64] = []
+    /// Present-to-present gaps within runs of presents (`PresentGapTracker`).
+    private var telemetryPresentGaps: [UInt64] = []
+    private var presentGaps = PresentGapTracker()
     private var telemetryPrevStats: ViewerStats?
     private var g2gLock = NSLock()
     private var lastG2GPrint = Date()
@@ -804,10 +807,14 @@ public final class ViewerController: @unchecked Sendable {
 
     // MARK: - Session log telemetry (main thread)
 
-    /// Main thread: a landed present — its blit cost and blit→flip delay.
+    /// Main thread: a landed present — its blit cost and blit→flip delay,
+    /// and the gap since the previous present (judder, `present_gap`).
     public func recordPresent(blitUS: UInt64, flipDelayUS: UInt64) {
         telemetryBlits.append(blitUS)
         telemetryFlipDelays.append(flipDelayUS)
+        if let gap = presentGaps.note(nowUS: SurfacePresenter.uptimeUS()) {
+            telemetryPresentGaps.append(gap)
+        }
     }
 
     private func startTelemetry() {
@@ -854,14 +861,16 @@ public final class ViewerController: @unchecked Sendable {
         let g2g = LatencySummary(telemetryG2G)?.fields("g2g") ?? "g2g_n=0"
         let blit = LatencySummary(telemetryBlits)?.fields("blit") ?? "blit_n=0"
         let flip = LatencySummary(telemetryFlipDelays)?.fields("blit_to_flip") ?? "blit_to_flip_n=0"
+        let gaps = LatencySummary(telemetryPresentGaps)?.fields("present_gap") ?? "present_gap_n=0"
         let stall = String(format: "main_stall_max_ms=%.1f main_stalls_50ms=%d main_stalls_250ms=%d",
                            Double(telemetryStallMaxUS) / 1000, telemetryStalls50, telemetryStalls250)
         let presents = telemetryBlits.count
         telemetryG2G.removeAll(keepingCapacity: true)
         telemetryBlits.removeAll(keepingCapacity: true)
         telemetryFlipDelays.removeAll(keepingCapacity: true)
+        telemetryPresentGaps.removeAll(keepingCapacity: true)
         telemetryStallMaxUS = 0; telemetryStalls50 = 0; telemetryStalls250 = 0
-        let local = "presents=\(presents) \(g2g) \(blit) \(flip) \(stall)"
+        let local = "presents=\(presents) \(g2g) \(blit) \(flip) \(gaps) \(stall)"
             + " occluded=\(occluded ? 1 : 0) paused=\(pausedNow ? 1 : 0) presented_scale_pct=\(lastSentScalePct)"
         let previous = telemetryPrevStats
         queue.async { [weak self] in

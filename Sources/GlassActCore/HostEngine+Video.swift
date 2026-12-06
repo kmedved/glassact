@@ -396,10 +396,11 @@ extension HostEngine {
         noteObservedHashes()
     }
 
-    /// `demandCount`: tiles that wanted to send this tick, admitted or
-    /// deferred by the governor. Formation keys on it — gated on admitted
-    /// tiles alone, a thin (or just-starting) link's small budget would keep
-    /// big motion off video, the cheaper path exactly there.
+    /// `demandCount`: this tick's fresh tiles (its own damage, not owed
+    /// tiles) that wanted to send, admitted or deferred by the governor.
+    /// Formation keys on it — gated on admitted tiles alone, a thin (or
+    /// just-starting) link's small budget would keep big motion off video,
+    /// the cheaper path exactly there.
     func videoPhase(frame: UnsafeRawBufferPointer, bytesPerRow: Int,
                     dirtyRects: [DirtyRect]?, demandCount: Int, nowUS: UInt64) {
         videoTickCounter += 1
@@ -432,16 +433,25 @@ extension HostEngine {
     /// a fraction of a millisecond): a full-screen rect at 5K is 3,600.
     static let saturatedFormHashCap = 256
 
-    /// True when at least `threshold` of this tick's candidates actually
-    /// changed since their last observation (and differ from the ACKed
-    /// copy). Must run before `noteObservedHashes` refreshes
-    /// `lastObservedHash`.
+    /// True when at least `threshold` of this tick's fresh candidates
+    /// actually changed since their last observation (and differ from the
+    /// ACKed copy). Must run before `noteObservedHashes` refreshes
+    /// `lastObservedHash`. Owed tiles (repaint, carry) aren't fresh, and a
+    /// tile never observed has no baseline to have changed from — the rule
+    /// the saturated tick (`formOnSaturatedTick`) and large fresh churn
+    /// (`encodeTick`) already use. Counted, owed tiles never observed (a
+    /// tick that forms returns before observing; a dissolve leaves tiles it
+    /// can't reveal unknown) formed the region on a still screen whenever a
+    /// coalesced rect or a full scan swept over them
+    /// (`ScrollSearchGateTests.neverObservedOwedTilesDontFormVideo`). The
+    /// cost: motion on tiles never observed forms a tick later.
     func churningCandidateCount(atLeast threshold: Int) -> Bool {
         var churning = 0
-        for i in 0..<worklist.count {
+        for i in 0..<worklistFresh {
             let idx = Int(worklist[i])
             let h = hashResults[i]
-            if h != lastObservedHash[idx] && h != ledger[idx].ackedHash {
+            let seen = lastObservedHash[idx]
+            if seen != 0 && h != seen && h != ledger[idx].ackedHash {
                 churning += 1
                 if churning >= threshold { return true }
             }
@@ -1051,7 +1061,9 @@ extension HostEngine {
             stats.videoEncoderFullSkips += 1
             return false
         }
-        regionSubmitUS[(regionSubmitHead + regionFramesPending) % Self.videoPendingFramesCap] = clock?() ?? 0
+        let slot = (regionSubmitHead + regionFramesPending) % Self.videoPendingFramesCap
+        regionSubmitUS[slot] = clock?() ?? 0
+        regionCaptureUS[slot] = currentCaptureUS
         if regionFramesPending == 0 { regionPendingSinceUS = max(lastEncodeNowUS, 1) }
         regionFramesPending += 1
         if stats.videoFramesSent == 0 && firstVideoSubmitUS == 0 {
@@ -1239,10 +1251,17 @@ extension HostEngine {
     /// The generation guard drops async stragglers from a dissolved session.
     func videoEncoderDelivered(generation: UInt32, data: [UInt8], sync: Bool, config: [UInt8]?) {
         guard regionActive, generation == regionGeneration else { return }
+        // The capture this frame shows (its submit's); with none pending (a
+        // delivery the ring didn't count), the newest.
+        var frameCaptureUS = currentCaptureUS
+        var frameSubmitUS: UInt64 = 0
+        let encodedUS = clock?() ?? 0
         if regionFramesPending > 0 {
             regionFramesPending -= 1
-            if let clock {
-                stats.videoEncodeUSSum &+= clock() &- regionSubmitUS[regionSubmitHead]
+            frameCaptureUS = regionCaptureUS[regionSubmitHead]
+            frameSubmitUS = regionSubmitUS[regionSubmitHead]
+            if clock != nil {
+                stats.videoEncodeUSSum &+= encodedUS &- frameSubmitUS
                 stats.videoEncodeCount += 1
             }
             regionSubmitHead = (regionSubmitHead + 1) % Self.videoPendingFramesCap
@@ -1316,11 +1335,18 @@ extension HostEngine {
         if let claimed { recycleClaims(claimed) }
         guard sendVideoMessage(.frame(region: 0, generation: regionGeneration,
                                       seq: regionFrameSeq, sync: sync,
-                                      captureUS: currentCaptureUS, claims: claims, data: data)) else {
+                                      captureUS: frameCaptureUS, claims: claims, data: data)) else {
             // A frame too big for the wire can't be skipped either: every
             // later frame predicts from it. Fall back to lossless tiles.
             dissolveRegion()
             return
+        }
+        let handedUS = clock?() ?? 0
+        lastVideoFrameStages = VideoFrameStages(captureUS: frameCaptureUS, submitUS: frameSubmitUS,
+                                                encodedUS: encodedUS, handedUS: handedUS)
+        if handedUS != 0, frameCaptureUS != 0, handedUS >= frameCaptureUS {
+            stats.videoFrameAgeUSSum &+= handedUS - frameCaptureUS
+            stats.videoFrameAgeCount += 1
         }
         stats.videoFramesSent += 1
         noteUpdateSent(nowUS: clock?() ?? lastEncodeNowUS)
@@ -1549,5 +1575,23 @@ extension HostEngine {
             let src = frame.baseAddress!.advanced(by: (r.y + row) * bytesPerRow + r.x * 4)
             buf.baseAddress!.advanced(by: row * rowBytes).copyMemory(from: src, byteCount: rowBytes)
         }
+    }
+}
+
+/// One video frame's way through the Host (engine clock, µs; 0 unknown):
+/// the capture it shows, when it went to the encoder, when the encoder
+/// returned it, and when it was handed to the transport. Its departure onto
+/// the wire is the stack's pacer's, not seen here.
+public struct VideoFrameStages: Sendable, Equatable {
+    public var captureUS: UInt64 = 0
+    public var submitUS: UInt64 = 0
+    public var encodedUS: UInt64 = 0
+    public var handedUS: UInt64 = 0
+
+    public init(captureUS: UInt64 = 0, submitUS: UInt64 = 0, encodedUS: UInt64 = 0, handedUS: UInt64 = 0) {
+        self.captureUS = captureUS
+        self.submitUS = submitUS
+        self.encodedUS = encodedUS
+        self.handedUS = handedUS
     }
 }

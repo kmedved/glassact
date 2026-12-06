@@ -67,6 +67,16 @@ public struct HostStats: Sendable {
     /// virtual-time rigs record 0), and how many.
     public var videoEncodeUSSum: UInt64 = 0
     public var videoEncodeCount = 0
+    /// Capture → handed to the transport, per video frame, summed (with
+    /// `clock`, in the capture stamps' clock; 0 where a rig's stamps can't
+    /// be compared), and how many: the Host's share of glass-to-glass.
+    public var videoFrameAgeUSSum: UInt64 = 0
+    public var videoFrameAgeCount = 0
+    /// Scroll detection (§4.8): heavy ticks searched for a shift, 2-D probe
+    /// searches run, and 2-D searches skipped by the miss backoff.
+    public var scrollSearches = 0
+    public var scroll2DProbes = 0
+    public var scroll2DBackoffSkips = 0
     /// Tiles a dissolve revealed for free (unchanged under the video)
     /// instead of repainting.
     public var overlayTilesRevealed = 0
@@ -405,7 +415,16 @@ public final class HostEngine: @unchecked Sendable {
     /// Submit times of the frames in flight, oldest at `regionSubmitHead`
     /// (deliveries come back in order). Fixed size: no allocation per frame.
     var regionSubmitUS = [UInt64](repeating: 0, count: HostEngine.videoPendingFramesCap)
+    /// The capture each of those frames shows (`currentCaptureUS` at its
+    /// submit), the same ring: an encode delivered after a newer tick began
+    /// is stamped with its own capture, not the newer one (which read
+    /// encode-straddled frames as up to a tick younger on the Viewer's g2g).
+    var regionCaptureUS = [UInt64](repeating: 0, count: HostEngine.videoPendingFramesCap)
     var regionSubmitHead = 0
+    /// The last delivered frame's stages (telemetry): its capture, submit,
+    /// encoder return and hand-off to the transport (engine clock; 0 unknown).
+    /// When it leaves the wire is the stack's pacer's (not seen here).
+    public internal(set) var lastVideoFrameStages = VideoFrameStages()
     /// Whether the link has room for AV1, judged once a second.
     var linkRoom = LinkRoomPolicy()
     /// The encoder `videoPTSGapCapUS` was last applied to, and what it was.
@@ -617,6 +636,14 @@ public final class HostEngine: @unchecked Sendable {
     var retention: [UnsafeMutableRawBufferPointer] = []
     var scrollSatisfied = ContiguousArray<Bool>()
     var scrollQualified = ContiguousArray<Bool>()
+    /// The 2-D probe's miss backoff (§4.8, `maybeEmitScroll`): consecutive
+    /// heavy ticks whose probe found no verified shift, the backoff they
+    /// earned, and until when the probe is skipped. When the last heavy tick
+    /// was (a new burst of motion after a pause resets the backoff).
+    var scroll2DMisses = 0
+    var scroll2DBackoffUS: UInt64 = 0
+    var scroll2DSkipUntilUS: UInt64 = 0
+    var lastHeavyScrollTickUS: UInt64 = 0
     struct RecentScroll {
         var frameSeq: UInt32
         var dx: Int
@@ -1733,6 +1760,12 @@ public final class HostEngine: @unchecked Sendable {
         stats.encodeDutyPercent = Int((governor.encodeDuty ?? 0) * 100)
         var governorBudget = governor.tokens
         var governorDeferred = 0
+        // This tick's fresh tiles that wanted to send, admitted or deferred:
+        // video formation's demand (`videoPhase`). Owed tiles (pass 1: a
+        // repaint, a carry) are debt, not motion: counted, a still screen's
+        // owed tiles — a dissolve's cold repaint, governor-starved carry —
+        // could re-form the region from its own repaint.
+        var freshDemand = 0
         let estimate = governor.admissionEstimate
         qualTiles.removeAll(keepingCapacity: true)
         qualHashes.removeAll(keepingCapacity: true)
@@ -1762,6 +1795,7 @@ public final class HostEngine: @unchecked Sendable {
             let idx = Int(worklist[i])
             let h = hashResults[i]
             if ledger.qualifies(idx, hash: h) {
+                if pass == 0 { freshDemand += 1 }
                 let owedSpent = passBudgetStart - governorBudget
                 guard governorBudget > 0, pass == 0 || owedSpent < owedCap else {
                     governorDeferred += 1
@@ -1984,7 +2018,11 @@ public final class HostEngine: @unchecked Sendable {
         // all, only encoder frames on the video stream.
         if videoNegotiated {
             videoPhase(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects,
-                       demandCount: qualCount + governorDeferred, nowUS: nowUS)
+                       demandCount: freshDemand, nowUS: nowUS)
+        } else {
+            // A lossless-only peer keeps the same observations: scroll
+            // detection keys on fresh damage (`maybeEmitScroll`).
+            noteObservedHashes()
         }
 
         stats.lastTickQualifiedTiles = qualified + governorDeferred + capDeferred

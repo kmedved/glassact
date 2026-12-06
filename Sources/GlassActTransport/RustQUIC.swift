@@ -316,6 +316,11 @@ final class UDPSocket: @unchecked Sendable {
     private var started = false
     private var closed = false
     private let connected: Bool
+    /// Sends the kernel refused (`send`/`sendto` < 0), by kind. Nothing is
+    /// retried here (QUIC's loss recovery repairs a dropped packet), but a
+    /// steady count says the socket buffer or the interface queue overflowed
+    /// (`ENOBUFS`, `EAGAIN`) or the route went away (other: `errno` kept).
+    private(set) var sendErrors = UDPSendErrors()
 
     /// Connected client sockets receive packets without per-packet sockaddr copies.
     var onPacket: ((UnsafeMutablePointer<UInt8>, Int, UInt64) -> Void)?
@@ -469,16 +474,18 @@ final class UDPSocket: @unchecked Sendable {
 
     func send(_ bytes: UnsafePointer<UInt8>, count: Int, toAddress destination: inout UDPAddress) {
         guard !closed, count > 0 else { return }
+        let sent: Int
         if connected {
-            _ = Darwin.send(fd, bytes, count, 0)
+            sent = Darwin.send(fd, bytes, count, 0)
         } else {
             let len = destination.length
-            _ = withUnsafePointer(to: &destination.storage) { ptr in
+            sent = withUnsafePointer(to: &destination.storage) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                     Darwin.sendto(fd, bytes, count, 0, sa, len)
                 }
             }
         }
+        if sent < 0 { sendErrors.note(errno) }
     }
 
     private func drainReadable() {
@@ -568,7 +575,33 @@ extension UDPSocket: PacketTransport {
 
     func send(_ bytes: UnsafePointer<UInt8>, count: Int) {
         guard !closed, count > 0, connected else { return }
-        _ = Darwin.send(fd, bytes, count, 0)
+        if Darwin.send(fd, bytes, count, 0) < 0 { sendErrors.note(errno) }
+    }
+}
+
+/// A UDP socket's refused sends (`UDPSocket.sendErrors`), cumulative.
+public struct UDPSendErrors: Sendable, Equatable {
+    /// `EAGAIN` / `EWOULDBLOCK`: the socket's send buffer was full.
+    public var wouldBlock = 0
+    /// `ENOBUFS`: the interface's output queue (or the kernel's buffers) was full.
+    public var noBuffers = 0
+    /// Anything else (no route, the interface went down, …).
+    public var other = 0
+    /// The latest refusal's `errno` (0: none yet).
+    public var lastErrno: Int32 = 0
+
+    public init() {}
+
+    public var total: Int { wouldBlock + noBuffers + other }
+
+    /// Counts one refused send by its `errno`.
+    public mutating func note(_ code: Int32) {
+        switch code {
+        case EAGAIN: wouldBlock += 1 // (EWOULDBLOCK is EAGAIN on Darwin)
+        case ENOBUFS: noBuffers += 1
+        default: other += 1
+        }
+        lastErrno = code
     }
 }
 
@@ -844,6 +877,13 @@ final class RustQUICConnection: @unchecked Sendable {
         guard let raw else { return nil }
         let v = gq_latest_rtt_us(raw)
         return v > 0 ? v : nil
+    }
+
+    /// Sends the egress socket refused (a listener's, or a dialed socket's
+    /// path); nil on another kind of path (AWDL, a relay), which keeps no count.
+    var socketSendErrors: UDPSendErrors? {
+        if let socket { return socket.sendErrors }
+        return (path as? UDPSocket)?.sendErrors
     }
 
     /// The stack's pacer and congestion state (`gq_path_stats`), for telemetry.

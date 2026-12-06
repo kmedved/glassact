@@ -1266,7 +1266,8 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             let stats = QUICPathStats(pacingRate: Int(p.pacing_rate), pacingBurst: Int(p.pacing_burst),
                                       pacedPolls: Int(p.paced), bandwidth: Int(p.bandwidth),
                                       cwnd: Int(p.cwnd), bytesInFlight: Int(p.bytes_in_flight),
-                                      lostPackets: Int(p.lost_packets), packetsSent: Int(p.packets_sent))
+                                      lostPackets: Int(p.lost_packets), packetsSent: Int(p.packets_sent),
+                                      sendErrors: conn.socketSendErrors ?? UDPSendErrors())
             pathStatsState.withLock { $0 = stats }
             stackLostAtomic.store(oneConnection ? stats.lostPackets : -1, ordering: .relaxed)
         }
@@ -2295,4 +2296,7 @@ public struct QUICPathStats: Sendable, Equatable {
     public var bytesInFlight: Int
     public var lostPackets: Int
     public var packetsSent: Int
+    /// Sends the UDP socket refused (cumulative over the socket; a listener
+    /// shared by connections counts them all). Zero on a path with no count.
+    public var sendErrors = UDPSendErrors()
 }

@@ -205,3 +205,17 @@ import GlassActTransport
         #expect(link.a.transportRTT == nil)
     }
 }
+
+/// A UDP socket's refused sends, by `errno` (`UDPSocket.sendErrors`).
+@Suite struct UDPSendErrorsTests {
+    @Test func refusalsCountByKind() {
+        var e = UDPSendErrors()
+        #expect(e.total == 0 && e.lastErrno == 0)
+        e.note(EAGAIN)
+        e.note(EWOULDBLOCK) // the same errno on Darwin
+        e.note(ENOBUFS)
+        e.note(EHOSTUNREACH)
+        #expect(e.wouldBlock == 2 && e.noBuffers == 1 && e.other == 1 && e.total == 4)
+        #expect(e.lastErrno == EHOSTUNREACH)
+    }
+}

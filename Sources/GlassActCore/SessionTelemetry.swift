@@ -2,6 +2,26 @@
 /// latency percentiles and per-interval engine-counter deltas as `key=value`
 /// fields — one line a human can read and a script can split.
 
+/// The time between one present landing and the next, while presents are
+/// flowing (motion, video): judder shows as a wide p95 and max where the
+/// frame rate alone reads fine. A pause longer than `activeGapUS` is a still
+/// screen, not a late frame: it starts a new run and isn't a gap.
+public struct PresentGapTracker: Sendable {
+    public static let activeGapUS: UInt64 = 1_000_000
+    private var lastUS: UInt64 = 0
+
+    public init() {}
+
+    /// A present landed at `nowUS` (monotonic): the gap since the previous
+    /// one, if they were part of one run of presents.
+    public mutating func note(nowUS: UInt64) -> UInt64? {
+        defer { lastUS = nowUS }
+        guard lastUS != 0, nowUS > lastUS else { return nil }
+        let gap = nowUS - lastUS
+        return gap <= Self.activeGapUS ? gap : nil
+    }
+}
+
 /// n / p50 / p95 / p99 / max of a sample set (µs in, ms out).
 public struct LatencySummary: Equatable, Sendable {
     public let count: Int
