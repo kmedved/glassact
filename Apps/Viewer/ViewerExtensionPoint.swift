@@ -73,6 +73,11 @@ protocol ViewerAppControls: AnyObject {
     /// The host keys this Viewer pins (trust on first use): the instance its
     /// dials read, so a key remembered here is the next dial's pin.
     var knownHosts: KnownHosts { get }
+    /// What the connect window's Nearby browse lists now (Bonjour,
+    /// `NearbyHosts`; empty before it starts or while Local Network access is
+    /// blocked). A listing is no identity: a dial to one must still pin the
+    /// key it expects.
+    var nearbyHosts: [NearbyHost] { get }
     /// Dials `host:port` pinned to `fingerprint`, whatever was typed or
     /// remembered for that address (never trust on first use); its redials
     /// keep the pin. The session is called `name`. Ignored while a connection

@@ -1865,6 +1865,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 // MARK: - Extensions (ViewerExtensionPoint.swift, DESIGN §15)
 
 extension ViewerAppDelegate: ViewerAppControls {
+    var nearbyHosts: [NearbyHost] { model.nearby.hosts }
+
     func connect(host: String, port: UInt16, fingerprint: String, name: String) {
         guard controller == nil, model.phase == .idle else { return }
         extensionDial = (host, port, fingerprint, name)

@@ -2663,7 +2663,9 @@ main thread:
   `applicationDidFinishLaunching`, after the connect window and the menus
   were built, with the app's `ViewerAppControls` (`ViewerAppDelegate`
   conforms): `knownHosts`, the instance the Viewer's dials read, so a key
-  remembered there is the next dial's pin; and
+  remembered there is the next dial's pin; `nearbyHosts`, what the connect
+  window's Nearby browse lists now (a listing, not an identity: a dial to
+  one still pins the key it expects); and
   `connect(host:port:fingerprint:name:)`, a dial pinned to `fingerprint`
   whatever was typed or remembered for that address (never trust on first
   use), its session called `name`. Its redials keep the pin until the user
