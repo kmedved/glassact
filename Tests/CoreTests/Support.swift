@@ -266,7 +266,8 @@ final class Harness {
          encodeTimer: (@Sendable () -> UInt64)? = nil,
          viewerQualityPolicy: (floor: Int, preferSharpness: Bool, preferSmoothness: Bool)? = nil,
          hostHEVC444: Bool = false,
-         hostForwardOWD: Bool = false) {
+         hostForwardOWD: Bool = false,
+         viewerUnawareOfHostCaps: UInt32 = 0) {
         frame = TestFrame(width: width, height: height)
         self.hostHEVC444 = hostHEVC444
         self.hostForwardOWD = hostForwardOWD
@@ -307,6 +308,26 @@ final class Harness {
         link.b.onControl = { [weak self] data in
             guard let self else { return }
             self.viewer.handleControl(data, nowUS: self.link.nowUS)
+        }
+        if viewerUnawareOfHostCaps != 0 {
+            // An older Viewer: it never sees these bits in a HELLO (as one that doesn't know them
+            // ignores them), so it answers as before them.
+            var deframer = ControlDeframer()
+            link.b.onControl = { [weak self] data in
+                guard let self else { return }
+                deframer.append(data)
+                var out: [UInt8] = []
+                while let event = deframer.next() {
+                    guard case let .message(m) = event else { continue }
+                    if case let .hello(ver, width, height, tileSize, pixfmt, caps) = m {
+                        out += ControlMessage.hello(ver: ver, width: width, height: height, tileSize: tileSize,
+                                                    pixfmt: pixfmt, caps: caps & ~viewerUnawareOfHostCaps).encoded()
+                    } else {
+                        out += m.encoded()
+                    }
+                }
+                if !out.isEmpty { self.viewer.handleControl(Data(out), nowUS: self.link.nowUS) }
+            }
         }
         link.b.onDatagram = { [weak self] data in
             guard let self else { return }

@@ -107,6 +107,24 @@ import GlassActTestSupport
         }
     }
 
+    /// Asked at a time behind its newest match — an encode tick's capture time, with a report
+    /// handled since (the engine's telemetry passes the last encode's or ACK's time) — the
+    /// reading is current, not stale: it read nil (wrapped, its age past `staleUS`), so the
+    /// status line showed `fowd_min 0.0 ms` beside a 117 ms `fowd_q`, and a tick fell back to
+    /// the RTT signal.
+    @Test func aReadingAskedJustBeforeItsMatchIsCurrent() {
+        var e = ForwardOWDEstimator()
+        for k in 0..<5 {
+            let handed = 1_000_000 + UInt64(k) * 50_000
+            e.noteSent(captureUS: handed, handedUS: handed)
+            e.noteArrival(captureUS: handed, arrivalUS: handed + 3_000 + (k == 4 ? 30_000 : 0), nowUS: handed + 3_000)
+        }
+        let matched: UInt64 = 1_000_000 + 4 * 50_000 + 3_000
+        #expect(e.standingQueueUS(nowUS: matched - 2_000) == 0, "the window's minimum, as at the match")
+        #expect(e.standingQueueUS(nowUS: matched) == 0)
+        #expect(e.latestQueueUS == 30_000)
+    }
+
     /// After two idle minutes (no video) with the clocks drifting 100 ppm apart (12 ms), the old
     /// buckets are gone: the first frames back read no queue, not the drift.
     @Test func anIdleGapExpiresTheOldBaseline() {
@@ -158,16 +176,22 @@ import GlassActTestSupport
         func sendVideo(_ data: Data) {}
     }
 
-    /// With the A/B on and fresh forward samples, the forward queue (flat) is the signal; the RTT's
-    /// 180 ms of reverse-path delay doesn't reach the rate. Off, or stale: the RTT queue, as before.
+    /// With the A/B on, first bytes negotiated (Wave 9.1) and fresh forward samples, the forward
+    /// queue (flat) is the signal; the RTT's 180 ms of reverse-path delay doesn't reach the rate.
+    /// Off, unnegotiated (an older viewer's last bytes), or stale: the RTT queue, as before.
     @Test func reversePathDelayDoesntReachTheRateWithTheForwardSignal() {
         let host = HostEngine(width: 640, height: 384, transport: ReverseDelayTransport())
         host.forwardOWDQueueControl = false
+        host.arrivalFirstByteNegotiated = true
         host.forwardOWD.noteSent(captureUS: 10_000, handedUS: 20_000)
         host.forwardOWD.noteArrival(captureUS: 10_000, arrivalUS: 5_000_020_000, nowUS: 24_000)
         #expect(host.videoQueueSignals(nowUS: 30_000).network == 180_000 && !host.videoQueueSignals(nowUS: 30_000).forward,
                 "off: the RTT queue")
         host.forwardOWDQueueControl = true
+        host.arrivalFirstByteNegotiated = false
+        let lastBytes = host.videoQueueSignals(nowUS: 30_000)
+        #expect(lastBytes.network == 180_000 && !lastBytes.forward, "last bytes: the RTT queue")
+        host.arrivalFirstByteNegotiated = true
         let on = host.videoQueueSignals(nowUS: 30_000)
         #expect(on.network == 0 && on.fresh == 0 && on.forward, "on: the forward queue")
         let stale = host.videoQueueSignals(nowUS: 30_000 + ForwardOWDEstimator.staleUS + 10_000)

@@ -154,6 +154,9 @@ public final class InProcLink: @unchecked Sendable {
         var channel: Channel
         var toA: Bool
         var data: Data
+        /// Video: this event ends its message (behind a bottleneck a message's
+        /// bytes arrive in packet-sized pieces, `pumpVideo`).
+        var last = true
     }
 
     /// Mutable so tests can change link conditions MID-RUN (e.g. severe →
@@ -209,12 +212,12 @@ public final class InProcLink: @unchecked Sendable {
     /// later sends go out on its replacement. Neither side is told: the
     /// caller tells each one (`ViewerEngine.resetVideoStream`,
     /// `HostEngine.videoChannelReset`), as QUICTransport's `onVideoReset`
-    /// would, when it chooses. Returns the messages lost.
+    /// would, when it chooses. Returns the messages lost (one whose first
+    /// bytes already arrived included: the viewer must drop that start).
     @discardableResult
     public func dropVideoInFlight() -> Int {
-        let before = pending.count
+        let lost = pending.reduce(0) { $0 + ($1.channel == .video && !$1.toA && $1.last ? 1 : 0) } + videoSendQueue.count
         pending.removeAll { $0.channel == .video && !$0.toA }
-        let lost = before - pending.count + videoSendQueue.count
         videoSendQueue.removeAll()
         videoSendBufferBytes = 0
         videoInFlightToBBytes = 0
@@ -256,12 +259,17 @@ public final class InProcLink: @unchecked Sendable {
     /// in order, and the bottleneck holds what it has until then, so video sent meanwhile waits
     /// in the send buffer (`videoBacklogBytes`) for room, and datagrams that don't fit are
     /// dropped. Afterwards it all drains at the bottleneck's rate. Nothing reliable is lost.
+    /// (Nothing leaves the bottleneck until then, so it has no more room at the stall's end
+    /// than at its start: `bottleneckBacklogBytes` reads it as of `stallEndUS`. Read as of
+    /// now, its room grew at its rate through the stall, admitting video that should have
+    /// waited — a sender that saw its bytes leave mid-outage.)
     public func stallPath(untilUS: UInt64) {
         guard bottleneck != nil, untilUS > nowUS else { return }
         let d = untilUS - nowUS
         for i in pending.indices where !pending[i].toA && pending[i].deliverUS > nowUS {
             pending[i].deliverUS &+= d
         }
+        stallEndUS = max(stallEndUS, untilUS)
         bottleneckFreeUS = max(bottleneckFreeUS, nowUS) &+ d
         if lastVideoDeliverToB > nowUS { lastVideoDeliverToB &+= d }
         if lastControlDeliverToB > nowUS { lastControlDeliverToB &+= d }
@@ -392,9 +400,11 @@ public final class InProcLink: @unchecked Sendable {
     }
 
     /// Video-channel messages still in flight (a STOP's reveal bitmap can be
-    /// the last thing a settle is waiting on — no batch tracks it).
+    /// the last thing a settle is waiting on — no batch tracks it): one whose
+    /// last piece hasn't arrived counts once.
     public var pendingVideoCount: Int {
-        pending.reduce(0) { $0 + ($1.channel == .video || $1.channel == .videoReset ? 1 : 0) } + videoSendQueue.count
+        pending.reduce(0) { $0 + (($1.channel == .video && $1.last) || $1.channel == .videoReset ? 1 : 0) }
+            + videoSendQueue.count
     }
 
     public init(faults: FaultConfig = .none) {
@@ -450,11 +460,15 @@ public final class InProcLink: @unchecked Sendable {
         pending.append(Event(deliverUS: deliver, seq: seqNo, channel: .video, toA: !fromA, data: data))
     }
 
-    /// Bytes the bottleneck holds at `t`.
+    /// Bytes the bottleneck holds at `t` (through a stall, what it held when the stall began:
+    /// none of it leaves until `stallEndUS`).
     private func bottleneckBacklogBytes(at t: UInt64, _ b: Bottleneck) -> Int {
-        let us = bottleneckFreeUS > t ? bottleneckFreeUS - t : 0
+        let from = max(t, stallEndUS)
+        let us = bottleneckFreeUS > from ? bottleneckFreeUS - from : 0
         return Int(us * UInt64(b.bytesPerSecond) / 1_000_000)
     }
+    /// The end of the last `stallPath`.
+    private var stallEndUS: UInt64 = 0
 
     /// Puts `bytes` of a reliable stream into the bottleneck now; returns when
     /// they have left it. The queue ahead of them is this send's RTT sample.
@@ -466,20 +480,28 @@ public final class InProcLink: @unchecked Sendable {
         return bottleneckFreeUS
     }
 
-    /// Moves queued host video into the bottleneck while it has room; a
-    /// message is delivered once its last byte has left. Otherwise notes
-    /// when the next packet will fit (`advance` pumps again then).
+    /// Moves queued host video into the bottleneck while it has room.
+    /// Otherwise notes when the next packet will fit (`advance` pumps again
+    /// then). What enters reaches the viewer a packet
+    /// (`videoPacketBytes`) at a time, each as its last byte leaves the
+    /// bottleneck, as QUIC hands a stream's bytes up as they arrive: a
+    /// message's first byte lands its own bytes over the link's rate ahead of
+    /// its last, which lands when it did whole (Wave 9.1). The bytes are the
+    /// same, in order; only where a delivery splits them moves.
     private func pumpVideo() {
         let latency = (faults.latencyMinUS + faults.latencyMaxUS) / 2
         guard let b = bottleneck else {
             // The bottleneck was lifted with video still waiting for it:
-            // all of it goes now (else `advance` waits forever for room).
+            // all of it goes now (else `advance` waits forever for room) —
+            // of a message partly admitted, what it hadn't yet.
             for queued in videoSendQueue {
                 let deliver = max(powerSaveDeliver(nowUS &+ latency), lastVideoDeliverToB)
                 lastVideoDeliverToB = deliver
                 seqNo &+= 1
-                videoInFlightToBBytes += queued.data.count
-                pending.append(Event(deliverUS: deliver, seq: seqNo, channel: .video, toA: false, data: queued.data))
+                videoInFlightToBBytes += queued.unadmitted
+                let data = queued.unadmitted == queued.data.count ? queued.data
+                    : queued.data.subdata(in: (queued.data.endIndex - queued.unadmitted)..<queued.data.endIndex)
+                pending.append(Event(deliverUS: deliver, seq: seqNo, channel: .video, toA: false, data: data))
             }
             videoSendQueue.removeAll()
             videoSendBufferBytes = 0
@@ -494,17 +516,29 @@ public final class InProcLink: @unchecked Sendable {
                 return
             }
             let take = min(room, videoSendQueue[0].unadmitted)
+            let enterUS = max(nowUS, bottleneckFreeUS)
             let departUS = bottleneckAdmit(take, b)
+            let data = videoSendQueue[0].data
+            let start = data.endIndex - videoSendQueue[0].unadmitted
             videoSendQueue[0].unadmitted -= take
             videoSendBufferBytes -= take
-            if videoSendQueue[0].unadmitted == 0 {
-                let data = videoSendQueue.removeFirst().data
-                let deliver = max(powerSaveDeliver(departUS &+ latency), lastVideoDeliverToB)
+            let whole = videoSendQueue[0].unadmitted == 0
+            if whole { videoSendQueue.removeFirst() }
+            var sent = 0
+            while sent < take {
+                let n = min(Self.videoPacketBytes, take - sent)
+                sent += n
+                let last = whole && sent == take
+                // (the take's last piece leaves at `departUS`, as the whole take did)
+                let leavesUS = enterUS &+ UInt64(sent) * 1_000_000 / UInt64(b.bytesPerSecond)
+                assert(sent < take || leavesUS == departUS)
+                let deliver = max(powerSaveDeliver(leavesUS &+ latency), lastVideoDeliverToB)
                 lastVideoDeliverToB = deliver
-                notePowerSaveRTT(deliverUS: deliver)
+                if last { notePowerSaveRTT(deliverUS: deliver) }
                 seqNo &+= 1
-                videoInFlightToBBytes += data.count
-                pending.append(Event(deliverUS: deliver, seq: seqNo, channel: .video, toA: false, data: data))
+                videoInFlightToBBytes += n
+                let piece = n == data.count ? data : data.subdata(in: (start + sent - n)..<(start + sent))
+                pending.append(Event(deliverUS: deliver, seq: seqNo, channel: .video, toA: false, data: piece, last: last))
             }
         }
     }
@@ -524,8 +558,7 @@ public final class InProcLink: @unchecked Sendable {
             paceTATUS &+= costUS
             handoffLog.record(first: index, last: index, atUS: sendUS)
             // Receiver/bottleneck FIFO: drop what doesn't fit its buffer.
-            let backlogUS = bottleneckFreeUS > sendUS ? bottleneckFreeUS - sendUS : 0
-            let backlogBytes = Int(backlogUS * UInt64(bottleneck.bytesPerSecond) / 1_000_000)
+            let backlogBytes = bottleneckBacklogBytes(at: sendUS, bottleneck)
             guard backlogBytes + data.count <= bottleneck.bufferBytes else {
                 bottleneckDroppedDatagrams += 1
                 return

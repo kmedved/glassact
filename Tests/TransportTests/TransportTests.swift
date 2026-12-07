@@ -122,8 +122,8 @@ import Testing
 
     /// Behind a bottleneck, host video waits for room instead of dropping:
     /// it backs up in the send buffer (`videoBacklogBytes`), shares the
-    /// queue with datagrams (which drop when it's full), arrives whole and
-    /// in order at the link's rate, and shows up in the modeled RTT.
+    /// queue with datagrams (which drop when it's full), arrives byte for
+    /// byte and in order at the link's rate, and shows up in the modeled RTT.
     @Test func videoSharesTheBottleneck() {
         var faults = FaultConfig()
         faults.latencyMinUS = 50_000
@@ -131,27 +131,94 @@ import Testing
         let link = InProcLink(faults: faults)
         let rate = 250_000 // 2 Mbit/s
         link.bottleneck = .init(bytesPerSecond: rate, bufferBytes: rate / 2) // 500 ms deep
-        var videoSeen: [(Int, UInt64)] = []
-        link.b.onVideo = { videoSeen.append((Int($0[0]), link.nowUS)) }
+        var stream: [UInt8] = []
+        var lastArrival: UInt64 = 0
+        link.b.onVideo = {
+            stream.append(contentsOf: $0)
+            lastArrival = link.nowUS
+        }
         var datagramsSeen = 0
         link.b.onDatagram = { _ in datagramsSeen += 1 }
 
         let frame = 50_000 // 4 frames = 200 KB, 800 ms at the link's rate
+        var sent: [UInt8] = []
         for i in 0..<4 {
-            link.a.sendVideo(Data([UInt8(i)] + [UInt8](repeating: 0, count: frame - 1)))
+            let message = [UInt8(i)] + (1..<frame).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ i) }
+            sent += message
+            link.a.sendVideo(Data(message))
         }
         #expect(link.a.videoBacklogBytes == 4 * frame - rate / 2, "only the buffer's worth is in the network")
         for _ in 0..<20 { link.a.sendDatagram(Data(repeating: 0, count: 1000)) }
         #expect(link.bottleneckDroppedDatagrams == 20, "a buffer full of video leaves datagrams no room")
 
         link.advance(toUS: 2_000_000)
-        #expect(videoSeen.map { $0.0 } == [0, 1, 2, 3])
+        #expect(stream == sent, "the same bytes, in order")
         #expect(link.a.videoBacklogBytes == 0)
-        let lastArrival = videoSeen.last?.1 ?? 0
         #expect(lastArrival >= 800_000 + 50_000 && lastArrival <= 900_000, "drained at the link's rate: \(lastArrival)")
         let rtt = link.a.transportRTT
         #expect(rtt.map { $0.smoothedUS > $0.minUS } == true, "queueing shows in the RTT: \(String(describing: rtt))")
         #expect(rtt?.minUS == 100_000, "minimum RTT is the path's: \(String(describing: rtt))")
+    }
+
+    /// Wave 9.1: behind a bottleneck a message reaches the viewer a packet at a time, each as it
+    /// leaves the bottleneck (QUIC hands a stream's bytes up as they arrive): a 100 KB frame on
+    /// an idle 40 Mbit/s link lands its first byte one packet's time after it's sent and its
+    /// last 20 ms after — when the whole message used to land. Behind a backlog its first byte
+    /// waits for the backlog. Without a bottleneck a message still arrives in one piece. A
+    /// message counts as in flight until its last piece lands, and once lost with its stream.
+    @Test func aMessagesFirstByteLandsAheadOfItsLast() {
+        func run(backlogBytes: Int) -> (pieces: [(Int, UInt64)], stream: [UInt8], sent: [UInt8], link: InProcLink) {
+            var faults = FaultConfig()
+            faults.latencyMinUS = 2_000
+            faults.latencyMaxUS = 2_000
+            let link = InProcLink(faults: faults)
+            link.bottleneck = .init(bytesPerSecond: 5_000_000, bufferBytes: 1 << 20) // 40 Mbit/s
+            var pieces: [(Int, UInt64)] = []
+            var stream: [UInt8] = []
+            link.b.onVideo = {
+                pieces.append(($0.count, link.nowUS))
+                stream.append(contentsOf: $0)
+            }
+            link.advance(toUS: 1_000_000)
+            if backlogBytes > 0 { link.a.sendVideo(Data(repeating: 0xEE, count: backlogBytes)) }
+            let frame = (0..<100_000).map { UInt8(truncatingIfNeeded: $0 &* 7) }
+            link.a.sendVideo(Data(frame))
+            link.advance(toUS: 2_000_000)
+            return (pieces, stream, [UInt8](repeating: 0xEE, count: backlogBytes) + frame, link)
+        }
+        let idle = run(backlogBytes: 0)
+        #expect(idle.stream == idle.sent)
+        #expect(idle.pieces.allSatisfy { $0.0 <= 1200 } && idle.pieces.count == (100_000 + 1199) / 1200)
+        let first = idle.pieces.first?.1 ?? 0, last = idle.pieces.last?.1 ?? 0
+        #expect(first <= 1_000_000 + 2_000 + 300, "first byte: latency + one packet, \(first)")
+        #expect(last == 1_000_000 + 2_000 + 20_000, "last byte: latency + 100 KB at 5 MB/s, \(last)")
+
+        // 100 KB already in the bottleneck: the frame's first byte waits 20 ms behind it.
+        let queued = run(backlogBytes: 100_000)
+        #expect(queued.stream == queued.sent)
+        let frameFirst = queued.pieces.dropFirst(84).first?.1 ?? 0 // (pieces 0–83: the backlog)
+        #expect(frameFirst >= 1_000_000 + 2_000 + 20_000 && frameFirst <= 1_000_000 + 2_000 + 20_300,
+                "the backlog's 20 ms, \(frameFirst)")
+
+        // Without a bottleneck: one piece.
+        let plain = InProcLink()
+        var plainPieces = 0
+        plain.b.onVideo = { _ in plainPieces += 1 }
+        plain.a.sendVideo(Data(repeating: 1, count: 100_000))
+        plain.advance(toUS: 10_000)
+        #expect(plainPieces == 1)
+
+        // Half delivered: one message in flight, one lost with the stream.
+        let half = InProcLink()
+        half.bottleneck = .init(bytesPerSecond: 5_000_000, bufferBytes: 1 << 20)
+        var halfBytes = 0
+        half.b.onVideo = { halfBytes += $0.count }
+        half.a.sendVideo(Data(repeating: 2, count: 100_000))
+        half.advance(toUS: 10_000)
+        #expect(halfBytes > 0 && halfBytes < 100_000)
+        #expect(half.pendingVideoCount == 1)
+        #expect(half.dropVideoInFlight() == 1)
+        #expect(half.pendingVideoCount == 0)
     }
 
     /// Wi-Fi power save (#143, #144): a packet for an idle viewer waits for

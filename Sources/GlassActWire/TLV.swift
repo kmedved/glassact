@@ -32,6 +32,10 @@ public struct TLVDeframer<M: TLVMessage> {
     private var buffer: [UInt8] = []
     private var readOffset = 0
     public private(set) var isMalformed = false
+    /// Bytes appended and not yet consumed: once `next()` has returned nil, the start of a
+    /// message still arriving (0 between whole messages). The viewer times a video message's
+    /// first byte by it (§4.9).
+    public var bufferedByteCount: Int { buffer.count - readOffset }
 
     public init() {}
 

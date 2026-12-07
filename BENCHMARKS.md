@@ -359,6 +359,7 @@ the numbers and the reasoning.
 | A Wi-Fi stall is neither loss nor a queue nor a thin link: the pace and the governor's timeout count only loss the stack declared; ≥ 400 ms of viewer silence with re-ACKs due is a stall; the thin-link rung counts only fresh queued spans (revisits the row below); a window that drained nothing measures nothing | kept | lan-quic-stall rung 7/20 → 0/20; 72-run sweep rung 22/72 → 1/72, governor p50 1.62 → 14.06 MB/s; InProc tiles-only thin rows fire later (9–14 → 16–43 s), QUIC rows unchanged | [entry](#wi-fi-stalls-neither-loss-nor-a-queue-nor-a-thin-link-darko-display-fork-wave-3-2026-12-05) |
 | Rung counts only seconds with a new link reading | rejected | the same fixes cover #144; on the 1 Mbit cursor-drag true positive it fired 7.2 → 9.2 s (the rig's reports come in bursts) | [entry](#a-jittery-lan-the-tile-governors-ratchet-and-the-rungs-false-scale-down-143-144-2026-11-20) |
 | No span across a gap of > 1 s between the viewer's reports | rejected | the 1 Mbit cursor-drag true positive went 7.2 → 17.2 s: on a thin link bytes can land in bursts more than a second apart | [entry](#a-jittery-lan-the-tile-governors-ratchet-and-the-rungs-false-scale-down-143-144-2026-11-20) |
+| Forward one-way delay stamped at a frame's first byte (caps bit 29); its queue steers video only then (Wave 9.1, the control still an A/B, off) | kept | rig, 131 KB frames at 20 fps on 40 Mbit/s: standing 27.8 → 0.24 ms, 12 → 0 cuts, 3.7 → 20 fps; a sparse frame's radio wake still reads as queue (p50 55 ms) | [entry](#forward-one-way-delay-a-frames-first-byte-not-its-last-darko-display-fork-wave-91-ab-off-2026-12-07) |
 | Datagram pacing, then adaptive pace | kept | 6 loopback rounds ~28 s → ~11 s with 0 lost | [pacing](#datagram-pacing-burst-loss-at-the-viewers-receive-buffer-2026-09-27), [adaptive](#adaptive-datagram-pacing-2026-09-27), [cold start](#cold-start-phantom-loss-stale-send-stamps--pacer-overflow-2026-09-27) |
 | Video send gate in time at the drain rate | kept | 3 Mbit/s relay: p50 1,900 → 53 ms | [entry](#video-send-gate-time-at-the-drain-rate-not-bytes-2026-09-28) |
 | CUBIC-style video cap recovery | kept | back to 70 % in 2.0 s instead of 9.25 s | [entry](#video-cap-cubic-style-recovery-after-a-hiccup-2026-09-29) |
@@ -595,6 +596,73 @@ glass-to-glass against Build 8's 31 ms with the Viewer's CPU against 34 %.
   failure not redone with vImage, the GPU never given up on; no BGRA
   fallback, a failed vImage setup still decoding '420v'; the wrong path
   counted; the GPU never set up.
+
+### Forward one-way delay: a frame's first byte, not its last (darko-display fork, Wave 9.1, A/B off) (2026-12-07)
+
+Live, Build 8 (`B8_r7_w7_w8_full`: Mac Studio Host → M4 Air Viewer on Wi-Fi, 4K,
+`hostForwardOWDQueueControl` on), the full-screen scroll phase, Host status lines every 2 s
+(`qpace` 11.31 MB/s, `qloss` 0, `inflight` 0 KB throughout):
+
+| time | video | fps | `vlink` | `netq` | `fowd_q` | `vskips` |
+|---|---|---|---|---|---|---|
+| 21:43:16 | 0 | 0 | 15.28 Mbit/s | 5 ms | 116.9 ms | 0 |
+| 21:43:18 | 8.9 Mbit/s | 7 | 3.63 | 17 | 17.5 | 96 |
+| 21:43:20 | 4.2 | 5 | 4.50 | 4 | 16.7 | 101 |
+| 21:43:22 | 3.2 | 4 | 2.46 | 3 | 46.9 | 103 |
+| 21:43:24 | 1.6 | 2 | 1.16 | 18 | 19.7 | 108 |
+| 21:43:26 | 0.75 | 0 | 0.61 | 3 | 77.8 | 110 |
+| 21:43:28 | 3.0 | 3 | 2.86 | 3 | 21.4 | 104 |
+| 21:43:30 | 2.4 | 3 | 1.23 | 12 | 75.0 | 105 |
+
+Frames were 100–160 KB (video rate over fps). Before video began, `fowd_q` read 117–309 ms of a
+full-screen region's sync frames. The comparison run (`B8_r7_w7_core`: 56 fps of 16–49 KB
+frames) held up, with `fowd_q` spikes of 78.3 ms (`netq` 15), 18.0 (5) and 56.1 (80: that one
+a real queue).
+
+Why: the Viewer stamped a frame when its FRAME completed (its last byte); the Host stamps it as
+it hands it to the transport, before its first byte leaves. Every sample carried the frame's own
+bytes over the path's rate (100 KB at 40 Mbit/s: 20 ms) on top of a baseline small frames set,
+past the 15 ms cut band whatever the queue. A cut lowers the frame rate (the gate skips), not a
+frame's size (the encoder budgets bits a second), and at 2–7 fps the 150 ms standing minimum
+holds one sample: nothing shows the queue empty, and the rate walks to its floor.
+
+Change (§3.8 bit 29 `videoArrivalFirstByte`, §4.9): the Viewer stamps the chunk that carried
+the FRAME's first byte; the forward queue steers the rate only with the bit negotiated (an older
+Viewer's last bytes stay telemetry). The in-process link now hands a bottleneck's video up a
+packet at a time as it leaves (§6), so a test can tell the two stamps apart. Rig numbers
+(`ForwardOWDFirstByteTests`; 40 Mbit/s bottleneck, 2 ms each way):
+
+| reading | last byte (before) | first byte (after) |
+|---|---|---|
+| 120 KB frame, idle link | 23.7 ms of "queue" | 0 ms |
+| 120 KB frame behind 19.0 ms of backlog | 42.7 ms | 19.0 ms (the backlog's depth) |
+| full-width scroll, ~131 KB frames at 20 fps (half the link), 6 s, control on | standing 27.8 ms, 12 cuts, rate 274 KB/s, 3.7 fps | standing 0.24 ms, 0 cuts, 20 fps |
+| the same with an older Viewer (no bit 29), control on | — | reads 27.7 ms (telemetry), steers nothing: identical to the control off |
+
+Not changed, measured (an uncommitted rig run, the same scene with `FaultConfig` power save,
+10–120 ms wakes after 50 ms idle): a frame every 50 ms keeps the Viewer's radio awake (standing
+0 ms, 20 fps either way); a frame every 250 ms lets it doze, and a sparse frame's first byte
+waits for the wake as its last did: standing p50 55 ms, p90 109 ms. Control off: 20/20 frames,
+no cuts (the RTT signal's filters). Control on: 12 cuts to the floor, 1 of 20 frames. Requiring
+two samples in the standing window wouldn't help (every sparse frame waits) and nothing else
+showed a need for it, so it isn't built. The live A/B should watch sparse-motion stretches.
+
+Also fixed: `ForwardOWDEstimator.standingQueueUS` read a time behind its newest match (an encode
+tick's capture time, with a report handled since) as a wrapped age, so stale: nil. That is the
+live `fowd_min 0.0 ms` beside `fowd_q 116.9 ms` and 77.8 ms, and a control tick could fall back
+to the RTT signal. And the rig's `stallPath` let the bottleneck take bytes during a stall (its
+room grew at its rate); with packet-at-a-time delivery a thin link no longer looks stalled
+every frame (it was: a 200 KB frame on 4.8 Mbit/s landed whole after 333 ms), which had hidden
+it.
+
+Two rig tests moved with the link model, neither a golden: `aThinLinkNeverSkips` passes as it
+was once `stallPath` holds the bottleneck; `theNextRegionFollowsTheLink`'s Viewer check waits
+(≤ 15 s, ~7 s here) for the next region's first frame: RECEIVED now sees bytes as they land,
+so the link was measured at 1 s instead of 7 and the thin stretch ended at the 300 kbit/s floor
+(it had ended on a drain measurement), where the previous region's ~1 MB frames' token debt
+holds that frame. Mutations caught: last-byte stamps (the scroll collapses as live), whole-message
+delivery, no negotiation gate, no offer, no echo, the start not kept across chunks or not reset
+after a message, the wrapped age, a stall's room growing.
 
 ### Native 4:2:0 decode: VideoToolbox to '420v', vImage to BGRA (darko-display fork, Wave 8.2) (2026-12-06)
 

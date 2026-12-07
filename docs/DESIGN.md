@@ -294,7 +294,7 @@ TileLedger / batches ◄────── QUIC control ─── ACK, NACKs, SC
 | 0x1D | HOST_NOTICE | H→V | code u8 (`HostNotice`: 0 none, 1 the host's session is off the screen, 2 the host's screen is locked). Sent on a change, and at the handshake while one is in force. Viewers ignore codes they don't know |
 | 0x1E | VIEWER_BYE | V→H | reason u8 (`ViewerBye`: 1 its user disconnected or closed the window, 2 its user quit, 3 nothing from the host, redialing, 4 the session failed at the viewer, redialing). The control stream's last message: the viewer then ends the stream and gives the host 1 s to hang up before closing (a quitting Viewer waits that long). Hosts treat codes they don't know as no goodbye |
 | 0x1F | HOST_DISPLAY | H→V | width u16, height u16: the pixel size of the display the host shares, its current mode's. Sent at the handshake and on a change, only to a viewer whose HELLO_OK carries `hostDisplaySize` (§3.8), never in single-window mode. The viewer shows it beside its picture's size where they differ (Scale Down, a halved capture). Display only |
-| 0xD0 | VIDEO_ARRIVAL | V→H | captureUS u64, arrivalUS u64: the newest video FRAME received (its `captureUS`, echoed) and when it arrived, at the viewer's clock. darko-display (§15, Wave 7.2): sent only to a host advertising `videoArrivalReports`, at most every 50 ms and only after a frame arrived (§4.9 forward one-way delay) |
+| 0xD0 | VIDEO_ARRIVAL | V→H | captureUS u64, arrivalUS u64: the newest video FRAME received (its `captureUS`, echoed) and when it arrived, at the viewer's clock: its first byte with `videoArrivalFirstByte` negotiated (Wave 9.1), else its last. darko-display (§15, Wave 7.2): sent only to a host advertising `videoArrivalReports`, at most every 50 ms and only after a frame arrived (§4.9 forward one-way delay) |
 | 0x60 | DISPLAY_LIST | H→V | count u8, then each display: id u32, name (varint length + UTF-8), x i32, y i32 (global points), width u16, height u16 (points), pixelsPerPoint×100 u16, rotation u16 (degrees), flags u8 (1 main, 2 shown now), thumbFormat u8 (as WINDOW_LIST's, ≤ 2), thumbWidth u16, thumbHeight u16, thumb (varint length + bytes). Sent on DISPLAY_SELECT 0 and again when displays change, to a viewer that asked (§4.10 display choice) |
 | 0x61 | DISPLAY_SELECT | V→H | displayID u32 (0 = send DISPLAY_LIST), placePointer u8 (0/1), pointerX i32, pointerY i32 (global points). Share that display, in session; with placePointer, put the pointer there, clamped inside it. Only to a host whose HELLO carries `displayList` (§3.8) |
 | 0x62 | DISPLAY_SELECTED | H→V | requestedID u32, status u8 (0 ok, 1 not offered, 2 not now, 3 failed; 255 is the viewer's own "connection lost", never sent), displayID u32 (now shared; on a refusal the one still shared), x i32, y i32, width u16, height u16 (its place, points), pictureWidth u16, pictureHeight u16 (the picture sent, pixels), pointerPlaced u8, pointerX i32, pointerY i32. The answer to each DISPLAY_SELECT but 0, once the new session runs |
@@ -380,6 +380,7 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 26 | videoHEVC444 | darko-display fork (§15, Wave 7.5): HEVC regions may be Main 4:4:4 (codec 1, the same VIDEO_START and frames; the parameter sets say 4:4:4). A Viewer advertises it only when opted in and it decodes 4:4:4 in hardware; a Host, when opted in. With both, a region forms 4:4:4 when the link has proven the headroom (§4.6), else 4:2:0. Bits 24–28 are the fork's (24 darko-display's own) |
 | 27 | scrollPhases | fork bit (§15): the host posts INPUT kind 8, a trackpad scroll with its gesture's phases. Only the host's bit matters: a viewer sends kind 8 only when the host's HELLO carries it, kind 7 otherwise |
 | 28 | earlyGeometry | darko-display Wave 8.3 (§4.10). Host's HELLO: its geometry was set from the viewer's EARLY_GEOMETRY, so with `geometryFinal` it's final only while the viewer still wants what it hinted (else HELLO_OK asks, as before). Viewer's HELLO_OK: it sent EARLY_GEOMETRY (informational). The fork's bit, outside upstream's sequential space |
+| 29 | videoArrivalFirstByte | darko-display (§15, Wave 9.1): VIDEO_ARRIVAL's `arrivalUS` is when the FRAME's first byte arrived, not its last (§4.9 forward one-way delay). The host offers it in HELLO beside bit 25; the viewer echoes it in HELLO_OK only to a host whose HELLO carries it, so its HELLO_OK to an older host is as before. With both, the forward queue may steer the video rate; without, `arrivalUS` is the last byte and the forward queue is telemetry. VIDEO_ARRIVAL's bytes are the same either way |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
 **Enums:**
@@ -1454,7 +1455,24 @@ is the lower of this and the stack's share, below):
   with `videoArrivalReports` negotiated, the viewer reports the newest video
   frame's arrival (VIDEO_ARRIVAL: its `captureUS`, its own clock) at most every
   50 ms, and the host matches it to when it handed that frame to the
-  transport. The clocks are unrelated, so only deltas between deltas count:
+  transport. With `videoArrivalFirstByte` negotiated too (Wave 9.1) the
+  arrival is the frame's first byte: the `nowUS` of the video-stream chunk
+  that carried the FRAME's type byte (`ViewerEngine.handleVideo` keeps one
+  start time beside the deframer, which between chunks holds at most one
+  message's start). Otherwise it is the last byte, when the FRAME completes.
+  The host stamps a frame before its first byte leaves, so a last byte's
+  arrival carries the frame's own bytes over the path's rate: 100 KB at
+  40 Mbit/s reads 20 ms over a baseline small frames set, past the 15 ms
+  cut band whatever the queue, and a cut doesn't shrink it (the encoder
+  budgets bits a second: the gate drops frames, not bytes from each). Live
+  (Build 8, a 4K full-screen scroll on Wi-Fi) `fowd_q` read 17–78 ms of
+  100–160 KB frames with `netq` 3–18 ms and nothing in flight, and the
+  control cut the video from 15.3 to 0.6 Mbit/s at 2–7 fps. A first byte
+  still waits behind everything queued ahead of it (the host's send buffer,
+  the pacer, the bottleneck's or the radio's queue), so a standing queue
+  reads its full depth and only the frame's own bytes drop out. Not a
+  radio's doze: a sparse frame's first byte waits for the viewer's radio to
+  wake as its last did (BENCHMARKS, Wave 9.1). The clocks are unrelated, so only deltas between deltas count:
   the baseline is the smallest `arrival − handed` of the last minute (six
   10 s buckets, which follow a drift either way), the queue is how far a frame
   stands above it, and the standing queue is the smallest of the last 150 ms
@@ -1463,12 +1481,17 @@ is the lower of this and the stack's share, below):
   inflates the RTT queue, not this. The host asks for the reports only with
   `RuntimeToggle.hostForwardOWDTelemetry` (telemetry alone) or the control
   below on, so the all-off baseline sends no VIDEO_ARRIVAL; while reports
-  come, the host logs `fowd_q` and `fowd_min` beside `netq`. With `RuntimeToggle.hostForwardOWDQueueControl`
-  (off by default) and a fresh reading, it is the video rate's queue signal
-  (`HostEngine.videoQueueSignals`): real µs against its own bands
-  (`VideoRateController.forwardQueueHighUS` 15 ms, `forwardQueueLowUS`
-  7.5 ms; quality pressure at 11.25 ms), and the tile path's queue reading
-  doesn't clamp it. Stale or unnegotiated: the RTT signal, as before.
+  come, the host logs `fowd_q` and `fowd_min` beside `netq`, and `fowd_at
+  first` or `last` (which byte the viewer stamps). A reading asked at a time
+  behind its newest match (an encode tick's capture time, with a report
+  handled since) counts that match as current. With
+  `RuntimeToggle.hostForwardOWDQueueControl` (off by default), first bytes
+  negotiated (`HostEngine.arrivalFirstByteNegotiated`) and a fresh reading,
+  it is the video rate's queue signal (`HostEngine.videoQueueSignals`): real
+  µs against its own bands (`VideoRateController.forwardQueueHighUS` 15 ms,
+  `forwardQueueLowUS` 7.5 ms; quality pressure at 11.25 ms), and the tile
+  path's queue reading doesn't clamp it. Stale, unnegotiated, or an older
+  viewer's last bytes: the RTT signal, as before.
 
 **Resolution rung:** `onScalePressureConstrained` asks the app to halve the
 capture (`ScalePressure`) after any of:
@@ -1940,7 +1963,12 @@ fixed seed.
   buffer, which the transport reports as `videoBacklogBytes`, and the
   queueing shows in a modeled `transportRTT`. The video stream's
   congestion window is the whole buffer, the worst case for standing queue
-  (`InProcLink.Bottleneck`).
+  (`InProcLink.Bottleneck`). Video reaches the viewer a packet (1200 B) at a
+  time, each as it leaves the bottleneck, as QUIC hands a stream's bytes up
+  as they arrive: a frame's first byte lands its own bytes over the rate
+  ahead of its last (Wave 9.1). A stall (`stallPath`) holds what the
+  bottleneck has, so it has no more room at the stall's end than at its
+  start.
 - Optional **Wi-Fi power save** on the viewer's downlink models a jittery
   path with no bottleneck: once nothing has reached the viewer for a while
   (50 ms by default), the next packet waits a random 10–120 ms (say) for
@@ -2736,7 +2764,8 @@ windows with less work.
   are the fork's. 24: darko-display's package. 25 `videoArrivalReports` and
   0xD0 VIDEO_ARRIVAL (Wave 7.2, §4.9). 26 `videoHEVC444` (Wave 7.5). 27
   scroll phases (Wave 8.1, with 0xD2 if it needs a type). 28 the early
-  geometry hint (Wave 8.3, 0xD1). 29–30 and 0xD3 are free.
+  geometry hint (Wave 8.3, 0xD1). 29 `videoArrivalFirstByte` (Wave 9.1,
+  §4.9). 30 and 0xD3 are free.
 - Caps bit 26 `videoHEVC444` (Wave 7.5): HEVC Main 4:4:4 regions (§3.8,
   §4.6). Each side's offer is an A/B toggle, off by default
   (`RuntimeToggle`: its UserDefaults key or environment variable turns it

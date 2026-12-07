@@ -623,9 +623,11 @@ public final class HostEngine: @unchecked Sendable {
     /// (the baseline), HELLO doesn't carry the bit and no VIDEO_ARRIVAL is sent.
     /// Set before `start` (read from the toggle when the engine is made).
     public var forwardOWDTelemetry = RuntimeToggle.hostForwardOWDTelemetry.isOn
-    /// HELLO's `videoArrivalReports`, when either asks for the reports.
+    /// HELLO's `videoArrivalReports`, when either asks for the reports, and
+    /// with it `videoArrivalFirstByte` (Wave 9.1): this host reads a first
+    /// byte's arrival when the viewer echoes the bit.
     var arrivalReportsCaps: UInt32 {
-        forwardOWDTelemetry || forwardOWDQueueControl ? WireCaps.videoArrivalReports : 0
+        forwardOWDTelemetry || forwardOWDQueueControl ? WireCaps.videoArrivalReports | WireCaps.videoArrivalFirstByte : 0
     }
     /// A/B (`RuntimeToggle.hostForwardOWDQueueControl`, off by default): while
     /// fresh, the forward standing queue, not the transport's RTT queue, is
@@ -633,9 +635,18 @@ public final class HostEngine: @unchecked Sendable {
     /// (`VideoRateController.forwardQueueHighUS` 15 ms / `LowUS` 7.5 ms), and
     /// the tile path's queue reading doesn't clamp it. A reverse path that
     /// holds ACKs (the Viewer's radio dozing) inflates the RTT, not this.
-    /// Stale or unnegotiated: the RTT signal, as before. Read from the toggle
-    /// when the engine is made.
+    /// Only with `arrivalFirstByteNegotiated` (Wave 9.1): a last byte's
+    /// arrival carries the frame's own serialization. Stale or unnegotiated:
+    /// the RTT signal, as before. Read from the toggle when the engine is made.
     public var forwardOWDQueueControl = RuntimeToggle.hostForwardOWDQueueControl.isOn
+    /// The viewer's VIDEO_ARRIVAL stamps a frame's first byte: this host's
+    /// HELLO offered `WireCaps.videoArrivalFirstByte` and its HELLO_OK echoed
+    /// it (Wave 9.1, §4.9). Without it a report is the frame's last byte, so
+    /// every frame reads its own bytes over the path's rate as queue (100 KB
+    /// at 40 Mbit/s: 20 ms, over the 15 ms cut band): the forward signal is
+    /// telemetry alone then, and the video rate keeps the RTT's. Set at the
+    /// handshake.
+    public internal(set) var arrivalFirstByteNegotiated = false
 
     /// The forward one-way delay's standing queue now, and the newest frame's
     /// (nil before any frame's arrival was matched, or once stale): telemetry.
@@ -1320,6 +1331,7 @@ public final class HostEngine: @unchecked Sendable {
                     cursorNegotiated = caps & WireCaps.cursor != 0
                     reducedFramesNegotiated = videoAV1FromGlassAct && caps & WireCaps.videoReducedFrames != 0
                     viewerSentEarlyGeometry = caps & WireCaps.earlyGeometry != 0
+                    arrivalFirstByteNegotiated = arrivalReportsCaps & caps & WireCaps.videoArrivalFirstByte != 0
                     // The handshake round trip seeds SRTT so the first batch
                     // timeout and tile-governor start are already RTT-aware.
                     // (An arrival stamp can predate a re-offered HELLO's

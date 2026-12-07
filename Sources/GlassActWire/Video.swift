@@ -88,6 +88,14 @@ public enum WireCaps {
     /// VIDEO_ARRIVAL reports (when its video frames arrive), for the forward one-way delay's queue.
     /// A darko-display fork bit (24–30 are the fork's; upstream allocates from 13 up).
     public static let videoArrivalReports: UInt32 = 1 << 25
+    /// darko-display Wave 9.1 (§4.9, §15): VIDEO_ARRIVAL's `arrivalUS` is when the FRAME's first
+    /// byte arrived, not its last. The host offers it in HELLO beside `videoArrivalReports`; a
+    /// viewer that stamps first bytes echoes it in HELLO_OK to a host whose HELLO carries it. With
+    /// both, a frame's own serialization (its bytes over the path's rate: ~20 ms for 100 KB at
+    /// 40 Mbit/s) no longer reads as forward queue, and only then may the host steer the video
+    /// rate by that queue (`HostEngine.forwardOWDQueueControl`). Without it `arrivalUS` is the
+    /// frame's last byte, as before. VIDEO_ARRIVAL's bytes are the same either way.
+    public static let videoArrivalFirstByte: UInt32 = 1 << 29
 
     /// Caps bit advertising support for a given region codec id. The rig-only
     /// mock ids map onto the real bits (0x7F → HEVC bit, 0x7E → AV1 bit) so

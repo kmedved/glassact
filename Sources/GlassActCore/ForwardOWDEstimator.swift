@@ -111,15 +111,21 @@ public struct ForwardOWDEstimator: Sendable {
     }
 
     /// The queue standing now: the smallest of the last `standingWindowUS` (nil when no frame was
-    /// matched for `staleUS`).
+    /// matched for `staleUS`). A `nowUS` behind the newest match (an encode tick's capture time,
+    /// with a report handled since) counts that match as just made. (Wave 9.1: ages were wrapping
+    /// differences, so such a match read as stale and the reading as none — live, `fowd_min
+    /// 0.0 ms` beside `fowd_q 116.9 ms`.)
     public func standingQueueUS(nowUS: UInt64) -> UInt64? {
-        guard samples > 0, nowUS &- latestAtUS <= Self.staleUS else { return nil }
+        guard samples > 0, Self.age(nowUS, latestAtUS) <= Self.staleUS else { return nil }
         var standing = latestQueueUS
-        for i in 0..<Self.sampleRing where sampleAtUS[i] != 0 && nowUS &- sampleAtUS[i] <= Self.standingWindowUS {
+        for i in 0..<Self.sampleRing where sampleAtUS[i] != 0 && Self.age(nowUS, sampleAtUS[i]) <= Self.standingWindowUS {
             standing = min(standing, sampleQueueUS[i])
         }
         return standing
     }
+
+    /// How long before `nowUS` a match at `atUS` was (both the host's clock): 0 for one after it.
+    private static func age(_ nowUS: UInt64, _ atUS: UInt64) -> UInt64 { nowUS > atUS ? nowUS - atUS : 0 }
 
     /// How fast the queue is rising now (µs of queue per window, 0 when level or falling): the
     /// newest half-window's smallest queue over the half-window's before it. Telemetry.
@@ -127,7 +133,7 @@ public struct ForwardOWDEstimator: Sendable {
         let half = Self.standingWindowUS / 2
         var recent = UInt64.max, earlier = UInt64.max
         for i in 0..<Self.sampleRing where sampleAtUS[i] != 0 {
-            let age = nowUS &- sampleAtUS[i]
+            let age = Self.age(nowUS, sampleAtUS[i])
             if age <= half {
                 recent = min(recent, sampleQueueUS[i])
             } else if age <= Self.standingWindowUS {

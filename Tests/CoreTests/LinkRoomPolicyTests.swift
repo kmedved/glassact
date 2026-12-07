@@ -146,7 +146,18 @@ import GlassActTestSupport
         let withoutBefore = h.host.stats.videoRegionsWithoutAV1
         move(seconds: 1)
         #expect(h.host.activeVideoCodec == MockVideoEncoder.mockCodecID)
-        #expect(h.viewer.activeVideoCodec == MockVideoEncoder.mockCodecID)
+        // The Viewer learns it from the region's first frame, which waits at the send gate for
+        // the token debt the thin stretch's ~1 MB frames left at the rate's 300 kbit/s floor
+        // (~7 s here: the link hands video up as it arrives, Wave 9.1, so the Viewer's RECEIVED
+        // reports measured the link from the first second and the rate ended the stretch cut to
+        // its floor; delivered a whole message at a time, it ended on a drain measurement).
+        var waitedS = 0
+        while h.viewer.activeVideoCodec != MockVideoEncoder.mockCodecID && waitedS < 15 {
+            move(seconds: 1)
+            waitedS += 1
+        }
+        #expect(h.viewer.activeVideoCodec == MockVideoEncoder.mockCodecID, "\(waitedS) s")
+        #expect(h.host.activeVideoCodec == MockVideoEncoder.mockCodecID)
         #expect(h.host.stats.videoRegionsWithoutAV1 == withoutBefore + 1)
         h.link.bottleneck = nil
         #expect(h.settle())

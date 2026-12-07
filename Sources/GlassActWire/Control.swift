@@ -377,9 +377,10 @@ public enum ControlMessage: Equatable, Sendable {
     /// darko-display Wave 7.2 (§15), viewer → host, to a host advertising
     /// `WireCaps.videoArrivalReports`: the newest video frame received — its
     /// FRAME's `captureUS` (the host's clock, echoed) and when it arrived
-    /// (`arrivalUS`, the viewer's clock). At most every 50 ms, and only after
-    /// a frame arrived. The host turns it into the forward one-way delay's
-    /// queue (`ForwardOWDEstimator`). Type 0xD0.
+    /// (`arrivalUS`, the viewer's clock): its first byte with
+    /// `WireCaps.videoArrivalFirstByte` negotiated (Wave 9.1), else its last.
+    /// At most every 50 ms, and only after a frame arrived. The host turns it
+    /// into the forward one-way delay's queue (`ForwardOWDEstimator`). Type 0xD0.
     case videoArrival(captureUS: UInt64, arrivalUS: UInt64)
     /// Single-window mode — viewer → host: a window-chrome action on the
     /// shared window:

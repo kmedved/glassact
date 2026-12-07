@@ -1522,11 +1522,12 @@ extension HostEngine {
     static let forwardQualityQueueUS: UInt64 = 11_250
 
     /// The video rate's queue signals now: the forward one-way delay's standing queue when it
-    /// controls (`forwardOWDQueueControl`, Wave 7.2) and is fresh — real µs, against the
+    /// controls (`forwardOWDQueueControl`, Wave 7.2), the viewer stamps first bytes
+    /// (`arrivalFirstByteNegotiated`, Wave 9.1) and it is fresh — real µs, against the
     /// controller's forward bands (`forward`) — else the transport's RTT queue and the fresher
     /// reading for cuts, as before.
     func videoQueueSignals(nowUS: UInt64) -> (network: UInt64?, fresh: UInt64?, forward: Bool) {
-        if forwardOWDQueueControl, let forward = forwardOWD.standingQueueUS(nowUS: nowUS) {
+        if forwardOWDQueueControl, arrivalFirstByteNegotiated, let forward = forwardOWD.standingQueueUS(nowUS: nowUS) {
             return (forward, forward, true)
         }
         return (videoSmoothedQueueUS, freshQueueSignal ? videoFreshQueueUS : nil, false)

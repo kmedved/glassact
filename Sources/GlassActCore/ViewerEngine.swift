@@ -109,8 +109,17 @@ public final class ViewerEngine: @unchecked Sendable {
     private var deliveredBytes = 0
     /// The newest video frame received since the last VIDEO_ARRIVAL report
     /// (its FRAME's `captureUS`, and this clock's arrival), and when that report
-    /// went (`WireCaps.videoArrivalReports`, Wave 7.2).
+    /// went (`WireCaps.videoArrivalReports`, Wave 7.2). The arrival is the
+    /// FRAME's first byte to a host whose HELLO carries
+    /// `WireCaps.videoArrivalFirstByte` (Wave 9.1, §4.9), else its last.
     private var pendingArrival: (captureUS: UInt64, arrivalUS: UInt64)?
+    /// When the video message being deframed began to arrive: the `nowUS` of
+    /// the chunk that carried its first byte (Wave 9.1). One value is enough:
+    /// between chunks the deframer holds at most one message's start
+    /// (`handleVideo` drains every whole one).
+    private var videoMessageStartUS: UInt64 = 0
+    /// HELLO_OK's `videoArrivalFirstByte`: echoed to a host that offers it.
+    private var arrivalFirstByteCaps: UInt32 { hostCaps & WireCaps.videoArrivalFirstByte }
     private var lastArrivalReportUS: UInt64 = 0
     static let arrivalReportIntervalUS: UInt64 = 50_000
     /// Cursor as metadata (§5): fired on the engine's confining queue; the app
@@ -513,7 +522,7 @@ public final class ViewerEngine: @unchecked Sendable {
                     // is host-authoritative — no geometry to negotiate.
                     sendControl(.helloOK(ver: WireVersion.current,
                                          caps: (advertiseCursor ? WireCaps.cursor : 0) | videoCaps | WireCaps.hostDisplaySize
-                                             | WireCaps.videoArrivalReports,
+                                             | WireCaps.videoArrivalReports | arrivalFirstByteCaps,
                                          geoMode: GeometryMode.none, geoWidth: 0, geoHeight: 0, geoScale: 0))
                     break
                 }
@@ -543,7 +552,7 @@ public final class ViewerEngine: @unchecked Sendable {
                 // both sides then fail symmetrically.
                 sendControl(.helloOK(ver: WireVersion.current,
                                      caps: (advertiseCursor ? WireCaps.cursor : 0) | videoCaps | WireCaps.hostDisplaySize
-                                             | WireCaps.videoArrivalReports
+                                             | WireCaps.videoArrivalReports | arrivalFirstByteCaps
                                              | (sentEarlyGeometry != nil ? WireCaps.earlyGeometry : 0),
                                      geoMode: geo?.mode ?? GeometryMode.none,
                                      geoWidth: UInt16(clamping: geo?.w ?? 0),
@@ -648,10 +657,17 @@ public final class ViewerEngine: @unchecked Sendable {
         guard state == .running else { return }
         stats.bytesIn += data.count
         deliveredBytes += data.count
+        // A message that starts in this chunk began arriving now; one already
+        // under way keeps its first chunk's time (Wave 9.1, §4.9).
+        if videoDeframer.bufferedByteCount == 0 { videoMessageStartUS = nowUS }
         videoDeframer.append(data)
         // `state` re-checked per message: a region escalating to .failed
         // mid-chunk must not let a later keyframe apply and ACK.
         while state == .running, let event = videoDeframer.next() {
+            let firstByteUS = videoMessageStartUS
+            // Whatever follows it arrived in this chunk (only the message
+            // that just ended can have begun in an earlier one).
+            videoMessageStartUS = nowUS
             guard case let .message(message) = event else { continue }
             switch message {
             case let .start(region, generation, x, y, w, h, codec, config):
@@ -667,7 +683,7 @@ public final class ViewerEngine: @unchecked Sendable {
                 }
                 applyVideoFrame(region: Int(region), generation: generation,
                                 stamp: seq, sync: sync, captureUS: captureUS, claims: claims,
-                                data: frameData, nowUS: nowUS)
+                                data: frameData, nowUS: nowUS, firstByteUS: firstByteUS)
             case let .stop(region, generation, reveal):
                 applyVideoStop(region: Int(region), generation: generation, reveal: reveal)
             case let .reveal(region, generation, tiles):
@@ -742,8 +758,9 @@ public final class ViewerEngine: @unchecked Sendable {
 
     private func applyVideoFrame(region: Int, generation: UInt32, stamp: UInt32,
                                  sync: Bool, captureUS: UInt64, claims: VideoClaims,
-                                 data: [UInt8], nowUS: UInt64) {
-        if captureUS != 0 { pendingArrival = (captureUS, nowUS) } // (arrived, shown or not)
+                                 data: [UInt8], nowUS: UInt64, firstByteUS: UInt64) {
+        // (arrived, shown or not; its first byte's time to a host that reads it so, Wave 9.1)
+        if captureUS != 0 { pendingArrival = (captureUS, arrivalFirstByteCaps != 0 ? firstByteUS : nowUS) }
         guard let canvas, let grid else {
             stats.videoDropped += 1
             return
