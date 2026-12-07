@@ -908,6 +908,15 @@ extension HostEngine {
                     stillHash[idx] = XXH64.hashRows(frame: UnsafeRawBufferPointer(pixels), bytesPerRow: r.w * 4,
                                                     x: x - r.x, y: y - r.y, tw: tw, th: th)
                 }
+                if t.ackedHash != 0 && t.ackedHash == stillHash[idx] && scrollUnconfirmed[idx] != 0 {
+                    // Its ACKed hash is a SCROLL's prediction the viewer hasn't
+                    // applied (the SCROLL is late on the control stream): a REVEAL
+                    // now would show the pre-scroll canvas. It stays on video; the
+                    // SCROLL_ACK clears it, and the next pass reveals it.
+                    pass.shown += 1
+                    stats.scrollUnconfirmedHandoffWaits += 1
+                    continue
+                }
                 if t.ackedHash != 0 && t.ackedHash == stillHash[idx] {
                     // Free: the canvas already holds it — no backoff.
                     guard shows else { continue } // (and shows it)
@@ -960,6 +969,8 @@ extension HostEngine {
             stats.overlayHandoffRecords += 1
         }
         if asNewAsTheClaim { overlayUnrevealed[idx] = false } // (LWW: the copy beats any overlay there)
+        // (and any older SCROLL's write there: its prediction no longer matters)
+        if scrollUnconfirmed[idx] != 0 && !Serial.newer(scrollUnconfirmed[idx], than: seq) { scrollUnconfirmed[idx] = 0 }
         handoffDue[idx] = false // still owed? the next handoff pass re-decides
     }
 
@@ -1601,8 +1612,9 @@ extension HostEngine {
                     let t = ledger[idx]
                     // With no STOP to carry a reveal (a region never shown), a tile an earlier
                     // region left on video isn't revealed by matching: it needs a send.
+                    // Nor is a tile whose ACKed hash is a SCROLL's unconfirmed prediction.
                     let revealable = compare && t.ackedHash != 0 && t.inflightSeq == 0
-                        && (shown != nil || !overlayUnrevealed[idx])
+                        && (shown != nil || !overlayUnrevealed[idx]) && scrollUnconfirmed[idx] == 0
                     // (with no overlay to beat, any send of the current content lands exact)
                     let keepable = !keepBits.isEmpty && t.inflightSeq != 0
                         && (neverShown || !Serial.newer(videoClaimSeq[idx], than: t.inflightSeq))
@@ -1656,6 +1668,11 @@ extension HostEngine {
                             }
                             ledger.clearInflight(idx)
                             ledger.markCold(idx)
+                        } else if scrollUnconfirmed[idx] != 0 {
+                            // Absolute: the viewer's canvas may not hold the SCROLL's result
+                            // yet, so neither a DELTA against it nor "unchanged" holds.
+                            ledger.markCold(idx)
+                            stats.scrollUnconfirmedDissolveRepaints += 1
                         } else {
                             ledger.scheduleRepaint(idx)
                         }

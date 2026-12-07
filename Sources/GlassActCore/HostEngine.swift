@@ -98,6 +98,11 @@ public struct HostStats: Sendable {
     /// Tiles a scroll repair made unknown inside a live region, unclaimed:
     /// claimed, so video shows them until their handoff.
     public var scrollRepairClaims = 0
+    /// Free reveals held back (handoff) or refused (a dissolve's STOP, the
+    /// tile repainted absolutely instead) while a SCROLL that wrote the tile
+    /// awaits its SCROLL_ACK (`scrollUnconfirmed`).
+    public var scrollUnconfirmedHandoffWaits = 0
+    public var scrollUnconfirmedDissolveRepaints = 0
     /// The lossless scroll lease: scrolls that granted (or renewed) it, the
     /// formations it held off, and its releases — a search that found no
     /// scroll, residual work piling up (deferred tiles, a saturated tick, a
@@ -507,6 +512,15 @@ public final class HostEngine: @unchecked Sendable {
     /// (`computeFormationClaims` claims it) nor done when its content goes
     /// back to the ACKed copy (`reclaimOverlaidTile` sends it afresh).
     var overlayUnrevealed = ContiguousArray<Bool>()
+    /// The seq of the newest SCROLL that wrote the tile and isn't acknowledged
+    /// yet (0 = none): its ACKed hash is the host's mirror of the op
+    /// (`emitScroll`), which the viewer's canvas holds only once the SCROLL
+    /// lands. Until then video covering the tile must not be lifted for free
+    /// — a REVEAL or a STOP's reveal bit would show the pre-scroll canvas
+    /// (the SCROLL rides the control stream, video its own) — so the handoff
+    /// keeps it on video and a dissolve repaints it absolutely. Cleared by
+    /// its SCROLL_ACK (or eviction) and by a confirmed copy at least as new.
+    var scrollUnconfirmed = ContiguousArray<UInt32>()
     /// Scratch marks (grid-sized, all false between uses): the formation's
     /// tiles claimed without a hash (`computeFormationClaims`), and the
     /// tiles a codec upgrade's first frame claims (`collectUpgradeClaims`).
@@ -1015,6 +1029,7 @@ public final class HostEngine: @unchecked Sendable {
         videoShown = ContiguousArray(repeating: false, count: grid.count)
         videoClaimSeq = ContiguousArray(repeating: 0, count: grid.count)
         overlayUnrevealed = ContiguousArray(repeating: false, count: grid.count)
+        scrollUnconfirmed = ContiguousArray(repeating: 0, count: grid.count)
         claimMarks = ContiguousArray(repeating: false, count: grid.count)
         handoffDue = ContiguousArray(repeating: false, count: grid.count)
         stillHash = ContiguousArray(repeating: 0, count: grid.count)

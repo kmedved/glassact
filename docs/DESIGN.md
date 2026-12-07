@@ -912,6 +912,14 @@ latency only while the encoder is behind.
   an entry evicted unacknowledged) that makes an unclaimed region tile
   unknown gives it a pending claim (`claimRepairedRegionTile`): the region
   would otherwise hold its cold repaint off until the dissolve.
+- Until a SCROLL is acknowledged, the tiles it wrote (`scrollUnconfirmed`:
+  their ACKed hash is the host's prediction) get no free reveal. The SCROLL
+  rides the control stream and REVEAL and STOP ride the video stream, so a
+  late SCROLL would let a reveal show the pre-scroll canvas. The handoff
+  keeps those tiles on video until the SCROLL_ACK; a dissolve repaints them
+  absolutely (cold), and the repaint beats the SCROLL whenever it lands. The
+  mark clears on that SCROLL_ACK, on eviction, or when a confirmed copy at
+  least as new as the SCROLL lands.
 - A claimed tile that has been still for 1 s hands back in one of two ways:
   - **REVEAL**, which is free when the canvas already holds its hash;
   - or a **lossless record** through the tile path, whose seq beats the claim

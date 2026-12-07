@@ -810,6 +810,12 @@ extension HostEngine {
         }
         for s in skipped where Int(s) < grid.count { skippedMark[Int(s)] = false }
         scrollMarksPool.append(scroll.marks)
+        // Landed: the rect's tiles hold the op's result now (or are repaired below).
+        for tr in tr0...tr1 {
+            for tc in tc0...tc1 where scrollUnconfirmed[tr * grid.cols + tc] == frameSeq {
+                scrollUnconfirmed[tr * grid.cols + tc] = 0
+            }
+        }
         // A large repair: the shift isn't holding on the viewer — video.
         if expected != digest || skipped.count > Self.scrollLeaseMaxSkipped { releaseScrollLease(.repair) }
         if expected != digest {
@@ -947,6 +953,7 @@ extension HostEngine {
                 // (scrollSeq is newer) — clear the slot so their stale ACKs
                 // are ignored and residuals are not skip-if-inflight'ed away.
                 ledger.clearInflight(idx)
+                scrollUnconfirmed[idx] = scrollSeq // (the mirror holds only once it lands)
             }
         }
 
@@ -962,6 +969,7 @@ extension HostEngine {
                 for tc in (evicted.rectX / ts)...((evicted.rectX + evicted.rectW - 1) / ts) {
                     ledger.markCold(tr * grid.cols + tc)
                     claimRepairedRegionTile(tr * grid.cols + tc)
+                    if scrollUnconfirmed[tr * grid.cols + tc] == evicted.frameSeq { scrollUnconfirmed[tr * grid.cols + tc] = 0 }
                 }
             }
             scrollMarksPool.append(evicted.marks)

@@ -8,7 +8,8 @@ import GlassActTestSupport
 /// What the viewer may still show video on, across regions (Wave 6 sign-off fixes, §4.6): a dissolve
 /// leaves a tile that changed under the video on its last frame until a newer record lands
 /// (`overlayUnrevealed`); a codec upgrade's new stream claims only what the old one still shows; a
-/// SCROLL not yet acknowledged, or its repair, never leaves a region tile unclaimed and unknown.
+/// SCROLL not yet acknowledged, or its repair, never leaves a region tile unclaimed and unknown, and
+/// no REVEAL or STOP uncovers a tile whose SCROLL hasn't landed (`scrollUnconfirmed`).
 @Suite struct OverlayClaimTests {
     static let side = 1280 // 20×20 = 400 tiles
     static let box = DirtyRect(x: 128, y: 128, width: 384, height: 384) // 36 tiles
@@ -246,5 +247,104 @@ import GlassActTestSupport
         #expect(h.viewer.overlayVisibleTileCount == 0)
         #expect(h.canvasMatchesFrame())
     }
-}
 
+    // MARK: - A SCROLL late on the control stream (Astra, delta re-review)
+
+    /// The viewer's canvas tile `idx` holds the current frame's pixels there.
+    private func canvasHolds(_ h: Harness, tile idx: Int) -> Bool {
+        let w = h.frame.width
+        let (x, y, tw, th) = TileGrid(width: w, height: h.frame.height).rect(of: idx)
+        return h.viewer.withCanvas { canvas in
+            h.frame.bytes.withUnsafeBytes { f in
+                (0..<th).allSatisfy { r in
+                    let o = ((y + r) * w + x) * 4
+                    return memcmp(canvas.baseAddress! + o, f.baseAddress! + o, tw * 4) == 0
+                }
+            }
+        } ?? false
+    }
+
+    /// A page settled; then a 64 px scroll whose SCROLL the viewer's control stream holds back
+    /// (`release` hands it over), and whose strip forms the region on the same tick. Returns the
+    /// rect tiles the SCROLL wrote.
+    private func scrollHeldBack(_ h: Harness) -> (tiles: [Int], release: () -> Void) {
+        paint(h, offset: 0)
+        h.encodeFrame()
+        #expect(h.settle(maxSimMS: 120_000))
+        still(h, ms: 200)
+        let deliver = h.link.b.onControl
+        nonisolated(unsafe) var held: [Data] = []
+        h.link.b.onControl = { data in
+            if data.first == 0x06 { held.append(data) } else { deliver(data) } // SCROLL
+        }
+        paint(h, offset: 64)
+        h.encodeFrame(dirtyRects: [DirtyRect(x: 0, y: 0, width: 2048, height: 1024)])
+        #expect(h.host.stats.scrollsSent == 1, "setup: a SCROLL")
+        #expect(h.host.activeVideoRegionCount == 1, "setup: its strip formed the region")
+        var scrolled: [Int] = []
+        if let s = h.host.recentScrolls.last {
+            for tr in s.rectY / 64...(s.rectY + s.rectH - 1) / 64 {
+                for tc in s.rectX / 64...(s.rectX + s.rectW - 1) / 64 { scrolled.append(tr * 32 + tc) }
+            }
+        }
+        return (scrolled, {
+            h.link.b.onControl = deliver
+            for data in held { deliver(data) }
+            held.removeAll()
+        })
+    }
+
+    /// No tile the SCROLL wrote presents the pre-scroll canvas: it shows video, or a canvas copy
+    /// of the current pixels.
+    private func noneJumpsBack(_ h: Harness, _ tiles: [Int], _ when: String) {
+        let back = tiles.filter { !h.viewer.tileShowsVideo($0) && !canvasHolds(h, tile: $0) }
+        #expect(back.isEmpty, "\(when): \(back.count) scrolled tiles show the pre-scroll canvas")
+    }
+
+    /// The SCROLL is held past the handoff's 1 s while motion elsewhere keeps the region alive. The
+    /// scrolled tiles' ACKed hashes are the host's prediction, so their free REVEAL would show the
+    /// viewer's pre-scroll canvas: they stay on video until the SCROLL lands and is acknowledged.
+    @Test func aLateScrollKeepsItsTilesOnVideoThroughTheHandoff() {
+        var rng = SplitMix64(seed: 6606)
+        let h = Harness(width: 2048, height: 1024, video: true, fastLink: true)
+        let (scrolled, release) = scrollHeldBack(h)
+        #expect(!scrolled.isEmpty)
+        // 64 tiles: enough motion to keep the full-screen region (under 32 changed tiles a frame counts
+        // as quiet, typing's rule).
+        let box = DirtyRect(x: 1024, y: 256, width: 512, height: 512)
+        for k in 0..<100 { // 1.6 s of motion in the box
+            h.frame.fillRect(x: 1024, y: 256, w: 512, h: 512, &rng)
+            h.encodeFrame(dirtyRects: [box])
+            h.run(untilUS: h.now + 16_000)
+            if k >= 4 && k % 10 == 0 { noneJumpsBack(h, scrolled, "tick \(k)") }
+        }
+        noneJumpsBack(h, scrolled, "1.6 s in")
+        #expect(h.host.activeVideoRegionCount == 1, "setup: the motion kept the region alive")
+        #expect(h.host.stats.scrollUnconfirmedHandoffWaits > 0, "the handoff held reveals back")
+        release()
+        still(h, ms: 6_000)
+        #expect(h.viewer.overlayVisibleTileCount == 0)
+        #expect(h.canvasMatchesFrame())
+    }
+
+    /// The region dissolves before the SCROLL lands: its STOP must not reveal the scrolled tiles
+    /// (the canvas under them is pre-scroll); they are repainted absolutely, which wins over the
+    /// SCROLL whenever it arrives.
+    @Test func aDissolveBeforeTheScrollLandsRepaintsItsTiles() {
+        let h = Harness(width: 2048, height: 1024, video: true, fastLink: true)
+        let (scrolled, release) = scrollHeldBack(h)
+        #expect(!scrolled.isEmpty)
+        h.run(untilUS: h.now + 50_000)
+        h.host.dissolveRegion(nowUS: h.now)
+        #expect(h.host.stats.scrollUnconfirmedDissolveRepaints > 0)
+        for k in 0..<10 {
+            h.encodeFrame(dirtyRects: [])
+            h.run(untilUS: h.now + 16_000)
+            noneJumpsBack(h, scrolled, "tick \(k) after the dissolve")
+        }
+        release()
+        still(h, ms: 6_000)
+        #expect(h.viewer.overlayVisibleTileCount == 0)
+        #expect(h.canvasMatchesFrame())
+    }
+}
