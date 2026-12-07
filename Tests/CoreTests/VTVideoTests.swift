@@ -132,6 +132,45 @@ import GlassActTestSupport
                                              config: [3, 1, 0, 9], width: width, height: height))
     }
 
+    /// `startAsync` (a generation skip's replacement, Wave 7.4B) doesn't hold the engine's queue:
+    /// called on it, it returns before the session is made, and the answer comes later on that
+    /// queue (the encoder's callback queue). The encoder then works as one `start` started: its
+    /// first frame, an IDR with the parameter sets, comes back on that queue too.
+    @Test func startAsyncAnswersLaterOnTheEnginesQueue() {
+        let queue = DispatchQueue(label: "test.vt.engine")
+        let key = DispatchSpecificKey<Int>()
+        queue.setSpecific(key: key, value: 1)
+        let encoder = VTHEVCRegionEncoder(callbackQueue: queue)
+        let answer = Mutex<(ok: Bool, onQueue: Bool)?>(nil)
+        let frame = Mutex<(sync: Bool, config: Bool, onQueue: Bool)?>(nil)
+        let answered = DispatchSemaphore(value: 0)
+        let arrived = DispatchSemaphore(value: 0)
+        let inline = queue.sync { () -> Bool in
+            encoder.startAsync(width: 256, height: 128, onFrame: { data, sync, config in
+                frame.withLock { $0 = $0 ?? (sync, config != nil, DispatchQueue.getSpecific(key: key) == 1) }
+                if !data.isEmpty { arrived.signal() }
+            }, completion: { ok in
+                answer.withLock { $0 = (ok, DispatchQueue.getSpecific(key: key) == 1) }
+                answered.signal()
+            })
+            return answer.withLock { $0 != nil }
+        }
+        #expect(!inline, "no answer while the engine's queue is held: it doesn't wait for the session")
+        #expect(answered.wait(timeout: .now() + 5) == .success)
+        let result = answer.withLock { $0 }
+        #expect(result?.ok == true, "VT HEVC session must start on Apple Silicon")
+        #expect(result?.onQueue == true, "the answer comes on the engine's queue")
+        guard result?.ok == true else { return }
+        let pixels = Self.makeFrames(width: 256, height: 128, count: 1)[0]
+        queue.sync {
+            pixels.withUnsafeBytes { encoder.encode(bgra: $0, forceSync: true, timeUS: 0) }
+        }
+        #expect(arrived.wait(timeout: .now() + 5) == .success, "a frame after an async start")
+        let first = frame.withLock { $0 }
+        #expect(first?.sync == true && first?.config == true && first?.onQueue == true)
+        queue.sync { encoder.stop() }
+    }
+
     /// A hardware HEVC stream of `makeFrames`' pictures: (frames, [(data, sync, config)]).
     static func encodeHEVC(width: Int, height: Int, count: Int) -> ([[UInt8]], [([UInt8], Bool, [UInt8]?)])? {
         let encoder = VTHEVCRegionEncoder(callbackQueue: DispatchQueue(label: "test.vt.yuv"))

@@ -18,6 +18,21 @@ public protocol VideoRegionEncoder: AnyObject {
     var codecID: UInt8 { get }
     func start(width: Int, height: Int,
                onFrame: @escaping (_ data: [UInt8], _ sync: Bool, _ config: [UInt8]?) -> Void) -> Bool
+    /// `start`, without holding the caller (darko-display Wave 7.4B: a generation skip's
+    /// replacement encoder, `HostEngine.beginGenerationSkip`): `completion` gets `start`'s answer
+    /// exactly once, on the engine's queue — inline from this call, or later. A completion
+    /// callback on GCD, not Swift concurrency (§8.8). The handoff: from this call until
+    /// `completion` runs the engine doesn't touch this encoder (nothing set, encoded or stopped),
+    /// so the encoder may do its slow part on its own queue (VideoToolbox: creating the session
+    /// through the encoder service, up to `VTHEVCRegionEncoder.startTimeout`; `start` would block
+    /// the engine's queue for it). After `false` the engine drops it without `stop` (a start that
+    /// timed out may still be running). `onFrame` as `start`'s: invoked only on the engine's
+    /// queue. Default: `start`, inline. A wrapping encoder (`HostSessionExtension.wrapEncoder`)
+    /// should forward it, settling its own state in the completion; otherwise its skips start
+    /// through `start`, on the engine's queue, as before.
+    func startAsync(width: Int, height: Int,
+                    onFrame: @escaping (_ data: [UInt8], _ sync: Bool, _ config: [UInt8]?) -> Void,
+                    completion: @escaping (_ started: Bool) -> Void)
     /// Submit one tightly-packed BGRA frame (stride = width*4), stamped
     /// with its capture time (monotonic µs). May drop (pacing/backpressure);
     /// dropped frames are simply never delivered. Rate control budgets bits
@@ -77,6 +92,11 @@ public protocol VideoRegionEncoder: AnyObject {
 }
 
 public extension VideoRegionEncoder {
+    func startAsync(width: Int, height: Int,
+                    onFrame: @escaping (_ data: [UInt8], _ sync: Bool, _ config: [UInt8]?) -> Void,
+                    completion: @escaping (_ started: Bool) -> Void) {
+        completion(start(width: width, height: height, onFrame: onFrame))
+    }
     func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64, changed: UnsafeBufferPointer<UInt8>?) {
         encode(bgra: bgra, forceSync: forceSync, timeUS: timeUS)
     }

@@ -50,6 +50,8 @@ struct VideoGenerationSkip {
     private var lastSent: UInt64 = 0
     /// When either prefix last moved, or nothing was outstanding (0: not yet observed).
     private var progressUS: UInt64 = 0
+    /// The last `observe`'s time (0: none yet).
+    private(set) var observedUS: UInt64 = 0
     /// The first move after a stall (0: none since the last skip).
     private(set) var resumedUS: UInt64 = 0
     private(set) var stalls = 0
@@ -87,6 +89,7 @@ struct VideoGenerationSkip {
         if moved || unacked <= 0 || progressUS == 0 { progressUS = max(nowUS, 1) }
         lastDelivered = delivered
         lastSent = sent
+        observedUS = nowUS
     }
 
     /// When the oldest frame the viewer hasn't got was handed (nil: it has them all).

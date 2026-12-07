@@ -762,7 +762,8 @@ first negotiated codec whose encoder starts; START carries its id.
 - **A stalled encoder ends its codec for the session.** VideoToolbox's calls
   are XPC to the system's encoder service, so `VTHEVCRegionEncoder` makes all
   of them on its own queue: one that never answers can't hold the engine's
-  queue. `start` waits for the service at most 2 s. A frame still in the
+  queue. `start` waits for the service at most 2 s (a generation skip's
+  replacement doesn't wait: `startAsync`, below). A frame still in the
   encoder after `videoEncoderStallUS` (3 s) means it stopped answering: the
   region dissolves with a full repaint and its codec leaves the negotiated
   list (`stalledVideoCodecs`, kept across an in-session resize). The next
@@ -801,11 +802,13 @@ first negotiated codec whose encoder starts; START carries its id.
   VIDEO_START and a sync frame of the newest capture go first on it (a frame
   owed until one goes to the encoder: the gate may skip the first). No STOP,
   no repaint; the gate's window forgets the abandoned backlog
-  (`noteStreamRestart`). Judged each `tick` (`VideoGenerationSkip`), from the
-  engine's video bytes handed (`videoHandedBytes`) and the transport's
-  unacknowledged count (`videoUnackedBytes`; a transport without one never
-  skips) and backlog: what the Viewer has is handed − unacknowledged (its
-  stack acknowledges what it holds in order, and delivers that first).
+  (`noteStreamRestart`). Judged each `tick`, after its quiet dissolve (a
+  skip never spends its restart on a region that tick tears down), by
+  `VideoGenerationSkip`, from the engine's video bytes handed
+  (`videoHandedBytes`) and the transport's unacknowledged count
+  (`videoUnackedBytes`; a transport without one never skips) and backlog:
+  what the Viewer has is handed − unacknowledged (its stack acknowledges
+  what it holds in order, and delivers that first).
   - **Stalled, then resumed:** bytes outstanding and neither the
     acknowledged nor the sent prefix moving for 200 ms; the skip may follow
     the first move after, within 1 s. Not during the stall: the reset and
@@ -820,11 +823,30 @@ first negotiated codec whose encoder starts; START carries its id.
   - **Rate limit:** 2 s after a skip; one within 30 s of the last doubles
     it, up to 16 s. A transport that refuses (its budget spent, a legacy
     connection) is not asked again that session.
+  - **The new encoder** starts without holding the engine's queue
+    (`VideoRegionEncoder.startAsync`: VideoToolbox makes its session on its
+    own queue, which can take up to its 2 s start timeout, and answers on
+    the engine's; an encoder without it starts inline, as before, and a
+    wrapping encoder must forward it). One at a time (`genSkipPrep`; one
+    that hasn't answered in 3 s is given up). Nothing of the skip happens
+    until it answers, and the old stream goes on meanwhile. Then the skip
+    is judged again from scratch on what the transport says now: the same
+    region, generation, rect and codec, not paused, not past its quiet
+    limit, and still due. Otherwise the new encoder is stopped and nothing
+    changes (`videoGenerationSkipsAbandoned`).
   - **Claims** stay as an upgrade's (`collectUpgradeClaims`), plus the tiles
     whose last REVEAL the Viewer may not have got (`revealStreamOffset` past
     what it acknowledged): gone with the old stream, they may still show its
-    video. The handoff reveals them again on the new stream. Earlier STOPs
-    and REVEALs reached the Viewer with the region's START.
+    video, so the skip marks them unrevealed (`overlayUnrevealed`, INV-3)
+    before anything reads the claims, with or without selective claims. The
+    new generation's first frame claims them and the handoff reveals them
+    again on the new stream; a dissolve before that first frame repaints
+    them as any unrevealed tile (its STOP, its repaint, and
+    `reclaimOverlaidTile` for one that reverts before its repaint goes).
+    Earlier STOPs and REVEALs reached the Viewer with the region's START.
+  - **Chroma** (Wave 7.5) stays the region's: a 4:4:4 region's new encoder
+    is asked for 4:4:4 before its start, and if it refuses, `regionChroma`
+    becomes `encoderRefused` and `onVideoCodecChanged` fires again.
 - While the viewer has paused content (§4.10) the region idles: nothing is
   encoded and it doesn't dissolve, so resuming continues it.
 
@@ -887,7 +909,8 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   `videoHEVC444` (§3.8) and the link has proven the headroom as the region
   forms (`HEVC444Headroom`: ≥ 60 Mbit/s delivered in the last ~10 s, no
   queued capacity reading under that in the last ~60 s, and a standing
-  queue under 30 ms). The engine asks the encoder before `start`
+  queue under 30 ms). The engine asks the encoder before `start` (and a
+  4:4:4 region's generation skip asks its new encoder again)
   (`VideoRegionEncoder.setChroma444`), never mid-stream; refused
   (`chroma444Active` false), the region runs 4:2:0. The cold start's region
   forms before any reading, so it is 4:2:0. Full-resolution chroma keeps
@@ -2723,7 +2746,8 @@ windows with less work.
   the engine is made: HELLO carries the bit with HEVC, `hevc444Negotiated`
   needs the Viewer's, and each HEVC region's choice is
   `HostEngine.regionChroma` (`HEVC444Choice`: 4:4:4, or 4:2:0 and why), set
-  before `onVideoCodecChanged` fires, which the Host's status line logs as
+  before `onVideoCodecChanged` fires (again after a generation skip whose
+  new encoder refused 4:4:4), which the Host's status line logs as
   `video codec: HEVC chroma=4:4:4` (or `chroma=4:2:0 (…)`);
   `HostStats.videoRegionsHEVC444` counts them. With the Host's toggle off
   nothing is asked or logged. The Viewer's session log gets

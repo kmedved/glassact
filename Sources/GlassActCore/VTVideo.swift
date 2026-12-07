@@ -30,8 +30,9 @@ import VideoToolbox
 /// after a virtual display came up blocked in
 /// `RemoteVideoEncoder_CopySupportedPropertyDictionary` for minutes, and the
 /// session went black, then silent). `start` waits for the service at most
-/// `startTimeout`; frames that never come back are the engine's to notice
-/// (`HostEngine.videoEncoderStallUS`).
+/// `startTimeout`; `startAsync` (a generation skip's replacement) doesn't
+/// wait, and answers on `callbackQueue`. Frames that never come back are the
+/// engine's to notice (`HostEngine.videoEncoderStallUS`).
 public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     public var codecID: UInt8 { VideoCodec.hevc }
 
@@ -127,6 +128,32 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         // invalidates whatever session the late call leaves behind.
         guard done.wait(timeout: .now() + Self.startTimeout) == .success else { return false }
         return started.withLock { $0 }
+    }
+
+    /// `start` without the wait (a generation skip's replacement, `VideoRegionEncoder.startAsync`):
+    /// the session is made on `vtQueue` as `start` makes it, and `completion` gets the answer on
+    /// `callbackQueue` (the engine's), or false once `startTimeout` passes without one,
+    /// whichever comes first (the first takes `completion` from `pending`, and the other finds
+    /// it gone). The engine touches nothing here until then. A start that answers late is
+    /// abandoned as `start`'s timeout abandons it: the engine has dropped this encoder, and
+    /// deinit invalidates the session.
+    public func startAsync(width: Int, height: Int,
+                           onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void,
+                           completion: @escaping (Bool) -> Void) {
+        nonisolated(unsafe) let onFrame = onFrame
+        nonisolated(unsafe) let completion = completion
+        let pending = Mutex<((Bool) -> Void)?>(nil)
+        pending.withLock { $0 = completion }
+        let callbackQueue = self.callbackQueue
+        @Sendable func answer(_ ok: Bool) {
+            nonisolated(unsafe) let taken = pending.withLock { c in defer { c = nil }; return c }
+            taken?(ok)
+        }
+        vtQueue.async { [self] in
+            let ok = startOnVTQueue(width: width, height: height, onFrame: onFrame)
+            callbackQueue.async { answer(ok) }
+        }
+        callbackQueue.asyncAfter(deadline: .now() + Self.startTimeout) { answer(false) }
     }
 
     private func startOnVTQueue(width: Int, height: Int,

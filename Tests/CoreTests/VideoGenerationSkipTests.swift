@@ -152,10 +152,14 @@ import GlassActCodec
         }
     }
 
-    /// An exact canvas, then a 64 Mbit/s path with a 1 MB buffer the stalls hold.
-    static func session(skip: Bool, bytesPerSecond: Int = 8_000_000, seed: UInt64 = 7420) -> Harness {
+    /// An exact canvas, then a 64 Mbit/s path with a 1 MB buffer the stalls hold. `encoders`: the
+    /// host's encoders are theirs (`GatedEncoder`), else the plain mock.
+    static func session(skip: Bool, bytesPerSecond: Int = 8_000_000, seed: UInt64 = 7420,
+                        encoders: Encoders? = nil, selective: Bool = true) -> Harness {
         var rng = SplitMix64(seed: seed)
-        let h = Harness(width: width, height: height, video: true)
+        let h = Harness(width: width, height: height, video: true,
+                        encoderFactory: encoders.map { e in { e.make($0) } })
+        h.host.selectiveInitialClaims = selective
         h.host.videoGenerationSkip = skip
         h.host.handoffStillUS = 200_000
         patch(h, cols: 0..<12, &rng)
@@ -371,5 +375,376 @@ import GlassActCodec
         #expect(inexact.isEmpty, "still tiles not back on exact pixels: \(inexact)")
         Self.still(h)
         #expect(h.canvasMatchesFrame())
+    }
+
+    // MARK: - The replacement encoder (Wave 7.4B review)
+
+    /// The host's encoders for a test: each the mock codec, made by the session's factory. Set
+    /// before the encoder is made: `holdStarts` keeps its `startAsync` from answering until
+    /// `releaseStart` (as VideoToolbox answers from its own queue, up to 2 s later; `start` itself
+    /// never waits); `holdFrames` keeps its frames in it until `flush` (an encoder still working);
+    /// `accepts444`: it takes 4:4:4 when asked.
+    final class Encoders {
+        var holdStarts = false
+        var holdFrames = false
+        var accepts444 = false
+        private(set) var made: [GatedEncoder] = []
+
+        func make(_ codec: UInt8) -> GatedEncoder {
+            let e = GatedEncoder(codecID: codec, holdStart: holdStarts, holdFrames: holdFrames, accepts444: accepts444)
+            made.append(e)
+            return e
+        }
+    }
+
+    final class GatedEncoder: VideoRegionEncoder {
+        let inner: MockVideoEncoder
+        let holdStart: Bool
+        /// Its frames wait in it (until `flush`).
+        private(set) var holdFrames: Bool
+        let accepts444: Bool
+        /// The engine's `setChroma444` argument (nil: never asked), and whether it came before `start`.
+        private(set) var asked444: Bool?
+        private(set) var askedBeforeStart = false
+        private(set) var started = false
+        private(set) var stopped = false
+        private var active444 = false
+        private var pendingStart: (() -> Void)?
+        private var held: [() -> Void] = []
+
+        init(codecID: UInt8, holdStart: Bool, holdFrames: Bool, accepts444: Bool) {
+            inner = MockVideoEncoder(codecID: codecID)
+            self.holdStart = holdStart
+            self.holdFrames = holdFrames
+            self.accepts444 = accepts444
+        }
+
+        var startPending: Bool { pendingStart != nil }
+        var codecID: UInt8 { inner.codecID }
+        var chroma444Active: Bool { active444 }
+        func setChroma444(_ wanted: Bool) {
+            asked444 = wanted
+            askedBeforeStart = !started
+        }
+
+        func start(width: Int, height: Int, onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
+            started = inner.start(width: width, height: height, onFrame: { [weak self] data, sync, config in
+                guard let self, self.holdFrames else { return onFrame(data, sync, config) }
+                self.held.append { onFrame(data, sync, config) }
+            })
+            active444 = started && asked444 == true && accepts444
+            return started
+        }
+
+        func startAsync(width: Int, height: Int, onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void,
+                        completion: @escaping (Bool) -> Void) {
+            guard holdStart else {
+                completion(start(width: width, height: height, onFrame: onFrame))
+                return
+            }
+            pendingStart = { [unowned self] in completion(self.start(width: width, height: height, onFrame: onFrame)) }
+        }
+
+        /// The start answers now (on the test's thread: the engine's queue).
+        func releaseStart() {
+            let answer = pendingStart
+            pendingStart = nil
+            answer?()
+        }
+
+        /// Its frames held so far come out, and the next ones as they come.
+        func flush() {
+            holdFrames = false
+            let frames = held
+            held = []
+            for f in frames { f() }
+        }
+
+        func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
+            inner.encode(bgra: bgra, forceSync: forceSync, timeUS: timeUS)
+        }
+
+        func stop() {
+            stopped = true
+            held = []
+            inner.stop()
+        }
+    }
+
+    /// A 700 ms stall with the strip moving (a capture every 50 ms), then 1 ms steps until
+    /// `until` holds (or 1.7 s pass): returns whether it did. Stops on the tick it first holds.
+    @discardableResult
+    static func stallThen(_ h: Harness, _ rng: inout SplitMix64, until: () -> Bool) -> Bool {
+        patch(h, cols: strip, &rng)
+        h.encodeFrame(dirtyRects: [stripRect])
+        h.link.stallPath(untilUS: h.now + 700_000)
+        let end = h.now + 1_700_000
+        var nextCapture = h.now + 50_000
+        while h.now < end {
+            if h.now >= nextCapture {
+                patch(h, cols: strip, &rng)
+                h.encodeFrame(dirtyRects: [stripRect])
+                nextCapture += 50_000
+            }
+            h.run(untilUS: h.now + 1_000)
+            if until() { return true }
+        }
+        return false
+    }
+
+    /// The replacement encoder's start doesn't hold the engine: the skip asks for it
+    /// (`startAsync`) and nothing of the skip happens until it answers. Meanwhile the engine goes
+    /// on — the old generation's frames still go out — and doesn't ask for a second one. Its
+    /// answer, still due, skips.
+    @Test func aSlowReplacementStartHoldsNothing() {
+        var rng = SplitMix64(seed: 7427)
+        let encoders = Encoders()
+        let h = Self.session(skip: true, encoders: encoders)
+        Self.animate(h, &rng, forUS: 1_500_000)
+        #expect(h.host.activeVideoRegionCount == 1, "setup: the strip's region")
+        let generation = h.host.regionGeneration
+        encoders.holdStarts = true
+        let before = encoders.made.count
+        let asked = Self.stallThen(h, &rng) { encoders.made.count > before }
+        #expect(asked, "setup: the skip came due and asked for a replacement")
+        guard asked, let replacement = encoders.made.last else { return }
+        #expect(replacement.startPending && !replacement.started, "the engine didn't start it itself")
+        #expect(h.host.genSkipPrep != nil)
+        #expect(h.link.videoRestarts == 0 && h.host.stats.videoGenerationSkips == 0, "nothing of the skip yet")
+        #expect(h.host.regionGeneration == generation && h.host.regionEncoder !== replacement)
+        // The engine goes on: a capture goes to the old generation's encoder (or the gate skips
+        // it, the backlog still draining); no second start.
+        let serviced = h.host.stats.videoFramesSent + h.host.stats.videoBacklogSkips
+        Self.patch(h, cols: Self.strip, &rng)
+        h.encodeFrame(dirtyRects: [Self.stripRect])
+        h.run(untilUS: h.now + 5_000)
+        #expect(h.host.stats.videoFramesSent + h.host.stats.videoBacklogSkips > serviced, "the old stream went on")
+        #expect(encoders.made.count == before + 1, "at most one replacement at a time")
+        replacement.releaseStart()
+        #expect(h.host.genSkipPrep == nil)
+        #expect(h.host.stats.videoGenerationSkips == 1 && h.link.videoRestarts == 1, "its answer, still due, skipped")
+        #expect(h.host.regionGeneration == generation + 1 && h.host.regionEncoder === replacement)
+        #expect(!replacement.stopped)
+        Self.animate(h, &rng, forUS: 1_000_000)
+        #expect(h.viewer.stats.videoDecodeFailures == 0)
+        Self.still(h)
+        #expect(h.canvasMatchesFrame())
+    }
+
+    enum Supersede: CaseIterable { case reformed, paused, drained }
+
+    /// A replacement that answers after the skip stopped being due — the region dissolved and
+    /// formed again (its generation moved on), the viewer paused, or the stall's backlog drained
+    /// past the resume window — is stopped and changes nothing: no restart, no new generation, no
+    /// credit spent.
+    @Test(arguments: Supersede.allCases)
+    func aStaleReplacementIsStoppedAndChangesNothing(_ supersede: Supersede) {
+        var rng = SplitMix64(seed: 7428)
+        let encoders = Encoders()
+        let h = Self.session(skip: true, encoders: encoders)
+        Self.animate(h, &rng, forUS: 1_500_000)
+        encoders.holdStarts = true
+        let before = encoders.made.count
+        let asked = Self.stallThen(h, &rng) { encoders.made.count > before }
+        #expect(asked, "setup: the skip came due and asked for a replacement")
+        guard asked, let replacement = encoders.made.last else { return }
+        #expect(h.link.videoRestarts == 0, "nothing of the skip before it answers")
+        switch supersede {
+        case .reformed:
+            h.host.videoSuppressed = true
+            h.host.videoSuppressed = false
+            Self.animate(h, &rng, forUS: 300_000)
+            #expect(h.host.activeVideoRegionCount == 1, "setup: a new region formed")
+        case .paused:
+            h.viewer.setContentPaused(true)
+            h.run(untilUS: h.now + 100_000)
+            #expect(h.host.contentPaused, "setup: the pause reached the Host")
+        case .drained:
+            Self.animate(h, &rng, forUS: VideoGenerationSkip.resumeWindowUS + 200_000)
+        }
+        let generation = h.host.regionGeneration
+        replacement.releaseStart()
+        #expect(replacement.started && replacement.stopped, "started, then stopped")
+        #expect(h.host.genSkipPrep == nil)
+        #expect(h.host.stats.videoGenerationSkipsAbandoned == 1)
+        #expect(h.link.videoRestarts == 0 && h.host.stats.videoGenerationSkips == 0)
+        #expect(h.host.genSkip.lastSkipUS == 0, "no credit spent")
+        #expect(h.host.regionGeneration == generation && h.host.regionEncoder !== replacement)
+        if supersede == .paused {
+            h.viewer.setContentPaused(false)
+            h.run(untilUS: h.now + 100_000)
+        }
+        Self.animate(h, &rng, forUS: 500_000)
+        Self.still(h)
+        #expect(h.canvasMatchesFrame())
+    }
+
+    /// The skip and the region's quiet dissolve due on the same tick: the dissolve goes first and
+    /// the skip doesn't (no restart, no credit spent on a region torn down that tick). Found by
+    /// running the same session once to the tick the skip falls on, then again with the region's
+    /// last change put back so that its quiet limit runs out on that tick.
+    @Test func noSkipOnATickThatDissolves() {
+        func run(quietOn tick: UInt64?) -> (h: Harness, skipTick: UInt64?) {
+            var rng = SplitMix64(seed: 7429)
+            let h = Self.session(skip: true)
+            // (Still first: the skip's tick then lies past any quiet limit, 6.3 s at most.)
+            h.run(untilUS: h.now + 7_000_000)
+            Self.animate(h, &rng, forUS: 1_500_000)
+            Self.patch(h, cols: Self.strip, &rng)
+            h.encodeFrame(dirtyRects: [Self.stripRect])
+            h.link.stallPath(untilUS: h.now + 700_000)
+            let end = h.now + 1_700_000
+            var nextCapture = h.now + 50_000
+            while h.now < end {
+                if h.now >= nextCapture {
+                    Self.patch(h, cols: Self.strip, &rng)
+                    h.encodeFrame(dirtyRects: [Self.stripRect])
+                    nextCapture += 50_000
+                }
+                if let tick, h.now + 1_000 == tick {
+                    let quietUS = HostEngine.videoQuietUSLimit &* UInt64(h.host.regionQuietLimit)
+                        / UInt64(HostEngine.videoQuietTicksLimit)
+                    #expect(tick > quietUS)
+                    h.host.regionLastChangeUS = tick - min(tick, quietUS)
+                }
+                h.run(untilUS: h.now + 1_000)
+                if tick == nil, h.host.stats.videoGenerationSkips > 0 { return (h, h.now) }
+                if let tick, h.now >= tick { return (h, nil) }
+            }
+            return (h, nil)
+        }
+        let probe = run(quietOn: nil)
+        #expect(probe.skipTick != nil, "setup: the stall's skip, on its tick")
+        guard let tick = probe.skipTick else { return }
+        let h = run(quietOn: tick).h
+        #expect(h.now == tick)
+        #expect(h.host.stats.videoRegionsDissolved == probe.h.host.stats.videoRegionsDissolved + 1
+                && h.host.activeVideoRegionCount == 0, "setup: the quiet dissolve on that tick")
+        #expect(h.host.stats.videoGenerationSkips == 0 && h.link.videoRestarts == 0, "no skip on it")
+        #expect(h.host.genSkip.lastSkipUS == 0, "no credit spent")
+        Self.still(h)
+        #expect(h.canvasMatchesFrame())
+    }
+
+    /// The right half's REVEAL goes out in the stall, onto the stream the skip then abandons
+    /// (`aRevealLostWithTheStreamIsClaimedAgain`'s setup): changed once and back, then still.
+    static func revealIntoTheStall(_ h: Harness, _ rng: inout SplitMix64) {
+        let original = h.frame
+        patch(h, cols: right, &rng)
+        step(h, &rng)
+        for row in 0..<4 {
+            for col in right {
+                h.frame.bytes.withUnsafeMutableBytes { dst in
+                    original.bytes.withUnsafeBytes { src in
+                        for y in (row * 64)..<(row * 64 + 32) {
+                            let off = (y * width + col * 64) * 4
+                            dst.baseAddress!.advanced(by: off).copyMemory(from: src.baseAddress! + off, byteCount: 32 * 4)
+                        }
+                    }
+                }
+            }
+        }
+        h.encodeFrame(dirtyRects: [DirtyRect(x: 0, y: 0, width: width, height: height)])
+        h.run(untilUS: h.now + 50_000)
+    }
+
+    /// Tiles whose REVEAL went with the abandoned stream are unrevealed again at the skip
+    /// (`overlayUnrevealed`, INV-3), before the new generation's first frame — with or without
+    /// selective claims — and that frame claims them.
+    @Test(arguments: [true, false])
+    func abandonedRevealsAreUnrevealedAtTheSkip(selective: Bool) {
+        var rng = SplitMix64(seed: 7430)
+        let encoders = Encoders()
+        let h = Self.session(skip: true, encoders: encoders, selective: selective)
+        let grid = TileGrid(width: Self.width, height: Self.height)
+        let rightTiles = (0..<grid.count).filter { Self.right.contains($0 % grid.cols) }
+        Self.animate(h, &rng, forUS: 1_500_000)
+        Self.revealIntoTheStall(h, &rng)
+        #expect(rightTiles.allSatisfy { h.viewer.tileShowsVideo($0) }, "setup: the right half on video")
+        encoders.holdFrames = true
+        let reveals = h.host.stats.overlayHandoffReveals
+        let skipped = Self.stallThen(h, &rng) { h.host.stats.videoGenerationSkips > 0 }
+        #expect(skipped, "setup: the stall's skip")
+        #expect(h.host.stats.overlayHandoffReveals - reveals >= rightTiles.count, "setup: revealed in the stall")
+        guard skipped, let replacement = encoders.made.last else { return }
+        #expect(h.host.regionEncoder === replacement && !h.host.regionStartSent, "setup: its first frame not out")
+        let unmarked = rightTiles.filter { !h.host.overlayUnrevealed[$0] }
+        #expect(unmarked.isEmpty, "abandoned REVEALs not unrevealed at the skip: \(unmarked)")
+        #expect(h.host.stats.videoGenerationSkipReclaims >= rightTiles.count)
+        encoders.holdFrames = false
+        replacement.flush()
+        #expect(h.host.regionStartSent, "setup: the new generation's first frame went")
+        let unclaimed = rightTiles.filter { !h.host.videoShown[$0] }
+        #expect(unclaimed.isEmpty, "not claimed by the new generation: \(unclaimed)")
+        Self.animate(h, &rng, forUS: 300_000)
+        Self.still(h)
+        #expect(h.canvasMatchesFrame())
+    }
+
+    /// The region dissolves after the skip, before the new generation's first frame went: a tile
+    /// whose REVEAL went with the old stream, changed under the video at the dissolve (so not
+    /// revealed by its STOP) and back before its repaint went, is still repainted
+    /// (`reclaimOverlaidTile`): it doesn't keep the old generation's video.
+    @Test(arguments: [true, false])
+    func aDissolveBeforeTheNewGenerationsFirstFrameRepaintsThem(selective: Bool) {
+        var rng = SplitMix64(seed: 7431)
+        let encoders = Encoders()
+        let h = Self.session(skip: true, encoders: encoders, selective: selective)
+        Self.animate(h, &rng, forUS: 1_500_000)
+        Self.revealIntoTheStall(h, &rng)
+        encoders.holdFrames = true
+        let skipped = Self.stallThen(h, &rng) { h.host.stats.videoGenerationSkips > 0 }
+        #expect(skipped && !h.host.regionStartSent, "setup: the skip, its first frame not out")
+        // One right tile changes under the video, the region dissolves, the tile changes back.
+        let tile = Self.right.lowerBound
+        let original = h.frame.tightTile(tile)
+        h.frame.fillRect(x: tile * 64, y: 0, w: 32, h: 32, &rng)
+        let rect = DirtyRect(x: tile * 64, y: 0, width: 64, height: 64)
+        h.encodeFrame(dirtyRects: [rect])
+        h.run(untilUS: h.now + 1_000)
+        #expect(h.host.activeVideoRegionCount == 1, "setup: still the region")
+        let reverts = h.host.stats.overlayRevertRepaints
+        h.host.videoSuppressed = true
+        #expect(h.host.activeVideoRegionCount == 0, "setup: dissolved")
+        #expect(h.viewer.tileShowsVideo(tile), "setup: on video at the Viewer")
+        h.frame.bytes.withUnsafeMutableBytes { dst in
+            original.withUnsafeBytes { src in
+                for y in 0..<64 {
+                    dst.baseAddress!.advanced(by: (y * Self.width + tile * 64) * 4)
+                        .copyMemory(from: src.baseAddress! + y * 64 * 4, byteCount: 64 * 4)
+                }
+            }
+        }
+        h.encodeFrame(dirtyRects: [rect])
+        h.run(untilUS: h.now + 50_000)
+        #expect(h.host.stats.overlayRevertRepaints > reverts, "the reverted tile went out again")
+        Self.still(h)
+        #expect(!h.viewer.tileShowsVideo(tile), "the tile kept the old generation's video")
+        #expect(canvasTile(h.viewer, tile) == h.frame.tightTile(tile))
+        #expect(h.canvasMatchesFrame())
+    }
+
+    /// A 4:4:4 region keeps its chroma across a skip: the new encoder is asked for 4:4:4 before
+    /// its start, and `regionChroma` says what it took — refused, 4:2:0 (`encoderRefused`), with
+    /// `onVideoCodecChanged` again for the status line. (`regionChroma` set by hand stands in for
+    /// a region formed 4:4:4: `HEVC444Tests` covers the formation.)
+    @Test(arguments: [true, false])
+    func aSkipKeepsTheRegionsChroma(accepts: Bool) {
+        var rng = SplitMix64(seed: 7432)
+        let encoders = Encoders()
+        encoders.accepts444 = accepts
+        let h = Self.session(skip: true, encoders: encoders)
+        Self.animate(h, &rng, forUS: 1_500_000)
+        #expect(h.host.activeVideoRegionCount == 1, "setup: the strip's region")
+        h.host.regionChroma = .full
+        var changes: [UInt8?] = []
+        h.host.onVideoCodecChanged = { changes.append($0) }
+        let skipped = Self.stallThen(h, &rng) { h.host.stats.videoGenerationSkips > 0 }
+        #expect(skipped, "setup: the stall's skip")
+        guard skipped, let replacement = h.host.regionEncoder as? GatedEncoder else { return }
+        #expect(replacement.asked444 == true && replacement.askedBeforeStart, "asked for 4:4:4 before its start")
+        #expect(h.host.regionChroma == (accepts ? .full : .encoderRefused))
+        #expect(h.host.regionChroma.isFull == replacement.chroma444Active)
+        #expect(changes == (accepts ? [] : [MockVideoEncoder.mockCodecID]), "the status line hears of a change")
     }
 }

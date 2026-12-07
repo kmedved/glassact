@@ -164,11 +164,15 @@ public struct HostStats: Sendable {
     /// Regions dissolved because the transport lost the video stream.
     public var videoChannelResets = 0
     /// The skip-to-now generation restart (§4.6, `videoGenerationSkip`): skips; restarts the
-    /// transport refused (no more tries that session); and tiles a new generation's first frame
-    /// claimed again because a REVEAL the viewer may not have got went with the old stream.
+    /// transport refused (no more tries that session); and tiles a skip unrevealed again (for its
+    /// new generation's first frame to claim) because a REVEAL the viewer may not have got went
+    /// with the old stream.
     public var videoGenerationSkips = 0
     public var videoGenerationSkipsRefused = 0
     public var videoGenerationSkipReclaims = 0
+    /// Replacement encoders that started, by when the skip was no longer due or the region had
+    /// moved on (`generationSkipPrepared`): stopped, nothing changed.
+    public var videoGenerationSkipsAbandoned = 0
     /// SYNC_REQUESTs for the live region (§4.6), sync frames sent in answer
     /// (requests coalesce: at most one every `syncRequestMinIntervalUS`), and
     /// requests ignored (no live region, or a stale generation).
@@ -498,6 +502,9 @@ public final class HostEngine: @unchecked Sendable {
     var genSkip = VideoGenerationSkip()
     /// The transport refused a restart: no more skips this session.
     var videoRestartRefused = false
+    /// A skip's replacement encoder while it starts (`VideoRegionEncoder.startAsync`, off the
+    /// engine's queue for VideoToolbox): at most one; nil when none.
+    var genSkipPrep: GenerationSkipPrep?
     /// A skip's new generation hasn't had a frame go to its encoder yet: the next serviced
     /// capture sends one, changed or not.
     var generationSkipSyncOwed = false
@@ -1566,20 +1573,13 @@ public final class HostEngine: @unchecked Sendable {
         // An input nothing followed (it changed nothing on screen).
         if inputPendingSinceUS != 0, nowUS &- inputPendingSinceUS > Self.inputUpdateGiveUpUS { inputPendingSinceUS = 0 }
         checkEncoderStall(nowUS: nowUS)
-        checkGenerationSkip(nowUS: nowUS)
         serviceStillRegion(nowUS: nowUS)
-        // Video: captures may stop entirely (video paused on an otherwise-static
-        // screen) — quiescence dissolve must not depend on encode ticks.
-        // Scaled by the same adaptive patience as the tick-based limit: an
-        // unscaled 700 ms would fire in every Photos page gap (~2 s between
-        // pages) and silently bypass the anti-thrash escalation.
-        let quietUS = Self.videoQuietUSLimit
-            &* UInt64(regionQuietLimit) / UInt64(Self.videoQuietTicksLimit)
-        // contentPaused: quiet is expected (nothing is fed to the encoder) —
-        // dissolving would queue a settle repaint for a window nobody sees.
-        if regionActive && !contentPaused && nowUS &- regionLastChangeUS >= quietUS {
+        if regionQuietDue(nowUS: nowUS) {
             dissolveRegion(nowUS: nowUS)
         }
+        // After the quiet dissolve: a skip never spends its restart on a region this tick
+        // tears down.
+        checkGenerationSkip(nowUS: nowUS)
         // No application keepalive datagrams (INV-10 holds exactly): QUIC's
         // own keepalive on both tunnels (QUICTransport.keepAliveS) keeps an
         // idle flow — pinned mode can idle it for minutes — alive through
@@ -1601,6 +1601,20 @@ public final class HostEngine: @unchecked Sendable {
             // ready (its kernels compiling) moves to it: a moving screen never dissolves.
             upgradeRegionCodec(nowUS: nowUS)
         }
+    }
+
+    /// The live region has been quiet for its wall-time limit: `tick` dissolves it.
+    /// Video: captures may stop entirely (video paused on an otherwise-static
+    /// screen) — quiescence dissolve must not depend on encode ticks.
+    /// Scaled by the same adaptive patience as the tick-based limit: an
+    /// unscaled 700 ms would fire in every Photos page gap (~2 s between
+    /// pages) and silently bypass the anti-thrash escalation.
+    /// contentPaused: quiet is expected (nothing is fed to the encoder) —
+    /// dissolving would queue a settle repaint for a window nobody sees.
+    func regionQuietDue(nowUS: UInt64) -> Bool {
+        let quietUS = Self.videoQuietUSLimit
+            &* UInt64(regionQuietLimit) / UInt64(Self.videoQuietTicksLimit)
+        return regionActive && !contentPaused && nowUS &- regionLastChangeUS >= quietUS
     }
 
     // MARK: - Auto-scale pressure (thin links)
