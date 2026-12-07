@@ -215,6 +215,15 @@ public struct RuntimeToggle: Sendable, Equatable {
                                                             environmentVariable: "GLASSACT_VIEWER_NATIVE_YUV_DECODE",
                                                             defaultOn: appleSiliconMacDefaultOn)
 
+    /// darko-display Wave 10C-2: the Viewer's zero-copy GPU composite (§5 "Zero-copy GPU
+    /// composite"): an 8-bit 4:2:0 HEVC region's frames stay VideoToolbox's own '420v' at their
+    /// coded size (no conversion to BGRA, no VideoToolbox upscale of a reduced stream), and one
+    /// Metal pass a present converts, scales and composites them into the presenter's surface
+    /// (three, as a ring), the lossless tiles copied as before. Read as each session's engine is
+    /// made. Off by default: a live A/B first.
+    public static let viewerZeroCopyGPUComposite = RuntimeToggle(defaultsKey: "glassact.viewer.zeroCopyGPUComposite",
+                                                                 environmentVariable: "GLASSACT_VIEWER_ZERO_COPY_GPU_COMPOSITE")
+
     /// The Host's A/B toggles, in the order its session's `experiments` line logs them.
     public static let hostExperiments: [RuntimeToggle] = [
         hostGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, hostHotTileFastCodec, hostLosslessScrollLease,
@@ -226,7 +235,7 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// The Viewer's A/B toggles, in the order its session's `experiments` line logs them.
     public static let viewerExperiments: [RuntimeToggle] = [
         viewerGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, thinLinkPacerBurst, viewerVideoHEVC444,
-        viewerScrollPhases, viewerNativeYUVDecode, fastColdConnect,
+        viewerScrollPhases, viewerNativeYUVDecode, fastColdConnect, viewerZeroCopyGPUComposite,
     ]
 
     /// `key=on|off` for each of `toggles`, space-separated.

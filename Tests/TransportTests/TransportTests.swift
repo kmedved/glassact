@@ -326,9 +326,21 @@ import Testing
         #expect(RuntimeToggle.logLine(RuntimeToggle.viewerExperiments).contains(field))
     }
 
+    /// Wave 10C-2's zero-copy GPU composite: a Viewer toggle, named as documented, off by default on
+    /// every platform, in the Viewer's `experiments` line only.
+    @Test func theZeroCopyGPUCompositeIsAViewerToggleOffByDefault() {
+        let toggle = RuntimeToggle.viewerZeroCopyGPUComposite
+        #expect(toggle.defaultsKey == "glassact.viewer.zeroCopyGPUComposite")
+        #expect(toggle.environmentVariable == "GLASSACT_VIEWER_ZERO_COPY_GPU_COMPOSITE")
+        #expect(!toggle.defaultOn)
+        #expect(RuntimeToggle.viewerExperiments.contains(toggle) && !RuntimeToggle.hostExperiments.contains(toggle))
+        #expect(RuntimeToggle.logLine(RuntimeToggle.viewerExperiments)
+            .contains("glassact.viewer.zeroCopyGPUComposite=\(toggle.isOn ? "on" : "off")"))
+    }
+
     /// Wave 9's defaults: the macOS live-proven toggles are on; forward-OWD steering and telemetry
     /// stay off until sparse/stall/ambient-delay qualification passes, and Wave 10A's thin-link
-    /// pacer burst until it's benched; iOS/iPadOS holds
+    /// pacer burst until it's benched, and Wave 10C-2's zero-copy GPU composite until its live A/B; iOS/iPadOS holds
     /// `fastColdConnect` and `viewerNativeYUVDecode` opt-in until device-tested. Either way the
     /// environment or UserDefaults still turns each one off or on for an A/B.
     @Test func theLiveProvenTogglesAreOnByDefaultAndTheRestOff() {
@@ -340,7 +352,7 @@ import Testing
                                     .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
                                     .hostMotionScaleLadder, .hostThinLinkMotionRelief,
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases, .thinLinkPacerBurst,
-                                    .hostThinLinkSettleBudget]
+                                    .hostThinLinkSettleBudget, .viewerZeroCopyGPUComposite]
         #elseif os(macOS)
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec]
@@ -348,7 +360,8 @@ import Testing
                                     .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
                                     .hostMotionScaleLadder, .hostThinLinkMotionRelief,
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases,
-                                    .viewerNativeYUVDecode, .thinLinkPacerBurst, .hostThinLinkSettleBudget]
+                                    .viewerNativeYUVDecode, .thinLinkPacerBurst, .hostThinLinkSettleBudget,
+                                    .viewerZeroCopyGPUComposite]
         #else
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .hostHotTileFastCodec]
@@ -356,7 +369,8 @@ import Testing
                                     .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
                                     .hostMotionScaleLadder, .hostThinLinkMotionRelief,
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases,
-                                    .fastColdConnect, .viewerNativeYUVDecode, .thinLinkPacerBurst, .hostThinLinkSettleBudget]
+                                    .fastColdConnect, .viewerNativeYUVDecode, .thinLinkPacerBurst, .hostThinLinkSettleBudget,
+                                    .viewerZeroCopyGPUComposite]
         #endif
         for toggle in on { #expect(toggle.defaultOn, "\(toggle.defaultsKey)") }
         for toggle in off { #expect(!toggle.defaultOn, "\(toggle.defaultsKey)") }
