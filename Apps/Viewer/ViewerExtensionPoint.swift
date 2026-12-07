@@ -34,6 +34,11 @@ protocol ViewerExtension: AnyObject {
     /// return true wins; false, the Viewer dials what was typed. Not asked
     /// for a redial or `--connect`.
     func connectTyped(_ request: ViewerTypedConnect) -> Bool
+    /// The connect window's Connect was pressed (before what was typed is
+    /// checked, so a port to fix counts too) or its Cancel: a probe the
+    /// extension still runs for an earlier Connect of its own (say, a saved
+    /// Mac's row) must dial nothing.
+    func connectsSuperseded()
     /// What the next dial, to `host:port`, decodes and offers, given what the
     /// Viewer would. Before that dial's `sessionWillStart`.
     func videoDecoders(_ decoders: ViewerVideoDecoders, host: String, port: UInt16) -> ViewerVideoDecoders
@@ -56,6 +61,7 @@ extension ViewerExtension {
     func settingsPictureSection() -> AnyView? { nil }
     func viewMenuItems() -> [NSMenuItem] { [] }
     func connectTyped(_ request: ViewerTypedConnect) -> Bool { false }
+    func connectsSuperseded() {}
     func videoDecoders(_ decoders: ViewerVideoDecoders, host: String, port: UInt16) -> ViewerVideoDecoders {
         decoders
     }

@@ -510,6 +510,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private func connectTyped() {
         guard controller == nil else { return }
         let attempt = typedConnects.begin()
+        // Before anything is checked: an extension's own probe for an earlier
+        // Connect (a saved Mac's row) dials nothing once this one was pressed.
+        for e in extensions { e.connectsSuperseded() }
         let host = model.trimmedHost
         guard !host.isEmpty, let port = UInt16(model.port.trimmingCharacters(in: .whitespaces)), port > 0 else {
             _ = typedConnects.finish(attempt)
@@ -837,6 +840,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// approval, reconnecting, or choosing a window).
     private func cancelConnecting() {
         note("cancelled")
+        for e in extensions { e.connectsSuperseded() }
         endSession()
     }
 

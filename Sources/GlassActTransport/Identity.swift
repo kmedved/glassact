@@ -438,13 +438,46 @@ public final class KnownHosts: Sendable {
             guard parts.count == 2 else { continue }
             let fp = QUICIdentity.normalize(String(parts[1]))
             guard fp.count == 64, fp.allSatisfy(\.isHexDigit) else { continue }
-            loaded[String(parts[0])] = fp
+            // A key written under another spelling of an IPv6 address (before `canonicalHost`) is read
+            // back under the canonical one; the first of two spellings kept.
+            let key = Self.canonicalKey(String(parts[0]))
+            if loaded[key] == nil { loaded[key] = fp }
         }
         entries = Mutex(loaded)
     }
 
     public static func key(host: String, port: UInt16) -> String {
-        "\(host.lowercased()):\(port)"
+        "\(canonicalHost(host)):\(port)"
+    }
+
+    /// Lower-case; an IPv6 literal (bracketed or not) in its canonical text (RFC 5952, as `inet_ntop`
+    /// writes it: `2001:DB8:0:0:0:0:0:89` is `2001:db8::89`), its `%scope` kept, so every spelling of
+    /// one address shares one pin (darko-display Wave 10B-2 review: another spelling of a pinned IPv6
+    /// address found no pin and was trusted on first use). Anything else is only lower-cased, as before.
+    public static func canonicalHost(_ host: String) -> String {
+        let lower = host.lowercased()
+        var inner = Substring(lower)
+        if inner.hasPrefix("["), inner.hasSuffix("]") { inner = inner.dropFirst().dropLast() }
+        guard inner.contains(":") else { return lower }
+        var address = inner
+        var scope: Substring = ""
+        if let percent = inner.firstIndex(of: "%") {
+            address = inner[..<percent]
+            scope = inner[percent...]
+        }
+        var v6 = in6_addr()
+        guard inet_pton(AF_INET6, String(address), &v6) == 1 else { return lower }
+        var text = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_ntop(AF_INET6, &v6, &text, socklen_t(text.count)) != nil else { return lower }
+        return text.withUnsafeBufferPointer { String(cString: $0.baseAddress!) } + scope
+    }
+
+    /// A stored `host:port` key under `canonicalHost` (the port after the last colon).
+    static func canonicalKey(_ key: String) -> String {
+        guard let colon = key.lastIndex(of: ":"), let port = UInt16(key[key.index(after: colon)...]) else {
+            return key
+        }
+        return Self.key(host: String(key[..<colon]), port: port)
     }
 
     public func fingerprint(host: String, port: UInt16) -> String? {

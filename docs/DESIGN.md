@@ -3208,6 +3208,10 @@ main thread:
   and `dialAsTyped` refuse, so a probe for an older Connect never dials.
   False, or a port to fix, and the Viewer dials what was typed, as
   upstream. A redial and `--connect` aren't asked.
+- `connectsSuperseded()` (Wave 10B-2 review): the connect window's Connect
+  was pressed (before what was typed is checked) or its Cancel; a probe the
+  extension still runs for an earlier Connect of its own (a saved Mac's
+  row) dials nothing.
 - `videoDecoders(_:host:port:)`: what the next dial decodes and offers,
   given the Viewer's own choice and the dial's address (so a fork can tell
   a stock Host it has seen before); before that dial's `sessionWillStart`.

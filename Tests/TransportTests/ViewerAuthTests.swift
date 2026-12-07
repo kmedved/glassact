@@ -262,6 +262,35 @@ import GlassActTestSupport
         #expect(KnownHosts(url: url).all.map(\.key) == ["b.local:4433"])
     }
 
+    /// Every spelling of an IPv6 address shares one pin (darko-display Wave 10B-2 review: a pin for
+    /// `2001:db8::89` wasn't found for `2001:db8:0:0:0:0:0:89`, so that dial trusted on first use). The
+    /// scope and the port still count; a key written under another spelling reads back canonical.
+    @Test func knownHostsPinEverySpellingOfAnIPv6Address() throws {
+        let fm = FileManager.default
+        let url = fm.temporaryDirectory.appendingPathComponent("glassact-known-\(UInt64.random(in: 0...UInt64.max))")
+        defer { try? fm.removeItem(at: url) }
+        let fp = String(repeating: "cd", count: 32)
+        let hosts = KnownHosts(url: url)
+        try hosts.remember(host: "2001:db8::89", port: 4433, fingerprint: fp)
+        for spelling in ["2001:db8:0:0:0:0:0:89", "2001:DB8::0:89", "[2001:0db8::0089]"] {
+            #expect(hosts.fingerprint(host: spelling, port: 4433) == fp, "\(spelling)")
+        }
+        #expect(hosts.fingerprint(host: "2001:db8::89", port: 4434) == nil, "per port")
+        try hosts.remember(host: "FE80:0:0::1%en0", port: 4433, fingerprint: fp)
+        #expect(hosts.fingerprint(host: "fe80::1%en0", port: 4433) == fp, "its scope kept")
+        #expect(hosts.fingerprint(host: "fe80::1%en1", port: 4433) == nil, "another interface's isn't it")
+        #expect(hosts.fingerprint(host: "fe80::1", port: 4433) == nil)
+        #expect(KnownHosts.key(host: "Mac.Local", port: 4433) == "mac.local:4433", "a name: lower-cased, as before")
+        #expect(KnownHosts.key(host: "192.168.50.89", port: 4433) == "192.168.50.89:4433")
+        // A file written under another spelling (before canonical keys) still pins it.
+        try Data("2001:db8:0:0:0:0:0:90:4433 \(fp)\n".utf8).write(to: url)
+        let reread = KnownHosts(url: url)
+        #expect(reread.fingerprint(host: "2001:db8::90", port: 4433) == fp)
+        #expect(reread.all.map(\.key) == ["2001:db8::90:4433"])
+        try reread.forget(host: "2001:0db8::90", port: 4433)
+        #expect(KnownHosts(url: url).fingerprint(host: "2001:db8::90", port: 4433) == nil)
+    }
+
     /// Trust on first use: no pin → the dial succeeds and reports the key the
     /// host presented, for the caller to remember.
     @Test func unpinnedDialTrustsOnFirstUseAndReportsTheKey() throws {
