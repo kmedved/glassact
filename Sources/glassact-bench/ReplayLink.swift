@@ -93,6 +93,8 @@ extension InProcLink: ReplayLink {
 ///   would reach either side during one waits for its end and arrives then, in order; nothing is
 ///   lost (a 6 GHz LAN, 2026-12-05: the Host heard nothing from the Viewer for 0.4–1.6 s at a
 ///   time, often in a session's first seconds, while the stack lost no packets).
+/// - `--link-steps` (`LinkSteps`): the bottleneck's rate steps over virtual time, its buffer the
+///   same bytes; an entry of 0 is a blackout, a fixed stall as above.
 /// - A PTO declares lost only the packets the path dropped, at once (rust/quic's probes' ACK
 ///   would show them missing a round trip later); what a stall or a queue holds stays in flight.
 ///   Until Wave 3 a PTO declared everything it waited for lost, which freed the window and sent
@@ -136,7 +138,8 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
 
     /// `--stall-ms` / `--stall-every-ms`: when the path stalls (host time, µs). Stalls follow
     /// each other `gap` apart, end to start (the first that far from 0), each lasting `length`;
-    /// drawn from their own seeded stream, so the other faults' sequences don't change.
+    /// drawn from their own seeded stream, so the other faults' sequences don't change. Or fixed
+    /// (`--link-steps`' blackouts): these and no others, no draws.
     struct Stalls {
         let lengthUS: (lo: UInt64, hi: UInt64), gapUS: (lo: UInt64, hi: UInt64)
         var rng: BenchRNG
@@ -144,11 +147,23 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
         /// Stalls that held something back, and how many arrivals they held.
         private(set) var hit: [Bool] = []
         private(set) var held = 0
+        private var fixed = false
 
         init(lengthUS: (lo: UInt64, hi: UInt64), gapUS: (lo: UInt64, hi: UInt64), seed: UInt64) {
             self.lengthUS = lengthUS
             self.gapUS = gapUS
             rng = BenchRNG(seed: seed ^ 0x5354_414C_4C53_3031)
+        }
+
+        /// Exactly these stalls ([start, end) µs, in order, apart).
+        init(windowsUS: [LinkSteps.Window]) {
+            lengthUS = (0, 0)
+            gapUS = (0, 0)
+            rng = BenchRNG(seed: 0)
+            starts = windowsUS.map(\.start)
+            ends = windowsUS.map(\.end)
+            hit = Array(repeating: false, count: windowsUS.count)
+            fixed = true
         }
 
         private mutating func draw(_ r: (lo: UInt64, hi: UInt64)) -> UInt64 {
@@ -157,7 +172,7 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
 
         /// When something due at `t` gets through: the end of the stall `t` falls in, else `t`.
         mutating func release(_ t: UInt64) -> UInt64 {
-            while ends.last.map({ $0 <= t }) ?? true {
+            while !fixed, ends.last.map({ $0 <= t }) ?? true {
                 let start = (ends.last ?? 0) &+ draw(gapUS)
                 starts.append(start)
                 ends.append(start &+ draw(lengthUS))
@@ -383,6 +398,8 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     let fixedCwnd: Int?
     let hostPowerSave: (minUS: UInt64, maxUS: UInt64)?
     private var stalls: Stalls?
+    /// `--link-steps`: the bottleneck's rate over time (nil: `rate` throughout).
+    let steps: LinkSteps?
     static let mds = 1452
     static let streamPayload = 1200
     static let maxAckDelayUS: UInt64 = 25_000
@@ -472,9 +489,10 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
 
     init(faults: FaultConfig, bytesPerSecond: Int, bufferBytes: Int, fixedCwnd: Int?,
          hostPowerSave: (minUS: UInt64, maxUS: UInt64)?, stackPaces: Bool = false, stackMaxBurst: Int = 0,
-         stalls: Stalls? = nil) {
+         stalls: Stalls? = nil, steps: LinkSteps? = nil) {
         self.faults = faults
         self.stalls = stalls
+        self.steps = steps
         rate = bytesPerSecond
         self.bufferBytes = bufferBytes
         self.fixedCwnd = fixedCwnd
@@ -683,7 +701,8 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
         }
         // The bottleneck: drop-tail in bytes.
         let backlogUS = bottleneckFreeUS > nowUS ? bottleneckFreeUS - nowUS : 0
-        let backlogBytes = Int(backlogUS * UInt64(rate) / 1_000_000)
+        let backlogBytes = steps.map { $0.sentBytes(fromUS: nowUS, toUS: nowUS &+ backlogUS) }
+            ?? Int(backlogUS * UInt64(rate) / 1_000_000)
         guard backlogBytes + size <= bufferBytes else {
             if kind == .datagram {
                 bottleneckDroppedDatagrams += 1
@@ -694,7 +713,8 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
             packets[pn].dropped = true
             return
         }
-        bottleneckFreeUS = max(nowUS, bottleneckFreeUS) &+ UInt64(size) * 1_000_000 / UInt64(rate)
+        bottleneckFreeUS = steps.map { $0.finishUS(startUS: max(nowUS, bottleneckFreeUS), bytes: size) }
+            ?? max(nowUS, bottleneckFreeUS) &+ UInt64(size) * 1_000_000 / UInt64(rate)
         if kind != .datagram {
             let t = max(bottleneckFreeUS &+ meanLatencyUS, lastPathArrivalUS)
             lastPathArrivalUS = t
@@ -1056,5 +1076,6 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
             + "\n  one-way packet delay (ms): p50 \(pct(oneWayMS, 0.5)) p95 \(pct(oneWayMS, 0.95)) max \(pct(oneWayMS, 1))  "
             + "video message delay, handed to delivered (ms): p50 \(pct(videoDelayMS, 0.5)) p95 \(pct(videoDelayMS, 0.95)) max \(pct(videoDelayMS, 1)) (\(videoDelayMS.count) messages)"
             + (stalls.map { "\n  path " + $0.summary } ?? "")
+            + (steps.map { "\n  " + $0.summary } ?? "")
     }
 }

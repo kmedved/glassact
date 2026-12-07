@@ -42,6 +42,10 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         let bufferMS = opts.int("link-buffer-ms", 2000)
         let hostWake = opts.span("power-save-host")
         if hostWake != nil { faults.powerSaveIdleUS = UInt64(opts.int("power-save-idle-ms", 50)) * 1000 }
+        // --link-steps: the rate over virtual time; its blackouts are fixed stalls (validated: not
+        // with --stall-ms)
+        let steps = try opts.string("link-steps").map { try LinkSteps($0, baseBytesPerSecond: rate) }
+        let blackouts = steps.flatMap { $0.blackoutsUS.isEmpty ? nil : QUICSenderLink.Stalls(windowsUS: $0.blackoutsUS) }
         link = QUICSenderLink(faults: faults, bytesPerSecond: rate, bufferBytes: rate * bufferMS / 1000,
                               fixedCwnd: opts.has("quic-cwnd-kb") ? opts.int("quic-cwnd-kb", 128) * 1024 : nil,
                               hostPowerSave: hostWake.map { (UInt64($0.lo) * 1000, UInt64($0.hi) * 1000) },
@@ -52,7 +56,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                                   return QUICSenderLink.Stalls(
                                       lengthUS: (UInt64(stall.lo) * 1000, UInt64(stall.hi) * 1000),
                                       gapUS: (UInt64(every.lo) * 1000, UInt64(every.hi) * 1000), seed: faults.seed)
-                              })
+                              } ?? blackouts,
+                              steps: steps)
     } else {
         let inProc = InProcLink(faults: faults)
         if hasLink {
@@ -328,6 +333,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     // The datagram pace rate (PaceController) every 100 ms while frames play.
     var paceSamples: [Int] = []
     var nextPaceSampleUS: UInt64 = 0
+    // The tile bytes sent in the 1 s after each video dissolve (DissolveBursts), looked at every step.
+    var dissolveBursts = DissolveBursts()
     // the video faults that come by the Host's frame count
     var hostResetDueUS: UInt64?
     func videoFaultsTick() {
@@ -371,6 +378,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             timed(&timings.viewerTick) { viewer.tick(nowUS: link.nowUS) }
             timed(&timings.hostTick) { host.tick(nowUS: link.nowUS) }
             appDrainTick?(link.nowUS)
+            dissolveBursts.observe(nowUS: link.nowUS, dissolved: host.stats.videoRegionsDissolved,
+                                   tileBytes: host.stats.tileBytesOut, tiles: host.stats.tilesSent)
             if timeline && t >= nextTimelineUS {
                 nextTimelineUS = t + 1_000_000
                 print("  t=\(t / 1_000_000)s video \(viewer.overlayVisibleTileCount) region \(host.activeVideoRegionCount) "
@@ -713,6 +722,11 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
           + "  stamp-gap cap on \(host.stats.videoPTSGapCapOn)"
           + "  path stalls \(host.stats.pathStalls) (samples ignored \(host.stats.pathStallSamplesIgnored))"
           + "  pace stalls held \(host.stats.paceStalls)  video stalled windows \(host.videoRate.stalledWindows)")
+    // (a last look: the settle's final tick may have dissolved the region with nothing to repaint)
+    dissolveBursts.observe(nowUS: link.nowUS, dissolved: host.stats.videoRegionsDissolved,
+                           tileBytes: host.stats.tileBytesOut, tiles: host.stats.tilesSent)
+    dissolveBursts.finish()
+    print(dissolveBursts.summary)
     let exact = exactAfterUS.sorted()
     let exactP50 = exact.isEmpty ? "-" : "\(exact[exact.count / 2] / 1000) ms"
     let exactMax = exact.isEmpty ? "-" : "\(exact.last! / 1000) ms"

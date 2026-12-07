@@ -207,5 +207,7 @@ let package = Package(
         .testTarget(name: "HybridVideoTests", dependencies: ["GlassActHybridVideo", "GlassActCore", "GlassActWire", "AV1Core", "GlassActAV1Decode", "GlassActTestSupport"],
                     swiftSettings: strict),
         .testTarget(name: "TransportTests", dependencies: ["GlassActTransport", "GlassActWire", "GlassActCodec", "GlassActCore", "GlassActSync", "GlassActTestSupport"], swiftSettings: strict),
+        // The bench's replay rig: its link model's options (--link-steps) and metrics.
+        .testTarget(name: "BenchTests", dependencies: ["glassact-bench"], swiftSettings: strict),
     ]
 )
