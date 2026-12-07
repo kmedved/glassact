@@ -25,11 +25,14 @@ protocol ViewerExtension: AnyObject {
     func viewMenuItems() -> [NSMenuItem]
     /// The connect window's Connect, for the address typed there (or picked
     /// from Nearby), before the Viewer dials it. True takes it over (say, to
-    /// race a saved Mac's addresses for it): the extension then dials through
-    /// `ViewerAppControls.connect(host:port:fingerprint:name:)`, or
-    /// `request.dialAsTyped()`, the Viewer's own dial of what was typed, or
-    /// neither. The first extension to return true wins; false, the Viewer
-    /// dials what was typed. Not asked for a redial or `--connect`.
+    /// race a saved Mac's addresses for it): the extension then calls
+    /// `request.finish()` and, when that's true, dials through
+    /// `ViewerAppControls.connect(host:port:fingerprint:name:)` (or not at
+    /// all), or calls `request.dialAsTyped()`, the Viewer's own dial of what
+    /// was typed. Until then the window shows it connecting, with Cancel; a
+    /// newer Connect or Cancel makes both refuse. The first extension to
+    /// return true wins; false, the Viewer dials what was typed. Not asked
+    /// for a redial or `--connect`.
     func connectTyped(_ request: ViewerTypedConnect) -> Bool
     /// What the next dial, to `host:port`, decodes and offers, given what the
     /// Viewer would. Before that dial's `sessionWillStart`.
@@ -62,16 +65,26 @@ extension ViewerExtension {
 }
 
 /// The connect window's Connect (`ViewerExtension.connectTyped`): what was
-/// typed, the port checked.
+/// typed when Connect was pressed (a later edit doesn't change it), the port
+/// checked. Its closures are this Connect's own (`TypedConnectAttempts`): a
+/// newer Connect, Cancel or the session's end makes them refuse.
 struct ViewerTypedConnect {
     var host: String
     var port: UInt16
     /// The host key typed under Advanced ("" = none).
     var typedKey: String
-    /// The Viewer's own dial of `host:port`, as it would have made it then
-    /// (the typed key, else the key remembered for the address, else trust on
-    /// first use). Main thread; ignored while a connection is in progress.
-    var dialAsTyped: @MainActor () -> Void
+    /// The extension's work for this Connect is over: true while it's still
+    /// the latest Connect (the window is ready again, for the extension's own
+    /// `ViewerAppControls.connect` next, or nothing); false once a newer
+    /// Connect or Cancel superseded it, and nothing may be dialed for it.
+    /// True once only. Main thread.
+    var finish: @MainActor () -> Bool
+    /// `finish`, then the Viewer's own dial of `host:port` with `typedKey`,
+    /// as it would have made it when Connect was pressed (that key, else the
+    /// key remembered for the address, else trust on first use): true when
+    /// it dialed. Main thread; does nothing (false) once superseded or while
+    /// a connection is in progress.
+    var dialAsTyped: @MainActor () -> Bool
 }
 
 /// A dial the Viewer is about to make: what its own

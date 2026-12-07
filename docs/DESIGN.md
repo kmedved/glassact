@@ -3195,13 +3195,19 @@ main thread:
   built once at launch.
 - `connectTyped(_:)` (Wave 10B-2): the connect window's Connect, before the
   Viewer dials what was typed (or picked from Nearby). `ViewerTypedConnect`
-  carries the host, the checked port, the key typed under Advanced and
-  `dialAsTyped`, the Viewer's own dial of that address as it would have made
-  it. True takes the Connect over: the extension dials through
-  `connect(host:port:fingerprint:name:)`, `dialAsTyped`, or not at all (the
-  first extension to return true wins). False, or a port to fix, and the
-  Viewer dials what was typed, as upstream. A redial and `--connect` aren't
-  asked.
+  carries the host, the checked port and the key typed under Advanced, as
+  they were when Connect was pressed, `finish` and `dialAsTyped`, the
+  Viewer's own dial of that address and key as it would have made it. True
+  takes the Connect over (the first extension to return true wins): the
+  extension calls `finish` and, if that's true, dials through
+  `connect(host:port:fingerprint:name:)` or not at all, or calls
+  `dialAsTyped`. Until then the window shows it connecting, with Cancel.
+  Every Connect is an attempt with its own token (`TypedConnectAttempts`,
+  GlassActSession): a newer Connect (a raw address or a custom port
+  included), Cancel or the session's end invalidates it, and its `finish`
+  and `dialAsTyped` refuse, so a probe for an older Connect never dials.
+  False, or a port to fix, and the Viewer dials what was typed, as
+  upstream. A redial and `--connect` aren't asked.
 - `videoDecoders(_:host:port:)`: what the next dial decodes and offers,
   given the Viewer's own choice and the dial's address (so a fork can tell
   a stock Host it has seen before); before that dial's `sessionWillStart`.

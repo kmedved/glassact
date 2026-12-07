@@ -87,6 +87,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// A fork's pinned dial (`ViewerAppControls.connect`): its address, key
     /// and name, kept for its redials until the user connects anew.
     private var extensionDial: (host: String, port: UInt16, fingerprint: String, name: String)?
+    /// The connect window's Connects a fork's extension may take over
+    /// (`connectTyped`): a newer Connect, Cancel or the session's end
+    /// invalidates an older one's probe.
+    private var typedConnects = TypedConnectAttempts()
     /// This Connect already asked the host how new viewers get in (§3.9);
     /// later redials don't ask again.
     private var askedHowToJoin = false
@@ -499,24 +503,54 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     /// The connect window's Connect: a fork's extension may take it over
     /// (`ViewerExtension.connectTyped`); otherwise, or with a port to fix,
-    /// what was typed is dialed.
+    /// what was typed is dialed. Every Connect begins a new attempt, so an
+    /// extension's probe for an older one never dials (`TypedConnectAttempts`).
+    /// What it carries is what was typed now: a later edit changes nothing.
+    /// While the extension probes, the window shows it connecting, with Cancel.
     private func connectTyped() {
         guard controller == nil else { return }
+        let attempt = typedConnects.begin()
         let host = model.trimmedHost
         guard !host.isEmpty, let port = UInt16(model.port.trimmingCharacters(in: .whitespaces)), port > 0 else {
+            _ = typedConnects.finish(attempt)
             return connect()
         }
+        let typedKey = model.hostKey.trimmingCharacters(in: .whitespaces)
         let request = ViewerTypedConnect(
-            host: host, port: port, typedKey: model.hostKey.trimmingCharacters(in: .whitespaces),
+            host: host, port: port, typedKey: typedKey,
+            finish: { [weak self] in self?.finishTypedConnect(attempt) ?? false },
             dialAsTyped: { [weak self] in
-                guard let self, self.controller == nil, self.model.phase == .idle else { return }
+                guard let self, self.finishTypedConnect(attempt), self.controller == nil,
+                      self.model.phase == .idle else { return false }
                 self.extensionDial = nil
                 self.model.host = host
                 self.model.port = String(port)
+                self.model.hostKey = typedKey
                 self.connect()
+                return true
             })
-        for e in extensions where e.connectTyped(request) { return }
+        for e in extensions where e.connectTyped(request) {
+            // Probing (it neither dialed nor finished during the call): connecting, with Cancel.
+            if controller == nil, typedConnects.takenOver(attempt) {
+                model.notice = nil
+                model.phase = .connecting
+            } else {
+                _ = typedConnects.finish(attempt)
+            }
+            return
+        }
+        _ = typedConnects.finish(attempt)
         connect()
+    }
+
+    /// An extension's probe for a typed Connect is over: true when that
+    /// Connect is still the latest (the window back to ready for the dial
+    /// that follows), false when a newer Connect or Cancel came first.
+    private func finishTypedConnect(_ attempt: TypedConnectAttempts.Token) -> Bool {
+        let probing = typedConnects.probing
+        guard typedConnects.finish(attempt) else { return false }
+        if probing, controller == nil, model.phase == .connecting { model.phase = .idle }
+        return true
     }
 
     @objc private func connect() {
@@ -819,6 +853,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// connect window, ready for the next Connect.
     private func endSession() {
         pendingRedial?.cancel(); pendingRedial = nil
+        typedConnects.cancel() // an extension's probe for the Connect it ends dials nothing
         awaitingConfigure = false
         stopPictureWait()
         windowPicker?.close(); windowPicker = nil
