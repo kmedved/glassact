@@ -37,6 +37,15 @@ extension HostEngine {
         /// reading (µs; nil: nothing of ours queued, or no fresh reading).
         var blocked = 0
         var gateQueueUS: UInt64?
+        /// The fast focus settle (`fastFocusSettle`): the still period it
+        /// engaged for (its `regionLastChangeUS`; nil: none), the focus its
+        /// order was built around (a tile; -1: none built for this region)
+        /// and how many tiles that order holds, and when its last wave was
+        /// scheduled.
+        var fastStillSinceUS: UInt64?
+        var fastFocus = -1
+        var fastOrderCount = 0
+        var fastWaveUS: UInt64 = 0
     }
 
     /// What one handoff pass found (`handOffStillTiles`).
@@ -108,8 +117,11 @@ extension HostEngine {
         checkSettleHold(nowUS: nowUS)
         guard regionActive, regionStartSent, handoffActive, !contentPaused, state == .running,
               nowUS >= regionSettle.nextServiceUS,
-              Self.elapsedUS(nowUS, since: regionLastChangeUS) >= handoffStillUS,
               Self.elapsedUS(nowUS, since: lastEncodeNowUS) >= Self.stillServiceIdleUS else { return }
+        // (From `fastSettleStillUS` once the fast focus settle engages.)
+        let stillUS = Self.elapsedUS(nowUS, since: regionLastChangeUS)
+        guard stillUS >= handoffStillUS
+                || fastFocusSettle && stillUS >= Self.fastSettleStillUS && engageFastSettle(nowUS: nowUS) else { return }
         let worked = settleStillRegion(nowUS: nowUS, hashBudget: Self.stillServiceHashBudget)
         regionSettle.nextServiceUS = nowUS + (worked ? Self.stillServicePeriodUS : Self.stillServiceIdlePeriodUS)
     }
@@ -131,7 +143,8 @@ extension HostEngine {
         let judged = regionSettle.judgedStillSinceUS == regionLastChangeUS
         let settling = stillUS >= handoffStillUS
         var pass = handOffStillTiles(nowUS: nowUS, hashBudget: hashBudget,
-                                     settleRecords: settling && judged && regionSettle.costly)
+                                     settleRecords: settling && judged && regionSettle.costly,
+                                     fast: fastFocusSettle && engageFastSettle(nowUS: nowUS))
         guard settling, regionActive, !judged,
               pass.unhashed == 0 || stillUS >= handoffStillUS + Self.settleJudgeWaitUS else { return pass.worked }
         let cost = judgeSettle(pendingTiles: pass.shown, nowUS: nowUS)
@@ -189,13 +202,7 @@ extension HostEngine {
         // tick or ACK since the motion stopped, its share of the stack would
         // still be the one video left it (down to a quarter).
         applyPace(nowUS: nowUS)
-        let tileBytes = stats.tilesSent >= Self.settleTileSampleMin
-            ? stats.tileBytesOut / stats.tilesSent : Self.settleDefaultTileBytes
-        let syncFrames = stats.videoRegionsFormed + stats.videoRefreshes + stats.videoSyncRequestSyncs
-            + stats.videoCodecUpgrades + stats.videoGenerationSkips
-        let keyframeBytes = syncFrames > 0 ? stats.videoSyncBytesSent / syncFrames : 0
-        let rate = max(1, governor.rate(rateLimit))
-        let videoRateBps = max(linkCapacityBytesPerSecond, videoRate.rate)
+        let (tileBytes, keyframeBytes, rate, videoRateBps) = settleCostInputs()
         let cost = Self.settleCost(pendingTiles: pendingTiles, tileBytes: tileBytes, keyframeBytes: keyframeBytes,
                                    tileRate: rate, videoRate: videoRateBps,
                                    tilesMeasured: stats.tilesSent >= Self.settleTileSampleMin)
@@ -221,6 +228,19 @@ extension HostEngine {
         }
         return glassactDragDebug ? "tileBytes=\(tileBytes) keyframeBytes=\(keyframeBytes) rate=\(rate) videoRate=\(videoRateBps) "
             + "settleMs=\(settleUS / 1000) reformMs=\(reformUS / 1000)" : ""
+    }
+
+    /// What a settle is costed by, as the session has measured it: its mean
+    /// bytes a tile (until it has sent `settleTileSampleMin`, a default) and a
+    /// sync frame (0: none yet), the governor's rate and the video stream's
+    /// (the link estimate, else the video gate's). Rates in bytes/s.
+    func settleCostInputs() -> (tileBytes: Int, keyframeBytes: Int, tileRate: Int, videoRate: Int) {
+        let tileBytes = stats.tilesSent >= Self.settleTileSampleMin
+            ? stats.tileBytesOut / stats.tilesSent : Self.settleDefaultTileBytes
+        let syncFrames = stats.videoRegionsFormed + stats.videoRefreshes + stats.videoSyncRequestSyncs
+            + stats.videoCodecUpgrades + stats.videoGenerationSkips
+        let keyframeBytes = syncFrames > 0 ? stats.videoSyncBytesSent / syncFrames : 0
+        return (tileBytes, keyframeBytes, max(1, governor.rate(rateLimit)), max(linkCapacityBytesPerSecond, videoRate.rate))
     }
 
     /// The settle's cost (`judgeSettle`): the still tiles' repaint at the tile
@@ -252,11 +272,14 @@ extension HostEngine {
         regionSettle.heldFromLimit = 0
     }
 
-    /// The live region has started and been still for `handoffStillUS`: what
-    /// its handoff passes schedule is settle work, like a dissolve's repaint
-    /// (§4.3 step 6: VP8L probed at the settle cap — captures are quiet).
+    /// The live region has started and been still for `handoffStillUS` (or
+    /// the fast focus settle engaged for this still period): what its handoff
+    /// passes schedule is settle work, like a dissolve's repaint (§4.3 step 6:
+    /// VP8L probed at the settle cap — captures are quiet).
     var regionSettling: Bool {
-        regionActive && regionStartSent && Self.elapsedUS(lastEncodeNowUS, since: regionLastChangeUS) >= handoffStillUS
+        regionActive && regionStartSent
+            && (Self.elapsedUS(lastEncodeNowUS, since: regionLastChangeUS) >= handoffStillUS
+                || regionSettle.fastStillSinceUS == regionLastChangeUS)
     }
 
     /// The live region has started and its tiles, but those the capture at
@@ -870,10 +893,21 @@ extension HostEngine {
     /// video stream, after every frame that claimed them) when the canvas
     /// already holds this content, else a lossless record through the tile
     /// path (`handoffDue`), which wins at the viewer by being newer than
-    /// the claim.
-    func handOffStillTiles(nowUS: UInt64, hashBudget budget: Int, settleRecords: Bool) -> HandoffPass {
+    /// the claim. `fast`: the fast focus settle is engaged (`engageFastSettle`):
+    /// a tile still for `fastSettleStillUS` is revealed as it would be at
+    /// `handoffStillUS`, and its records go in waves nearest the focus first
+    /// (`scheduleFastWave`).
+    func handOffStillTiles(nowUS: UInt64, hashBudget budget: Int, settleRecords: Bool,
+                           fast: Bool = false) -> HandoffPass {
         var pass = HandoffPass()
         guard handoffActive, regionStartSent, let pixels = regionPixels else { return pass }
+        let stillNeededUS = fast ? Self.fastSettleStillUS : handoffStillUS
+        // A fast pass counts its record candidates once the last wave has
+        // gone, and marks them (`fastSettleMarks`) when the path still has
+        // room for the next one.
+        let fastWaveDue = fast && fastWaveSent(nowUS: nowUS)
+        let fastGateOpen = fastWaveDue && fastSettleGateOpen(nowUS: nowUS)
+        var fastCandidates = 0
         let r = regionPixelRect
         let (c0, r0, c1, r1) = regionTileBox
         var reveal: [UInt8] = []
@@ -924,7 +958,7 @@ extension HostEngine {
                 let shows = videoShown[idx]
                 guard shows || claimPending[idx] else { continue }
                 let t = ledger[idx]
-                guard nowUS &- regionTileChangedUS[idx] >= handoffStillUS,
+                guard nowUS &- regionTileChangedUS[idx] >= stillNeededUS,
                       t.inflightSeq == 0 else { // (in flight: its confirmation decides)
                     pass.shown += 1
                     continue
@@ -976,12 +1010,26 @@ extension HostEngine {
                     ledger.scheduleRepaint(idx)
                     pass.worked = true
                     progressed = true
+                } else if fastWaveDue && stillForUS >= max(Self.fastSettleStillUS, handoffBackoffUS[idx]) {
+                    // (its backoff whole: a tile video soon re-claims waits it out)
+                    if fastGateOpen { fastSettleMarks[idx] = true }
+                    fastCandidates += 1
                 }
             }
         }
         if revealed > 0, sendVideoMessage(.reveal(region: 0, generation: regionGeneration, tiles: reveal)) {
             stats.overlayHandoffReveals += revealed
             if videoGenerationSkip { noteRevealOffsets(reveal) }
+        }
+        // A wave only once every still tile is hashed: one still unknown may
+        // be nearer the focus than any of the wave's.
+        if fastCandidates > 0 {
+            if !fastGateOpen {
+                stats.fastFocusWavesBlocked += 1
+            } else if scheduleFastWave(candidates: fastCandidates, schedule: pass.unhashed == 0, nowUS: nowUS) > 0 {
+                pass.worked = true
+                progressed = true
+            }
         }
         if progressed { regionSettle.progressUS = nowUS }
         return pass
@@ -1006,6 +1054,186 @@ extension HostEngine {
         // (and any older SCROLL's write there: its prediction no longer matters)
         if scrollUnconfirmed[idx] != 0 && !Serial.newer(scrollUnconfirmed[idx], than: seq) { scrollUnconfirmed[idx] = 0 }
         handoffDue[idx] = false // still owed? the next handoff pass re-decides
+    }
+
+    // MARK: - Fast focus settle (Wave 7.3, A/B)
+
+    /// The fast focus settle's still threshold: the region's (its last change
+    /// of ≥ 32 tiles) and each tile's.
+    static let fastSettleStillUS: UInt64 = 250_000
+    /// It engages, and schedules each wave, only while the path's standing
+    /// queue is at most this (`fastSettleQueueUS`).
+    static let fastSettleQueueMaxUS: UInt64 = 25_000
+    /// A wave not all sent by then (a tile the drain dropped: its content
+    /// moved under the last region frame) doesn't hold the next one back.
+    static let fastSettleWaveMaxUS: UInt64 = 200_000
+
+    /// Engages the fast focus settle for the live region's still period, once
+    /// it has been still for `fastSettleStillUS`, if the path has proven clean
+    /// headroom: a standing-queue reading of at most `fastSettleQueueMaxUS`
+    /// (and none over it), nothing of the session's waiting to send (video
+    /// backlog, the datagram pacer), no pressure (nothing held back, §4.9
+    /// `noteLimited`, for `fastSettleStillUS`), and a settle that
+    /// isn't costly — neither as judged (`judgeSettle`, from `handoffStillUS`)
+    /// nor by the same measure now, every tile still on video or owed counted
+    /// as pending. Latched for the still period (each wave re-checks the
+    /// queue, `fastSettleGateOpen`); a costly judgement ends it. True while
+    /// engaged.
+    func engageFastSettle(nowUS: UInt64) -> Bool {
+        guard fastFocusSettle, regionActive, regionStartSent, handoffActive else { return false }
+        if regionSettle.judgedStillSinceUS == regionLastChangeUS && regionSettle.costly { return false }
+        if regionSettle.fastStillSinceUS == regionLastChangeUS { return true }
+        guard Self.elapsedUS(nowUS, since: regionLastChangeUS) >= Self.fastSettleStillUS,
+              transport.videoBacklogBytes == 0, transport.queuedDatagramBytes == 0,
+              lastLimitedUS == 0 || Self.elapsedUS(nowUS, since: lastLimitedUS) >= Self.fastSettleStillUS,
+              let queueUS = fastSettleQueueUS(nowUS: nowUS), queueUS <= Self.fastSettleQueueMaxUS else { return false }
+        var pending = 0
+        let (c0, r0, c1, r1) = regionTileBox
+        for row in r0...r1 {
+            for col in c0...c1 {
+                let idx = row * grid.cols + col
+                if videoShown[idx] || claimPending[idx] { pending += 1 }
+            }
+        }
+        applyPace(nowUS: nowUS) // (the governor's rate as the transport paces it now: `judgeSettle`)
+        let (tileBytes, keyframeBytes, rate, videoRateBps) = settleCostInputs()
+        let cost = Self.settleCost(pendingTiles: pending, tileBytes: tileBytes, keyframeBytes: keyframeBytes,
+                                   tileRate: rate, videoRate: videoRateBps,
+                                   tilesMeasured: stats.tilesSent >= Self.settleTileSampleMin)
+        guard !cost.costly else { return false }
+        regionSettle.fastStillSinceUS = regionLastChangeUS
+        regionSettle.fastWaveUS = 0
+        fastSettleWave.removeAll(keepingCapacity: true)
+        stats.fastFocusSettles += 1
+        traceDrag("region fast settle tick=\(videoTickCounter) now=\(nowUS) stillSince=\(regionLastChangeUS) "
+                  + "pending=\(pending) queueMs=\(queueUS / 1000) settleMs=\(cost.settleUS / 1000) "
+                  + "pointer=\(focusPointerTile)")
+        return true
+    }
+
+    /// The path's standing queue as the fast settle reads it: the largest of
+    /// the tile governor's reading, video's standing one and the network queue
+    /// now (`videoNetworkQueueUS`); nil while none of them has one.
+    func fastSettleQueueUS(nowUS: UInt64) -> UInt64? {
+        let governorUS = governor.standingQueue(nowUS: nowUS)?.queueUS
+        let videoUS = videoRate.standingQueueUS(nowUS: nowUS)
+        let networkUS = videoNetworkQueueUS
+        guard governorUS != nil || videoUS != nil || networkUS != nil else { return nil }
+        return max(governorUS ?? 0, videoUS ?? 0, networkUS ?? 0)
+    }
+
+    /// The next wave may go: no video waiting to send, and no reading of a
+    /// standing queue over `fastSettleQueueMaxUS` (the waves already sent go
+    /// on at the governor's pace).
+    func fastSettleGateOpen(nowUS: UInt64) -> Bool {
+        transport.videoBacklogBytes == 0 && (fastSettleQueueUS(nowUS: nowUS) ?? 0) <= Self.fastSettleQueueMaxUS
+    }
+
+    /// Every tile of the last wave has left (in flight, confirmed, or no
+    /// longer owed), or it has had `fastSettleWaveMaxUS`.
+    func fastWaveSent(nowUS: UInt64) -> Bool {
+        guard Self.elapsedUS(nowUS, since: regionSettle.fastWaveUS) < Self.fastSettleWaveMaxUS else { return true }
+        for i in 0..<fastSettleWave.count {
+            let idx = Int(fastSettleWave[i])
+            if handoffDue[idx] && ledger[idx].inflightSeq == 0 { return false }
+        }
+        return true
+    }
+
+    /// Tiles a wave holds: the owed work the governor admits in one tick
+    /// (`owedBurstUS` of its rate, at its per-tile estimate), so a wave goes
+    /// out whole and the next one waits behind it.
+    var fastSettleWaveTiles: Int {
+        let estimate = governor.admissionEstimate
+        return max(1, max(estimate, governor.rate(rateLimit) * Self.owedBurstUS / 1_000_000) / estimate)
+    }
+
+    /// Where the user is looking: the tile under the viewer's pointer, else
+    /// the middle of the region's latest change (its tiles changed at or
+    /// after `regionLastChangeUS`).
+    func fastSettleFocus() -> Int {
+        if focusPointerTile >= 0 && focusPointerTile < grid.count { return focusPointerTile }
+        let (c0, r0, c1, r1) = regionTileBox
+        var cols = 0, rows = 0, n = 0
+        for row in r0...r1 {
+            for col in c0...c1 where regionTileChangedUS[row * grid.cols + col] >= regionLastChangeUS {
+                cols += col
+                rows += row
+                n += 1
+            }
+        }
+        guard n > 0 else { return (r0 + r1) / 2 * grid.cols + (c0 + c1) / 2 }
+        return (rows + n / 2) / n * grid.cols + (cols + n / 2) / n
+    }
+
+    /// The region's tiles by squared distance (in tiles) from `focus`, raster
+    /// order within a distance: a counting sort into `fastSettleOrder`.
+    func buildFastSettleOrder(focus: Int) {
+        let (c0, r0, c1, r1) = regionTileBox
+        let fc = focus % grid.cols, fr = focus / grid.cols
+        for k in 0..<fastSettleKeyCounts.count { fastSettleKeyCounts[k] = 0 }
+        for row in r0...r1 {
+            for col in c0...c1 { fastSettleKeyCounts[(col - fc) * (col - fc) + (row - fr) * (row - fr)] += 1 }
+        }
+        var start: Int32 = 0
+        for k in 0..<fastSettleKeyCounts.count {
+            let n = fastSettleKeyCounts[k]
+            fastSettleKeyCounts[k] = start
+            start += n
+        }
+        for row in r0...r1 {
+            for col in c0...c1 {
+                let k = (col - fc) * (col - fc) + (row - fr) * (row - fr)
+                fastSettleOrder[Int(fastSettleKeyCounts[k])] = Int32(row * grid.cols + col)
+                fastSettleKeyCounts[k] += 1
+            }
+        }
+        regionSettle.fastFocus = focus
+        regionSettle.fastOrderCount = Int(start)
+    }
+
+    /// The next wave: of this pass's `candidates` marked record candidates,
+    /// the `fastSettleWaveTiles` nearest the focus are owed their records
+    /// (`handoffDue`, scheduled as tile work the governor paces). Clears every
+    /// mark; schedules nothing unless `schedule`. Returns the wave's size.
+    @discardableResult
+    func scheduleFastWave(candidates: Int, schedule: Bool, nowUS: UInt64) -> Int {
+        let focus = fastSettleFocus()
+        if focus != regionSettle.fastFocus { buildFastSettleOrder(focus: focus) }
+        let limit = schedule ? fastSettleWaveTiles : 0
+        var marked = candidates, scheduled = 0
+        if schedule { fastSettleWave.removeAll(keepingCapacity: true) }
+        var i = 0
+        while marked > 0 && i < regionSettle.fastOrderCount {
+            let idx = Int(fastSettleOrder[i])
+            i += 1
+            guard fastSettleMarks[idx] else { continue }
+            fastSettleMarks[idx] = false
+            marked -= 1
+            guard scheduled < limit else { continue }
+            handoffDue[idx] = true
+            ledger.scheduleRepaint(idx)
+            fastSettleWave.append(Int32(idx))
+            scheduled += 1
+        }
+        if scheduled > 0 {
+            regionSettle.fastWaveUS = max(nowUS, 1)
+            stats.fastFocusRecords += scheduled
+        }
+        return scheduled
+    }
+
+    /// INPUT that carries the pointer (a move, a click, a scroll: canvas
+    /// pixels) moves the fast settle's focus to the tile under it.
+    func noteFocusPointer(kind: UInt8, x: Int, y: Int) {
+        switch kind {
+        case 1, 2, 3, 4, 7:
+            let col = min(x / TileGrid.tileSize, grid.cols - 1)
+            let row = min(y / TileGrid.tileSize, grid.rows - 1)
+            focusPointerTile = max(0, row) * grid.cols + max(0, col)
+        default:
+            break
+        }
     }
 
     /// A re-sharpening keyframe is owed: the region has been quiet for a

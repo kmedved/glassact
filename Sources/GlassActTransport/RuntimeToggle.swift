@@ -88,6 +88,12 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// default.
     public static let hostVideoGenerationSkip = RuntimeToggle(defaultsKey: "glassact.host.videoGenerationSkip",
                                                               environmentVariable: "GLASSACT_HOST_VIDEO_GENERATION_SKIP")
+
+    /// Wave 7.3: on a path with proven clean headroom, a still region's lossless handoff starts
+    /// ~250 ms after its motion stops, nearest the viewer's pointer first (`HostEngine.fastFocusSettle`).
+    /// Off by default.
+    public static let hostFastFocusSettle = RuntimeToggle(defaultsKey: "glassact.host.fastFocusSettle",
+                                                          environmentVariable: "GLASSACT_HOST_FAST_FOCUS_SETTLE")
     /// The Viewer's gateway keep-awake (`GatewayKeepAwake`, role viewer).
     public static let viewerGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.viewer.gatewayKeepAwake",
                                                              environmentVariable: "GLASSACT_VIEWER_GATEWAY_KEEP_AWAKE")
@@ -118,7 +124,7 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let hostExperiments: [RuntimeToggle] = [
         hostGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, hostHotTileFastCodec, hostLosslessScrollLease,
         wifiTightPacerBurst, hostForwardOWDQueueControl, hostVideoHEVC444, hostLANHeadroomUnlock,
-        hostVideoGenerationSkip, fastColdConnect,
+        hostVideoGenerationSkip, hostFastFocusSettle, fastColdConnect,
     ]
 
     /// The Viewer's A/B toggles, in the order its session's `experiments` line logs them.

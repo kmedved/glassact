@@ -985,11 +985,13 @@ latency only while the encoder is behind.
   absolutely (cold), and the repaint beats the SCROLL whenever it lands. The
   mark clears on that SCROLL_ACK, on eviction, or when a confirmed copy at
   least as new as the SCROLL lands.
-- A claimed tile that has been still for 1 s hands back in one of two ways:
+- A claimed tile that has been still for 1 s (250 ms under the fast focus
+  settle, below) hands back in one of two ways:
   - **REVEAL**, which is free when the canvas already holds its hash;
   - or a **lossless record** through the tile path, whose seq beats the claim
     stamp. This one is gated: no large update for 2 s, and a real change
-    within the last 1 s — or a costly still period (below).
+    within the last 1 s — or a costly still period, or the fast focus
+    settle (below).
 - So is a tile whose newest change no delivered frame carries (its claim
   still pending: the frames behind the send gate when the motion stopped).
   It shows its canvas copy, older than the screen.
@@ -1046,6 +1048,43 @@ with live video) and fired the thin-link rung on a 15 Mbit/s link
 On a cheap link (a LAN: both well under 0.2 s) the region dissolves at its
 quiet limit as before, its revealable tiles back at 1 s; any link ends a
 region at its first small change once every tile is exact (Lifecycle).
+
+**Fast focus settle** (Wave 7.3; an A/B, `fastFocusSettle`, off by default:
+`RuntimeToggle.hostFastFocusSettle`, `glassact.host.fastFocusSettle` or
+`GLASSACT_HOST_FAST_FOCUS_SETTLE`). On a cheap link the tiles a still region
+can't reveal wait for its dissolve: live (Build 7, 4K, a clean LAN) the
+lossless repaint started ~2.2 s after the motion stopped, the text soft until
+then. With the toggle on, a still region on a path with proven clean headroom
+starts its handoff 250 ms after its last change (`fastSettleStillUS`):
+- It engages once per still period (`engageFastSettle`, from `tick`'s pass
+  or an encode tick's) only with: a standing-queue reading of at most 25 ms
+  and none over it (the tile governor's, video's standing one, the network
+  queue now: `fastSettleQueueUS`; no reading at all is no proof); nothing of
+  the session's waiting to send (video backlog, the datagram pacer); nothing
+  held back (§4.9) for 250 ms; and a settle that isn't costly, neither as
+  judged (above) nor by the same measure (`settleCost`) at that moment, every
+  tile still on video or owed counted as pending. A costly judgement ends it.
+- A tile still for 250 ms then hands back as one still for 1 s would, under
+  the same guards: REVEAL only where the canvas holds its hash and no
+  unacknowledged SCROLL wrote it, else a lossless record. A record waits out
+  the tile's whole backoff (uncapped), so a tile video keeps re-claiming
+  isn't sent again and again.
+- Records go in waves, nearest the viewer's focus first: the tile under its
+  pointer (the last INPUT move, click or scroll), else the middle of the
+  region's latest change (its tiles changed at or after the last change of
+  ≥ 32). A wave is the owed work the governor admits in one tick
+  (`owedBurstUS` of its rate at its per-tile estimate), scheduled as owed
+  tile work (`handoffDue`), so it leaves whole and paced. The next is
+  scheduled once all of it has left (in flight, confirmed, or no longer
+  owed; or after 200 ms), and only while no reading over 25 ms stands and no
+  video waits to send. The order is a counting sort by squared tile distance
+  over preallocated scratch, rebuilt when the focus moves.
+- Its records are settle work (§4.3 step 6: VP8L at the settle cap). The
+  region then dissolves as before, at its quiet limit or its first small
+  change; exact by then, its STOP reveals every tile and repaints none.
+- A forming tick's own records hand back the tiles they carry (they win the
+  tie with the forming frame), so motion that goes on over those tiles backs
+  their next record off (2 s): those still wait for the dissolve.
 
 **Re-sharpen:** a forced sync frame is sent once the region has been quiet for ≥ 1 s
 and the last sync is ≥ 5 s old, provided either:

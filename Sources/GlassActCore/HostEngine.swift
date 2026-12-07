@@ -27,6 +27,12 @@ public struct HostStats: Sendable {
     /// held instead of dissolved (only with `HostEngine.settleHold`).
     public var videoSettlesCostly = 0
     public var videoSettlesHeld = 0
+    /// The fast focus settle (§4.6, `HostEngine.fastFocusSettle`): still
+    /// periods it engaged for, the handoff records its waves scheduled, and
+    /// the waves its gate held back (a queue, or video waiting to send).
+    public var fastFocusSettles = 0
+    public var fastFocusRecords = 0
+    public var fastFocusWavesBlocked = 0
     /// Tiles a dissolve sent again (its repaint; ~0 once records settled).
     public var videoDissolveRepaintTiles = 0
     public var videoRegionsDissolved = 0
@@ -633,6 +639,24 @@ public final class HostEngine: @unchecked Sendable {
     /// HEVC: the upgrade only moves up from it). Engine queue, like `onVideoCodecChanged`, which
     /// fires right after it's set.
     public internal(set) var regionChroma: HEVC444Choice = .off
+    /// The fast focus settle (Wave 7.3, A/B `RuntimeToggle.hostFastFocusSettle`,
+    /// off by default; §4.6 "Fast focus settle"): on a path with proven clean
+    /// headroom a still region's handoff starts `fastSettleStillUS` after its
+    /// motion stops instead of `handoffStillUS`, its records in waves nearest
+    /// the viewer's pointer first. Read from the toggle when the engine is made.
+    public var fastFocusSettle = RuntimeToggle.hostFastFocusSettle.isOn
+    /// The tile under the viewer's pointer, from the last INPUT that carried
+    /// it (a move, click or scroll; -1: none this session).
+    var focusPointerTile = -1
+    /// The fast settle's scratch, sized from the grid at init: the region's
+    /// tiles nearest its focus first (`fastSettleOrder`, built by a counting
+    /// sort over squared tile distances, whose histogram is
+    /// `fastSettleKeyCounts`), the wave last scheduled, and a pass's record
+    /// candidates (all false between passes).
+    var fastSettleOrder = ContiguousArray<Int32>()
+    var fastSettleKeyCounts = ContiguousArray<Int32>()
+    var fastSettleWave = ContiguousArray<Int32>()
+    var fastSettleMarks = ContiguousArray<Bool>()
     var regionSelectiveClaims = false
     /// The formation's claims (ascending tile indices), and the scratch its
     /// hashes go through: settled tiles to hash, their hashes, and each by
@@ -1123,6 +1147,11 @@ public final class HostEngine: @unchecked Sendable {
         claimPendingTiles = ContiguousArray()
         claimPendingTiles.reserveCapacity(grid.count)
         diffBandScratch = ContiguousArray(repeating: false, count: grid.cols)
+        fastSettleOrder = ContiguousArray(repeating: 0, count: grid.count)
+        fastSettleKeyCounts = ContiguousArray(repeating: 0, count: (grid.cols - 1) * (grid.cols - 1)
+                                              + (grid.rows - 1) * (grid.rows - 1) + 1)
+        fastSettleWave.reserveCapacity(grid.count)
+        fastSettleMarks = ContiguousArray(repeating: false, count: grid.count)
         encodeWorkers = (0..<max(2, min(12, ProcessInfo.processInfo.activeProcessorCount - 2))).map { _ in EncodeWorker() }
         qualTiles.reserveCapacity(grid.count)
         qualHashes.reserveCapacity(grid.count)
@@ -1337,6 +1366,7 @@ public final class HostEngine: @unchecked Sendable {
                 if let filter = onFilterInputAt {
                     if !filter(kind, Int32(x), Int32(y), a, b, nowUS) { break }
                 } else if let filter = onFilterInput, !filter(kind, Int32(x), Int32(y), a, b) { break }
+                noteFocusPointer(kind: kind & 0x7F, x: Int(x), y: Int(y))
                 // Moves don't count: the viewer draws the pointer itself.
                 // Downs, scrolls and key-downs are what change the screen.
                 switch kind & 0x7F {
