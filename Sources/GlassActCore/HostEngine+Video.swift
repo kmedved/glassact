@@ -1585,9 +1585,9 @@ extension HostEngine {
         }
         let changed = regionChangesKnown ? regionChanged.map { UnsafeBufferPointer($0) } : nil
         encoder.encode(bgra: UnsafeRawBufferPointer(pixels), forceSync: forceSync, timeUS: lastEncodeNowUS, changed: changed)
-        // (A delivery inside the encode replaced the encoder — a reused session's first frame
-        // failed, `recreateReusedRegionEncoder` — and owes the new one its sync frame.)
-        guard regionEncoder === encoder else { return false }
+        // (A delivery inside the encode replaced the live region's encoder — a reused session's
+        // first frame failed, `recreateReusedRegionEncoder` — and owes the new one its sync frame.)
+        if regionActive, regionEncoder !== encoder { return false }
         motionLadder.noteSubmitted()
         generationSkipSyncOwed = false
         // (what changes from here on is since this frame)
