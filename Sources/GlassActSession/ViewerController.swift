@@ -978,7 +978,7 @@ public final class ViewerController: @unchecked Sendable {
         let holdMS = paced > 0 ? Double(now.holdUS - was.holdUS) / Double(paced) / 1000 : 0
         return " pretick_prepared=\(now.prepared - was.prepared) pretick_coalesced=\(now.coalesced - was.coalesced)"
             + " pretick_deferred=\(now.deferred - was.deferred) pretick_in_use_waits=\(now.inUseWaits - was.inUseWaits)"
-            + " pretick_in_use_overrides=\(now.inUseOverrides - was.inUseOverrides)"
+            + " pretick_in_use_replaced=\(now.inUseReplaced - was.inUseReplaced)"
             + " pretick_tick_flips=\(now.tickFlips - was.tickFlips) pretick_late_flips=\(now.lateFlips - was.lateFlips)"
             + " playout_held_ticks=\(now.heldTicks - was.heldTicks) playout_paced=\(paced)"
             + String(format: " playout_hold_ms_mean=%.1f", holdMS)

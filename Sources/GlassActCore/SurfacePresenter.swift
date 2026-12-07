@@ -28,8 +28,10 @@ import GlassActSync
 /// so any of them can be the next one written. A surface is written only
 /// while it is free: never shown, or flipped away from before the current
 /// display tick and no longer in use by the window server
-/// (`IOSurface.isInUse`). The shown one and the one just flipped away from
-/// are never written. A frame prepared but not yet flipped is updated in
+/// (`IOSurface.isInUse`). The shown one, the one just flipped away from and
+/// one still in use are never written; one held past `Ring.inUseGraceTicks`
+/// is replaced by a fresh surface when the ring needs it (the only time the
+/// ring allocates). A frame prepared but not yet flipped is updated in
 /// place as more changes land (coalesced) — unless the playout pacer holds
 /// it (`MotionPlayoutPacer`), when the newer changes wait for the next free
 /// surface instead.
@@ -57,6 +59,8 @@ public final class SurfacePresenter: @unchecked Sendable {
     /// (its use count), so at a frame a tick a three-surface ring often had
     /// nothing it could write (BENCHMARKS "Pre-tick prep").
     public static let ringSize = 4
+    /// The two-surface pool (`blit`). Empty with the ring: its slots hold its
+    /// surfaces, and may replace one (`Ring.inUseGraceTicks`).
     private let surfaces: [IOSurface]
     private var primed = [false, false]
     private var back = 0
@@ -112,18 +116,20 @@ public final class SurfacePresenter: @unchecked Sendable {
         self.grid = grid
         self.preTick = preTick
         let count = preTick ? Self.ringSize : 2
+        let made: [IOSurface]
         if let prepared, prepared.matches(grid) {
-            surfaces = prepared.surfaces + (prepared.surfaces.count..<max(count, prepared.surfaces.count)).map { _ in
+            made = prepared.surfaces + (prepared.surfaces.count..<max(count, prepared.surfaces.count)).map { _ in
                 Self.makeSurface(grid)
             }
             reusedPreparedSurfaces = true
         } else {
-            surfaces = (0..<count).map { _ in Self.makeSurface(grid) }
+            made = (0..<count).map { _ in Self.makeSurface(grid) }
             reusedPreparedSurfaces = false
         }
+        surfaces = preTick ? [] : made
         unionMark = [Bool](repeating: false, count: preTick ? 0 : grid.count)
         if preTick {
-            ring = Ring(surfaces: surfaces, tiles: grid.count, playout: playout, inUse: inUse)
+            ring = Ring(surfaces: made, tiles: grid.count, playout: playout, inUse: inUse)
         } else {
             ring = nil
             currentDirty.reserveCapacity(grid.count)
@@ -284,9 +290,10 @@ public final class SurfacePresenter: @unchecked Sendable {
         /// it now (`takeLate`) rather than wait out another tick.
         case readyLate
         /// No surface may be written yet (the shown one, the one flipped
-        /// away from this tick, one the window server still uses, or a frame
-        /// the pacer holds): the changes wait, and `needsPrepare` asks the
-        /// display tick to run `prepare` again.
+        /// away from this tick, one the window server still uses but not yet
+        /// past the grace ticks, or a frame the pacer holds): the changes
+        /// wait, and `needsPrepare` asks the display tick to run `prepare`
+        /// again.
         case deferred
     }
 
@@ -300,9 +307,10 @@ public final class SurfacePresenter: @unchecked Sendable {
         /// Prepares that found no surface to write.
         public var deferred = 0
         /// Surfaces skipped because the window server still used them, and
-        /// written anyway after `Ring.inUseGraceTicks` (a stuck use count).
+        /// ones it held past `Ring.inUseGraceTicks` that a fresh surface
+        /// replaced (never written: it may still be reading them).
         public var inUseWaits = 0
-        public var inUseOverrides = 0
+        public var inUseReplaced = 0
         /// Flips: on a display tick, and right after a copy a tick caught.
         public var tickFlips = 0
         public var lateFlips = 0
@@ -319,7 +327,10 @@ public final class SurfacePresenter: @unchecked Sendable {
 
     /// One surface of the ring.
     private final class Slot: @unchecked Sendable {
-        let surface: IOSurface
+        /// Replaced (engine queue, while the slot is `.writing`) when the
+        /// window server holds it past `Ring.inUseGraceTicks`; read on main
+        /// only after `tick` takes the slot (the ring's lock orders the two).
+        var surface: IOSurface
         // Engine queue only.
         var primed = false
         /// Tiles changed since this surface was last brought up to date, and
@@ -364,8 +375,9 @@ public final class SurfacePresenter: @unchecked Sendable {
 
     private final class Ring: @unchecked Sendable {
         /// A retired surface still in use this many ticks after it was
-        /// flipped away from is written anyway: a use count that never
-        /// drops must not freeze the picture.
+        /// flipped away from is replaced, when no other surface is free, by
+        /// a fresh one (never written: the window server may still read it):
+        /// a use count that never drops must not freeze the picture.
         static let inUseGraceTicks: UInt64 = 8
         /// A paced frame flips on a tick no more than this before its playout time.
         static let holdSlackUS: UInt64 = 1_000
@@ -432,8 +444,10 @@ public final class SurfacePresenter: @unchecked Sendable {
     /// Pre-tick, engine queue (`nowUS`: uptime µs): drain the engine's changes
     /// into every surface's backlog, then bring a writable surface up to date
     /// — the prepared one if it isn't flipped yet (coalescing), else a free
-    /// one — and publish it for the next display tick. Allocation-free once
-    /// warm. Nil-safe against a canvas of another size (§4.10), like `blit`.
+    /// one, else a fresh surface in place of one the window server has held
+    /// past the grace ticks — and publish it for the next display tick.
+    /// Allocation-free once warm, unless it makes that fresh surface. Nil-safe
+    /// against a canvas of another size (§4.10), like `blit`.
     @discardableResult
     public func prepare(from engine: ViewerEngine, nowUS: UInt64 = uptimeUS()) -> Prepared {
         guard let ring else { preconditionFailure("prepare needs a pre-tick presenter") }
@@ -464,9 +478,10 @@ public final class SurfacePresenter: @unchecked Sendable {
         } else if !ring.owed && ring.everPrepared {
             return .idle // (capture times of records that lost to newer ones: dropped, as `blit` does)
         }
-        // Which surface: the prepared one (fold the changes in), or a free one.
+        // Which surface: the prepared one (fold the changes in), or a free one,
+        // or (none free) a fresh one in place of a surface held past the grace ticks.
         let ticks = ring.ticks.load(ordering: .sequentiallyConsistent)
-        let pick: (index: Int, coalescing: Bool)? = ring.state.withLock { s in
+        let pick: (index: Int, coalescing: Bool, replacing: Bool)? = ring.state.withLock { s in
             if let p = s.role.firstIndex(of: .prepared) {
                 if ring.slots[p].paced {
                     s.stats.deferred += 1
@@ -475,10 +490,11 @@ public final class SurfacePresenter: @unchecked Sendable {
                 s.role[p] = .writing
                 s.stats.coalesced += 1
                 ring.noteAttention(s)
-                return (p, true)
+                return (p, true, false)
             }
             var best: Int?
             var bestCost = Int.max
+            var stuck: Int? // the surface held longest past the grace ticks
             for i in s.role.indices {
                 switch s.role[i] {
                 case .free:
@@ -486,17 +502,23 @@ public final class SurfacePresenter: @unchecked Sendable {
                 case .retired:
                     guard ticks > s.retiredTick[i] else { continue }
                     if ring.inUse(ring.slots[i].surface) {
-                        guard ticks > s.retiredTick[i] + Ring.inUseGraceTicks else {
-                            s.stats.inUseWaits += 1
-                            continue
-                        }
-                        s.stats.inUseOverrides += 1
+                        // Never written while the window server may read it.
+                        s.stats.inUseWaits += 1
+                        guard ticks > s.retiredTick[i] + Ring.inUseGraceTicks else { continue }
+                        if let held = stuck, s.retiredTick[held] <= s.retiredTick[i] { continue }
+                        stuck = i
+                        continue
                     }
                 default:
                     continue
                 }
                 let cost = ring.slots[i].primed ? ring.slots[i].backlog.count : Int.max - 1
                 if cost < bestCost { (best, bestCost) = (i, cost) }
+            }
+            var replacing = false
+            if best == nil, let stuck {
+                (best, replacing) = (stuck, true)
+                s.stats.inUseReplaced += 1
             }
             guard let best else {
                 s.stats.deferred += 1
@@ -505,15 +527,23 @@ public final class SurfacePresenter: @unchecked Sendable {
             s.role[best] = .writing
             s.stats.prepared += 1
             ring.noteAttention(s)
-            return (best, false)
+            return (best, false, replacing)
         }
         guard let pick else {
             ring.deferred.store(true, ordering: .relaxed)
             return .deferred
         }
-        let (index, coalescing) = pick
-        duringCopyForTests?()
+        let (index, coalescing, replacing) = pick
         let slot = ring.slots[index]
+        if replacing {
+            // The window server has held this surface past the grace ticks (a stuck
+            // use count, or a long read): a fresh one takes its place, with a whole
+            // copy, and the ring lets go of the held one unwritten (the window server
+            // keeps its own reference). The ring's only allocation, off the normal path.
+            slot.surface = Self.makeSurface(grid)
+            slot.primed = false
+        }
+        duringCopyForTests?()
         let startUS = Self.uptimeUS()
         let full = !slot.primed
         let copied = slot.mark.withUnsafeMutableBufferPointer { marks in
@@ -619,6 +649,6 @@ public final class SurfacePresenter: @unchecked Sendable {
     /// Tests: each surface's role, in ring order.
     func ringRoles() -> [Role] { ring?.state.withLock { $0.role } ?? [] }
 
-    /// Tests: the ring's surfaces.
-    var ringSurfaces: [IOSurface] { ring == nil ? [] : surfaces }
+    /// Tests: the ring's surfaces, as its slots hold them now. Engine queue.
+    var ringSurfaces: [IOSurface] { ring?.slots.map(\.surface) ?? [] }
 }

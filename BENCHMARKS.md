@@ -493,16 +493,23 @@ flipped away from this tick and not in use), 240 ticks a run:
 So the ring has four surfaces (`SurfacePresenter.ringSize`): three plus the
 guard would drop most frames at a frame a tick. The guard stays: the
 two-surface path writes a surface one tick after flipping away from it,
-which this probe says the window server often still holds. A use count
-still held 8 ticks after the flip is overridden (`inUseOverrides`, logged),
-so a stuck count can't freeze the picture. A tick that finds the next frame
+which this probe says the window server often still holds. A surface still
+in use is never written. One still held more than 8 ticks after the flip, when no
+other surface is free, is replaced in the ring by a fresh surface with a
+whole copy (`inUseReplaced`, logged). The window server keeps the held one,
+untouched. So a stuck count can't freeze the picture, and a long read can't
+tear. (Before the Wave 8.2A review fix, the ring wrote the held surface
+anyway.) A tick that finds the next frame
 mid-copy, or waiting for a surface, has it flipped the moment it's ready
 (`takeLate`), as the two-surface path always flips, so pre-tick prep is
 never later than it.
 
 **Cost.** Prepare (drain, per-surface backlogs, the pacer, the span copy,
 publishing), a tick with and without a flip, and the trigger a delivery arms
-allocate nothing once warm (`INV_7_preTickPrepareTickAndTriggerAllocateNothing`,
+allocate nothing once warm. The exception is a prepare that replaces a
+surface held past the grace ticks: making that IOSurface is about 40 mallocs,
+which the test counts if replacement ever runs in normal operation
+(`INV_7_preTickPrepareTickAndTriggerAllocateNothing`,
 release; it lives in `ScrollAllocationTests` because `MallocCounter` owns the
 process's one `malloc_logger` hook, and a suite of its own ran alongside the
 scroll test, which then found the hook busy and silently measured nothing).
@@ -516,7 +523,7 @@ remove per frame: the blit and both queue hops after the tick (0.1–2 ms of
 copy at the Air's canvas, plus whatever the apply queue was doing), and
 the frames whose mid-interval flip missed the next vsync. The session log's
 stats line carries `pretick_*` counters (prepared, coalesced, deferred,
-in-use waits and overrides, tick and late flips) and `playout_*` (held
+in-use waits and replacements, tick and late flips) and `playout_*` (held
 ticks, paced frames, mean hold) for the A/B.
 
 **Playout pacer.** Pure and deterministic (`MotionPlayoutPacerTests`): no

@@ -1776,9 +1776,15 @@ prepared on the apply queue as frames land, so the display tick only flips.
   written. Measured on a Mac (`scripts/surface-ring-probe`), the window
   server held a surface 1–4 ticks after the layer moved off it, so at a
   frame a tick three surfaces with this guard had nothing to write on 30–67 %
-  of ticks; four never ran out (BENCHMARKS "Pre-tick prep"). A use count still held 8 ticks after
-  the flip is overridden (`inUseOverrides`), so a stuck count can't freeze
-  the picture.
+  of ticks; four never ran out (BENCHMARKS "Pre-tick prep"). A surface still
+  in use is never written, however long the window server holds it. One
+  still held more than 8 ticks after the flip (`Ring.inUseGraceTicks`), when no other
+  surface is free, gives its slot to a fresh surface, made as the others are
+  (BGRA, tagged sRGB) and filled by a whole copy; the ring lets go of the
+  held one unwritten, and the window server keeps its own reference
+  (`inUseReplaced`, logged). So a stuck count can't freeze the picture, and
+  a long read can't tear. This is the ring's only allocation after it is
+  made, and it happens only when a surface is held that long.
 - Changes landing again before the tick fold into the prepared, unflipped
   surface (coalescing). Roles change under one lock; an idle tick reads two
   atomics and returns.
@@ -1795,7 +1801,8 @@ prepared on the apply queue as frames land, so the display tick only flips.
   then the flip with the same telemetry as before (`recordPresent`,
   `probePresented`, glass-to-glass, the first-picture line). Prepare, tick
   and the trigger allocate nothing once warm (INV-7, in
-  `ScrollAllocationTests`).
+  `ScrollAllocationTests`); a prepare that replaces a surface held past the
+  grace ticks is the one exception.
 
 **Motion playout delay** (A/B, `RuntimeToggle.viewerMotionPlayoutDelay`, off
 by default, acts only with pre-tick prep; `MotionPlayoutPacer`): during

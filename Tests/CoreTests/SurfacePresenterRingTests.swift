@@ -7,13 +7,23 @@ import GlassActTestSupport
 /// The pre-tick ring (`SurfacePresenter(preTick: true)`, §5 "Pre-tick prep",
 /// Wave 8.2): frames are prepared as they land and flipped on the next tick;
 /// the surface on screen, the one flipped away from this tick and one the
-/// window server still uses are never written; every flipped surface is the
-/// picture it was prepared from.
+/// window server still uses are never written (one it holds past the grace
+/// ticks is replaced, not overwritten); every flipped surface is the picture
+/// it was prepared from.
 @Suite struct SurfacePresenterRingTests {
-    /// The window server's use of surfaces, as the test decides it.
+    /// The window server's use of surfaces, as the test decides it. It keeps
+    /// its own reference to a surface it holds, as the real one does (so a
+    /// surface the ring lets go of can't be freed and its identity reused).
     final class FakeWindowServer: @unchecked Sendable {
-        var inUse = Set<ObjectIdentifier>()
-        func check(_ surface: IOSurface) -> Bool { inUse.contains(ObjectIdentifier(surface)) }
+        private var held: [ObjectIdentifier: IOSurface] = [:]
+        func hold(_ surface: IOSurface) { held[ObjectIdentifier(surface)] = surface }
+        func release(_ surface: IOSurface) { held[ObjectIdentifier(surface)] = nil }
+        func check(_ surface: IOSurface) -> Bool { held[ObjectIdentifier(surface)] != nil }
+    }
+
+    /// The surface's colour space tag (`SurfacePresenter.tagSRGB`).
+    static func colorSpace(_ surface: IOSurface) -> CFTypeRef? {
+        IOSurfaceCopyValue(surface, kIOSurfaceColorSpace)
     }
 
     static func bytes(_ surface: IOSurface) -> [UInt8] {
@@ -139,7 +149,7 @@ import GlassActTestSupport
                 // The window server lets go of surfaces as their hold runs out.
                 for s in presenter.ringSurfaces {
                     let id = ObjectIdentifier(s)
-                    if let at = flippedAwayAt[id], ticks >= at + (holdTicks[id] ?? 0) { server.inUse.remove(id) }
+                    if let at = flippedAwayAt[id], ticks >= at + (holdTicks[id] ?? 0) { server.release(s) }
                 }
                 guard let frame = presenter.tick() else { continue }
                 flips += 1
@@ -149,17 +159,17 @@ import GlassActTestSupport
                     let id = ObjectIdentifier(old)
                     flippedAwayAt[id] = ticks
                     holdTicks[id] = rng.int(0..<7) // (under the grace ticks)
-                    if holdTicks[id]! > 0 { server.inUse.insert(id) }
+                    if holdTicks[id]! > 0 { server.hold(old) }
                 }
                 front = frame.surface
-                server.inUse.insert(ObjectIdentifier(frame.surface))
+                server.hold(frame.surface)
                 if presenter.needsPrepare { checkedPrepare(step) } // the tick's retry
             }
         }
         #expect(flips > 60 && writes > 60)
         #expect(waits > 0, "setup: some prepares must find every surface protected")
         #expect(presenter.ringStats.inUseWaits > 0, "setup: the window server must hold some surfaces")
-        #expect(presenter.ringStats.inUseOverrides == 0)
+        #expect(presenter.ringStats.inUseReplaced == 0, "held under the grace ticks: waited for, never replaced")
     }
 
     /// Changes landing again before the tick fold into the frame already
@@ -233,19 +243,20 @@ import GlassActTestSupport
     }
 
     /// The window server still using every surface it saw: prepares wait
-    /// (`needsPrepare`) until one is released; a use count that never drops
-    /// is overridden after the grace ticks, so the picture can't freeze.
+    /// (`needsPrepare`) until one is released; one it holds past the grace
+    /// ticks gives its slot to a fresh surface and is never written, so the
+    /// picture can't freeze and the window server's pixels can't tear.
     @Test func aSurfaceTheWindowServerStillUsesWaits() throws {
         var (h, rng) = Self.settled(97)
         let grid = TileGrid(width: 320, height: 256)
         let server = FakeWindowServer()
         let presenter = SurfacePresenter(grid: grid, preTick: true, inUse: { server.check($0) })
-        // Every surface has been shown.
+        // Every surface has been shown (ticks 1–4; the first three flipped away from at ticks 2–4).
         for _ in 0..<SurfacePresenter.ringSize {
             Self.change(h, &rng)
             #expect(presenter.prepare(from: h.viewer) == .ready)
             let frame = try #require(presenter.tick())
-            server.inUse.insert(ObjectIdentifier(frame.surface))
+            server.hold(frame.surface)
         }
         Self.change(h, &rng)
         #expect(presenter.prepare(from: h.viewer) == .deferred)
@@ -258,15 +269,17 @@ import GlassActTestSupport
         #expect(presenter.ringSurfaces.map(\.seed) == seeds, "nothing written while every surface is in use")
         // Released: the next prepare goes ahead, with everything since.
         let released = presenter.ringSurfaces[presenter.ringRoles().firstIndex(of: .retired)!]
-        server.inUse.remove(ObjectIdentifier(released))
+        server.release(released)
         #expect(presenter.prepare(from: h.viewer) == .readyLate,
                 "the ticks that found it waiting want it flipped as soon as it's ready")
         #expect(!presenter.needsPrepare)
-        let frame = try #require(presenter.tick())
+        let frame = try #require(presenter.tick()) // (tick 8)
         #expect(frame.surface === released)
         #expect(Self.bytes(frame.surface) == Self.composite(h, grid))
-        server.inUse.insert(ObjectIdentifier(frame.surface))
-        // Stuck: written after the grace ticks anyway.
+        server.hold(frame.surface)
+        // Stuck: every surface held for good. The one held longest (flipped away
+        // from at tick 3) is replaced on the first tick past the grace ticks.
+        let held = presenter.ringSurfaces.map { (surface: $0, seed: $0.seed, bytes: Self.bytes($0)) }
         Self.change(h, &rng)
         var result = presenter.prepare(from: h.viewer)
         var ticks = 0
@@ -276,7 +289,83 @@ import GlassActTestSupport
             result = presenter.prepare(from: h.viewer)
         }
         #expect(result == .readyLate)
-        #expect(ticks >= 4 && presenter.ringStats.inUseOverrides == 1, "written only once the grace ticks ran out")
+        #expect(ticks == 4 && presenter.ringStats.inUseReplaced == 1,
+                "replaced only once the grace ticks ran out (tick 12, past 3 + 8)")
+        for (i, s) in held.enumerated() {
+            #expect(s.surface.seed == s.seed && Self.bytes(s.surface) == s.bytes,
+                    "surface \(i), still in use, was written")
+        }
+        let index = try #require(presenter.ringRoles().firstIndex(of: .prepared))
+        let fresh = presenter.ringSurfaces[index]
+        #expect(index == 1 && !held.contains { $0.surface === fresh }, "a fresh surface in the held one's slot")
+        #expect(!presenter.ringSurfaces.contains { $0 === held[1].surface }, "the ring let go of the held one")
+        #expect(fresh.pixelFormat == 0x4247_5241 && fresh.width == grid.width && fresh.height == grid.height)
+        let tag = try #require(Self.colorSpace(fresh), "tagged sRGB, as the ring's others are")
+        let othersTag = try #require(Self.colorSpace(held[0].surface))
+        #expect(CFEqual(tag, othersTag))
+        let replaced = try #require(presenter.takeLate())
+        #expect(replaced.surface === fresh)
+        #expect(Self.bytes(fresh) == Self.composite(h, grid), "its first copy is whole")
+    }
+
+    /// A window server that never lets go of a surface it showed: each one,
+    /// held past the grace ticks, gives its slot to a fresh surface (made as
+    /// the others are, whole-copied) and is never written again, so its pixels
+    /// stay those it showed, and frames keep flowing. The first two slots are
+    /// surfaces made ahead (Wave 8.3), replaced like the rest.
+    @Test func surfacesHeldForeverAreReplacedNotOverwritten() throws {
+        var (h, rng) = Self.settled(100)
+        let grid = TileGrid(width: 320, height: 256)
+        let server = FakeWindowServer()
+        let madeAhead = SurfacePresenter.PreparedSurfaces(grid: grid)
+        let presenter = SurfacePresenter(grid: grid, reusing: madeAhead, preTick: true, inUse: { server.check($0) })
+        #expect(presenter.reusedPreparedSurfaces)
+        #expect(presenter.ringSurfaces.count == SurfacePresenter.ringSize)
+        #expect(presenter.ringSurfaces[0] === madeAhead.surfaces[0] && presenter.ringSurfaces[1] === madeAhead.surfaces[1])
+        let tag = try #require(Self.colorSpace(presenter.ringSurfaces[2]))
+        var shown: [(surface: IOSurface, seed: UInt32, bytes: [UInt8])] = []
+        var flippedAwayAt: [ObjectIdentifier: Int] = [:]
+        var front: IOSurface?
+        var ticks = 0, deferrals = 0, lastFlip = 0
+        func prepare(_ step: Int) {
+            let before = presenter.ringSurfaces
+            if presenter.prepare(from: h.viewer) == .deferred { deferrals += 1 }
+            for (i, s) in presenter.ringSurfaces.enumerated() where s !== before[i] {
+                // (`Ring.inUseGraceTicks` is 8: replaced on a tick after flipped-away + 8)
+                let at = flippedAwayAt[ObjectIdentifier(before[i])] ?? Int.max
+                #expect(at < ticks - 8, "step \(step): slot \(i) replaced \(ticks - at) ticks after its flip")
+                #expect(s.pixelFormat == 0x4247_5241 && Self.colorSpace(s).map { CFEqual($0, tag) } == true,
+                        "step \(step): made as the ring's other surfaces are")
+            }
+        }
+        for step in 0..<120 {
+            Self.change(h, &rng)
+            prepare(step)
+            ticks += 1
+            var frame = presenter.tick()
+            if frame == nil, presenter.needsPrepare {
+                prepare(step) // the tick's retry
+                frame = presenter.takeLate()
+            }
+            guard let frame else { continue }
+            #expect(!shown.contains { $0.surface === frame.surface }, "step \(step): a held surface shown again")
+            #expect(Self.bytes(frame.surface) == Self.composite(h, grid), "step \(step): not the picture prepared")
+            if let front { flippedAwayAt[ObjectIdentifier(front)] = ticks }
+            front = frame.surface
+            server.hold(frame.surface)
+            shown.append((frame.surface, frame.surface.seed, Self.bytes(frame.surface)))
+            lastFlip = step
+        }
+        for (i, s) in shown.enumerated() {
+            #expect(s.surface.seed == s.seed && Self.bytes(s.surface) == s.bytes,
+                    "shown surface \(i), still in use, was written")
+        }
+        let stats = presenter.ringStats
+        #expect(shown.count > 30 && lastFlip >= 110, "frames keep flowing")
+        #expect(stats.inUseReplaced == shown.count - SurfacePresenter.ringSize,
+                "every flip after the first four is onto a fresh surface")
+        #expect(deferrals > 0 && stats.inUseWaits > 0, "within the grace ticks a held surface is waited for")
+        #expect(!presenter.ringSurfaces.contains { $0 === madeAhead.surfaces[0] || $0 === madeAhead.surfaces[1] })
     }
 
     /// Video in part of the screen: the ring's copies composite the overlay

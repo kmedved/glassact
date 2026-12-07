@@ -62,6 +62,8 @@ extension ScrollAllocationTests {
             }
         }
         #expect(prepared == 6)
+        // Normal operation: no surface held past the grace ticks, so none replaced (its one allocation).
+        #expect(presenter.ringStats.inUseReplaced == 0)
 
         // The trigger: a delivery arming a prepare (and the ones after it, armed already).
         let queue = DispatchQueue(label: "present-allocation-tests.engine")
