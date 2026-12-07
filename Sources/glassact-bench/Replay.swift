@@ -11,7 +11,7 @@ private let loopOnlyFlags = ["drop", "dup", "reorder", "latency", "seed", "video
                              "no-check-pictures", "fault-reset-untold", "decoder", "chroma", "score-rgb-every",
                              "power-save", "power-save-idle-ms", "pause-at", "pause-s", "repeat",
                              "quic-sender", "quic-cwnd-kb", "power-save-host", "quic-pacer", "quic-pace-burst-kb", "quic-pace-burst-adaptive", "link-kbit", "no-app-drain",
-                             "stall-ms", "stall-every-ms", "link-steps"]
+                             "stall-ms", "stall-every-ms", "link-steps", "inputs"]
 
 let replayCommand = Command(
     name: "replay",
@@ -26,6 +26,7 @@ let replayCommand = Command(
         .int("seed", "<n>", 0...Int.max, "loop: fault RNG seed (default 1)"),
         .int("link-mbit", "<n>", 1...10_000, "loop: a thin link — everything the host sends shares one n Mbit/s bottleneck (default none)"),
         .int("link-kbit", "<n>", 64...10_000_000, "loop: --link-mbit in kbit/s, for links under 1 Mbit/s (plane Wi-Fi's 300)"),
+        .bool("inputs", "loop: a key down (INPUT kind 5) reaches the Host just before each event's capture (a capture ≥ 80 ms after the last, short of the whole screen), so its input → update by path prints (darko-display Wave 10B; changes what the Host does: its input timers)"),
         .bool("no-app-drain", "loop: no drain ticks between frames (by default, as the Host app, the encoder ticks on the last frame at ~30 Hz once frames have stopped for 100 ms and it still has work)"),
         .int("link-buffer-ms", "<n>", 1...60_000, "loop: the bottleneck's buffer, as time at its rate (default 2000, airline Wi-Fi depth)"),
         .span("power-save", "<lo-hi>", "loop: Wi-Fi power save on the Viewer's downlink — after --power-save-idle-ms with nothing arriving, the next packet waits lo-hi ms for the radio to wake (a jittery path with no bottleneck; the modeled RTT sees it)"),

@@ -62,6 +62,9 @@ public struct ViewerStats: Sendable {
     public var videoStarts = 0
     public var videoStops = 0
     public var videoFramesApplied = 0
+    /// The capture time (the Host's clock) of the newest video frame the overlay took (blitted);
+    /// 0 before one. The bench's event → shown reads it (darko-display Wave 10B).
+    public var lastVideoCaptureUS: UInt64 = 0
     public var videoDropped = 0
     public var keyframesApplied = 0
     public var keyframesDropped = 0
@@ -964,6 +967,7 @@ public final class ViewerEngine: @unchecked Sendable {
                 milestones.firstVideoAppliedUS = max(nowUS, 1)
             }
         }
+        if result.blits > 0, captureUS > stats.lastVideoCaptureUS { stats.lastVideoCaptureUS = captureUS }
         for _ in 0..<result.blits {
             stats.videoFramesApplied += 1
             // Video-path glass-to-glass: the frame is on the overlay; feed the

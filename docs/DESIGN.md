@@ -2410,7 +2410,16 @@ the same inputs give the same outputs.
   stack's sender instead of InProc's link (`ReplayLink.swift`): video
   reaches the viewer packet by packet in order, as QUICTransport hands over
   stream reads, so its RECEIVED count (§4.9) moves as bytes land. (InProc
-  hands over whole video messages.)
+  hands over whole video messages.) The summary's event → shown (fork, Wave
+  10B; `ReplayEventShown`) is the rig's click-to-pixel and typing latency:
+  a capture fed ≥ 80 ms after the last, its rects short of the whole screen
+  (a keystroke, a menu or dialog a click opened), is shown once the Viewer
+  presents each of its tiles (≤ 64, sampled) at least as new, on its canvas
+  with no video over it or by a frame captured at or after it; by path:
+  lossless, a region formed since (video-form), one live then (video-live).
+  Observation only. `--inputs` also hands the Host a key down just before
+  each such capture (it changes the Host's input timers), so the Host's own
+  input → update, by path (§15), prints too.
 - `synth`: synthetic traces. `--kind switch` is sparse typing, then a
   full-screen change (an app switch) and 3 s still, repeated: its still
   periods time each switch.

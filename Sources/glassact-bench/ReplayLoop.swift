@@ -376,6 +376,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     // change waiting for the next frame otherwise, 500 ms on desk. Set once frames flow;
     // --no-app-drain turns it off (the rig before Wave 1b).
     var appDrainTick: ((UInt64) -> Void)?
+    // Event → shown (ReplayEventShown), checked every step once frames flow.
+    var eventCheck: ((UInt64) -> Void)?
     func drive(untilUS: UInt64) {
         var t = link.nowUS
         while t < untilUS {
@@ -386,6 +388,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             timed(&timings.viewerTick) { viewer.tick(nowUS: link.nowUS) }
             timed(&timings.hostTick) { host.tick(nowUS: link.nowUS) }
             appDrainTick?(link.nowUS)
+            eventCheck?(link.nowUS)
             dissolveBursts.observe(nowUS: link.nowUS, dissolved: host.stats.videoRegionsDissolved,
                                    tileBytes: host.stats.tileBytesOut, tiles: host.stats.tilesSent)
             if settleEpisodes.isOpen && link.bottleneckShape != nil { settleEpisodes.sample(queueUS: link.bottleneckBacklogUS) }
@@ -489,6 +492,15 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         drive(untilUS: untilUS)
     }
     var lastFeedUS = link.nowUS
+    // Event → shown: click-to-pixel and typing in the rig (ReplayEventShown). With --inputs, each
+    // event also brings a key down to the Host just before its capture (INPUT kind 5, as typing's
+    // would; its input → update, split by path, then prints).
+    let eventShown = ReplayEventShown(width: width, height: height)
+    let sendsInputs = opts.has("inputs")
+    let keyDown = Data(ControlMessage.input(kind: 5, x: 0, y: 0, a: 0, b: 0).encoded())
+    eventCheck = { now in
+        lastFrame.withUnsafeBytes { eventShown.check(viewer: viewer, latest: $0, nowUS: now, formed: host.stats.videoRegionsFormed) }
+    }
     /// Captures fed while a video region was live (virtual), for frame → shown.
     var fedWhileRegionUS: [UInt64] = []
     var lastDrainTickUS: UInt64 = 0
@@ -550,11 +562,18 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             lastFeedUS = link.nowUS
         }
         driveStill(since: lastFeedUS, untilUS: replayStartUS + (meta.timestampUS &- base))
+        let sinceLastFeedUS = frames == 0 ? 0 : link.nowUS - lastFeedUS
         lastFeedUS = link.nowUS
         lastFrame.withUnsafeMutableBytes { dst in
             dst.copyMemory(from: UnsafeRawBufferPointer(frameBuf))
         }
         if host.activeVideoRegionCount > 0 { fedWhileRegionUS.append(link.nowUS) }
+        if eventShown.noteFeed(frame: UnsafeRawBufferPointer(frameBuf), rects: rects, captureUS: meta.timestampUS,
+                               nowUS: link.nowUS, sinceLastFeedUS: sinceLastFeedUS,
+                               liveRegion: host.activeVideoRegionCount > 0, formed: host.stats.videoRegionsFormed),
+           sendsInputs {
+            host.handleControl(keyDown, nowUS: link.nowUS)
+        }
         let e0 = DispatchTime.now().uptimeNanoseconds
         host.encodeTick(frame: UnsafeRawBufferPointer(frameBuf), bytesPerRow: width * 4,
                         dirtyRects: rects.isEmpty ? nil : rects,
@@ -755,6 +774,24 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                            tileBytes: host.stats.tileBytesOut, tiles: host.stats.tilesSent)
     dissolveBursts.finish()
     print(dissolveBursts.summary)
+    eventShown.finish()
+    print(eventShown.summary)
+    if sendsInputs {
+        let st = host.stats
+        func mean(_ sum: UInt64, _ n: Int) -> String { n == 0 ? "-" : String(format: "%.1f", Double(sum) / Double(n) / 1000) }
+        print("  input → update (host, --inputs): \(st.inputUpdateCount) · mean \(mean(st.inputUpdateUSSum, st.inputUpdateCount)) ms "
+              + "max \(String(format: "%.1f", Double(st.inputUpdateMaxUS) / 1000)) ms · "
+              + "lossless \(st.inputUpdateLosslessCount) \(mean(st.inputUpdateLosslessUSSum, st.inputUpdateLosslessCount)) ms · "
+              + "video-form \(st.inputUpdateVideoFormCount) \(mean(st.inputUpdateVideoFormUSSum, st.inputUpdateVideoFormCount)) ms · "
+              + "video-live \(st.inputUpdateVideoLiveCount) \(mean(st.inputUpdateVideoLiveUSSum, st.inputUpdateVideoLiveCount)) ms")
+    }
+    // (Wave 10B's other counters, when they moved)
+    let w10b = host.stats
+    print("  wave 10B: forms deferred \(w10b.videoFormsDeferred) · idle-region records \(w10b.idleRegionLosslessTicks) ticks "
+          + "\(w10b.idleRegionLosslessTiles) tiles, frames saved \(w10b.idleRegionFramesSaved) · sessions parked \(w10b.videoSessionsParked) "
+          + "reused \(w10b.videoSessionsReused) recreated \(w10b.videoSessionReuseRecreated) released \(w10b.videoSessionsReleased) · "
+          + "headroom withheld \(w10b.videoHeadroomWithheld) on \(w10b.videoHeadroomOn) off \(w10b.videoHeadroomOff) · "
+          + "send-busy skips \(w10b.sendBusySkips)")
     for line in settleEpisodes.lines { print(line) }
     let exact = exactAfterUS.sorted()
     let exactP50 = exact.isEmpty ? "-" : "\(exact[exact.count / 2] / 1000) ms"
