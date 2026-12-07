@@ -3020,7 +3020,12 @@ clock) and the Viewer's time at the flip.
   surfaces there (`prepareSurfaces`, any thread), before main hears of it.
   `ViewerController.inputGridIsCurrent` (main) is false while the engine has
   a grid the app hasn't been handed yet: input mapped then is in the old
-  grid's pixels.
+  grid's pixels. Grids are told apart by `ViewerEngine.gridEpoch`, which
+  moves at every grid install (the first HELLO and each re-HELLO, one at the
+  same size too); the snapshot carries it (`configuredGridEpoch`), and
+  `ViewerSession.onGridAnnounced` (main) hands it over right after the
+  `onConfigured` / `onGeometryChanged` that announced the grid, as
+  `ViewerController.announcedGridEpoch`.
 - The session log's stall probe and telemetry are main-queue
   `DispatchSource` timers, which fire in every run-loop mode: a default-mode
   `Timer` waited out an open menu and logged it as a 2 s stall. The
@@ -3033,7 +3038,12 @@ clock) and the Viewer's time at the flip.
   ~450 ms while the first picture waited. Its close button, windowed, ends
   the session and orders it out, after the connect window is shown. A
   window in full screen or its transition is never ordered out: it closes,
-  and the next session makes a new one.
+  and the next session makes a new one. Each session sets the window's
+  green-button role (`CanvasWindowReuse.fullScreenRole`): full screen of its
+  own for a whole display, none for a shared window (its green button zooms,
+  which drives the host window to full screen). The switch to the session
+  window changes the connect window's state without animation and orders it
+  out without its fade.
 
 **Input hooks** (one guard per side for every Viewer — Mac, iPad, iPhone —
 and nil by default, which is upstream's behaviour):
@@ -3051,6 +3061,15 @@ and nil by default, which is upstream's behaviour):
   `engine.sendInput`, only while the engine runs), so the two are adjacent on
   the ordered control stream and the Host hears the extension first. Any
   stamp is taken by the hook itself, never re-stamped on an async queue.
+  With `ViewerController.dropsInputMappedInLeftGrid` on (off by default,
+  upstream's behaviour), each input carries the grid epoch it was mapped in
+  (`announcedGridEpoch`), and its engine-queue turn drops a move or a press
+  (`inputNeedsItsGrid`) whose grid the engine has left meanwhile: a HELLO
+  already queued ahead of it can install a new grid and answer HELLO_OK,
+  after which the host admits input at the new grid's pixels. Releases, keys
+  and scrolls always go (a dropped release could leave a button down on the
+  host). Drops count in `inputsDroppedForLeftGrid`; the input counts as sent
+  for `held`.
 - `HostEngine.onFilterInput` (engine queue): each INPUT, once the handshake
   gate (§13) passed it, with its wire values (`kind` with its flags); false
   drops it before `onInput` injects it, and it doesn't open an input →

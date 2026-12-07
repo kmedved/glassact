@@ -79,6 +79,25 @@ public enum CanvasWindowReuse {
     /// Whether the window, once taken down with `steps`, is kept for the next session.
     public static func keepsWindow(_ steps: [TeardownStep]) -> Bool { steps.contains(.orderOut) }
 
+    /// What the session window's green button does, set as each session
+    /// opens it (a kept window carries the last session's otherwise).
+    public enum FullScreenRole: Equatable, Sendable {
+        /// Full screen of its own (`NSWindow.CollectionBehavior.fullScreenPrimary`):
+        /// a whole display's session.
+        case primary
+        /// None (`.fullScreenNone`): a shared window's session, whose green
+        /// button zooms, which drives the host window to full screen instead
+        /// (`windowShouldZoom`). A local full-screen transform over the live
+        /// present layer crashes AppKit's animation machinery.
+        case none
+    }
+
+    /// The session window's full-screen role for a session showing one shared
+    /// window (`sharedWindow`) or a whole display.
+    public static func fullScreenRole(sharedWindow: Bool) -> FullScreenRole {
+        sharedWindow ? .none : .primary
+    }
+
     /// A window's resize limits.
     public struct Limits: Equatable, Sendable {
         public var resizeIncrements: CGSize

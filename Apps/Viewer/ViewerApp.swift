@@ -1347,7 +1347,6 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         window.contentResizeIncrements = fresh.resizeIncrements
         window.contentMinSize = fresh.contentMinSize
         window.contentMaxSize = fresh.contentMaxSize
-        window.collectionBehavior.insert(.fullScreenPrimary)
         window.title = ""
         window.subtitle = ""
         window.setContentSize(size)
@@ -1587,6 +1586,15 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                                 "canvas=\(grid.width)x\(grid.height) single_window=\(sharedWindow ? 1 : 0)"
                                     + " window=\(Int(size.width))x\(Int(size.height)) remembered=\(remembered != nil ? 1 : 0)")
         let window = takeCanvasWindow(contentSize: size)
+        // Set for every session: a kept window has the last session's role.
+        switch CanvasWindowReuse.fullScreenRole(sharedWindow: sharedWindow) {
+        case .primary:
+            window.collectionBehavior.remove(.fullScreenNone)
+            window.collectionBehavior.insert(.fullScreenPrimary)
+        case .none:
+            window.collectionBehavior.remove(.fullScreenPrimary)
+            window.collectionBehavior.insert(.fullScreenNone)
+        }
         if sharedWindow {
             // Present the remote window as a native-feeling local window: its
             // own title, and the traffic-light buttons drive the host window
@@ -1603,8 +1611,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             window.subtitle = Self.sizeSubtitle(grid, panMode: panMode)
             // Full screen takes over the whole screen (aspect-fit on black;
             // edge to edge with Virtual Display). Pushing the pointer to the
-            // very top reveals the menu bar and window controls as usual.
-            // (`takeCanvasWindow` makes every session window full-screen capable.)
+            // very top reveals the menu bar and window controls as usual
+            // (`CanvasWindowReuse.FullScreenRole.primary`, above).
             window.delegate = self
         }
         if sharedWindow {
@@ -1659,8 +1667,14 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         displaysMenu.attach(to: window)
         displaysMenu.update(controller.displayPicker)
-        model.phase = .inSession
-        model.noteConnected()
+        // The connect window goes as it stays, still: no animating its status
+        // into the session's as the first picture's frame is flipped.
+        var still = Transaction()
+        still.disablesAnimations = true
+        withTransaction(still) {
+            model.phase = .inSession
+            model.noteConnected()
+        }
         // Content pauses while the window can't be seen (minimized, hidden,
         // fully covered).
         occlusionObserver = NotificationCenter.default.addObserver(
@@ -1672,7 +1686,14 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                     visible: window.occlusionState.contains(.visible))
             }
         }
-        connectWindow.orderOut(nil)
+        // At once, with no fade: the connect window's animation work lands
+        // on the session window's first frames otherwise.
+        if let connect = connectWindow {
+            let behavior = connect.animationBehavior
+            connect.animationBehavior = .none
+            connect.orderOut(nil)
+            connect.animationBehavior = behavior
+        }
         // Live subtitle: bandwidth (+ codec) for every session; g2g appended
         // on full-display sessions. The title stays the host's (or the shared
         // window's) name.

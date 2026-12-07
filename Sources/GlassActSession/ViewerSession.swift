@@ -101,6 +101,10 @@ public final class ViewerSession: @unchecked Sendable {
     /// Main: the HELLO configured the canvas (once a connection, just after
     /// `onRunning`), with its grid.
     public var onConfigured: ((TileGrid) -> Void)?
+    /// Main: right after `onConfigured` or `onGeometryChanged` has run, the
+    /// grid it announced and that grid's `ViewerEngine.gridEpoch`: from here
+    /// the app maps input in it (`ViewerController.announcedGridEpoch`).
+    public var onGridAnnounced: ((_ grid: TileGrid, _ epoch: UInt64) -> Void)?
     /// Main: real content (a tile, keyframe or video frame) reached the
     /// canvas — first after it was configured, and again after each
     /// in-session reconfigure — with the grid it reached (`hasPicture`'s
@@ -166,9 +170,11 @@ public final class ViewerSession: @unchecked Sendable {
     // least what the callback announced.
     /// The host's caps from its last HELLO.
     private let hostCapsSnapshot = Atomic<UInt32>(0)
-    /// The canvas grid and whether real content has reached it.
+    /// The canvas grid, its `ViewerEngine.gridEpoch`, and whether real
+    /// content has reached it.
     private struct PictureSnapshot {
         var grid: TileGrid?
+        var gridEpoch: UInt64 = 0
         var hasPicture = false
     }
     private let pictureSnapshot = Mutex(PictureSnapshot())
@@ -178,8 +184,8 @@ public final class ViewerSession: @unchecked Sendable {
     /// `queue`: the engine's caps, grid and picture as they are now.
     private func publishSnapshot(_ engine: ViewerEngine) {
         hostCapsSnapshot.store(engine.hostCaps, ordering: .sequentiallyConsistent)
-        let grid = engine.grid, hasPicture = engine.hasCurrentPicture
-        pictureSnapshot.withLock { $0 = PictureSnapshot(grid: grid, hasPicture: hasPicture) }
+        let grid = engine.grid, epoch = engine.gridEpoch, hasPicture = engine.hasCurrentPicture
+        pictureSnapshot.withLock { $0 = PictureSnapshot(grid: grid, gridEpoch: epoch, hasPicture: hasPicture) }
     }
 
     /// `queue`: after any change to the pending screen choices.
@@ -272,11 +278,14 @@ public final class ViewerSession: @unchecked Sendable {
             // Caps and grid first, on this queue: `onRunning` and `onConfigured`
             // read them in either order without a race.
             self.publishSnapshot(engine)
-            let grid = engine.grid
+            let grid = engine.grid, epoch = engine.gridEpoch
             if let grid { self.onGridConfigured?(grid) }
             DispatchQueue.main.async {
                 self.onRunning?(caps)
-                if let grid { self.onConfigured?(grid) }
+                if let grid {
+                    self.onConfigured?(grid)
+                    self.onGridAnnounced?(grid, epoch)
+                }
             }
         }
         engine.onPictureReady = { [weak self, weak engine] in
@@ -309,7 +318,11 @@ public final class ViewerSession: @unchecked Sendable {
             guard let self, let engine, let grid = engine.grid else { return }
             self.publishSnapshot(engine)
             self.onGridConfigured?(grid)
-            DispatchQueue.main.async { self.onGeometryChanged?(grid) }
+            let epoch = engine.gridEpoch
+            DispatchQueue.main.async {
+                self.onGeometryChanged?(grid)
+                self.onGridAnnounced?(grid, epoch)
+            }
         }
         // Weak: the engine holds the transport, so strong captures here would
         // form an engine ↔ transport cycle that leaks a whole session (canvas,
@@ -555,6 +568,12 @@ public final class ViewerSession: @unchecked Sendable {
     /// The configured canvas grid (nil until the HELLO configures it).
     public func configuredGrid() -> TileGrid? {
         pictureSnapshot.withLock { $0.grid }
+    }
+
+    /// The configured grid's `ViewerEngine.gridEpoch` (0 until the HELLO
+    /// configures the canvas).
+    public var configuredGridEpoch: UInt64 {
+        pictureSnapshot.withLock { $0.gridEpoch }
     }
 
     /// True once real content (a tile, keyframe or video frame) has reached

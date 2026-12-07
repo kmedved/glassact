@@ -258,6 +258,12 @@ public final class ViewerEngine: @unchecked Sendable {
                              preferSharpness: preferSharpness ? 1 : smooth ? 2 : 0))
     }
     public private(set) var grid: TileGrid?
+    /// Moves every time a canvas grid is installed: the HELLO that configures
+    /// the canvas and each in-session re-HELLO (§4.10), whether or not the
+    /// size changed. Input mapped in one grid's pixels says which with this,
+    /// and is known stale once it moves (`ViewerController`). 0 before the
+    /// first grid. Queue-confined.
+    public private(set) var gridEpoch: UInt64 = 0
 
     private let transport: any GlassActTransport
     private var deframer = ControlDeframer()
@@ -840,6 +846,7 @@ public final class ViewerEngine: @unchecked Sendable {
     private func configure(width: Int, height: Int) {
         let g = TileGrid(width: width, height: height)
         grid = g
+        gridEpoch &+= 1
         let byteCount = width * height * 4
         let c = UnsafeMutableRawBufferPointer.allocate(byteCount: byteCount, alignment: 16_384) // page-aligned (§5)
         c.baseAddress!.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)

@@ -28,6 +28,11 @@ import GlassActWire
         return Data(w.bytes)
     }
 
+    /// Main's queue runs (the hops) until `condition` holds, 1 s at most.
+    @MainActor static func until(_ condition: () -> Bool) async {
+        for _ in 0 ..< 200 where !condition() { try? await Task.sleep(for: .milliseconds(5)) }
+    }
+
     static func makeSession() -> ViewerSession {
         ViewerSession(host: "127.0.0.1", port: 9, fingerprint: "", identity: nil,
                       options: .init(cursorMetadata: false, video: false, deviceName: ""))
@@ -82,14 +87,113 @@ import GlassActWire
     }
 
     /// Between an in-session reconfigure on the apply queue and its hop to main, the app still maps input in the old
-    /// grid's pixels: that input isn't current.
+    /// grid's pixels: that input isn't current. Grids are told apart by their epoch, so a re-HELLO at the same size
+    /// is another grid too.
     @Test func inputGridIsCurrentOnlyOnceTheAppHasTheEnginesGrid() {
-        let old = TileGrid(width: 256, height: 256), new = TileGrid(width: 128, height: 128)
-        #expect(ViewerController.inputGridIsCurrent(announced: nil, configured: nil))
-        #expect(ViewerController.inputGridIsCurrent(announced: nil, configured: old), "no canvas told yet")
-        #expect(ViewerController.inputGridIsCurrent(announced: old, configured: old))
-        #expect(!ViewerController.inputGridIsCurrent(announced: old, configured: new), "the reconfigure not yet on main")
-        #expect(ViewerController.inputGridIsCurrent(announced: new, configured: new))
+        typealias C = ViewerController
+        #expect(C.inputGridIsCurrent(announcedEpoch: nil, configuredEpoch: 0))
+        #expect(C.inputGridIsCurrent(announcedEpoch: nil, configuredEpoch: 1), "no canvas told yet")
+        #expect(C.inputGridIsCurrent(announcedEpoch: 1, configuredEpoch: 1))
+        #expect(!C.inputGridIsCurrent(announcedEpoch: 1, configuredEpoch: 2), "the reconfigure not yet on main")
+        #expect(C.inputGridIsCurrent(announcedEpoch: 2, configuredEpoch: 2))
+    }
+
+    /// Every grid install moves the epoch (the first HELLO, each re-HELLO, one at the same size too); the snapshot has
+    /// it before the hop, and main hears it (`onGridAnnounced`) right after the handler that announced the grid.
+    @Test @MainActor func gridEpochMovesAtEveryGridInstall() async {
+        let session = Self.makeSession()
+        var order: [String] = []
+        session.onConfigured = { grid in order.append("configured \(grid.width)") }
+        session.onGeometryChanged = { grid in order.append("geometry \(grid.width)") }
+        session.onGridAnnounced = { grid, epoch in order.append("announced \(grid.width) #\(epoch)") }
+        session.start()
+        defer { session.stop() }
+        #expect(session.configuredGridEpoch == 0)
+        let epochs = session.queue.sync { () -> [UInt64] in
+            var seen: [UInt64] = []
+            session.engine.handleControl(Self.hello(width: 128, height: 64, caps: 0), nowUS: 1)
+            seen.append(session.engine.gridEpoch)
+            session.engine.handleControl(Self.hello(width: 256, height: 128, caps: 0), nowUS: 2)
+            seen.append(session.engine.gridEpoch)
+            session.engine.handleControl(Self.hello(width: 256, height: 128, caps: 0), nowUS: 3)
+            seen.append(session.engine.gridEpoch)
+            #expect(session.configuredGridEpoch == 3, "written on the queue, before the hop")
+            return seen
+        }
+        #expect(epochs == [1, 2, 3])
+        await Self.until { order.count >= 6 }
+        #expect(order == ["configured 128", "announced 128 #1", "geometry 256", "announced 256 #2",
+                          "geometry 256", "announced 256 #3"])
+    }
+
+    @Test func onlyMovesAndPressesNeedTheirGrid() {
+        typealias C = ViewerController
+        #expect(C.inputNeedsItsGrid(kind: 1) && C.inputNeedsItsGrid(kind: 2), "a move, a press")
+        #expect(!C.inputNeedsItsGrid(kind: 3) && !C.inputNeedsItsGrid(kind: 6), "releases always go")
+        #expect(!C.inputNeedsItsGrid(kind: 5), "a key has no position")
+        #expect(!C.inputNeedsItsGrid(kind: 4) && !C.inputNeedsItsGrid(kind: 7) && !C.inputNeedsItsGrid(kind: 8),
+                "the host scrolls at its own pointer")
+        #expect(C.inputNeedsItsGrid(kind: 2 | InputFlags.agent))
+        #expect(C.queuedInputStillMaps(kind: 2, mappedInGridEpoch: 4, engineGridEpoch: 4))
+        #expect(!C.queuedInputStillMaps(kind: 2, mappedInGridEpoch: 4, engineGridEpoch: 5))
+        #expect(!C.queuedInputStillMaps(kind: 1, mappedInGridEpoch: 4, engineGridEpoch: 5))
+        #expect(C.queuedInputStillMaps(kind: 3, mappedInGridEpoch: 4, engineGridEpoch: 5), "a release goes")
+        #expect(C.queuedInputStillMaps(kind: 2, mappedInGridEpoch: nil, engineGridEpoch: 5), "unchecked")
+    }
+
+    /// Sol's race: an input is mapped on main in the grid main knows; a HELLO already on the apply queue installs a
+    /// new grid there and answers HELLO_OK (the host admits input at the new size from then); then the input's own
+    /// block runs. Mapped in a grid the engine has left, a move or a press goes no further; a release and a key go.
+    @Test @MainActor func queuedInputFromALeftGridIsDroppedOnTheQueue() async {
+        let controller = ViewerController(host: "127.0.0.1", port: 9, fingerprint: "", identity: nil,
+                                          cursorMetadata: false, deviceName: "")
+        let session = controller.session
+        session.start()
+        defer { session.stop() }
+        session.queue.sync { session.engine.handleControl(Self.hello(width: 128, height: 64, caps: 0), nowUS: 1) }
+        await Self.until { controller.announcedGridEpoch != nil }
+        #expect(controller.announcedGridEpoch == 1 && controller.inputGridIsCurrent)
+        controller.dropsInputMappedInLeftGrid = true
+        for prefixed in [false, true] {
+            controller.onPrepareInput = prefixed ? { _, _, _, _, _ in
+                .allowWithPrefixExtension(sub: 0x51, body: [0, 1, 0, 0, 0, 1, 0])
+            } : nil
+            let dropped = controller.inputsDroppedForLeftGrid
+            let mappedIn = controller.announcedGridEpoch
+            // The apply queue is busy; the in-session HELLO is ahead of everything main maps now.
+            let hold = DispatchSemaphore(value: 0)
+            session.queue.async { hold.wait() }
+            let width = prefixed ? 64 : 256
+            session.queue.async {
+                session.engine.handleControl(Self.hello(width: width, height: 64, caps: 0), nowUS: 2)
+            }
+            controller.sendInput(kind: 1, x: 100, y: 10, a: 0, b: 0) // a move: dropped
+            controller.sendInput(kind: 2, x: 100, y: 10, a: 1, b: 0) // a press: dropped
+            controller.sendInput(kind: 3, x: 100, y: 10, a: 1, b: 0) // its release: goes
+            controller.sendInput(kind: 5, x: 12, y: 0, a: 0, b: 0)   // a key: goes
+            #expect(controller.announcedGridEpoch == mappedIn, "mapped in the grid main knew")
+            hold.signal()
+            session.queue.sync {}
+            #expect(controller.inputsDroppedForLeftGrid == dropped + 2, "the move and the press, prefixed: \(prefixed)")
+            // Main hears of the new grid: input maps in it, and goes.
+            await Self.until { controller.inputGridIsCurrent }
+            #expect(controller.inputGridIsCurrent && controller.announcedGridEpoch == mappedIn.map { $0 + 1 })
+            controller.sendInput(kind: 2, x: 10, y: 10, a: 1, b: 0)
+            controller.sendInput(kind: 3, x: 10, y: 10, a: 1, b: 0)
+            session.queue.sync {}
+            #expect(controller.inputsDroppedForLeftGrid == dropped + 2)
+        }
+        // Off (upstream's behaviour): nothing is dropped on the queue.
+        controller.dropsInputMappedInLeftGrid = false
+        controller.onPrepareInput = nil
+        let dropped = controller.inputsDroppedForLeftGrid
+        let hold = DispatchSemaphore(value: 0)
+        session.queue.async { hold.wait() }
+        session.queue.async { session.engine.handleControl(Self.hello(width: 96, height: 64, caps: 0), nowUS: 3) }
+        controller.sendInput(kind: 2, x: 5, y: 5, a: 1, b: 0)
+        hold.signal()
+        session.queue.sync {}
+        #expect(controller.inputsDroppedForLeftGrid == dropped)
     }
 
     @Test func aScreenChoiceIsPendingUntilAnswered() {
@@ -170,6 +274,13 @@ import GlassActWire
             let out = steps.firstIndex(of: .orderOut)!
             #expect(stop < clear && clear < out)
         }
+    }
+
+    /// Carbon: the kept window carried `.fullScreenPrimary` into a shared window's session, whose green button must
+    /// zoom (the host window goes full screen), never take the session window to full screen itself.
+    @Test func eachSessionSetsTheGreenButtonsRole() {
+        #expect(CanvasWindowReuse.fullScreenRole(sharedWindow: false) == .primary)
+        #expect(CanvasWindowReuse.fullScreenRole(sharedWindow: true) == .none)
     }
 
     @Test func aReusedWindowStartsWithAFreshWindowsLimits() {

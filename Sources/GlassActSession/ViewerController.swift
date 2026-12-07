@@ -215,6 +215,11 @@ public final class ViewerController: @unchecked Sendable {
         engine.onHostNotice = { [weak self] code in
             DispatchQueue.main.async { self?.onHostNotice?(code) }
         }
+        // (here, not in `start`: what the app maps input with is known however the session was started)
+        session.onGridAnnounced = { [weak self] grid, epoch in
+            self?.announcedGrid = grid
+            self?.announcedGridEpoch = epoch
+        }
     }
 
     /// What the session's packet path is now (DESIGN §6.10). Any thread.
@@ -306,23 +311,47 @@ public final class ViewerController: @unchecked Sendable {
     /// all inputs unchanged.
     public var onPrepareInput: ((_ kind: UInt8, _ x: Int32, _ y: Int32, _ a: Int32, _ b: Int32) -> PreparedInputAction)?
 
-    /// Main thread: one input through `onPrepareInput` onto the engine queue; false if dropped.
+    /// Main thread: one input through `onPrepareInput` onto the engine queue; false if dropped here. (One
+    /// `dropsInputMappedInLeftGrid` drops on the queue counts as sent: a press `held` then keeps has its release sent
+    /// later, which the host finds it doesn't hold.)
     @discardableResult
     private func prepareAndSend(_ e: HeldInput.Event) -> Bool {
         keepAwake.noteActivity()
         let action = onPrepareInput?(e.kind, Int32(clamping: e.x), Int32(clamping: e.y),
                                      Int32(clamping: e.a), Int32(clamping: e.b)) ?? .allow
+        // The grid this input was mapped in, rechecked on `queue` right before the send.
+        let epoch = dropsInputMappedInLeftGrid ? announcedGridEpoch : nil
         switch action {
         case .drop:
             return false
-        case .allow:
+        case .allow where epoch == nil:
             session.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b)
-        case let .allowWithPrefixExtension(sub, body):
+        case .allow:
+            let drops = leftGridDrops
             queue.async { [weak session] in
-                guard let engine = session?.engine, engine.state == .running else { return }
+                guard let engine = session?.engine, Self.stillMaps(e, mappedIn: epoch, on: engine, drops: drops)
+                else { return }
+                engine.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b)
+            }
+        case let .allowWithPrefixExtension(sub, body):
+            let drops = leftGridDrops
+            queue.async { [weak session] in
+                guard let engine = session?.engine, engine.state == .running,
+                      Self.stillMaps(e, mappedIn: epoch, on: engine, drops: drops) else { return }
                 // One control write: the prefix and its input leave in one packet.
                 engine.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b, afterDarkoExtension: sub, body: body)
             }
+        }
+        return true
+    }
+
+    /// `queue`: `e`, mapped in the grid of `epoch`, may still go on `engine` (`queuedInputStillMaps`); a drop is
+    /// counted in `drops`.
+    private static func stillMaps(_ e: HeldInput.Event, mappedIn epoch: UInt64?, on engine: ViewerEngine,
+                                  drops: Atomic<Int>) -> Bool {
+        guard queuedInputStillMaps(kind: e.kind, mappedInGridEpoch: epoch, engineGridEpoch: engine.gridEpoch) else {
+            drops.add(1, ordering: .relaxed)
+            return false
         }
         return true
     }
@@ -559,19 +588,52 @@ public final class ViewerController: @unchecked Sendable {
     /// `onGeometryChanged`), set once its handler has run: the grid the app
     /// maps input with. Nil before the first.
     public private(set) var announcedGrid: TileGrid?
+    /// Main thread: that grid's `ViewerEngine.gridEpoch` (nil before the
+    /// first). Each input the person sends is mapped in it.
+    public private(set) var announcedGridEpoch: UInt64?
     /// Main thread: the app maps input with the engine's grid. False from an
     /// in-session reconfigure on the apply queue (whose HELLO_OK lets the host
     /// admit input at the new size) until its hop here: input the app maps
     /// meanwhile is in the old grid's pixels.
     public var inputGridIsCurrent: Bool {
-        Self.inputGridIsCurrent(announced: announcedGrid, configured: configuredGrid())
+        Self.inputGridIsCurrent(announcedEpoch: announcedGridEpoch, configuredEpoch: session.configuredGridEpoch)
     }
 
-    /// `inputGridIsCurrent` for an app told of `announced` while the engine has `configured`: nothing told yet
-    /// (no canvas maps input), or the same grid.
-    public static func inputGridIsCurrent(announced: TileGrid?, configured: TileGrid?) -> Bool {
-        guard let announced else { return true }
-        return announced == configured
+    /// `inputGridIsCurrent` for an app told of the grid of `announcedEpoch` while the engine has the grid of
+    /// `configuredEpoch`: nothing told yet (no canvas maps input), or the same grid installed once (a re-HELLO at
+    /// the same size is another grid).
+    public static func inputGridIsCurrent(announcedEpoch: UInt64?, configuredEpoch: UInt64) -> Bool {
+        guard let announcedEpoch else { return true }
+        return announcedEpoch == configuredEpoch
+    }
+
+    /// Main thread: input the person maps in a grid the engine has left by
+    /// the time its send runs on `queue` is dropped there (a move or a press;
+    /// `inputNeedsItsGrid`). Between the check at recognition
+    /// (`inputGridIsCurrent`) and that send, a HELLO already queued can
+    /// install a new grid and answer HELLO_OK, after which the host admits
+    /// input at the new grid's pixels. Off by default (upstream's behaviour);
+    /// a fork whose host keeps input flowing across an in-session reconfigure
+    /// turns it on. Releases, keys and scrolls always go.
+    public var dropsInputMappedInLeftGrid = false
+
+    /// Inputs `dropsInputMappedInLeftGrid` dropped on `queue`. Any thread.
+    public var inputsDroppedForLeftGrid: Int { leftGridDrops.load(ordering: .relaxed) }
+    private let leftGridDrops = Atomic<Int>(0)
+
+    /// An input whose canvas position is what it does: a move (a drag, with a button held) or a button press. A
+    /// release goes wherever it was mapped (nothing may stay held on the host), a key has no position, and the
+    /// host scrolls at its own pointer.
+    public static func inputNeedsItsGrid(kind: UInt8) -> Bool {
+        let base = kind & InputFlags.kindMask
+        return base == 1 || base == 2
+    }
+
+    /// Whether an input mapped in the grid of `mappedInGridEpoch` (nil: unknown, unchecked) may still go once the
+    /// engine has the grid of `engineGridEpoch` (`queue`, right before the send).
+    public static func queuedInputStillMaps(kind: UInt8, mappedInGridEpoch: UInt64?, engineGridEpoch: UInt64) -> Bool {
+        guard let mappedInGridEpoch, inputNeedsItsGrid(kind: kind) else { return true }
+        return mappedInGridEpoch == engineGridEpoch
     }
 
     /// Main thread: real content reached the canvas grid it carries (first
@@ -733,10 +795,7 @@ public final class ViewerController: @unchecked Sendable {
         }
         session.onHostEndedSession = { [weak self] reason in self?.onHostEndedSession?(reason) }
         session.onIncompatibleHost = { [weak self] version in self?.onIncompatibleHost?(version) }
-        session.onGeometryChanged = { [weak self] grid in
-            self?.onGeometryChanged?(grid)
-            self?.announcedGrid = grid
-        }
+        session.onGeometryChanged = { [weak self] grid in self?.onGeometryChanged?(grid) }
         // Wave 8.3: the grid is known now; the first picture is still a round trip and a
         // keyframe away, so its surfaces are made meanwhile (kept if the guess was right). On
         // `queue`, before the main-thread callbacks: an in-session reconfigure's pair is then
@@ -744,10 +803,7 @@ public final class ViewerController: @unchecked Sendable {
         session.onGridConfigured = { [weak self] grid in
             if RuntimeToggle.fastColdConnect.isOn { self?.prepareSurfaces(for: grid) }
         }
-        session.onConfigured = { [weak self] grid in
-            self?.onConfigured?(grid)
-            self?.announcedGrid = grid
-        }
+        session.onConfigured = { [weak self] grid in self?.onConfigured?(grid) }
         session.onPictureReady = { [weak self] grid in self?.onPictureReady?(grid) }
         session.onConnectionFailed = { [weak self] in self?.onConnectionFailed?() }
         session.onHostKeyChanged = { [weak self] expected, presented in self?.onHostKeyChanged?(expected, presented) }
