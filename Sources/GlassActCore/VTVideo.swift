@@ -746,10 +746,17 @@ public final class VTRegionDecoder: VideoRegionDecoder {
         // at its coded size; its scaling scores as vImage's Lanczos (BENCHMARKS "reduced frames
         // for video"). HEVC as it was.
         // Native 4:2:0 only where the stream is 8-bit 4:2:0 (a 4:4:4 stream would lose chroma), the
-        // region's size is even (the 4:2:0 conversions), and the conversion could be made (vImage's,
-        // at least): otherwise '32BGRA', as without the toggle.
-        if wantsNativeYUV, width % 2 == 0, height % 2 == 0, Self.isEightBit420(desc), yuvConverter == nil {
-            yuvConverter = NativeYUVConverter(width: width, height: height, conversion: conversion, faults: nativeYUVFaults)
+        // region's size is even (the 4:2:0 conversions), and the conversion is viable: under
+        // `.automatic`, that requires a unified-memory Metal GPU whose kernel hasn't failed so
+        // discrete-GPU Macs stay on VideoToolbox's '32BGRA' rather than running vImage permanently.
+        let metalViable = conversion != .automatic || MetalYUVKernel.canStartAutomatic(faults: nativeYUVFaults)
+        if wantsNativeYUV, metalViable, width % 2 == 0, height % 2 == 0, Self.isEightBit420(desc), yuvConverter == nil {
+            let candidate = NativeYUVConverter(width: width, height: height, conversion: conversion, faults: nativeYUVFaults)
+            if candidate?.gpuPermanentlyUnavailable == true {
+                yuvConverter = nil
+            } else {
+                yuvConverter = candidate
+            }
         }
         let yuv = wantsNativeYUV && yuvConverter != nil
         func makeSession(yuv: Bool) -> VTDecompressionSession? {
@@ -851,6 +858,14 @@ public final class VTRegionDecoder: VideoRegionDecoder {
             lastConversion = path
             conversionTelemetry.record(path, gpuWaitUS: converter.lastGPUWaitUS)
             onPixels(converter.output, width * 4)
+            if converter.gpuPermanentlyUnavailable {
+                // Automatic GPU conversion became permanently unavailable after this region started
+                // (async compile resolved `.unavailable` or repeated GPU errors hit the failure
+                // limit): switch once to '32BGRA' instead of staying on vImage for the session,
+                // returning false so the engine requests a sync frame for the rebuilt session.
+                fallBackToBGRA()
+                return false
+            }
             return true
         }
         // Hand the engine the decoder's own buffer and stride — it blits

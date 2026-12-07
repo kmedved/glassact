@@ -268,7 +268,7 @@ final class Harness {
          viewerQualityPolicy: (floor: Int, preferSharpness: Bool, preferSmoothness: Bool)? = nil,
          hostHEVC444: Bool = false,
          hostForwardOWD: Bool = false,
-         hostForwardOWDControl: Bool = RuntimeToggle.hostForwardOWDQueueControl.isOn,
+         hostForwardOWDControl: Bool = false,
          viewerUnawareOfHostCaps: UInt32 = 0) {
         frame = TestFrame(width: width, height: height)
         self.hostHEVC444 = hostHEVC444

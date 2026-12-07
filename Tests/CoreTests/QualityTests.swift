@@ -18,21 +18,19 @@ import GlassActTestSupport
         }
     }
 
-    /// Sustained bandwidth queuing lowers quality (under the shipping default-on forward OWD
-    /// queue control, real bottleneck queueing — not flat distance latency — triggers pressure).
+    /// Sustained SRTT inflation (video queuing) lowers quality.
     @Test func bandwidthPressureLowersQuality() {
         var faults = FaultConfig()
-        faults.latencyMinUS = 10_000
-        faults.latencyMaxUS = 15_000
+        faults.latencyMinUS = 70_000 // > videoQualitySrttUS (45 ms) → bandwidth signal
+        faults.latencyMaxUS = 90_000
         faults.seed = 5
         var rng = SplitMix64(seed: 2001)
-        let h = Harness(width: 512, height: 512, faults: faults, video: true, sendClock: true)
-        h.link.bottleneck = .init(bytesPerSecond: 200_000, bufferBytes: 256_000)
+        let h = Harness(width: 512, height: 512, faults: faults, video: true)
         h.frame.fillRandom(&rng)
         h.encodeFrame()
         h.run(untilUS: h.now + 400_000)
 
-        churn(h, &rng, ticks: 40, stepMS: 20) // keep the region + build standing queue
+        churn(h, &rng, ticks: 40, stepMS: 20) // keep the region + let SRTT settle high
         #expect(h.host.stats.videoRegionsFormed >= 1, "region must form")
         churn(h, &rng, ticks: 120, stepMS: 20) // sustained pressure → quality steps down
         #expect(h.host.stats.qualityDowngrades > 0, "bandwidth pressure must lower quality")
@@ -45,11 +43,10 @@ import GlassActTestSupport
     @Test func qualityResetsOnDissolve() {
         var rng = SplitMix64(seed: 2002)
         var faults = FaultConfig()
-        faults.latencyMinUS = 10_000
-        faults.latencyMaxUS = 15_000
+        faults.latencyMinUS = 70_000
+        faults.latencyMaxUS = 90_000
         faults.seed = 6
-        let h = Harness(width: 512, height: 512, faults: faults, video: true, sendClock: true)
-        h.link.bottleneck = .init(bytesPerSecond: 200_000, bufferBytes: 256_000)
+        let h = Harness(width: 512, height: 512, faults: faults, video: true)
         h.frame.fillRandom(&rng)
         h.encodeFrame()
         h.run(untilUS: h.now + 400_000)
@@ -59,6 +56,28 @@ import GlassActTestSupport
 
         // Go quiet → region dissolves → next region starts at best quality.
         h.run(untilUS: h.now + 2_000_000)
+        #expect(h.settle(maxSimMS: 240_000))
+        #expect(h.canvasMatchesFrame())
+    }
+
+    /// Opt-in forward-OWD queue control: real bottleneck queuing (not flat distance latency)
+    /// lowers quality while active and settles exact once motion stops.
+    @Test func forwardOWDBottleneckLowersQuality() {
+        var faults = FaultConfig()
+        faults.latencyMinUS = 10_000
+        faults.latencyMaxUS = 15_000
+        faults.seed = 5
+        var rng = SplitMix64(seed: 2005)
+        let h = Harness(width: 512, height: 512, faults: faults, video: true, sendClock: true, hostForwardOWDControl: true)
+        h.link.bottleneck = .init(bytesPerSecond: 200_000, bufferBytes: 256_000)
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()
+        h.run(untilUS: h.now + 400_000)
+
+        churn(h, &rng, ticks: 40, stepMS: 20)
+        #expect(h.host.stats.videoRegionsFormed >= 1, "region must form")
+        churn(h, &rng, ticks: 120, stepMS: 20)
+        #expect(h.host.stats.qualityDowngrades > 0, "opt-in forward-OWD bottleneck pressure must lower quality")
         #expect(h.settle(maxSimMS: 240_000))
         #expect(h.canvasMatchesFrame())
     }

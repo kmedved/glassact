@@ -248,7 +248,7 @@ import GlassActTestSupport
 
     /// Neither the GPU nor vImage converts a frame: that frame is undecodable (the engine asks for
     /// a sync frame), and the decoder decodes to BGRA from then on, starting at the next sync frame.
-    @Test(arguments: [NativeYUVFaults([.noDevice, .vImage]), [.gpu, .vImage]])
+    @Test(arguments: [NativeYUVFaults([.texture, .vImage]), [.gpu, .vImage]])
     func conversionFailureFallsBackToBGRA(_ faults: NativeYUVFaults) throws {
         _ = Self.gpuConverts // the process's kernel loaded, so a GPU that's there fails first
         let (width, height) = (256, 128)
@@ -298,6 +298,86 @@ import GlassActTestSupport
         }
         #expect(wellFormed)
         #expect(delivered == stream.count)
+        #expect(decoder.lastConversion == .bgra)
+        decoder.stop()
+    }
+
+    /// Under `.automatic`, a device without a unified-memory Metal GPU (`.noDevice`) or whose GPU
+    /// setup already fails at `start` (`.pipeline`, `.textureCache`) stays on VideoToolbox's
+    /// `'32BGRA'` immediately rather than sitting on `vImage` for the session.
+    @Test(arguments: [NativeYUVFaults.noDevice, .pipeline, .textureCache])
+    func automaticUnavailableAtStartDecodesBGRA(_ fault: NativeYUVFaults) throws {
+        let (width, height) = (256, 128)
+        let (_, stream) = try #require(VTVideoTests.encodeHEVC(width: width, height: height, count: 2))
+        let config = try #require(stream.first?.2)
+        let decoder = VTRegionDecoder(nativeYUV: true, conversion: .automatic)
+        decoder.nativeYUVFaults = fault
+        #expect(decoder.start(codec: VideoCodec.hevc, config: config, width: width, height: height))
+        #expect(!decoder.decodesNativeYUV, "no viable Metal path at start → '32BGRA'")
+        var delivered = 0
+        for (data, sync, _) in stream { #expect(decoder.decode(data, sync: sync) { _, _ in delivered += 1 }) }
+        #expect(delivered == stream.count)
+        #expect(decoder.lastConversion == .bgra)
+        decoder.stop()
+    }
+
+    /// Under `.automatic`, if a decoder starts while the shader is still compiling (`.pending`),
+    /// early frames warm up on `vImage`; if compilation later resolves `.unavailable`, the decoder
+    /// switches once to `'32BGRA'` and asks for a sync frame instead of finishing on `vImage`.
+    @Test(.enabled(if: NativeYUVConversionTests.gpuConverts, "needs a unified-memory Metal device"))
+    func pendingKernelBecomingUnavailableFallsBackToBGRA() throws {
+        let (width, height) = (256, 128)
+        let (_, stream) = try #require(VTVideoTests.encodeHEVC(width: width, height: height, count: 3))
+        let config = try #require(stream.first?.2)
+        let (idr, sync, _) = stream[0]
+        #expect(sync)
+        let decoder = VTRegionDecoder(nativeYUV: true, conversion: .automatic)
+        decoder.nativeYUVFaults = .kernelPending
+        #expect(decoder.start(codec: VideoCodec.hevc, config: config, width: width, height: height))
+        #expect(decoder.decodesNativeYUV, "starts in '420v' while kernel is pending")
+
+        // Frame 0 while pending: transient vImage warm-up succeeds and keeps native 4:2:0 active.
+        var delivered = 0
+        #expect(decoder.decode(idr, sync: true) { _, _ in delivered += 1 })
+        #expect(delivered == 1 && decoder.lastConversion == .vImage && decoder.decodesNativeYUV)
+
+        // Background compile resolves unavailable → frame 1 switches once to '32BGRA' and returns
+        // false so the engine requests a sync frame for the rebuilt BGRA session.
+        decoder.yuvConverter?.kernelAvailabilityOverride = .unavailable
+        #expect(!decoder.decode(stream[1].0, sync: false) { _, _ in delivered += 1 })
+        #expect(delivered == 2 && !decoder.decodesNativeYUV)
+        #expect(!decoder.decode(stream[2].0, sync: false) { _, _ in delivered += 1 }, "waits for a sync frame")
+        #expect(decoder.decode(idr, sync: true) { _, _ in delivered += 1 }, "next sync decodes to '32BGRA'")
+        #expect(decoder.lastConversion == .bgra && delivered == 3)
+        decoder.stop()
+    }
+
+    /// Under `.automatic`, repeated GPU frame failures (`gpuFailureLimit` in a row) permanently
+    /// disable the GPU path and switch the decoder once to `'32BGRA'` rather than staying on vImage.
+    @Test(.enabled(if: NativeYUVConversionTests.gpuConverts, "needs a unified-memory Metal device"))
+    func repeatedGPUFrameFailuresFallBackToBGRA() throws {
+        let (width, height) = (256, 128)
+        let (_, stream) = try #require(VTVideoTests.encodeHEVC(width: width, height: height, count: 4))
+        let config = try #require(stream.first?.2)
+        let (idr, sync, _) = stream[0]
+        #expect(sync)
+        let decoder = VTRegionDecoder(nativeYUV: true, conversion: .automatic)
+        decoder.nativeYUVFaults = .gpu
+        #expect(decoder.start(codec: VideoCodec.hevc, config: config, width: width, height: height))
+        #expect(decoder.decodesNativeYUV)
+
+        var delivered = 0
+        for i in 0..<(NativeYUVConverter.gpuFailureLimit - 1) {
+            let (data, isSync, _) = stream[i]
+            #expect(decoder.decode(data, sync: isSync) { _, _ in delivered += 1 }, "transient vImage retry \(i)")
+            #expect(decoder.decodesNativeYUV && decoder.lastConversion == .vImage)
+        }
+        // The limit-th failure trips `gpu = .off` → switches once to '32BGRA' and requests sync.
+        let trigger = stream[NativeYUVConverter.gpuFailureLimit - 1]
+        #expect(!decoder.decode(trigger.0, sync: trigger.1) { _, _ in delivered += 1 })
+        #expect(!decoder.decodesNativeYUV)
+        #expect(!decoder.decode(stream[3].0, sync: false) { _, _ in delivered += 1 }, "waits for sync")
+        #expect(decoder.decode(idr, sync: true) { _, _ in delivered += 1 })
         #expect(decoder.lastConversion == .bgra)
         decoder.stop()
     }

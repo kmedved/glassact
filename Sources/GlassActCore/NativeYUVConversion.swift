@@ -170,6 +170,19 @@ final class MetalYUVKernel: @unchecked Sendable {
 
     // MARK: The process's kernel
 
+    /// Synchronous cheap device check (no shader compile): whether the default Metal device shares
+    /// memory with the CPU. Cached once per process so `VTRegionDecoder.start` never blocks on
+    /// compilation or re-queries Metal.
+    static let hasUnifiedMemoryDevice: Bool = MTLCreateSystemDefaultDevice()?.hasUnifiedMemory ?? false
+
+    /// Whether an `.automatic` decoder should attempt native `'420v'` + GPU conversion at `start`:
+    /// requires a unified-memory Metal device and a kernel that has not already resolved unavailable.
+    static func canStartAutomatic(faults: NativeYUVFaults = []) -> Bool {
+        guard !faults.contains(.noDevice), hasUnifiedMemoryDevice else { return false }
+        if case .unavailable = availability { return false }
+        return true
+    }
+
     /// Made by the first `prepare` (or `loadNow`), once.
     private static let shared: MetalYUVKernel? = MetalYUVKernel()
     private static let loaded = Atomic<Bool>(false)
@@ -233,9 +246,21 @@ public final class NativeYUVConverter {
         case off
     }
 
+    private let automatic: Bool
     private var gpu: GPU
     /// GPU failures in a row; at `gpuFailureLimit` the GPU is given up on for this decoder.
     private var gpuFailures = 0
+    /// Test hook: overrides `MetalYUVKernel.availability` when non-nil so tests can drive
+    /// `.pending → .unavailable` transitions after a decoder starts.
+    var kernelAvailabilityOverride: MetalYUVKernel.Availability?
+    /// True once an `.automatic` converter permanently lost its GPU path (kernel resolved
+    /// `.unavailable`, GPU setup failed, or `gpuFailureLimit` frame failures tripped `.off`).
+    /// Always false for explicit `.vImage` converters and while `.pending`.
+    var gpuPermanentlyUnavailable: Bool {
+        guard automatic else { return false }
+        if case .off = gpu { return true }
+        return false
+    }
     static let gpuFailureLimit = 3
     /// Frames between texture-cache flushes (the cache keeps a texture for each of VideoToolbox's
     /// buffers it has seen; a flush lets go of those no longer used).
@@ -278,12 +303,13 @@ public final class NativeYUVConverter {
         self.width = width
         self.height = height
         self.faults = faults
+        automatic = conversion == .automatic
         let page = Int(getpagesize())
         let bytes = width * height * 4
         allocation = UnsafeMutableRawBufferPointer.allocate(byteCount: (bytes + page - 1) / page * page, alignment: page)
         output = UnsafeRawBufferPointer(rebasing: allocation[0..<bytes])
-        gpu = conversion == .automatic ? .pending : .off
-        if conversion == .automatic, !faults.contains(.kernelPending) { MetalYUVKernel.prepare() }
+        gpu = automatic ? .pending : .off
+        if automatic, !faults.contains(.kernelPending) { MetalYUVKernel.prepare() }
         _ = gpuState() // the GPU half now, if the kernel is already loaded
     }
 
@@ -334,7 +360,13 @@ public final class NativeYUVConverter {
         case .pending: break
         }
         let kernel: MetalYUVKernel
-        if faults.contains(.noDevice) || faults.contains(.pipeline) {
+        if let override = kernelAvailabilityOverride {
+            switch override {
+            case .pending: return nil
+            case .unavailable: gpu = .off; return nil
+            case let .ready(k): kernel = k
+            }
+        } else if faults.contains(.noDevice) || faults.contains(.pipeline) {
             // The process's kernel is made once; a test's broken one is its own.
             guard let broken = MetalYUVKernel(faults: faults) else { gpu = .off; return nil }
             kernel = broken

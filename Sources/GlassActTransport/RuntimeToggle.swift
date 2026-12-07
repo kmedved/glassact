@@ -36,6 +36,14 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// "name on/off" for a session's log line.
     public var logField: String { "\(defaultsKey)=\(isOn ? "on" : "off")" }
 
+    /// On macOS, toggles live-validated on Studio ↔ Air ship on by default; on iOS/iPadOS they
+    /// stay opt-in until validated on a physical iPad.
+    #if os(macOS)
+    private static let macOSDefaultOn = true
+    #else
+    private static let macOSDefaultOn = false
+    #endif
+
     /// `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI` on the QUIC UDP sockets
     /// (the Host's shared listener and the Viewer's dialed socket): Wi-Fi's
     /// WMM video queue ahead of best-effort traffic.
@@ -61,36 +69,40 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let hostLosslessScrollLease = RuntimeToggle(defaultsKey: "glassact.host.losslessScrollLease",
                                                               environmentVariable: "GLASSACT_HOST_LOSSLESS_SCROLL_LEASE")
 
-    /// The Host's gateway keep-awake (`GatewayKeepAwake`, role host). On by default since Wave 9 (Build 7:
-    /// idle/typing ping p95 362 → 74 ms); it runs only on unmetered infrastructure Wi-Fi, on AC power,
-    /// with a session live and recently active — never on cellular, a hotspot or Low Data.
+    /// The Host's gateway keep-awake (`GatewayKeepAwake`, role host). On by default since Wave 9
+    /// (randomized Diag 1 on Studio ↔ Air Wi-Fi: ping p95 314 → 71.5 ms); it runs only on unmetered
+    /// infrastructure Wi-Fi, on AC power, with a session live and recently active — never on
+    /// cellular, a hotspot or Low Data.
     public static let hostGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.host.gatewayKeepAwake",
                                                            environmentVariable: "GLASSACT_HOST_GATEWAY_KEEP_AWAKE",
                                                            defaultOn: true)
 
     /// Wave 7.1: the Host's QUIC pacer bursts at most 16 KB once its controller leaves startup, and
     /// its connection timer stops coalescing the short pacing wakes that would merge them back
-    /// (`RustQUICConnection.tightPacerBurst`). On by default since Wave 9 (Build 8: bursts 36–58 →
-    /// 16 KB, SRTT 40.7 → 21.6–30.5 ms, ping max 192 → 10–12 ms, 0 % loss; identical on the thin rigs,
-    /// where the ceiling doesn't bind).
+    /// (`RustQUICConnection.tightPacerBurst`). On by default since Wave 9 (Probe B sweep; single-run
+    /// Build 8 observation: bursts 36–58 → 16 KB, SRTT 40.7 → 21.6–30.5 ms, 0 % loss; unchanged on
+    /// thin-link replays where the ceiling doesn't bind).
     public static let wifiTightPacerBurst = RuntimeToggle(defaultsKey: "glassact.transport.wifiTightPacerBurst",
                                                           environmentVariable: "GLASSACT_WIFI_TIGHT_PACER_BURST",
                                                           defaultOn: true)
     /// Wave 8.3 fast cold connect (DESIGN §4.10), read by each side for itself. The Viewer sends its
     /// handshake geometry early (EARLY_GEOMETRY, 0xD1) and prepares its present surfaces during the
     /// handshake; the Host invites that hint, starts capture at the hinted geometry and answers with
-    /// one final HELLO, and skips a display-mode switch the display is already in. On by default
-    /// since Wave 9 (Build 8: one HELLO, cold connect 1949 → 950–990 ms); a peer without
-    /// `WireCaps.earlyGeometry` gets the old handshake.
+    /// one final HELLO, and skips a display-mode switch the display is already in. On by default on
+    /// macOS since Wave 9 (eliminates the duplicate HELLO: `hellos=1`, `early_geometry=used`,
+    /// `surfaces=prepared`, Host `running_ms` 510–569 → 481–529 ms; end-to-end `first_picture` is
+    /// still dominated by post-HELLO startup and any display-mode switch); default-off (opt-in) on
+    /// iOS/iPadOS until device-tested. A peer without `WireCaps.earlyGeometry` gets the old handshake.
     public static let fastColdConnect = RuntimeToggle(defaultsKey: "glassact.transport.fastColdConnect",
                                                       environmentVariable: "GLASSACT_FAST_COLD_CONNECT",
-                                                      defaultOn: true)
+                                                      defaultOn: macOSDefaultOn)
 
     /// Wave 7.4: the LAN headroom unlock (`HostEngine.lanHeadroomUnlock`). On a clean link carrying
     /// video at its 34 Mbit/s ceiling, the ceiling rises to 80 Mbit/s, HEVC's base bitrate with it,
     /// and the frame-QP ceiling tightens to 27; all three drop back on the first queue spike or
-    /// pressure. On by default since Wave 9 (Build 8: scroll peak 35.5 → 41.2 Mbit/s, typing over
-    /// video 10.0 → 16.7–19.5 Mbit/s); a link that never carries video at the ceiling never unlocks.
+    /// pressure. On by default since Wave 9 (single-run Build 8 observations: scroll peak 35.5 →
+    /// 41.2 Mbit/s, typing over video 10.0 → 16.7–19.5 Mbit/s); a link that never carries video at
+    /// the ceiling never unlocks.
     public static let hostLANHeadroomUnlock = RuntimeToggle(defaultsKey: "glassact.host.lanHeadroomUnlock",
                                                             environmentVariable: "GLASSACT_HOST_LAN_HEADROOM_UNLOCK",
                                                             defaultOn: true)
@@ -105,24 +117,23 @@ public struct RuntimeToggle: Sendable, Equatable {
 
     /// Wave 7.3: on a path with proven clean headroom, a still region's lossless handoff starts
     /// ~250 ms after its motion stops, nearest the viewer's pointer first (`HostEngine.fastFocusSettle`).
-    /// On by default since Wave 9 (Build 8: dissolve repaints 2040 → 0–6 tiles, crisp ~250 ms after
-    /// motion stops); a path without proven clean headroom keeps the old timing.
+    /// On by default since Wave 9 (Build 8/9 observations: dissolve repaints 2040 → 0–6 tiles on
+    /// clean LAN, crisp ~250 ms after motion stops); a path without proven clean headroom keeps the
+    /// old timing.
     public static let hostFastFocusSettle = RuntimeToggle(defaultsKey: "glassact.host.fastFocusSettle",
                                                           environmentVariable: "GLASSACT_HOST_FAST_FOCUS_SETTLE",
                                                           defaultOn: true)
-    /// The Viewer's gateway keep-awake (`GatewayKeepAwake`, role viewer).
+    /// The Viewer's gateway keep-awake (`GatewayKeepAwake`, role viewer). Off by default.
     public static let viewerGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.viewer.gatewayKeepAwake",
                                                              environmentVariable: "GLASSACT_VIEWER_GATEWAY_KEEP_AWAKE")
 
     /// Wave 7.2 + 9.1: the forward one-way delay's standing queue (first-byte VIDEO_ARRIVAL reports,
     /// caps bit 29), not the transport's RTT queue, drives the video rate while fresh
-    /// (`HostEngine.forwardOWDQueueControl`). On by default since Wave 9 (Build 9 live 4K60 Wi-Fi:
-    /// 61.7 Mbit/s mean / 78.3 Mbit/s peak scroll at 15.3 ms p95 ping, 0 % loss across 73,941 packets,
-    /// fowd_q 4.3–12.3 ms; 56-run QUIC hotspot/cellular/blackout/stall replays strictly better or
-    /// identical; older Viewers without bit 29 keep RTT steering).
+    /// (`HostEngine.forwardOWDQueueControl`). Off by default until stall-straddle filtering,
+    /// sparse-frame power-save handling, ambient-delay qualification, and matched Wi-Fi/hotspot A/Bs
+    /// pass (older Viewers without bit 29 always keep RTT steering).
     public static let hostForwardOWDQueueControl = RuntimeToggle(
-        defaultsKey: "glassact.host.forwardOWDQueueControl", environmentVariable: "GLASSACT_HOST_FORWARD_OWD_QUEUE_CONTROL",
-        defaultOn: true)
+        defaultsKey: "glassact.host.forwardOWDQueueControl", environmentVariable: "GLASSACT_HOST_FORWARD_OWD_QUEUE_CONTROL")
 
     /// Wave 7.2's reports and their telemetry (`fowd_q`, `fowd_min`) without the control: the Host asks
     /// for VIDEO_ARRIVAL (`WireCaps.videoArrivalReports`) only with this or the control on, so the
@@ -146,15 +157,21 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let viewerScrollPhases = RuntimeToggle(defaultsKey: "glassact.viewer.scrollPhases",
                                                          environmentVariable: "GLASSACT_VIEWER_SCROLL_PHASES")
 
-    /// Wave 8.2 + 9.2: the Viewer's VideoToolbox decoder outputs its own 4:2:0 ('420v') and converts it
-    /// to BGRA itself, instead of VideoToolbox converting to '32BGRA' (`VTRegionDecoder`; 8-bit
-    /// 4:2:0 streams only): on the GPU where Metal runs (Wave 9.2), else with vImage. On by default
-    /// since Wave 9 (Build 9 live M4 Air: 100 % metal path, scroll g2g p50/p95 64–70/116–129 →
-    /// 42.6–43.3/59.7–61.5 ms, present_gap p95 71–88 → 26–34 ms, Air Viewer CPU 61.4 % vImage →
-    /// 41.5–42.1 % Metal).
+    /// Wave 8.2 + 9.2: the Viewer's VideoToolbox decoder outputs its own 4:2:0 ('420v') and converts
+    /// it to BGRA on a unified-memory Metal GPU (`VTRegionDecoder`, 8-bit 4:2:0 streams only),
+    /// instead of VideoToolbox converting to '32BGRA'. Devices without a unified-memory Metal GPU
+    /// (e.g. discrete-GPU Intel Macs) stay on '32BGRA' at start, and a decoder whose async shader
+    /// compile resolves unavailable or hits repeated GPU errors switches once to '32BGRA' so vImage
+    /// is only transient warm-up. On by default on macOS since Wave 9; default-off (opt-in) on
+    /// iOS/iPadOS until device-tested. Controlled M5 Max 4K decode bench (wall / process CPU per
+    /// frame, BENCHMARKS.md): '32BGRA' 4.76 / 0.64 ms, '420v'+vImage 3.09 / 3.87 ms, '420v'+Metal
+    /// 3.45 / 0.69 ms (shorter decode wall time at similar bench CPU; allocates per-frame Metal
+    /// objects outside ScrollAllocationTests; Intel integrated GPUs report unified memory and remain
+    /// unmeasured). Single-run live M4 Air P2 scroll vs '32BGRA': Viewer CPU 34 % → 42 %,
+    /// present_gap p95 71–88 → 26–34 ms.
     public static let viewerNativeYUVDecode = RuntimeToggle(defaultsKey: "glassact.viewer.nativeYUVDecode",
                                                             environmentVariable: "GLASSACT_VIEWER_NATIVE_YUV_DECODE",
-                                                            defaultOn: true)
+                                                            defaultOn: macOSDefaultOn)
 
     /// The Host's A/B toggles, in the order its session's `experiments` line logs them.
     public static let hostExperiments: [RuntimeToggle] = [

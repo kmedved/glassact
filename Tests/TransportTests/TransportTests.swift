@@ -313,32 +313,50 @@ import Testing
         #expect(viewer.split(separator: " ").count == RuntimeToggle.viewerExperiments.count)
     }
 
-    /// Wave 9's defaults: the toggles live sessions proved (Builds 7–8) are on; the rest stay off
-    /// until a live A/B proves them. Either way the environment or UserDefaults still turns each one
-    /// off or on for an A/B.
+    /// Wave 9's defaults: the macOS live-proven toggles are on; forward-OWD steering and telemetry
+    /// stay off until sparse/stall/ambient-delay qualification passes; iOS/iPadOS holds
+    /// `fastColdConnect` and `viewerNativeYUVDecode` opt-in until device-tested. Either way the
+    /// environment or UserDefaults still turns each one off or on for an A/B.
     @Test func theLiveProvenTogglesAreOnByDefaultAndTheRestOff() {
+        #if os(macOS)
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec,
-                                   .hostForwardOWDQueueControl, .viewerNativeYUVDecode]
+                                   .viewerNativeYUVDecode]
         let off: [RuntimeToggle] = [.viewerGatewayKeepAwake, .wifiVideoServiceType, .hostLosslessScrollLease,
-                                    .hostVideoGenerationSkip, .hostForwardOWDTelemetry,
+                                    .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases]
+        #else
+        let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
+                                   .hostLANHeadroomUnlock, .hostHotTileFastCodec]
+        let off: [RuntimeToggle] = [.viewerGatewayKeepAwake, .wifiVideoServiceType, .hostLosslessScrollLease,
+                                    .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
+                                    .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases,
+                                    .fastColdConnect, .viewerNativeYUVDecode]
+        #endif
         for toggle in on { #expect(toggle.defaultOn, "\(toggle.defaultsKey)") }
         for toggle in off { #expect(!toggle.defaultOn, "\(toggle.defaultsKey)") }
         let listed = Set((RuntimeToggle.hostExperiments + RuntimeToggle.viewerExperiments).map(\.defaultsKey))
         #expect(listed == Set((on + off).map(\.defaultsKey)), "every A/B toggle has its default decided here")
     }
 
-    /// Wave 8.2 + 9.2's Viewer toggle: on by default since Wave 9, named as documented, and in the
-    /// Viewer's `experiments` line. (Wave 9 removed the other two, pre-tick prep and the playout pacer.)
+    /// Wave 8.2 + 9.2's Viewer toggle: on by default on macOS (off on iOS/iPadOS until device-tested),
+    /// named as documented, and in the Viewer's `experiments` line. (Wave 9 removed the other two,
+    /// pre-tick prep and the playout pacer.)
     @Test func theViewerExperimentsLineNamesTheWave82Toggles() {
         let viewer = RuntimeToggle.logLine(RuntimeToggle.viewerExperiments)
         let toggles: [(RuntimeToggle, String, String)] = [
             (.viewerNativeYUVDecode, "glassact.viewer.nativeYUVDecode", "GLASSACT_VIEWER_NATIVE_YUV_DECODE"),
         ]
+        #if os(macOS)
+        let expectedDefault = true
+        let expectedField = "on"
+        #else
+        let expectedDefault = false
+        let expectedField = "off"
+        #endif
         for (toggle, key, variable) in toggles {
-            #expect(toggle.defaultsKey == key && toggle.environmentVariable == variable && toggle.defaultOn)
-            #expect(viewer.contains("\(key)=on"))
+            #expect(toggle.defaultsKey == key && toggle.environmentVariable == variable && toggle.defaultOn == expectedDefault)
+            #expect(viewer.contains("\(key)=\(expectedField)"))
         }
         #expect(!viewer.contains("preTickPrep") && !viewer.contains("motionPlayoutDelay"))
     }

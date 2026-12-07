@@ -237,12 +237,12 @@ import GlassActTestSupport
         #expect(h.host.forwardOWDStandingUS != nil)
     }
 
-    /// With both forward-OWD toggles turned off, a Host doesn't ask, so a session's video carries
-    /// no VIDEO_ARRIVAL at all.
+    /// The all-off baseline: a Host with default forward-OWD toggles off doesn't ask, so a
+    /// session's video carries no VIDEO_ARRIVAL at all.
     @Test func theBaselineAsksForNoReports() {
         var rng = SplitMix64(seed: 7203)
-        let h = Harness(width: 640, height: 384, video: true, fastLink: true, hostForwardOWD: false, hostForwardOWDControl: false)
-        #expect(!h.host.forwardOWDTelemetry && !h.host.forwardOWDQueueControl, "setup: both toggles off")
+        let h = Harness(width: 640, height: 384, video: true, fastLink: true)
+        #expect(!h.host.forwardOWDTelemetry && !h.host.forwardOWDQueueControl, "setup: the toggles' defaults")
         #expect(h.viewer.hostCaps & WireCaps.videoArrivalReports == 0, "HELLO doesn't ask")
         h.frame.fillRandom(&rng)
         h.encodeFrame()

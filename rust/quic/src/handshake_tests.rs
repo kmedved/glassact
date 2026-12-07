@@ -1630,4 +1630,27 @@ fn same_ack_batch_ignores_losses_at_or_below_acked_size() {
         (MtuState::Validated, 1452, 0),
         "ACK >= prior suspect_size must clear earlier smaller losses before counting the new big loss"
     );
+
+    // Third flight: four more >1400 B losses (not five) plus a ~1300 B ACK must trip fallback,
+    // proving the single >1400 B loss from the clearing batch above was counted rather than dropped.
+    for _ in 0..4 {
+        let pkt = emit_dgram(&mut p3, 1390);
+        assert!(pkt.len() > 1400 && pkt.len() <= 1452);
+    }
+    for _ in 0..2 {
+        let tiny = emit_dgram(&mut p3, 16);
+        assert!(tiny.len() <= 1232);
+    }
+    let acked_mid3c = emit_dgram(&mut p3, 1275);
+    assert!(acked_mid3c.len() >= 1300 && acked_mid3c.len() < big3.len());
+    deliver_and_ack(&mut p3, acked_mid3c);
+    assert_eq!(
+        (
+            p3.server.mtu_state(),
+            p3.server.max_packet(),
+            p3.server.stats.mtu_black_holes
+        ),
+        (MtuState::Base, 1232, 1),
+        "the big loss from the clearing batch must count toward the 5-loss fallback threshold"
+    );
 }
