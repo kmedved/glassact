@@ -198,7 +198,7 @@ the numbers and the reasoning.
 | Partial-screen (hot-map) regions | removed 2026-10-13, superseded by pinned full-screen | photos loop 571 → 63 Mbit after tuning; 17.1 Mbit once regions snapped full-screen | [P6d](#p6d--region-formation-for-paging--verified-scroll-promotion-2026-08-07), [P6e](#p6e--global-send-governor--full-screen-region-snap-2026-08-07) |
 | Codec demote/promote ladder (AV1 ⇄ HEVC on CPU pressure) | removed 2026-10-13, with AV1 | quality barely moves AV1 encode speed (57–64 fps across cq) | [P6b](#p6b--av1-regions-shipped-adaptive-hevc-fallback-2026-08-05), [cq lever](#quality-vs-speed-vs-bandwidth-at-5k--the-cq-lever-is-bandwidth-not-framerate-2026-08-07) |
 | The Viewer's VideoToolbox decode to '420v' with vImage's conversion to BGRA, not '32BGRA' (`glassact.viewer.nativeYUVDecode`) | superseded by Metal below (vImage kept as warm-up fallback only) | decode + conversion + overlay copy 3.67 → 2.61 ms at 2880×1864, 7.62 → 4.97 at 5K (M5 Max); about 1 dB lower PSNR on text-like content (vImage repeats chroma), higher on gradients | [entry](#native-420-decode-videotoolbox-to-420v-vimage-to-bgra-darko-display-fork-wave-82-2026-12-06) |
-| Native 4:2:0's conversion on the GPU (a Metal kernel), not vImage, where a Metal GPU shares memory with the CPU | kept, default-on on macOS since Wave 9c (startup + runtime BGRA fallback gate; opt-in on iOS/iPadOS until device-tested) | M5 Max, frames at 60 fps, decode + conversion + overlay copy: process CPU 3.87 → 0.69 ms a frame at 4K (VideoToolbox's own BGRA 0.64), 5.49 → 1.12 at 5K; wall 3.09 → 3.45 ms at 4K (BGRA 4.76), 4.58 → 4.97 at 5K; live M4 Air Build 9c (`n=5` pairs): 10,788 Metal / 0 vImage / 0 BGRA frames, 0 decode failures, `yuv_gpu_wait` p50 1.4–1.9 ms, Air Viewer CPU +1.6–1.8 pts vs BGRA (vs 61 % under vImage) | [Wave 9.2](#native-420-on-the-gpu-a-metal-kernel-not-vimage-darko-display-fork-wave-92-2026-12-07), [Wave 9c](#wave-9c-promotion-verification-build-9c-counterbalanced-wi-fi-ab-97-quic-replays-and-owd-hold-darko-display-fork-wave-9c-2026-12-07) |
+| Native 4:2:0's conversion on the GPU (a Metal kernel), not vImage, where a Metal GPU shares memory with the CPU | kept, default-on on Apple Silicon Macs (`os(macOS) && arch(arm64)`) since Wave 9c/9d (startup + runtime BGRA fallback gate; opt-in on Intel Macs and iOS/iPadOS until device-tested) | M5 Max, frames at 60 fps, decode + conversion + overlay copy: process CPU 3.87 → 0.69 ms a frame at 4K (VideoToolbox's own BGRA 0.64), 5.49 → 1.12 at 5K; wall 3.09 → 3.45 ms at 4K (BGRA 4.76), 4.58 → 4.97 at 5K; live M4 Air Build 9c (`n=5` pairs): 10,788 Metal / 0 vImage / 0 BGRA frames, 0 decode failures, `yuv_gpu_wait` p50 1.4–1.9 ms, Air Viewer CPU +1.6–1.8 pts vs BGRA (vs 61 % under vImage) | [Wave 9.2](#native-420-on-the-gpu-a-metal-kernel-not-vimage-darko-display-fork-wave-92-2026-12-07), [Wave 9c/9d](#wave-9c9d-promotion-verification-counterbalanced-wi-fi-ab-115-quic-replays-and-owd-hold-darko-display-fork-wave-9c9d-2026-12-07) |
 | Pinned full-screen video (P8) | kept, the only mode | first live run (AV1 then): 0.3–15 Mbit moving, 5–35 KB/s calm | [entry](#p8-pinned-mode--first-live-session-2026-08-07) |
 | Per-tile handoff inside a live region | kept | cursor-drag video coverage 90.1 → 41.5 % for +0.5 % bytes | [entry](#per-tile-handoff-inside-a-live-video-region-2026-10-10) |
 | Ungated record handoffs | rejected | photos 38 → 95 MB, host encode p95 5 → 20 ms | [entry](#per-tile-handoff-inside-a-live-video-region-2026-10-10) |
@@ -359,8 +359,8 @@ the numbers and the reasoning.
 | A Wi-Fi stall is neither loss nor a queue nor a thin link: the pace and the governor's timeout count only loss the stack declared; ≥ 400 ms of viewer silence with re-ACKs due is a stall; the thin-link rung counts only fresh queued spans (revisits the row below); a window that drained nothing measures nothing | kept | lan-quic-stall rung 7/20 → 0/20; 72-run sweep rung 22/72 → 1/72, governor p50 1.62 → 14.06 MB/s; InProc tiles-only thin rows fire later (9–14 → 16–43 s), QUIC rows unchanged | [entry](#wi-fi-stalls-neither-loss-nor-a-queue-nor-a-thin-link-darko-display-fork-wave-3-2026-12-05) |
 | Rung counts only seconds with a new link reading | rejected | the same fixes cover #144; on the 1 Mbit cursor-drag true positive it fired 7.2 → 9.2 s (the rig's reports come in bursts) | [entry](#a-jittery-lan-the-tile-governors-ratchet-and-the-rungs-false-scale-down-143-144-2026-11-20) |
 | No span across a gap of > 1 s between the viewer's reports | rejected | the 1 Mbit cursor-drag true positive went 7.2 → 17.2 s: on a thin link bytes can land in bursts more than a second apart | [entry](#a-jittery-lan-the-tile-governors-ratchet-and-the-rungs-false-scale-down-143-144-2026-11-20) |
-| Forward one-way delay stamped at a frame's first byte (caps bit 29); its queue steers video only then (Wave 9.1) | kept, **held default-off** in Wave 9c (`hostForwardOWDQueueControl` & `hostForwardOWDTelemetry` off) | rig, 131 KB frames at 20 fps on 40 Mbit/s: standing 27.8 → 0.24 ms, 12 → 0 cuts, 3.7 → 20 fps; held off after Build 9b live collapse, sparse power-save 1/20 frames, ambient-delay shift / stall-straddle gaps, and hotspot VT replay regressions (v_frames 66 → 26, g2g p95 734 → 1209 ms) | [Wave 9.1](#forward-one-way-delay-a-frames-first-byte-not-its-last-darko-display-fork-wave-91-ab-off-2026-12-07), [Wave 9c](#wave-9c-promotion-verification-build-9c-counterbalanced-wi-fi-ab-97-quic-replays-and-owd-hold-darko-display-fork-wave-9c-2026-12-07) |
-| Wave 6–9 default-on bundle: `hostGatewayKeepAwake`, `probedPMTU1452` (with Wave 9.4 black-hole fallback & same-ACK batch watch), `wifiTightPacerBurst`, `hostFastFocusSettle`, `hostLANHeadroomUnlock`, macOS `fastColdConnect`, macOS `viewerNativeYUVDecode` | kept, default-on (Wave 9c; `fastColdConnect` & `viewerNativeYUVDecode` opt-in on iOS/iPadOS) | Build 9c live 5-pair counterbalanced R7 Wi-Fi A/B (`n=5`): `first_picture` 999 → 916 ms (−8.3 %, 5/7 incl. probe), P2 scroll 18.0 → 31.3 Mbit/s (+73.9 %, 4/5), ping p95 140.4 → 81.7 ms (−41.8 %, 4/5), P2 g2g p50 74.7 → 59.8 ms (4/5), P2 g2g p95 154.6 → 130.8 ms (−15.4 %, 2/5), P4 typing-over-video 56.6 → 56.9 fps (4/5, 0 `< 40 fps`), P6 active drag g2g p95 176.2 → 134.4 ms (3/5), dissolves 2040 → 0–10 tiles; 75/75 deterministic QUIC replays byte-identical | [entry](#wave-9c-promotion-verification-build-9c-counterbalanced-wi-fi-ab-97-quic-replays-and-owd-hold-darko-display-fork-wave-9c-2026-12-07) |
+| Forward one-way delay stamped at a frame's first byte (caps bit 29); its queue steers video only then (Wave 9.1) | kept, **held default-off** in Wave 9c/9d (`hostForwardOWDQueueControl` & `hostForwardOWDTelemetry` off) | rig, 131 KB frames at 20 fps on 40 Mbit/s: standing 27.8 → 0.24 ms, 12 → 0 cuts, 3.7 → 20 fps; held off after Build 9b live collapse, sparse power-save 1/20 frames, ambient-delay shift / stall-straddle gaps, and hotspot VT replay regressions (v_frames 66 → 26, g2g p95 734 → 1209 ms) | [Wave 9.1](#forward-one-way-delay-a-frames-first-byte-not-its-last-darko-display-fork-wave-91-ab-off-2026-12-07), [Wave 9c/9d](#wave-9c9d-promotion-verification-counterbalanced-wi-fi-ab-115-quic-replays-and-owd-hold-darko-display-fork-wave-9c9d-2026-12-07) |
+| Wave 6–9 default-on bundle: `hostGatewayKeepAwake`, `probedPMTU1452` (with Wave 9.4 black-hole fallback & same-ACK batch watch), `wifiTightPacerBurst`, `hostFastFocusSettle`, `hostLANHeadroomUnlock`, macOS `fastColdConnect`, Apple-silicon macOS `viewerNativeYUVDecode` | kept, default-on (Wave 9c/9d; `fastColdConnect` opt-in on iOS/iPadOS; `viewerNativeYUVDecode` opt-in on Intel Macs and iOS/iPadOS) | Build 9c/9d live 5-pair counterbalanced Wi-Fi A/B (`n=5`): Build 9d cold-connect `first_picture` 1553 → 908 ms (5/5) & Host `running_ms` 556 → 505 ms (5/5) (Build 9c R7: 999 → 916 ms, 3/5); P2 scroll 18.0 → 31.3 Mbit/s (+73.9 %, 4/5), ping p95 140.4 → 81.7 ms (−41.8 %, 4/5), g2g p50 74.7 → 59.8 ms (4/5), g2g p95 154.6 → 130.8 ms (−15.4 %, 2/5); P4 typing-over-video fps 56.6 → 56.9 (4/5, 0 `< 40 fps`) but **slightly worse** on g2g p50 37.6 → 41.1 ms (1/5), g2g p95 104.3 → 114.2 ms (2/5), ping p95 49.8 → 78.5 ms (2/5), Air Viewer CPU +1.6 pts (0/5); P6 drag raw g2g p95 140.5 → 148.9 ms (2/5; pure active drag 176.2 → 134.4 ms, 3/5); dissolves 2040 → 0–10 tiles; 93/93 deterministic QUIC replays (10 profiles) byte-identical | [entry](#wave-9c9d-promotion-verification-counterbalanced-wi-fi-ab-115-quic-replays-and-owd-hold-darko-display-fork-wave-9c9d-2026-12-07) |
 | Datagram pacing, then adaptive pace | kept | 6 loopback rounds ~28 s → ~11 s with 0 lost | [pacing](#datagram-pacing-burst-loss-at-the-viewers-receive-buffer-2026-09-27), [adaptive](#adaptive-datagram-pacing-2026-09-27), [cold start](#cold-start-phantom-loss-stale-send-stamps--pacer-overflow-2026-09-27) |
 | Video send gate in time at the drain rate | kept | 3 Mbit/s relay: p50 1,900 → 53 ms | [entry](#video-send-gate-time-at-the-drain-rate-not-bytes-2026-09-28) |
 | CUBIC-style video cap recovery | kept | back to 70 % in 2.0 s instead of 9.25 s | [entry](#video-cap-cubic-style-recovery-after-a-hiccup-2026-09-29) |
@@ -421,10 +421,11 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
-### Wave 9c promotion verification: Build 9c counterbalanced Wi-Fi A/B, 97 QUIC replays, and OWD hold (darko-display fork, Wave 9c) (2026-12-07)
+### Wave 9c/9d promotion verification: counterbalanced Wi-Fi A/B, 115 QUIC replays, and OWD hold (darko-display fork, Wave 9c/9d) (2026-12-07)
 
 **Why.** Independent review of the initial Wave 9 promotion bundle (Build 9b,
-`b117b04`) identified four pre-merge blockers:
+`b117b04`) identified four pre-merge blockers, and Build 9c review caught a
+fifth startup bug:
 1. Promoting `hostForwardOWDQueueControl` to default-on caused live Wi-Fi P4/P6
    degradation in zero-override Build 9b, regressed hotspot/stall QUIC replays
    (`lan-quic-stall desk-4k mock` `v_frames` 25/28/23 → 13/7/7, `hotspot-quic
@@ -436,62 +437,76 @@ which.
    session start and a one-shot runtime fallback to `'32BGRA'` if async shader
    compilation resolves unavailable or repeated GPU errors trip
    `gpuFailureLimit`, so non-unified-memory or GPU-failing Macs never stay stuck
-   on CPU `vImage`.
+   on CPU `vImage`. In Build 9c (`a8432bd`), `MetalYUVKernel.canStartAutomatic`
+   was evaluated before checking `wantsNativeYUV`, triggering synchronous
+   `MTLCreateSystemDefaultDevice()` even when native YUV was off; Build 9d
+   (`f6fccef`) moved the lookup behind `wantsNativeYUV` and format checks.
 3. `viewerNativeYUVDecode` and `fastColdConnect` were unvalidated on physical
-   iPadOS hardware and needed `#if os(macOS)` guards (`defaultOn: false` on
-   iOS/iPadOS).
+   iPadOS hardware (and Intel integrated GPUs for Metal 4:2:0) and needed
+   platform guards (`#if os(macOS)` for `fastColdConnect`, `#if os(macOS) &&
+   arch(arm64)` for `viewerNativeYUVDecode`).
 4. Several single-run live numbers needed a pre-declared, counterbalanced live
-   A/B on the exact shipping build (Build 9c, `a8432bd`) and a full 97-run QUIC
-   replay verification.
+   A/B on the exact shipping build and a full 115-run QUIC replay verification
+   across all 10 QUIC profiles.
 
-**What changed (`b52cfea` + `a8432bd`).**
+**What changed (`b52cfea` + `a8432bd` + `f6fccef`).**
 - `rust/quic`: scoped PMTU black-hole loss watching to `Space::App` with a
   stack-local `MtuWatchBatch` so a single ACK batch confirming a size ≥ a
   declared-lost packet's size ignores that loss rather than tripping a false
   black hole (`b52cfea`), plus mutation coverage verifying the first larger loss
   in a watch-clearing batch still counts toward the 5-loss threshold (`a8432bd`).
 - `RuntimeToggle`: reverted `hostForwardOWDQueueControl` to `defaultOn: false`
-  (`hostForwardOWDTelemetry` stays `false`); gated `viewerNativeYUVDecode` and
-  `fastColdConnect` with `#if os(macOS)`; corrected doc comments against raw
-  logs and benches.
+  (`hostForwardOWDTelemetry` stays `false`); gated `fastColdConnect` with
+  `#if os(macOS)` and `viewerNativeYUVDecode` with `#if os(macOS) &&
+  arch(arm64)`; corrected doc comments against raw logs and benches.
 - `NativeYUVConversion` + `VTVideo`: added cached
   `MetalYUVKernel.hasUnifiedMemoryDevice`, `MetalYUVKernel.canStartAutomatic`,
-  and `NativeYUVConverter.gpuPermanentlyUnavailable`; `VTRegionDecoder` stays on
-  `'32BGRA'` at start when automatic Metal is unavailable and performs a
-  one-shot `fallBackToBGRA()` (requesting a sync frame) if async Metal startup
-  fails or repeated GPU errors exhaust `gpuFailureLimit`.
-- Full automated verification on `a8432bd` (root `9dcbc7f`): `rust/quic`
-  115/115 `cargo test --release --all-features` + `cargo clippy --all-targets
-  -- -D warnings` clean; `rust/av1` 174/174 `cargo test --release` (note:
-  `rust/av1` has 22 pre-existing `cargo clippy --all-targets -- -D warnings`
-  lints on rust-clippy 1.100.0 unchanged since `d8225e3`); `vendor/glassact`
-  1,138/1,138 `just test` + 2/2 `just test-alloc`; root `darko-display`
-  815/815 `just test-logic` + `just build-mac` + `DarkoDisplay` generic iOS
-  Simulator build succeeded.
+  and `NativeYUVConverter.gpuPermanentlyUnavailable`; gated
+  `canStartAutomatic` behind `wantsNativeYUV` and even 8-bit 4:2:0 checks
+  (`f6fccef`, regression test `disabledNativeYUVSkipsMetalAvailabilityCheck`);
+  `VTRegionDecoder` stays on `'32BGRA'` at start when automatic Metal is
+  unavailable and performs a one-shot `fallBackToBGRA()` (requesting a sync
+  frame) if async Metal startup fails or repeated GPU errors exhaust
+  `gpuFailureLimit`.
+- Full automated verification on clean committed `f6fccef` (root `13ea8e4`):
+  `rust/quic` 115/115 `cargo test --release --all-features` + `cargo clippy
+  --all-targets -- -D warnings` clean; `rust/av1` 174/174 `cargo test
+  --release` (note: `rust/av1` has 22 pre-existing `cargo clippy --all-targets
+  -- -D warnings` lints on rust-clippy 1.100.0 unchanged since `d8225e3`);
+  `vendor/glassact` 1,139/1,139 `just test` + 2/2 `just test-alloc`; root
+  `darko-display` 815/815 `just test-logic` + `just build-mac` + `DarkoDisplay`
+  generic iOS Simulator build succeeded.
 
-**97-run QUIC replay verification (`ROWS='-quic'`, `QUIC_EXTRA="--quic-pacer
---quic-pace-burst-kb 16"`).** Comparing pre-promotion baseline `defbbf9`,
-OWD-on (`bench-w9-owd-on`), and Build 9c (`a8432bd`):
-- **75 / 75 deterministic (`tiles`/`mock`) QUIC runs:** 100 % byte-identical to
-  `defbbf9` across all 57 non-wall columns (`lan-quic-stall desk-4k mock`
-  restored from `13/7/7` frames `0.87/0.34/0.57` Mbit/s under OWD-on back to
-  `25/28/23` frames `34.00/21.44/2.31` Mbit/s). `96/97` runs settled identical
-  (the sole expected exception in both baseline and 9c is `truepos-quic
-  video-4k mock`).
-- **22 / 22 `vt` QUIC runs (medians across seeds; 0 false rungs):**
+**115-run QUIC replay verification on clean committed `f6fccef` (`0 changed
+paths`, `ROWS='-quic'`, `QUIC_EXTRA="--quic-pacer --quic-pace-burst-kb 16"`).**
+Comparing before the forward-delay promotion (`defbbf9`), OWD-on
+(`bench-w9-owd-on`), and Build 9d (`f6fccef`) across all 10 QUIC profiles
+(`blackout3s-quic`, `ethernet-quic`, `hotspot-quic`, `lan-quic`, `lan-quic-ps`,
+`lan-quic-stall`, `thin-2m-quic`, `thin-3m-quic`, `thinrtt-1m-quic`,
+`truepos-quic`):
+- **93 / 93 deterministic (`tiles`/`mock`) QUIC runs:** 100 % byte-identical to
+  `defbbf9` across all 57 non-wall columns, including all 6 `blackout3s-quic`,
+  6 `thin-2m-quic`, and 6 `thin-3m-quic` runs (all 18 settled identical;
+  `lan-quic-stall desk-4k mock` restored from `13/7/7` frames
+  `0.87/0.34/0.57` Mbit/s under OWD-on back to `25/28/23` frames
+  `34.00/21.44/2.31` Mbit/s). `114/115` runs settled identical (the sole
+  expected exception in both `defbbf9` and `f6fccef` is `truepos-quic video-4k
+  mock`).
+- **22 / 22 `vt` QUIC runs (medians across seeds; 0 false rungs; hardware VT
+  encodes vary run-to-run across seeds):**
 
-| row | trace | n | `v_frames` (base / OWD-on / 9c) | `g2g_p50` ms (base / OWD-on / 9c) | `g2g_p95` ms (base / OWD-on / 9c) | `exact_last` ms (base / OWD-on / 9c) |
+| row | trace | n | `v_frames` (defbbf9 / OWD-on / 9d) | `g2g_p50` ms (defbbf9 / OWD-on / 9d) | `g2g_p95` ms (defbbf9 / OWD-on / 9d) | `exact_last` ms (defbbf9 / OWD-on / 9d) |
 |---|---|---|---|---|---|---|
-| `hotspot-quic` | `desk-4k` | 3 | 32 / 11 / 30 | 130 / 307 / 121 | 985 / 1016 / 985 | 1100 / 1550 / 1150 |
-| `hotspot-quic` | `panel-4k` | 3 | 66 / 26 / 67 | 234 / 265 / 222 | 734 / 1209 / 728 | 1200 / 1150 / 1200 |
-| `hotspot-quic` | `spinner-4k` | 3 | 9 / 12 / 8 | 211 / 146 / 309 | 1504 / 1407 / 1407 | 50 / 48 / 128 |
-| `hotspot-quic` | `typing-4k` | 3 | 22 / 14 / 19 | 553 / 1120 / 361 | 1445 / 1480 / 1528 | 50 / 144 / 50 |
-| `hotspot-quic` | `video-4k` | 3 | 27 / 14 / 27 | 580 / 592 / 580 | 656 / 946 / 656 | 5150 / 4848 / 5150 |
-| `lan-quic-stall` | `desk-4k` | 1 | 16 / 16 / 16 | 114 / 144 / 114 | 1292 / 1292 / 1292 | 1744 / 1744 / 1744 |
-| `lan-quic-stall` | `typing-4k` | 1 | 135 / 75 / 151 | 424 / 514 / 366 | 1174 / 1074 / 1158 | 150 / 50 / 100 |
-| `ethernet-quic` | 5 traces | 5 | 34/70/6/16/27 → 34/72/5/19/27 | within VT run noise | within VT run noise | identical (1050/1150/48/48/4800) |
+| `hotspot-quic` | `desk-4k` | 3 | 32 / 11 / 31 | 130 / 307 / 130 | 985 / 1016 / 922 | 1100 / 1550 / 1500 |
+| `hotspot-quic` | `panel-4k` | 3 | 66 / 26 / 68 | 234 / 265 / 225 | 734 / 1209 / 687 | 1200 / 1150 / 1200 |
+| `hotspot-quic` | `spinner-4k` | 3 | 9 / 12 / 8 | 211 / 146 / 365 | 1504 / 1407 / 1407 | 50 / 48 / 50 |
+| `hotspot-quic` | `typing-4k` | 3 | 22 / 14 / 15 | 553 / 1120 / 1087 | 1445 / 1480 / 1614 | 50 / 144 / 48 |
+| `hotspot-quic` | `video-4k` | 3 | 27 / 14 / 29 | 580 / 592 / 580 | 656 / 946 / 656 | 5150 / 4848 / 5280 |
+| `lan-quic-stall` | `desk-4k` | 1 | 16 / 16 / 26 | 114 / 144 / 114 | 1292 / 1292 / 1191 | 1744 / 1744 / 1744 |
+| `lan-quic-stall` | `typing-4k` | 1 | 135 / 75 / 133 | 424 / 514 / 441 | 1174 / 1074 / 1174 | 150 / 50 / 96 |
+| `ethernet-quic` | 5 traces | 5 | 34/70/6/16/27 → 34/71/5/18/26 | within VT run noise | 339 → 689 on `panel-4k` (rest ±63) | 1050/1150/48/48/4500 |
 
-**Build 9c live counterbalanced Wi-Fi A/B (Mac Studio Host → M4 MacBook Air
+**Build 9c live counterbalanced R7 Wi-Fi A/B (Mac Studio Host → M4 MacBook Air
 Viewer, 4K, 6 GHz home Wi-Fi `192.168.50.89`).** Same signed Release binary
 (`9dcbc7f` / `a8432bd`) in both arms; `ON` = true zero-override defaults (all 7
 promoted macOS toggles on, both OWD toggles off, `hostHotTileFastCodec=on`),
@@ -503,65 +518,107 @@ runs total) per pre-declared split-pair rule after `P6 g2g p95` split `1/3` at
 
 | metric | OFF median [p1..p5] | ON median [p1..p5] | delta | ON pair wins |
 |---|---|---|---|---|
-| Cold connect `first_picture` (ms) | 999 [950, 955, 999, 1141, 1202] (`hellos=2`) | **916** [861, 916, 1003, 1203, 910] (`hellos=1`) | −8.3 % (−14.5 %, 5/7 incl. probe) | 3/5 |
-| Host connect `running_ms` (ms) | 604 [604, 518, 542, 608, 623] | **514** [502, 506, 561, 554, 514] | −14.9 % | 4/5 |
+| Cold connect `first_picture` (ms) (Build 9c; see Build 9d recheck below) | 999 [950, 955, 999, 1141, 1202] (`hellos=2`) | **916** [861, 916, 1003, 1203, 910] (`hellos=1`) | −8.3 % | 3/5 |
+| Host connect `running_ms` (ms) (Build 9c; see Build 9d recheck below) | 604 [604, 518, 542, 608, 623] | **514** [502, 506, 561, 554, 514] | −14.9 % | 4/5 |
+| P0 idle Host CPU (%) | 7.1 [7.1, 27.7, 27.9, 2.7, 3.7] | 17.6 [32.9, 17.6, 27.7, 16.4, 6.4] | +10.5 pts (both under target) | 2/5 |
 | P2 scroll `host_out` mean (Mbit/s) | 18.0 [19.2, 18.0, 15.1, 16.5, 24.3] | **31.3** [32.0, 31.3, 31.8, 27.1, 23.1] | **+73.9 %** | 4/5 |
 | P2 scroll ping p95 (ms) | 140.4 [234.1, 108.6, 140.4, 94.3, 194.5] | **81.7** [81.7, 96.0, 75.7, 73.0, 568.7] | **−41.8 %** | 4/5 |
 | P2 scroll Viewer `g2g` p50 (ms) | 74.7 [74.7, 87.4, 92.2, 46.7, 37.5] | **59.8** [72.8, 59.8, 45.3, 43.8, 91.0] | **−19.9 %** | 4/5 |
 | P2 scroll Viewer `g2g` p95 (ms) | 154.6 [141.6, 173.8, 184.2, 116.9, 154.6] | **130.8** [130.1, 206.4, 130.8, 121.3, 311.5] | **−15.4 %** | 2/5\* |
 | P2 scroll `present_gap` p95 (ms) | 76.0 [76.0, 88.9, 189.3, 64.7, 61.8] | **52.9** [80.3, 52.9, 40.0, 47.0, 189.7] | −30.4 % | 3/5 |
 | P2 scroll Air Viewer CPU (%) | 32.4 [33.5, 35.9, 30.5, 32.4, 27.7] | 34.2 [34.2, 40.1, 37.6, 33.2, 27.5] | +1.8 pts (+5.6 %, at +74 % bitrate) | 1/5 |
+| P3 post-scroll stop ping p95 (ms) | 249.5 [77.9, 223.8, 249.5, 251.1, 273.8] | 252.2 [235.9, 202.4, 252.2, 272.6, 301.9] | +1.1 % (no gain) | 1/5 |
 | P4 typing-over-video `vfps` med (fps) | 56.6 [56.7, 56.6, 56.3, 56.7, 56.0] | **56.9** [56.9, 56.8, 55.3, 57.8, 57.2] | +0.5 % (0 `< 40 fps`, min 54.4) | 4/5 |
-| P4 typing-over-video `g2g` p50 (ms) | 37.6 [41.7, 38.4, 37.6, 31.7, 32.3] | 41.1 [34.0, 44.1, 51.2, 41.1, 39.3] | +9.3 % (+3.5 ms, within 10 %) | 1/5 |
-| P4 typing-over-video `g2g` p95 (ms) | 104.3 [123.8, 104.3, 89.1, 81.8, 121.0] | 114.2 [55.9, 125.3, 114.4, 114.2, 107.8] | +9.5 % (+9.9 ms, within 10 %) | 2/5 |
-| P4 typing-over-video Air Viewer CPU (%) | 36.3 [37.3, 36.3, 36.9, 32.9, 31.7] | 37.9 [37.9, 39.8, 40.7, 36.7, 37.1] | +1.6 pts (+4.4 %, vs 61 % vImage) | 0/5 |
-| P6 window drag `g2g` p50, pure active drag (`tiles=0`) (ms) | 49.5 [153.4, 41.5, 37.5, 77.8, 49.5] | **41.2** [33.6, 41.2, 62.5, 57.9, 38.5] | −16.8 % | 4/5 |
-| P6 window drag `g2g` p95, pure active drag (`tiles=0`) (ms) | 176.2 [316.6, 84.6, 135.0, 330.5, 176.2] | **134.4** [121.7, 134.4, 148.9, 139.6, 121.2] | −23.7 % | 3/5 |
+| P4 typing-over-video `g2g` p50 (ms) | **37.6** [41.7, 38.4, 37.6, 31.7, 32.3] | 41.1 [34.0, 44.1, 51.2, 41.1, 39.3] | **+9.3 % (+3.5 ms, worse)** | 1/5 |
+| P4 typing-over-video `g2g` p95 (ms) | **104.3** [123.8, 104.3, 89.1, 81.8, 121.0] | 114.2 [55.9, 125.3, 114.4, 114.2, 107.8] | **+9.5 % (+9.9 ms, worse)** | 2/5 |
+| P4 typing-over-video ping p95 (ms) | **49.8** [63.4, 49.8, 17.7, 40.7, 83.5] | 78.5 [19.4, 83.3, 91.4, 66.5, 78.5] | **+57.6 % (worse)** | 2/5 |
+| P4 typing-over-video Air Viewer CPU (%) | **36.3** [37.3, 36.3, 36.9, 32.9, 31.7] | 37.9 [37.9, 39.8, 40.7, 36.7, 37.1] | **+1.6 pts (+4.4 %, worse; vs 61 % vImage)** | 0/5 |
+| P5 post-video stop ping p95 (ms) | 83.1 [83.1, 27.6, 31.8, 300.8, 110.5] | 79.2 [20.7, 66.6, 299.0, 355.8, 79.2] | −4.7 % (no consistent gain) | 2/5 |
+| P6 window drag `g2g` p50, raw interior (ms) | **42.9** [42.9, 41.5, 37.5, 77.8, 49.5] | 62.5 [53.4, 47.6, 62.5, 132.8, 96.5] | +45.7 % (includes early dissolve†) | 0/5 |
+| P6 window drag `g2g` p95, raw interior (ms) | **140.5** [140.5, 84.6, 135.0, 330.5, 176.2] | 148.9 [110.0, 146.5, 148.9, 223.8, 204.8] | +6.0 % (includes early dissolve†) | 2/5\* |
 | P6 window drag ping p95 (ms) | 87.0 [215.8, 84.0, 87.0, 260.9, 84.5] | **79.5** [49.0, 73.5, 106.6, 79.5, 205.9] | −8.6 % | 3/5 |
 | Dissolve tile repaints (post-motion settles) | 2,040 tiles on almost every dissolve | **0–10 tiles** on almost every dissolve | fast-focus pre-stream active | 5/5 |
 | Video decode path & failures (all 5 runs summed) | 10,602 BGRA, 0 failures | **10,788 Metal**, 0 vImage, 0 BGRA, 0 failures | `mtu 1452 (validated)`, burst 16 KB, 0.0 % `qloss` | — |
 
-Notes on the R7 A/B:
-- \* **P2 `g2g` p95 pair split (`2/5`):** `p4` was a 4.4 ms near-tie (`116.9` vs
-  `121.3 ms`) and `p5_on` suffered an external 893.7 ms Wi-Fi ping stall at
-  `t = +9..14 s` (`ping p95 = 568.7 ms`) after running `38.8 / 107.5` and
-  `45.0 / 128.8 ms` for the first 9 s. ON won P2 `g2g` p50 `4/5`, `host_out`
-  `4/5`, `ping p95` `4/5`, and reduced median `g2g` p95 by 15.4 %.
-- **P6 dissolve-window overlap:** In `p1_on`, `p4_on`, and `p5_on`,
-  `hostFastFocusSettle` dissolves at `t ≈ +8.6 s` (vs `t ≈ +9.6 s` in OFF),
-  dumping 2,040 background handoff tiles into the 5 s Viewer stats interval
-  spanning `t ≈ [+3.8, +8.9] s`. Including those dissolve-contaminated intervals
-  reads `P6 g2g p50` `42.9 → 62.5 ms` and `p95` `140.5 → 148.9 ms` (`+6.0 %`,
-  ON `2/5`); pure active-drag (`tiles=0`) intervals are shown in the table.
-- **P4 latency & M4 Air GPU wait:** On the M4 Air's 10-core GPU, Metal
+Notes on the R7 A/B and pre-declared gate:
+- \* **Gate by the letter:** The pre-declared clauses *"no ON run `< 40 fps`
+  during P4"* (min `54.4 fps`) and *"ON medians for P2 `g2g p95` and P4 `vfps`
+  no worse than OFF"* (`−15.4 %`, `+0.5 %`) **passed**, as did `fastColdConnect`
+  (`first_picture` faster in both Build 9c and Build 9d). The pair-majority
+  clause (*"ON does not lose the majority of pairs on P2 `g2g p95`, P4 `vfps`,
+  or P6 `g2g p95`"*) was **not met by the letter** on P2 `g2g p95` (`2/5` —
+  `p4` was a 4.4 ms near-tie `116.9` vs `121.3 ms`, and `p5_on` suffered an
+  external 893.7 ms Wi-Fi ping stall at `t = +9..14 s`, `ping p95 = 568.7 ms`,
+  after running `38.8/107.5` and `45.0/128.8 ms` in `t = 0..9 s`) and on raw P6
+  `g2g p95` (`2/5`). Acceptance on medians is a trade-off for the owner to
+  decide.
+- † **P6 post-hoc pure active drag (`tiles=0`):** In `p1_on`, `p4_on`, and
+  `p5_on`, `hostFastFocusSettle` dissolves at `t ≈ +8.6 s` (vs `t ≈ +9.6 s` in
+  OFF), dumping 2,040 background handoff tiles into the 5 s Viewer stats
+  interval spanning `t ≈ [+3.8, +8.9] s`. Restricting post-hoc to pure
+  active-drag (`tiles=0`) intervals gives P6 `g2g p50` **49.5 → 41.2 ms**
+  (`−16.8 %`, ON `4/5`) and P6 `g2g p95` **176.2 → 134.4 ms** (`−23.7 %`, ON
+  `3/5`: OFF `[316.6, 84.6, 135.0, 330.5, 176.2]` vs ON `[121.7, 134.4, 148.9,
+  139.6, 121.2]`).
+- **P4 typing-over-video trade-off:** P4 got slightly worse with the bundle ON
+  (`g2g p50` `37.6 → 41.1 ms` `1/5`, `g2g p95` `104.3 → 114.2 ms` `2/5`, `ping
+  p95` `49.8 → 78.5 ms` `2/5`, Air Viewer CPU `36.3 → 37.9 %` `0/5`, though
+  down sharply from `61 %` under vImage). On the M4 Air's 10-core GPU, Metal
   `yuv_gpu_wait` ran `1.4–1.9 ms` p50 (`3.4–6.5 ms` p95, vs `0.69 ms` on M5
   Max), and `p4_off`/`p5_off` had lower Host `venc` (`11.4–13.5` vs
-  `16.3–16.5 ms`). P4 `g2g` stayed within 10 % while Air Viewer CPU ran
-  `37.9 %` vs `36.3 %` BGRA (down from `61 %` under vImage).
+  `16.3–16.5 ms`). Merging trades this modest P4 regression for the P2 scroll,
+  P6 settle, and cold-connect gains; a follow-up P4 bisect is noted below.
+
+**Build 9d isolated cold-connect `first_picture` A/B (`13ea8e4` / `f6fccef`,
+`n = 5` alternating pairs, zero Metal lookup on OFF) + Tailscale smoke check:**
+After moving `MetalYUVKernel.canStartAutomatic` behind `wantsNativeYUV` in
+`VTVideo.swift`, five counterbalanced cold connects (`OFF→ON`, `ON→OFF`,
+`OFF→ON`, `ON→OFF`, `OFF→ON`) confirmed ON wins `5/5` without the Metal-lookup
+confound:
+- `first_picture`: OFF med **1,553 ms** `[1758, 956, 1589, 1013, 1553]`
+  (`hellos=2`) vs ON med **908 ms** `[1100, 908, 1025, 899, 896]` (`hellos=1`,
+  `early_geo=used`, `surfaces=prepared`) — **ON 5/5** (`video_decoded_ms -
+  video_rx_ms = 0 ms` on all 10 runs).
+- Host `running_ms`: OFF med **556 ms** `[641, 550, 727, 532, 556]` vs ON med
+  **505 ms** `[505, 518, 521, 477, 498]` — **ON 5/5**.
+- Zero-override saved-host Tailscale connect (`100.69.33.52`, 1280 B `utun`):
+  `first_picture = 999 ms`, Host `running_ms = 555 ms`, `yuv_path=metal` (39
+  frames, 0 failures), single 1452 B PMTU probe returned `EMSGSIZE 1` (errno
+  40) and stayed cleanly at 1232 B with `0.0 %` `qloss`.
 
 **Matched fixed-center `--input-probe` A/B (`coords = 0.50,0.50`, 2 alternating
-pairs, `click_target` with transparent `NSCursor` so the pointer no longer
-occludes the sampled pixel):**
+pairs on Build 9c, `click_target` with transparent `NSCursor`, Viewer's own
+`input_probe_summary` counts):**
 
-| run | arm | n | timeouts | min (ms) | p50 (ms) | p95 (ms) | max (ms) | >250 ms | `first_picture` (ms) |
-|---|---|---|---|---|---|---|---|---|---|
-| `B9c_probe_p1_off` | OFF | 38 | 1 | 79.0 | 142.1 | 352.2 | 364.4 | 2 | 1071 |
-| `B9c_probe_p1_on` | ON | 39 | 0 | 98.1 | 142.6 | 237.8 | 420.4 | 1 | 920 |
-| `B9c_probe_p2_on` | ON | 38 | 0 | 100.9 | 136.2 | 282.5 | 283.1 | 6 | 905 |
-| `B9c_probe_p2_off` | OFF | 39 | 0 | 84.1 | 128.4 | 195.6 | 275.6 | 1 | 1079 |
+| run | arm | n | timeouts | min (ms) | p50 (ms) | p95 (ms) | max (ms) | >250 ms | Host `input→update` med (min–max) | `first_picture` (ms) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `B9c_probe_p1_off` | OFF | 38 | 1 | 79.0 | 142.9 | 352.2 | 364.4 | 3 | 73.0 ms (31–119) | 1071 |
+| `B9c_probe_p1_on` | ON | 39 | 0 | 98.1 | 142.6 | 237.8 | 420.4 | 1 | 77.0 ms (43–111) | 920 |
+| `B9c_probe_p2_on` | ON | 38 | 1 | 100.9 | 136.6 | 282.5 | 283.1 | 7 | 79.0 ms (70–98) | 905 |
+| `B9c_probe_p2_off` | OFF | 39 | 0 | 84.1 | 128.4 | 195.6 | 275.6 | 1 | 78.5 ms (61–110) | 1079 |
 
-OFF and ON are statistically tied on sparse idle click latency (`p50 128–143 ms`,
-dominated by the Air's Wi-Fi radio doze with `viewerGatewayKeepAwake=off`),
-retiring earlier unpaired `154.9 → 65.7 ms` numbers; ON beat OFF on cold-connect
-`first_picture` in both probe pairs (`905–920` vs `1071–1079 ms`).
+Across both pairs, each arm had **1 timeout in 78 attempts** and showed **no
+consistent click-latency advantage** (and two pairs do not establish
+equivalence; note ON's ~1-frame higher floor `98.1–100.9` vs `79.0–84.1 ms` and
+`p2_on`'s 7 clicks `>250 ms`), retiring earlier unpaired `154.9 → 65.7 ms`
+numbers. Both arms miss the plan target (`p50 ≤ 40–50 ms`, `p95 ≤ 60–90 ms`) by
+roughly **3×**: Host-side `input→update` alone accounts for **73.0–79.0 ms**
+median (min `31–70 ms`) before anything leaves the Studio, and the `79–101 ms`
+minimum floor shows that idle-click latency is not merely a radio-doze tail.
 
-**Follow-up targets (not part of Wave 9c defaults):**
+**Follow-up targets (not part of Wave 9c/9d defaults):**
 - **`hostForwardOWDQueueControl` re-promotion bar:** fix sparse-frame
   power-save (`1/20` frames), add `stallEndedUS` stall-straddle filtering,
   require `>= 2` samples in the standing window, add an empty-pipe/jitter veto,
   add an ambient-delay-without-queue rig row (including a 60 s delay-floor
   shift), and pass matched live Wi-Fi + hotspot A/Bs before reconsidering
   default-on.
+- **Host-side `input→update` latency (`73–79 ms` median):** no Wave 6–9 toggle
+  addresses it; investigate Host capture/scheduling delay to close the 3× gap
+  to the `40–50 ms` p50 click target.
+- **P4 typing-over-video bisect:** run 2 pairs each with
+  `viewerNativeYUVDecode` off and `hostLANHeadroomUnlock` off to isolate the
+  +3.5 ms `g2g p50` / +1.6 pt Air CPU cost.
 - **300 kbit/s cellular region-switch token debt:** track separately the ~7 s
   post-switch wait noted in Wave 9.1 (`theNextRegionFollowsTheLink`).
 
