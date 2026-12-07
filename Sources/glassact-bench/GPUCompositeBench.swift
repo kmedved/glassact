@@ -1,0 +1,244 @@
+// gpucomposite — the Viewer's present of full-screen video: the CPU composite against the zero-copy
+// GPU composite (darko-display Wave 10C-2, §5 "Zero-copy GPU composite"), at 4K unless asked, for
+// each coded scale asked (default 100 and 50 %, Wave 10A's motion scale). A synthetic screen
+// (gradients under text-like strokes, a moving noise box) is coded once by the Host's hardware HEVC
+// encoder at that scale; each frame then goes through a viewer engine and its presenter, two arms
+// alternating frame by frame, each with its own decoder:
+// - off: the product without the toggle — VideoToolbox's '420v' (scaled up to the region by
+//   VideoToolbox when reduced) converted to BGRA by Metal (`viewerNativeYUVDecode`) and waited for,
+//   copied into the overlay, then the presenter's CPU blit of every tile into a surface;
+// - on: the frame kept as decoded, at its coded size; one Metal pass writes the surface
+//   (`present(from:landed:)`: the apply queue doesn't wait; the landing is waited for here).
+// Per present: the apply queue's wall time (the video message applied and the present started,
+// as the Viewer's apply queue spends it), the wall time until the surface is ready (on: the pass's
+// landing), the calling thread's CPU and the process's (VideoToolbox's and Metal's threads
+// included), the bytes the CPU copied (off: the overlay copy and the blit; on: the presenter's
+// count), the GPU's own time (off: the conversion; on: the composite pass), heap allocations (all
+// threads). Medians and p95. With --every (default 16.667 ms), each frame starts on a tick, so the
+// GPU and CPU idle between frames as in a Viewer.
+import CoreVideo
+import Foundation
+import GlassActCore
+import GlassActTransport
+import GlassActWire
+
+let gpuCompositeCommand = Command(
+    name: "gpucomposite",
+    summary: "full-screen video present: the CPU composite against the zero-copy GPU composite (Wave 10C-2)",
+    flags: [
+        .string("size", "<WxH>", "the canvas (even), default 3840x2160"),
+        .string("scales", "<p,p,…>", "coded scales, percent each way (default 100,50)"),
+        .int("frames", "<n>", 8...5000, "frames an arm (default 240)"),
+        .string("every", "<ms>", "a frame every ms, the two arms in turn (default 16.667: 60 fps); 0: back to back"),
+    ],
+    run: { opts in try runGPUComposite(opts) })
+
+private struct Sample {
+    var queueUS = 0.0, readyUS = 0.0, threadUS = 0.0, processUS = 0.0, copyBytes = 0.0, gpuUS = 0.0, allocs = 0.0
+}
+
+private func clockUS(_ clock: clockid_t) -> Double { Double(clock_gettime_nsec_np(clock)) / 1000 }
+
+private func summary(_ name: String, _ samples: [Sample]) -> String {
+    func stat(_ f: (Sample) -> Double) -> (Double, Double) {
+        let sorted = samples.map(f).sorted()
+        return (percentile(sorted, 0.5), percentile(sorted, 0.95))
+    }
+    let queue = stat(\.queueUS), ready = stat(\.readyUS), thread = stat(\.threadUS), process = stat(\.processUS)
+    let copy = stat(\.copyBytes), gpu = stat(\.gpuUS), allocs = stat(\.allocs)
+    let padded = name.count >= 34 ? name : name + String(repeating: " ", count: 34 - name.count)
+    return "  " + padded + String(format: " apply queue %6.3f / %6.3f ms · ready %6.3f / %6.3f · thread CPU %6.3f / %6.3f"
+        + " · process CPU %6.3f / %6.3f · CPU copy %5.1f MB · GPU %5.3f / %5.3f · allocs %4.0f",
+        queue.0 / 1000, queue.1 / 1000, ready.0 / 1000, ready.1 / 1000, thread.0 / 1000, thread.1 / 1000,
+        process.0 / 1000, process.1 / 1000, copy.0 / 1_000_000, gpu.0 / 1000, gpu.1 / 1000, allocs.0)
+}
+
+func runGPUComposite(_ opts: Options) throws {
+    var (width, height) = (3840, 2160)
+    if let size = opts.string("size") {
+        let parts = size.split(separator: "x").compactMap { Int($0) }
+        guard parts.count == 2, parts[0] >= 64, parts[1] >= 64, parts[0] % 2 == 0, parts[1] % 2 == 0 else {
+            throw BenchError("--size: WxH, both even, at least 64")
+        }
+        (width, height) = (parts[0], parts[1])
+    }
+    let scales = (opts.string("scales") ?? "100,50").split(separator: ",").compactMap { Int($0) }
+    guard !scales.isEmpty, scales.allSatisfy({ (VTHEVCRegionEncoder.minMotionScale...100).contains($0) }) else {
+        throw BenchError("--scales: percents from \(VTHEVCRegionEncoder.minMotionScale) to 100")
+    }
+    let frames = opts.int("frames", 240)
+    var everyUS = 16_667.0
+    if let every = opts.string("every") {
+        guard let ms = Double(every), ms >= 0 else { throw BenchError("--every: a number of ms") }
+        everyUS = ms * 1000
+    }
+    guard NativeYUVConverter.loadKernel(), SurfacePresenter.loadGPUComposite() else {
+        throw BenchError("no GPU composite here (no Metal device with unified memory)")
+    }
+    guard AllocCounter.install() else { throw BenchError("can't count allocations (malloc_logger is taken)") }
+    print("gpucomposite: \(benchCPUName()) · \(width)×\(height) · \(frames) frames an arm"
+          + (everyUS > 0 ? String(format: " · a frame every %.3f ms", everyUS / 1000) : " · back to back")
+          + " · values are median / p95; CPU in ms a present; CPU copy and allocs: median a present")
+    for percent in scales {
+        try compare(width: width, height: height, percent: percent, frames: frames, everyUS: everyUS)
+    }
+}
+
+private func benchCPUName() -> String {
+    var size = 0
+    sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0)
+    var bytes = [CChar](repeating: 0, count: max(1, size))
+    sysctlbyname("machdep.cpu.brand_string", &bytes, &size, nil, 0)
+    return String(decoding: bytes.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+}
+
+private final class NullTransport: GlassActTransport {
+    var maxDatagramSize: Int = 1452
+    var videoBacklogBytes: Int { 0 }
+    func sendControl(_ data: Data) {}
+    func sendDatagram(_ data: Data) {}
+    func sendVideo(_ data: Data) {}
+}
+
+private func compare(width: Int, height: Int, percent: Int, frames: Int, everyUS: Double) throws {
+    let stream = try encodeScaledScreen(width: width, height: height, frames: frames + 8, percent: percent)
+    guard let config = stream.first?.config else { throw BenchError("no config on the first frame") }
+    let coded = VTHEVCRegionEncoder.codedSize(width: width, height: height, percent: percent)
+    // The two arms: VideoToolbox's decoder in each (native 4:2:0 as the product has it by default).
+    var offDecoders: [VTRegionDecoder] = []
+    let off = ViewerEngine(transport: NullTransport(), videoDecoderFactory: {
+        let d = VTRegionDecoder()
+        offDecoders.append(d)
+        return d
+    }, extraVideoCaps: WireCaps.videoReducedHEVC)
+    let on = ViewerEngine(transport: NullTransport(), videoDecoderFactory: { VTRegionDecoder() },
+                          extraVideoCaps: WireCaps.videoReducedHEVC, gpuComposite: true)
+    let grid = TileGrid(width: width, height: height)
+    let offPresenter = SurfacePresenter(grid: grid)
+    let onPresenter = SurfacePresenter(grid: grid, gpuComposite: true)
+    for engine in [off, on] {
+        let hello = ControlMessage.hello(ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
+                                         tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: 0)
+        engine.handleControl(Data(hello.encoded()), nowUS: 0)
+        guard let start = VideoMessage.start(region: 0, generation: 1, x: 0, y: 0, width: UInt16(width),
+                                             height: UInt16(height), codec: VideoCodec.hevc, config: config).encodedForSend()
+        else { throw BenchError("START didn't encode") }
+        engine.handleVideo(Data(start), nowUS: 0)
+    }
+    guard on.gpuCompositeState == .active else { throw BenchError("the GPU composite isn't active: \(on.gpuCompositeState)") }
+    let messages = try stream.enumerated().map { i, frame -> Data in
+        guard let bytes = VideoMessage.frame(region: 0, generation: 1, seq: UInt32(10 + i), sync: frame.sync, captureUS: 0,
+                                             data: frame.data).encodedForSend() else { throw BenchError("FRAME didn't encode") }
+        return Data(bytes)
+    }
+    final class Landing: @unchecked Sendable {
+        let signal = DispatchSemaphore(value: 0)
+        var gpuUS: UInt64 = 0
+        var landedUS = 0.0
+        var shown = 0
+    }
+    let landing = Landing()
+    let landed: @Sendable (SurfacePresenter.Frame?) -> Void = { frame in
+        landing.landedUS = clockUS(CLOCK_UPTIME_RAW)
+        landing.gpuUS = frame?.gpuUS ?? 0
+        if frame != nil { landing.shown += 1 }
+        landing.signal.signal()
+    }
+    var offSamples: [Sample] = [], onSamples: [Sample] = []
+    var offShown = 0
+    var tick = clockUS(CLOCK_UPTIME_RAW)
+    func pace() {
+        guard everyUS > 0 else { return }
+        tick += everyUS / 2
+        let now = clockUS(CLOCK_UPTIME_RAW)
+        if tick > now { usleep(useconds_t(tick - now)) } else { tick = now }
+    }
+    func runOff(_ message: Data) -> Sample {
+        let before = AllocCounter.counts
+        AllocCounter.arm()
+        let (w0, t0, p0) = (clockUS(CLOCK_UPTIME_RAW), clockUS(CLOCK_THREAD_CPUTIME_ID), clockUS(CLOCK_PROCESS_CPUTIME_ID))
+        off.handleVideo(message, nowUS: 0)
+        let frame = offPresenter.blit(from: off)
+        let (w1, t1, p1) = (clockUS(CLOCK_UPTIME_RAW), clockUS(CLOCK_THREAD_CPUTIME_ID), clockUS(CLOCK_PROCESS_CPUTIME_ID))
+        AllocCounter.disarm()
+        if frame != nil { offShown += 1 }
+        // The CPU's copies: the frame into the overlay (the table's blit) and every tile out of it.
+        let copy = frame == nil ? 0 : Double(width * height * 4 * 2)
+        return Sample(queueUS: w1 - w0, readyUS: w1 - w0, threadUS: t1 - t0, processUS: p1 - p0, copyBytes: copy,
+                      gpuUS: Double(offDecoders.first?.lastConversionGPUTimeUS ?? 0),
+                      allocs: Double((AllocCounter.counts - before).allThreads))
+    }
+    func runOn(_ message: Data) -> Sample {
+        let before = AllocCounter.counts
+        AllocCounter.arm()
+        let (w0, t0, p0) = (clockUS(CLOCK_UPTIME_RAW), clockUS(CLOCK_THREAD_CPUTIME_ID), clockUS(CLOCK_PROCESS_CPUTIME_ID))
+        on.handleVideo(message, nowUS: 0)
+        let started = onPresenter.present(from: on, landed: landed)
+        let (q1, t1) = (clockUS(CLOCK_UPTIME_RAW), clockUS(CLOCK_THREAD_CPUTIME_ID))
+        if started { _ = landing.signal.wait(timeout: .now() + 5) }
+        let p1 = clockUS(CLOCK_PROCESS_CPUTIME_ID)
+        AllocCounter.disarm()
+        let ready = started ? landing.landedUS : q1
+        return Sample(queueUS: q1 - w0, readyUS: ready - w0, threadUS: t1 - t0, processUS: p1 - p0,
+                      copyBytes: Double(onPresenter.compositeStats.lastCPUCopyBytes), gpuUS: Double(landing.gpuUS),
+                      allocs: Double((AllocCounter.counts - before).allThreads))
+    }
+    for (i, message) in messages.enumerated() {
+        var a = Sample(), b = Sample()
+        if i % 2 == 0 {
+            pace(); a = runOff(message)
+            pace(); b = runOn(message)
+        } else {
+            pace(); b = runOn(message)
+            pace(); a = runOff(message)
+        }
+        if i >= 8 { offSamples.append(a); onSamples.append(b) } // the first few warm caches
+    }
+    let stats = onPresenter.compositeStats
+    print("\(width)×\(height) at \(percent) % (coded \(coded.width)×\(coded.height), "
+          + "\(stream.reduce(0) { $0 + $1.data.count } / stream.count / 1024) KB a frame; shown off \(offShown), on \(landing.shown); "
+          + "on: \(stats.gpuPresents) GPU presents, \(stats.cpuPresents) CPU, \(stats.fallbacks) fallbacks):")
+    print(summary("off: '420v' + Metal → overlay → blit", offSamples))
+    print(summary("on: zero-copy GPU composite", onSamples))
+}
+
+/// `yuvconvert`'s synthetic screen, coded by the Host's encoder at `percent` each way.
+private func encodeScaledScreen(width: Int, height: Int, frames: Int, percent: Int)
+    throws -> [(data: [UInt8], sync: Bool, config: [UInt8]?)] {
+    var frame = [UInt8](repeating: 255, count: width * height * 4)
+    for y in 0..<height {
+        for x in 0..<width {
+            let o = (y * width + x) * 4
+            let text = y % 24 < 14 && (x / 7 + y / 24) % 5 != 0 && (x * 31 + y * 17) % 11 < 5
+            frame[o] = text ? 30 : UInt8(x * 255 / width)
+            frame[o + 1] = text ? 30 : UInt8(y * 255 / height)
+            frame[o + 2] = text ? 30 : UInt8((x + y) * 255 / (width + height))
+        }
+    }
+    let queue = DispatchQueue(label: "gpucomposite.encode")
+    let encoder = VTHEVCRegionEncoder(callbackQueue: queue)
+    encoder.setMotionScale(percent)
+    final class Box: @unchecked Sendable { var out: [(data: [UInt8], sync: Bool, config: [UInt8]?)] = [] }
+    let box = Box()
+    let done = DispatchSemaphore(value: 0)
+    guard encoder.start(width: width, height: height, onFrame: { data, sync, config in
+        if !data.isEmpty { box.out.append((data, sync, config)) }
+        done.signal()
+    }) else { throw BenchError("the HEVC encoder didn't start") }
+    var rng = BenchRNG(seed: 77)
+    let noiseRows = min(height, 200)..<min(height, 680)
+    for f in 0..<frames {
+        let bx = f * 24 % max(1, width - 640)
+        for y in noiseRows {
+            for x in bx..<min(width, bx + 640) {
+                let o = (y * width + x) * 4, r = rng.next()
+                (frame[o], frame[o + 1], frame[o + 2]) = (UInt8(truncatingIfNeeded: r), UInt8(truncatingIfNeeded: r >> 8),
+                                                          UInt8(truncatingIfNeeded: r >> 16))
+            }
+        }
+        frame.withUnsafeBytes { encoder.encode(bgra: $0, forceSync: f == 0, timeUS: UInt64(f) * 16_667) }
+        guard done.wait(timeout: .now() + 5) == .success else { throw BenchError("the encoder stalled at frame \(f)") }
+    }
+    queue.sync { encoder.stop() }
+    return queue.sync { box.out }
+}

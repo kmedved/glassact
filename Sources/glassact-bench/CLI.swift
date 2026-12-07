@@ -23,6 +23,7 @@ let allCommands: [Command] = [
     videoCellsCommand,
     paceCommand,
     yuvConvertCommand,
+    gpuCompositeCommand,
 ]
 
 // MARK: - Errors
