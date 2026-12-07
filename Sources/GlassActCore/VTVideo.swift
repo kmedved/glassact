@@ -51,10 +51,26 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// The presentation times handed to VT (strictly increasing; the gap cap,
     /// `setPTSGapCap`).
     private var ptsClock = VideoPTSClock()
-    /// Claimed on VT's output thread when the parameter sets are extracted
-    /// (emit runs there, not on callbackQueue) — a plain Bool read there
-    /// and written on callbackQueue would be a data race.
-    private let configClaimed = Mutex(false)
+    /// The stream's state as VT's output thread reads it (emit runs there, not on callbackQueue;
+    /// plain fields read there and written on callbackQueue would be a data race): which stream
+    /// is current (`epoch`, Wave 10B's session reuse: a parked stream's frames still in VT are
+    /// dropped, never delivered), whether its parameter sets were claimed, and the encode errors
+    /// the session reported (any one keeps it from being reused).
+    private struct StreamState {
+        var epoch: UInt64 = 0
+        var configClaimed = false
+        var errors = 0
+    }
+    private let streamState = Mutex(StreamState())
+    /// `streamState.epoch` as the engine's queue keeps it (callbackQueue: set by `parkStream` and
+    /// `restartStream`, read by each delivery there).
+    private var streamEpoch: UInt64 = 0
+    /// `maxFrameQP` as the session started, which a restarted stream goes back to.
+    private var maxFrameQPAtStart: Int?
+    /// A restarted stream's first stamp runs this far past the last stream's last (one 60 Hz
+    /// frame): VT spends its average bitrate over presentation time, and the seconds between two
+    /// regions would otherwise be the first IDR's budget.
+    static let restartStampGapUS: Int64 = 16_667
     private var onFrame: (([UInt8], Bool, [UInt8]?) -> Void)?
     private let vtQueue = DispatchQueue(label: "glassact.vt.encode")
     /// How long `start` waits for the encoder service before reporting
@@ -201,7 +217,11 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         self.width = width
         self.height = height
         self.onFrame = onFrame
-        configClaimed.withLock { $0 = false }
+        streamState.withLock {
+            $0.configClaimed = false
+            $0.errors = 0
+        }
+        maxFrameQPAtStart = maxFrameQP
         let coded = Self.codedSize(width: width, height: height, percent: motionScale)
         (codedWidth, codedHeight) = coded
 
@@ -392,9 +412,10 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// get a sixth of the bits the link could carry — soft beyond reading.
     public func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
         guard let session, let pool else { return }
+        let epoch = streamEpoch
         var pb: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pb) == noErr, let pixelBuffer = pb else {
-            deliverNothing()
+            deliverNothing(epoch: epoch)
             return
         }
         CVPixelBufferLockBaseAddress(pixelBuffer, [])
@@ -423,39 +444,48 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                 // VT's own callback thread → hop to the engine queue.
                 guard let self else { return }
                 guard status == noErr, let sampleBuffer else {
-                    self.deliverNothing()
+                    self.noteEncodeError()
+                    self.deliverNothing(epoch: epoch)
                     return
                 }
-                self.emit(sampleBuffer)
+                self.emit(sampleBuffer, epoch: epoch)
             }
             if status != noErr {
-                self?.deliverNothing()
+                self?.noteEncodeError()
+                self?.deliverNothing(epoch: epoch)
             }
         }
+    }
+
+    /// Any encode error (`kVTInvalidSessionErr` after a sleep included): the session is never
+    /// reused (`canReuseSession`).
+    private func noteEncodeError() {
+        streamState.withLock { $0.errors += 1 }
     }
 
     /// Pacing correctness: the engine counts pending frames; every submit must
     /// produce exactly one delivery or the counter leaks. A failed encode
-    /// delivers an empty frame the engine drops at zero cost.
-    private func deliverNothing() {
+    /// delivers an empty frame the engine drops at zero cost. (A parked
+    /// stream's, `epoch` behind, delivers nothing: its count started over.)
+    private func deliverNothing(epoch: UInt64) {
         callbackQueue.async { [weak self] in
-            guard let self, let onFrame = self.onFrame else { return }
+            guard let self, self.streamEpoch == epoch, let onFrame = self.onFrame else { return }
             onFrame([], false, nil)
         }
     }
 
-    private func emit(_ sampleBuffer: CMSampleBuffer) {
+    private func emit(_ sampleBuffer: CMSampleBuffer, epoch: UInt64) {
         let sync = Self.isSync(sampleBuffer)
         // Copy out the payload. CopyDataBytes, not GetDataPointer: the
         // pointer from GetDataPointer is only valid for the first
         // contiguous piece, and a block buffer is not guaranteed to be one.
         guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else {
-            deliverNothing()
+            deliverNothing(epoch: epoch)
             return
         }
         let length = CMBlockBufferGetDataLength(dataBuffer)
         guard length > 0 else {
-            deliverNothing()
+            deliverNothing(epoch: epoch)
             return
         }
         var data = [UInt8](repeating: 0, count: length)
@@ -464,20 +494,21 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                                        destination: dst.baseAddress!)
         }
         guard copied == kCMBlockBufferNoErr else {
-            deliverNothing()
+            deliverNothing(epoch: epoch)
             return
         }
         // Claimed only once this frame is certain to be delivered, so the
-        // config can't be claimed by a frame that then goes nowhere.
+        // config can't be claimed by a frame that then goes nowhere (nor by
+        // a parked stream's, `epoch` behind).
         var config: [UInt8]?
-        if !configClaimed.withLock({ $0 }),
+        if streamState.withLock({ $0.epoch == epoch && !$0.configClaimed }),
            let desc = CMSampleBufferGetFormatDescription(sampleBuffer),
            let sets = Self.extractParameterSets(desc) {
             config = sets
-            configClaimed.withLock { $0 = true }
+            streamState.withLock { if $0.epoch == epoch { $0.configClaimed = true } }
         }
         callbackQueue.async { [weak self, data, config] in
-            guard let self, let onFrame = self.onFrame else { return }
+            guard let self, self.streamEpoch == epoch, let onFrame = self.onFrame else { return }
             onFrame(data, sync, config)
         }
     }
@@ -524,6 +555,58 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// latency +2–10 ms). BENCHMARKS "three frames waiting".
     public var maxPendingFrames: Int { 3 }
 
+    /// Session reuse (darko-display Wave 10B, `HostEngine.videoSessionReuse`): a session that
+    /// started and reported no encode error since.
+    public var canReuseSession: Bool {
+        session != nil && pool != nil && streamState.withLock { $0.errors == 0 }
+    }
+
+    /// The stream ends, the session stays: frames still in VT deliver nothing (`streamEpoch`).
+    public func parkStream() {
+        onFrame = nil
+        nextStream()
+    }
+
+    private func nextStream() {
+        streamEpoch &+= 1
+        let epoch = streamEpoch
+        streamState.withLock {
+            $0.epoch = epoch
+            $0.configClaimed = false
+        }
+    }
+
+    /// A new stream on the session (the engine submits its first frame as a forced IDR): rate
+    /// control starts over as a new encoder's would — quality level 0, no link cap, the default
+    /// base-bitrate ceiling, the frame-QP ceiling the session started with, no stamp-gap cap,
+    /// stamps one frame on from the last stream's (`restartStampGapUS`) — and the average
+    /// bitrate is set again, which resets VT's rate control. The parameter sets go with the new
+    /// stream's first frame again (`config`).
+    public func restartStream(onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
+        guard canReuseSession, let session else { return false }
+        nextStream()
+        self.onFrame = onFrame
+        qualityLevel = 0
+        bitrateCap = nil
+        bitrateCeiling = nil
+        baseBitrate = Self.baseBitrate(width: codedWidth, height: codedHeight, ceiling: nil)
+        ptsClock.restart(gapUS: Self.restartStampGapUS)
+        if maxFrameQP != maxFrameQPAtStart {
+            maxFrameQP = maxFrameQPAtStart
+            let qp = maxFrameQPAtStart ?? Self.maxHEVCQP
+            nonisolated(unsafe) let s = session
+            vtQueue.async {
+                VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: qp as CFNumber)
+            }
+        }
+        appliedBitrate = 0
+        applyBitrate()
+        return true
+    }
+
+    /// HEVC's largest QP: no ceiling.
+    static let maxHEVCQP = 51
+
     public func stop() {
         onFrame = nil
         teardown()
@@ -555,9 +638,21 @@ struct VideoPTSClock {
     private var lastCaptureUS: Int64 = -1
     private var behindUS: Int64 = 0
 
+    /// A new stream on the same session (darko-display Wave 10B, session reuse): the next stamp
+    /// runs `gapUS` past the last one whatever its capture time, later ones keep their real
+    /// spacing from it, and no gap cap holds until one is set again.
+    mutating func restart(gapUS: Int64) {
+        gapCapUS = nil
+        restartGapUS = gapUS
+    }
+    private var restartGapUS: Int64?
+
     mutating func stamp(captureUS: UInt64) -> Int64 {
         let capture = Int64(clamping: captureUS)
-        if let cap = gapCapUS, lastCaptureUS >= 0, capture - lastCaptureUS > cap {
+        if let gap = restartGapUS {
+            restartGapUS = nil
+            if lastUS >= 0 { behindUS = max(0, capture - (lastUS + gap)) }
+        } else if let cap = gapCapUS, lastCaptureUS >= 0, capture - lastCaptureUS > cap {
             behindUS += capture - lastCaptureUS - cap
         }
         lastCaptureUS = capture

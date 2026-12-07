@@ -895,7 +895,12 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     func start(width: Int, height: Int,
                onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
         (self.width, self.height) = (width, height)
-        return inner.start(width: width, height: height) { [weak self] data, sync, config in
+        return inner.start(width: width, height: height, onFrame: counted(onFrame))
+    }
+
+    /// Each delivery against its submit (`drain`), then the engine's.
+    private func counted(_ onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> ([UInt8], Bool, [UInt8]?) -> Void {
+        { [weak self] data, sync, config in
             if let self, self.pending > 0 {
                 self.pending -= 1
                 self.pipeline.outstanding = max(0, self.pipeline.outstanding - 1)
@@ -904,6 +909,27 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
             }
             onFrame(data, sync, config)
         }
+    }
+
+    /// Session reuse (Wave 10B), forwarded as the Host's wrapper forwards it: a parked stream's
+    /// frames still in the encoder never deliver, so they're dropped from the count here (as at
+    /// `stop`), and a restarted stream counts afresh, its rate state a new encoder's.
+    var canReuseSession: Bool { inner.canReuseSession }
+    func parkStream() {
+        dropPending()
+        inner.parkStream()
+    }
+    func restartStream(onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
+        dropPending()
+        level = 0
+        cap = nil
+        return inner.restartStream(onFrame: counted(onFrame))
+    }
+    private func dropPending() {
+        pipeline.outstanding = max(0, pipeline.outstanding - pending)
+        for _ in 0..<pending { pipeline.score?.dropped() }
+        submittedNS = []
+        pending = 0
     }
 
     func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
@@ -941,10 +967,7 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
 
     /// The stopped encoder drops deliveries still queued.
     func stop() {
-        pipeline.outstanding = max(0, pipeline.outstanding - pending)
-        for _ in 0..<pending { pipeline.score?.dropped() }
-        submittedNS = []
-        pending = 0
+        dropPending()
         inner.stop()
     }
 }

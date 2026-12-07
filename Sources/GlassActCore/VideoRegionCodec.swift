@@ -106,6 +106,23 @@ public protocol VideoRegionEncoder: AnyObject {
     /// encoder, one stream at a time): the skip leaves its regions alone. Default true; a
     /// wrapping encoder forwards it.
     var supportsConcurrentReplacement: Bool { get }
+    /// darko-display Wave 10B, session reuse (`HostEngine.videoSessionReuse`, §4.6): whether this
+    /// encoder may keep its session at a dissolve (`parkStream`) for the next region of the same
+    /// size, motion scale and chroma (`restartStream`). False once it reported any encode error.
+    /// Default false (every other encoder is made anew for each region); a wrapping encoder
+    /// forwards it and the two calls below, or its regions never reuse.
+    var canReuseSession: Bool { get }
+    /// Ends the stream without ending the session: no delivery of a frame still in it reaches
+    /// any `onFrame` (the engine's count of pending frames starts over with the next stream).
+    /// Default: nothing.
+    func parkStream()
+    /// A new stream on the parked session, `onFrame` in place of the old: its first frame (the
+    /// engine's `forceSync`) is an IDR with the parameter sets again (`config`), and rate control
+    /// starts over as a new encoder's would: quality level 0, no link cap, the default base-bitrate
+    /// and frame-QP ceilings, no stamp-gap cap, the stamp clock one frame on from the last stream.
+    /// False when it can't (an error since, no session): the engine stops it and makes a new one.
+    /// Default false.
+    func restartStream(onFrame: @escaping (_ data: [UInt8], _ sync: Bool, _ config: [UInt8]?) -> Void) -> Bool
     func stop()
 }
 
@@ -131,6 +148,9 @@ public extension VideoRegionEncoder {
     func setPTSGapCap(_ us: UInt64?) {}
     var maxPendingFrames: Int { HostEngine.videoMaxPendingFrames }
     var supportsConcurrentReplacement: Bool { true }
+    var canReuseSession: Bool { false }
+    func parkStream() {}
+    func restartStream(onFrame: @escaping (_ data: [UInt8], _ sync: Bool, _ config: [UInt8]?) -> Void) -> Bool { false }
 }
 
 /// Video regions — viewer-side per-region decoder session. Same threading contract:
@@ -249,10 +269,36 @@ public final class MockVideoEncoder: VideoRegionEncoder {
             frame = [0]
             frame.append(contentsOf: quant)
         }
+        if failsNextEncodes > 0 {
+            failsNextEncodes -= 1
+            encodeErrors += 1
+            onFrame([], false, nil)
+            return
+        }
         let sync = !sentFirst || forceSync
         let config = sentFirst ? nil : Self.config(codecID: codecID, width: width, height: height)
         sentFirst = true
         onFrame(frame, sync, config)
+    }
+
+    /// Tests: session reuse (Wave 10B, `HostEngine.videoSessionReuse`) the way VideoToolbox's
+    /// HEVC does it: off unless asked for. `failsNextEncodes` makes that many encodes fail (an
+    /// empty delivery, an error counted, as a dead session's would).
+    public var reusesSession = false
+    public var failsNextEncodes = 0
+    public private(set) var encodeErrors = 0
+    public private(set) var parks = 0, restarts = 0
+    public var canReuseSession: Bool { reusesSession && width > 0 && encodeErrors == 0 }
+    public func parkStream() {
+        onFrame = nil
+        parks += 1
+    }
+    public func restartStream(onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
+        guard canReuseSession else { return false }
+        self.onFrame = onFrame
+        sentFirst = false // (the parameter sets again, with the new stream's first frame)
+        restarts += 1
+        return true
     }
 
     public func stop() {

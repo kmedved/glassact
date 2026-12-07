@@ -172,6 +172,14 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let hostVideoBurstBound = RuntimeToggle(defaultsKey: "glassact.host.videoBurstBound",
                                                           environmentVariable: "GLASSACT_HOST_VIDEO_BURST_BOUND")
 
+    /// Wave 10B: a dissolved HEVC region keeps its `VTCompressionSession` for the next region of
+    /// the same size, motion scale and chroma (`HostEngine.videoSessionReuse`): each new stream still
+    /// starts on a forced IDR under a new generation, with its rate control (bitrate, frame-QP
+    /// ceiling, stamp clock) reset, and a session that reported any encode error is never reused.
+    /// Off by default.
+    public static let hostVideoSessionReuse = RuntimeToggle(defaultsKey: "glassact.host.videoSessionReuse",
+                                                            environmentVariable: "GLASSACT_HOST_VIDEO_SESSION_REUSE")
+
     /// The Viewer's gateway keep-awake (`GatewayKeepAwake`, role viewer). Off by default.
     public static let viewerGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.viewer.gatewayKeepAwake",
                                                              environmentVariable: "GLASSACT_VIEWER_GATEWAY_KEEP_AWAKE")
@@ -237,7 +245,7 @@ public struct RuntimeToggle: Sendable, Equatable {
         wifiTightPacerBurst, thinLinkPacerBurst, hostForwardOWDQueueControl, hostForwardOWDTelemetry, hostVideoHEVC444,
         hostLANHeadroomUnlock, hostVideoGenerationSkip, hostFastFocusSettle, fastColdConnect, hostMotionScaleLadder,
         hostThinLinkMotionRelief, hostThinLinkSettleBudget,
-        hostVideoBurstBound,
+        hostVideoBurstBound, hostVideoSessionReuse,
     ]
 
     /// The Viewer's A/B toggles, in the order its session's `experiments` line logs them.

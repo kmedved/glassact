@@ -353,7 +353,8 @@ import Testing
                                     .hostMotionScaleLadder, .hostThinLinkMotionRelief,
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases, .thinLinkPacerBurst,
                                     .hostThinLinkSettleBudget, .viewerZeroCopyGPUComposite,
-                                    .hostVideoBurstBound]
+                                    .hostVideoBurstBound,
+                                    .hostVideoSessionReuse]
         #elseif os(macOS)
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec]
@@ -363,7 +364,8 @@ import Testing
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases,
                                     .viewerNativeYUVDecode, .thinLinkPacerBurst, .hostThinLinkSettleBudget,
                                     .viewerZeroCopyGPUComposite,
-                                    .hostVideoBurstBound]
+                                    .hostVideoBurstBound,
+                                    .hostVideoSessionReuse]
         #else
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .hostHotTileFastCodec]
@@ -373,7 +375,8 @@ import Testing
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases,
                                     .fastColdConnect, .viewerNativeYUVDecode, .thinLinkPacerBurst, .hostThinLinkSettleBudget,
                                     .viewerZeroCopyGPUComposite,
-                                    .hostVideoBurstBound]
+                                    .hostVideoBurstBound,
+                                    .hostVideoSessionReuse]
         #endif
         for toggle in on { #expect(toggle.defaultOn, "\(toggle.defaultsKey)") }
         for toggle in off { #expect(!toggle.defaultOn, "\(toggle.defaultsKey)") }

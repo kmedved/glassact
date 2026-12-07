@@ -535,23 +535,43 @@ extension HostEngine {
         let headroom = hevc444Negotiated ? hevc444Headroom(nowUS: nowUS) : nil
         var started: (encoder: any VideoRegionEncoder, codec: UInt8)?
         var asked444 = false
+        var scale = 100
+        var reused = false
+        let deliver: ([UInt8], Bool, [UInt8]?) -> Void = { [weak self] data, sync, config in
+            self?.videoEncoderDelivered(generation: generation, data: data, sync: sync, config: config)
+        }
         for codec in allowedVideoCodecs {
-            guard let encoder = factory(codec) else { continue }
             asked444 = headroom?.proven == true && WireCaps.bit(forVideoCodec: codec) == WireCaps.videoHEVC
-            if asked444 { encoder.setChroma444(true) }
             // The motion scale (Wave 10A): a region forms at the ladder's level on a link it has
             // stepped down on (never with 4:4:4, which only a link with headroom gets).
-            if !asked444, effectiveMotionScalePercent < 100, codec == VideoCodec.hevc {
-                encoder.setMotionScale(effectiveMotionScalePercent)
+            scale = !asked444 && effectiveMotionScalePercent < 100 && codec == VideoCodec.hevc
+                ? effectiveMotionScalePercent : 100
+            // Session reuse (Wave 10B): the encoder a quiet dissolve parked, if it codes what this
+            // region would ask a new one for.
+            if videoSessionReuse, let parked = parkedEncoder, parked.codec == codec, parked.width == w,
+               parked.height == h, parked.scale == scale, parked.chroma444 == asked444 {
+                parkedEncoder = nil
+                if parked.encoder.restartStream(onFrame: deliver) {
+                    started = (parked.encoder, codec)
+                    reused = true
+                    break
+                }
+                parked.encoder.stop()
+                stats.videoSessionsReleased += 1
             }
-            if encoder.start(width: w, height: h, onFrame: { [weak self] data, sync, config in
-                self?.videoEncoderDelivered(generation: generation, data: data, sync: sync, config: config)
-            }) {
+            guard let encoder = factory(codec) else { continue }
+            if asked444 { encoder.setChroma444(true) }
+            if scale < 100 { encoder.setMotionScale(scale) }
+            if encoder.start(width: w, height: h, onFrame: deliver) {
                 started = (encoder, codec)
                 break
             }
         }
         guard let (encoder, startedCodec) = started else { return }
+        // (one session kept at a time: a region on another frees the parked one)
+        if !reused, parkedEncoder != nil { releaseParkedEncoder() }
+        regionRequestedScale = scale
+        regionRequested444 = asked444
         if encoder.motionScalePercent < 100 { stats.videoRegionsScaled += 1 }
         regionChroma = Self.hevc444Choice(toggle: videoHEVC444, negotiated: hevc444Negotiated,
                                           hevc: WireCaps.bit(forVideoCodec: startedCodec) == WireCaps.videoHEVC,
@@ -572,6 +592,11 @@ extension HostEngine {
         regionUpgradeFailed = false
         regionShownGeneration = nil
         beginRegionStream(encoder, codec: startedCodec, nowUS: nowUS)
+        if reused {
+            regionStreamReused = true
+            ptsGapCapEncoder = nil  // (the same encoder, its stamp-gap cap reset: applied again)
+            stats.videoSessionsReused += 1
+        }
         regionPixels?.deallocate()
         regionScratch?.deallocate()
         regionChanged?.deallocate()
@@ -706,6 +731,7 @@ extension HostEngine {
     /// frame, goes with a VIDEO_START and claims every tile.
     func beginRegionStream(_ encoder: any VideoRegionEncoder, codec: UInt8, nowUS: UInt64) {
         regionEncoder = encoder
+        regionStreamReused = false  // (`formRegion` sets it for a parked session it restarted)
         regionChangesKnown = false  // (its first frame has no frame before it)
         regionCodec = codec
         if effectiveQualityLevel > 0 { encoder.setQualityLevel(effectiveQualityLevel) } // carry policy+level across form
@@ -804,6 +830,8 @@ extension HostEngine {
         if regionStartSent { regionShownGeneration = regionGeneration }  // (else still the one before)
         regionGeneration = generation
         beginRegionStream(encoder, codec: best, nowUS: nowUS)
+        regionRequestedScale = 100
+        regionRequested444 = false
         if selective {
             regionSelectiveClaims = true
             stats.selectiveCodecUpgrades += 1
@@ -1527,6 +1555,9 @@ extension HostEngine {
         }
         let changed = regionChangesKnown ? regionChanged.map { UnsafeBufferPointer($0) } : nil
         encoder.encode(bgra: UnsafeRawBufferPointer(pixels), forceSync: forceSync, timeUS: lastEncodeNowUS, changed: changed)
+        // (A delivery inside the encode replaced the encoder — a reused session's first frame
+        // failed, `recreateReusedRegionEncoder` — and owes the new one its sync frame.)
+        guard regionEncoder === encoder else { return false }
         motionLadder.noteSubmitted()
         generationSkipSyncOwed = false
         // (what changes from here on is since this frame)
@@ -1817,6 +1848,8 @@ extension HostEngine {
         regionGeneration = prep.fromGeneration &+ 1
         beginRegionStream(encoder, codec: regionCodec, nowUS: lastEncodeNowUS)
         if selective { regionSelectiveClaims = true }
+        regionRequestedScale = prep.percent
+        regionRequested444 = false
         stats.videoMotionRescales += 1
         lastMotionStepUS = max(lastEncodeNowUS, 1)  // (the resolution rung waits for it: `motionScaleSettling`)
         regionChroma = .off  // (a scaled stream is 4:2:0)
@@ -1942,6 +1975,9 @@ extension HostEngine {
         // encoder re-form it.
         guard !data.isEmpty else {
             if let claimed { returnClaims(claimed) }
+            // A restarted session's first frame failed (Wave 10B: it died parked, say a sleep's
+            // `kVTInvalidSessionErr`): a new encoder at once, not 30 empty deliveries.
+            if regionStreamReused && !regionStartSent && recreateReusedRegionEncoder() { return }
             regionEmptyDeliveries += 1
             if regionEmptyDeliveries >= Self.videoMaxEmptyDeliveries {
                 stats.videoEncoderFailures += 1
@@ -2160,7 +2196,7 @@ extension HostEngine {
             sendVideoMessage(.stop(region: 0, generation: shown, reveal: revealBits))
         }
         if reveal { stats.overlayTilesRevealed += revealed }
-        regionEncoder?.stop()
+        retireRegionEncoder(quiet: revealUnchanged, nowUS: nowUS ?? max(lastEncodeNowUS, lastControlNowUS))
         regionEncoder = nil
         regionActive = false
         syncRequestPending = false
@@ -2228,6 +2264,59 @@ extension HostEngine {
                                  repaint: repainted + kept, nowUS: lastDissolveUS)
         }
         onVideoCodecChanged?(nil)
+    }
+
+    /// The dissolving region's encoder: parked for the next region (Wave 10B, `videoSessionReuse`)
+    /// when its stream went cleanly — a quiet dissolve (`quiet`: not a lost stream or a stalled
+    /// encoder), its START out, no empty delivery, its codec still negotiated, video not
+    /// suppressed, and the encoder able to keep its session — else stopped, as before.
+    func retireRegionEncoder(quiet: Bool, nowUS: UInt64) {
+        guard let encoder = regionEncoder else { return }
+        guard videoSessionReuse, quiet, regionStartSent, regionEmptyDeliveries == 0, !videoStalled, !videoSuppressed,
+              negotiatedVideoCodecs.contains(regionCodec), encoder.canReuseSession else {
+            encoder.stop()
+            return
+        }
+        encoder.parkStream()
+        if parkedEncoder != nil { releaseParkedEncoder() }
+        parkedEncoder = ParkedEncoder(encoder: encoder, codec: regionCodec, width: regionPixelRect.w,
+                                      height: regionPixelRect.h, scale: regionRequestedScale,
+                                      chroma444: regionRequested444 && encoder.chroma444Active, sinceUS: max(nowUS, 1))
+        stats.videoSessionsParked += 1
+    }
+
+    func releaseParkedEncoder() {
+        guard let parked = parkedEncoder else { return }
+        parkedEncoder = nil
+        parked.encoder.stop()
+        stats.videoSessionsReleased += 1
+    }
+
+    /// The live region's restarted session failed its stream's first frame (Wave 10B): a new
+    /// encoder of the same codec, size, scale and chroma, at once, under the same generation (its
+    /// START hasn't gone: the Viewer knows nothing of the stream yet), and the sync frame again —
+    /// now, or (from inside a submit, or the gate refusing it) owed to the next serviced capture
+    /// or `tick`. False when none starts: the empty delivery then counts as before.
+    func recreateReusedRegionEncoder() -> Bool {
+        guard let factory = videoEncoderFactory, let old = regionEncoder, let encoder = factory(regionCodec) else {
+            return false
+        }
+        let generation = regionGeneration
+        if regionRequested444 { encoder.setChroma444(true) }
+        if regionRequestedScale < 100 { encoder.setMotionScale(regionRequestedScale) }
+        let r = regionPixelRect
+        guard encoder.start(width: r.w, height: r.h, onFrame: { [weak self] data, sync, config in
+            self?.videoEncoderDelivered(generation: generation, data: data, sync: sync, config: config)
+        }) else { return false }
+        old.stop()
+        let selective = regionSelectiveClaims
+        beginRegionStream(encoder, codec: regionCodec, nowUS: lastEncodeNowUS)
+        regionSelectiveClaims = selective
+        stats.videoSessionReuseRecreated += 1
+        traceDrag("region reused session failed: a new encoder tick=\(videoTickCounter)")
+        generationSkipSyncOwed = true  // (cleared once a frame goes to the new encoder)
+        if !submittingRegionFrame && !contentPaused { submitRegionFrame(forceSync: true) }
+        return true
     }
 
     /// A tile outside any region back to its ACKed content (`hash`) while the

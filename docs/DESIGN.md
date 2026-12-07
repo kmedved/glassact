@@ -961,6 +961,34 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   large share of a second's bits at once into a Wi-Fi radio's queue
   (live, 6 GHz: typing over a playing video). A cap coming or going sets the
   window again at the same target.
+- Session reuse (fork, Wave 10B; `videoSessionReuse`,
+  `RuntimeToggle.hostVideoSessionReuse`, an A/B, off by default). A region
+  that dissolves quietly (not a lost stream, a stalled encoder, suppressed
+  video) whose START went and whose encoder never delivered empty parks
+  the encoder (`VideoRegionEncoder.parkStream`) when it can keep its
+  session (`canReuseSession`: VideoToolbox's HEVC with no encode error
+  reported since it started; every other encoder is made anew). The next
+  region on the same codec, size, motion scale and chroma restarts it
+  (`restartStream`) instead of making one: no `VTCompressionSession` to
+  create through the encoder service, which `start` waits for on the
+  engine's queue (~50 ms at 5K). The new stream is a new stream in every
+  other way: a new generation, its first frame the forced IDR every
+  formation submits, its parameter sets in VIDEO_START again (the config
+  is claimed per stream), frames the parked stream still had in VT never
+  delivered (each stream's own epoch), and rate control as a new encoder's
+  (quality level 0, no link cap, the default base-bitrate and frame-QP
+  ceilings, no stamp-gap cap, and the average bitrate set again, which
+  resets VT's rate control). Its stamps run one frame (16.7 ms) on from the
+  parked stream's last (`VideoPTSClock.restart`): the seconds between two
+  regions would otherwise be the IDR's budget. A size, scale or chroma
+  change, or another codec first in line, never reuses; a region on
+  another encoder frees the parked one, and one unused for 30 s
+  (`videoSessionParkUS`) is stopped. A restarted session whose stream's
+  first frame fails (`kVTInvalidSessionErr`: it died parked, as across a
+  sleep) is replaced at once by a new encoder under the same generation,
+  its START not gone yet (`recreateReusedRegionEncoder`), not after the
+  30 empty deliveries that dissolve a region. A wrapping encoder forwards
+  the three calls (darko-display's `BitrateCeilingEncoder` does).
 - Main 4:2:0, or Main 4:4:4 (fork, Wave 7.5, §15) when both sides offer
   `videoHEVC444` (§3.8) and the link has proven the headroom as the region
   forms (`HEVC444Headroom`: ≥ 60 Mbit/s delivered in the last ~10 s, no

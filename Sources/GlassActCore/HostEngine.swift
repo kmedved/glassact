@@ -183,6 +183,13 @@ public struct HostStats: Sendable {
     /// Thin-link motion relief (`thinLinkMotionRelief`) put in force and ended.
     public var videoMotionReliefOn = 0
     public var videoMotionReliefOff = 0
+    /// Session reuse (Wave 10B, `videoSessionReuse`): encoders a quiet dissolve parked, regions
+    /// that restarted one, reused streams whose first frame failed and got a new encoder at once,
+    /// and parked encoders stopped unused (another region formed, or `videoSessionParkUS` passed).
+    public var videoSessionsParked = 0
+    public var videoSessionsReused = 0
+    public var videoSessionReuseRecreated = 0
+    public var videoSessionsReleased = 0
     public var governorDeferredTiles = 0
     /// RECEIVED reports whose path read queued while the host held back, not
     /// counted as capacity readings: the stack had over half its window
@@ -790,6 +797,34 @@ public final class HostEngine: @unchecked Sendable {
     /// encoder refuses, 4:2:0 as before. Set before `start` (read from the toggle when the engine is
     /// made).
     public var videoHEVC444 = RuntimeToggle.hostVideoHEVC444.isOn
+    /// darko-display Wave 10B, session reuse (an A/B: `RuntimeToggle.hostVideoSessionReuse`, off by
+    /// default; read when the engine is made; §4.6 "Session reuse"): a region that dissolves
+    /// quietly parks its encoder (`VideoRegionEncoder.parkStream`) when the encoder can keep its
+    /// session, and the next region of the same codec, size, motion scale and chroma restarts it
+    /// (`restartStream`) instead of making a new one (VideoToolbox: no session to create through the
+    /// encoder service, ~50 ms at 5K on the engine's queue). Off: every region makes its own.
+    public var videoSessionReuse = RuntimeToggle.hostVideoSessionReuse.isOn
+    struct ParkedEncoder {
+        let encoder: any VideoRegionEncoder
+        let codec: UInt8
+        let width: Int, height: Int
+        /// The motion scale it was asked for (100: none) and whether it codes 4:4:4.
+        let scale: Int
+        let chroma444: Bool
+        let sinceUS: UInt64
+    }
+    /// The encoder a quiet dissolve kept (`videoSessionReuse`), at most one; stopped once a region
+    /// forms on another, or after `videoSessionParkUS` unused.
+    var parkedEncoder: ParkedEncoder?
+    /// The live region's stream restarted a parked session: until its START goes, an empty
+    /// delivery (`kVTInvalidSessionErr` after a sleep, any error) replaces it with a new encoder at
+    /// once (`recreateReusedRegionEncoder`) instead of counting toward the dissolve.
+    var regionStreamReused = false
+    /// What the live region's encoder was asked for at its formation (or its last rescale): its
+    /// motion scale (100: none) and 4:4:4.
+    var regionRequestedScale = 100
+    var regionRequested444 = false
+    static let videoSessionParkUS: UInt64 = 30_000_000
     /// `videoHEVC444` and the Viewer's HELLO_OK bit, with HEVC negotiated. Set at the handshake.
     public internal(set) var hevc444Negotiated = false
     /// The live (or last) region's chroma and why (`HEVC444Choice.logField`): `.off` unless
@@ -1772,6 +1807,9 @@ public final class HostEngine: @unchecked Sendable {
             submitRegionFrame(forceSync: true)
         }
         applyVideoPTSGapCap()
+        if let parked = parkedEncoder, Self.elapsedUS(nowUS, since: parked.sinceUS) >= Self.videoSessionParkUS {
+            releaseParkedEncoder()
+        }
         // An input nothing followed (it changed nothing on screen).
         if inputPendingSinceUS != 0, nowUS &- inputPendingSinceUS > Self.inputUpdateGiveUpUS { inputPendingSinceUS = 0 }
         checkEncoderStall(nowUS: nowUS)
