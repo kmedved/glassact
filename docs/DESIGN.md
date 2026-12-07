@@ -1791,64 +1791,24 @@ the bitmap ACK. That covers records that were:
   content on a P3 screen.
 - `magnificationFilter = .nearest` at whole-number zoom, linear otherwise.
 
-**Pre-tick prep** (A/B, `RuntimeToggle.viewerPreTickPrep`, off by default;
-`SurfacePresenter(preTick: true)`, `PreTickPrep`): the next surface is
-prepared on the apply queue as frames land, so the display tick only flips.
-- Four IOSurfaces form a ring (`SurfacePresenter.ringSize`). Each keeps its
-  own backlog of the tiles it missed (a list plus a mark per tile), so any of
-  them can be brought up to date next; the copy is the same span copy as the
-  two-surface blit.
-- A surface is written only while it is free: never shown, or flipped away
-  from before the current display tick **and** no longer in use by the
-  window server (`IOSurface.isInUse`). The shown one, the one flipped away
-  from on this tick, and one the window server still holds are never
-  written. Measured on a Mac (`scripts/surface-ring-probe`), the window
-  server held a surface 1–4 ticks after the layer moved off it, so at a
-  frame a tick three surfaces with this guard had nothing to write on 30–67 %
-  of ticks; four never ran out (BENCHMARKS "Pre-tick prep"). A surface still
-  in use is never written, however long the window server holds it. One
-  still held more than 8 ticks after the flip (`Ring.inUseGraceTicks`), when no other
-  surface is free, gives its slot to a fresh surface, made as the others are
-  (BGRA, tagged sRGB) and filled by a whole copy; the ring lets go of the
-  held one unwritten, and the window server keeps its own reference
-  (`inUseReplaced`, logged). So a stuck count can't freeze the picture, and
-  a long read can't tear. This is the ring's only allocation after it is
-  made, and it happens only when a surface is held that long.
-- Changes landing again before the tick fold into the prepared, unflipped
-  surface (coalescing). Roles change under one lock; an idle tick reads two
-  atomics and returns.
-- Trigger: `ViewerSession.onApplied` runs after each control message,
-  datagram or video chunk; the first one that leaves changes
-  (`hasPendingPresent`) arms a dispatch data source on the apply queue, so a
-  burst costs one prepare after it, with no allocation.
-- A tick that finds the next frame still being copied, or waiting for a
-  surface, marks it late; the prepare then fires a second data source on the
-  main queue and the view flips it at once (`takeLate`), mid-interval, as
-  the two-surface path always did. So a frame is never shown later than it
-  would have been without pre-tick prep.
-- The view's tick: `tick()` (a frame or nil), a retry if `needsPrepare`,
-  then the flip with the same telemetry as before (`recordPresent`,
-  `probePresented`, glass-to-glass, the first-picture line). Prepare, tick
-  and the trigger allocate nothing once warm (INV-7, in
-  `ScrollAllocationTests`); a prepare that replaces a surface held past the
-  grace ticks is the one exception.
+**Pre-tick prep** (removed in Wave 9): Wave 8.2's A/B
+(`RuntimeToggle.viewerPreTickPrep`, off by default) prepared a four-surface
+ring on the apply queue as frames landed, so the display tick only flipped,
+and never wrote a surface the window server still used (`IOSurface.isInUse`).
+Live on the M4 Air (Build 8, 4K over Wi-Fi) it was strictly slower than
+native 4:2:0 decode (§5 "Video") alone. With it and the playout delay below
+on: blit→flip p50 13.0 ms, present gap p95 50.0 ms, 673 prepares that found
+no surface to write, and no in-use overrides. Native 4:2:0 decode alone, on
+the two-surface pool above: glass-to-glass 31.4 / 65.3 ms (p50 / p95)
+against the baseline's 45.7 / 108.1 ms, with a 0.9 ms p50 blit. So the
+present path is that pool; surfaces made ahead during the handshake
+(`SurfacePresenter.PreparedSurfaces`, Wave 8.3, §4.10) still fill it.
+BENCHMARKS "Pre-tick prep and the motion playout pacer removed".
 
-**Motion playout delay** (A/B, `RuntimeToggle.viewerMotionPlayoutDelay`, off
-by default, acts only with pre-tick prep; `MotionPlayoutPacer`): during
-sustained jittery video the ring may hold a prepared frame up to one frame
-before a tick flips it, so a jittery 60 fps stream shows one frame a tick
-instead of two on one tick and none on the next.
-- No delay, ever, for lossless-only updates, fewer than 6 video frames in a
-  row, video under 25 fps (40 ms gaps), transit spread ≤ 4 ms, or within
-  500 ms of the person's input. Input or an idle gap drops it to none at
-  once, and input releases a held frame on the next tick.
-- Jitter is the spread of transit times (arrival minus capture, the clocks'
-  offset cancelling) over the last 8 video frames. A frame's hold is that
-  spread, capped at a frame, less how late it came against the window's
-  earliest: the latest arrivals flip as soon as they're ready, earlier ones
-  wait for their phase.
-- A frame the pacer holds isn't coalesced into: newer changes wait for the
-  next free surface, so a held frame is shown, then the next.
+**Motion playout delay** (removed in Wave 9, with pre-tick prep, which it
+needed): Wave 8.2's A/B (`RuntimeToggle.viewerMotionPlayoutDelay`, off by
+default, `MotionPlayoutPacer`) held a prepared frame up to one frame during
+sustained jittery video. Measured only together with pre-tick prep (above).
 
 **Cursor:** with the `cursor` cap, the pointer is a separate layer positioned
 from CURSOR_POS and drawn from CURSOR_IMAGE. It never touches the canvas.

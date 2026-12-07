@@ -384,8 +384,8 @@ the numbers and the reasoning.
 | In-place scroll, ACK walk, xxh64 fast path | kept | viewer scroll CPU 3224 → 1922 ms | [entry](#review-pass-section-5-performance-2026-09-26) |
 | Present blit off the main thread | kept | Viewer main blocked 89–92 % → 0 % | [blit](#present-blit-off-the-main-thread-2026-09-27), [A/B](#live-ab-viewer-main-thread-same-machine-loopback-2026-09-27) |
 | Present blit in spans (neighbouring tiles of a row from the same buffer in one copy per pixel row) and no display-link hop while idle (`wantsBlit`) | kept (darko-display fork) | full 5K blit 2.47 → 0.89 ms (M5 Max, release); an idle picture's 120 Hz link 240 queue hops a second → 0 | [entry](#present-blit-in-spans-and-no-idle-display-link-hops-darko-display-fork-2026-12-03) |
-| Pre-tick prep: the Viewer's next surface prepared on the apply queue as frames land, the display tick only flips (`glassact.viewer.preTickPrep`) | A/B, off by default (darko-display fork) | a four-surface ring, not three: against the real window server a three-surface ring with the in-use guard had nothing it could write on 71–160 of 240 ticks, four on none; prepare and tick allocate nothing; not measured live | [entry](#pre-tick-prep-the-viewers-next-surface-prepared-as-frames-land-and-a-motion-playout-pacer-darko-display-fork-wave-82-2026-12-06) |
-| Motion playout pacer: up to a frame of hold during sustained jittery video (`glassact.viewer.motionPlayoutDelay`) | A/B, off by default (darko-display fork) | no hold for typing, clicks, lossless updates or motion's first 5 frames; holds ≤ a frame; not measured live | [entry](#pre-tick-prep-the-viewers-next-surface-prepared-as-frames-land-and-a-motion-playout-pacer-darko-display-fork-wave-82-2026-12-06) |
+| Pre-tick prep: the Viewer's next surface prepared on the apply queue as frames land, the display tick only flips (`glassact.viewer.preTickPrep`) | removed 2026-12-07 (Wave 9; was an A/B, off by default, darko-display fork) | live on the M4 Air (4K, Wi-Fi) with the pacer on: blit→flip p50 13.0 ms, present gap p95 50.0 ms, 673 deferred prepares; strictly slower than native 4:2:0 decode alone (g2g p50 / p95 45.7 / 108.1 → 31.4 / 65.3 ms, blit p50 0.9 ms). Before: a four-surface ring, not three (a three-surface ring with the in-use guard had nothing it could write on 71–160 of 240 ticks, four on none) | [entry](#pre-tick-prep-the-viewers-next-surface-prepared-as-frames-land-and-a-motion-playout-pacer-darko-display-fork-wave-82-2026-12-06), [removed](#pre-tick-prep-and-the-motion-playout-pacer-removed-darko-display-fork-wave-9-2026-12-07) |
+| Motion playout pacer: up to a frame of hold during sustained jittery video (`glassact.viewer.motionPlayoutDelay`) | removed 2026-12-07 (Wave 9, with pre-tick prep, which it needed; was an A/B, off by default, darko-display fork) | measured live only with pre-tick prep (the row above); before: no hold for typing, clicks, lossless updates or motion's first 5 frames, holds ≤ a frame | [entry](#pre-tick-prep-the-viewers-next-surface-prepared-as-frames-land-and-a-motion-playout-pacer-darko-display-fork-wave-82-2026-12-06), [removed](#pre-tick-prep-and-the-motion-playout-pacer-removed-darko-display-fork-wave-9-2026-12-07) |
 | Carry skipped captures' damage forward | kept | fixes tiles left stale until touched; bytes unchanged | [entry](#stale-tiles-damage-from-skipped-captures-is-carried-forward-2026-09-30) |
 | Hot-map churn keyed on hash changes, not "un-ACKed" | kept | 1 s RTT sessions converge; photos loop 14 → 9 regions | [entry](#high-rtt-convergence-hot-map-read-un-acked-as-churn-2026-08-10) |
 | Allocation-free scroll path (preallocated signatures, votes, probe buffers; pooled marks) | kept | `maybeEmitScroll` 779–2,097 → 2 allocations per tick (the SCROLL `Data`); timing unchanged | [entry](#allocation-free-scroll-ticks-2026-10-18) |
@@ -451,6 +451,44 @@ mutation checks are listed in the commit.
 **Cost.** A false alarm (an outage that dropped every packet) costs at most
 30 s at 1232. The cost is packet count, not bytes: about 18 % more packets,
 about 2 % more header bytes.
+
+### Pre-tick prep and the motion playout pacer removed (darko-display fork, Wave 9) (2026-12-07)
+
+Removed (Wave 9). Wave 8.2's two Viewer A/Bs, pre-tick prep
+(`glassact.viewer.preTickPrep`) and the motion playout pacer
+(`glassact.viewer.motionPlayoutDelay`), both off by default (the Wave 8.2
+entry below), ran live in the owner's Build 8: the M4 Air Viewer, 4K over
+Wi-Fi. With both on, the session log's stats line read:
+
+| field | with both on |
+|---|---|
+| `blit_to_flip` p50 | 13.0 ms |
+| `present_gap` p95 | 50.0 ms |
+| `pretick_deferred` (prepares that found no ring surface it could write) | 673 |
+| in-use overrides | 0 |
+
+That is strictly slower than `viewerNativeYUVDecode` alone (the Native
+4:2:0 decode entry below), on the two-surface pool: glass-to-glass p50 / p95
+**45.7 / 108.1 → 31.4 / 65.3 ms** against the baseline, with `blit` p50
+0.9 ms. The copy the ring took off the display tick costs under a
+millisecond on that path, so there was little for it to win.
+
+So both are gone: `SurfacePresenter`'s ring (`preTick:`, `playout:`,
+`inUse:`, `prepare` / `tick` / `takeLate`, `RingStats`, and `8ac4283`'s
+replacement of a surface the window server held past its grace ticks),
+`PreTickPrep`, `MotionPlayoutPacer`, `ViewerSession.onApplied`,
+`ViewerController.makePresenter` / `attachPresenter` / `kickPrepare` /
+`takePresentedFirstPicture`, the stats line's `pretick_*` and `playout_*`
+fields, both toggles, their tests (`SurfacePresenterRingTests`,
+`PresentPrepTests`, `MotionPlayoutPacerTests`,
+`INV_7_preTickPrepareTickAndTriggerAllocateNothing`) and
+`scripts/surface-ring-probe` (in git history at `e734141`; its numbers are
+in the Wave 8.2 entry below). Kept, unchanged: the two-surface pool and its
+tick-started blit, which is what the Viewer ran with both toggles off, and
+Wave 8.3's flip pair made during the handshake
+(`SurfacePresenter.PreparedSurfaces`, `ViewerController.takePreparedSurfaces(for:)`).
+The probe's finding still describes the pool: it writes a surface one tick
+after flipping away from it, which the window server often still holds then.
 
 ### Native 4:2:0 decode: VideoToolbox to '420v', vImage to BGRA (darko-display fork, Wave 8.2) (2026-12-06)
 

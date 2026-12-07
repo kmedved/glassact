@@ -126,18 +126,6 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let viewerScrollPhases = RuntimeToggle(defaultsKey: "glassact.viewer.scrollPhases",
                                                          environmentVariable: "GLASSACT_VIEWER_SCROLL_PHASES")
 
-    /// Wave 8.2: the Viewer prepares its next surface on the engine queue as frames land, into a
-    /// four-surface ring (`SurfacePresenter(preTick:)`, DESIGN §5 "Pre-tick prep"), so the display
-    /// tick only flips. Off by default: the two-surface pool blitted after the tick.
-    public static let viewerPreTickPrep = RuntimeToggle(defaultsKey: "glassact.viewer.preTickPrep",
-                                                        environmentVariable: "GLASSACT_VIEWER_PRE_TICK_PREP")
-
-    /// Wave 8.2: the pre-tick ring's playout pacer (`MotionPlayoutPacer`): up to one frame of delay,
-    /// only during sustained jittery video, none for typing, clicks, lossless updates or the start
-    /// of motion. Acts only with `viewerPreTickPrep` on (it holds a prepared frame). Off by default.
-    public static let viewerMotionPlayoutDelay = RuntimeToggle(defaultsKey: "glassact.viewer.motionPlayoutDelay",
-                                                               environmentVariable: "GLASSACT_VIEWER_MOTION_PLAYOUT_DELAY")
-
     /// Wave 8.2: the Viewer's VideoToolbox decoder outputs its own 4:2:0 ('420v') and vImage
     /// converts it to BGRA, instead of VideoToolbox converting to '32BGRA' (`VTRegionDecoder`;
     /// 8-bit 4:2:0 streams only). Off by default.
@@ -154,7 +142,7 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// The Viewer's A/B toggles, in the order its session's `experiments` line logs them.
     public static let viewerExperiments: [RuntimeToggle] = [
         viewerGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, viewerVideoHEVC444, viewerScrollPhases,
-        viewerPreTickPrep, viewerMotionPlayoutDelay, viewerNativeYUVDecode, fastColdConnect,
+        viewerNativeYUVDecode, fastColdConnect,
     ]
 
     /// `key=on|off` for each of `toggles`, space-separated.

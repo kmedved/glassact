@@ -304,7 +304,6 @@ public final class ViewerController: @unchecked Sendable {
     @discardableResult
     private func prepareAndSend(_ e: HeldInput.Event) -> Bool {
         keepAwake.noteActivity()
-        preTickPrep?.presenter.noteInput() // the playout pacer's reset (Wave 8.2)
         let action = onPrepareInput?(e.kind, Int32(clamping: e.x), Int32(clamping: e.y),
                                      Int32(clamping: e.a), Int32(clamping: e.b)) ?? .allow
         switch action {
@@ -904,86 +903,6 @@ public final class ViewerController: @unchecked Sendable {
 
     // MARK: - Session log telemetry (main thread)
 
-    // MARK: - Pre-tick present prep (§5, Wave 8.2; main thread)
-
-    /// The present path's A/B toggles, read once per controller (a dial).
-    private let preTickPrepOn = RuntimeToggle.viewerPreTickPrep.isOn
-    private let motionPlayoutOn = RuntimeToggle.viewerMotionPlayoutDelay.isOn
-    /// Main thread: the attached pre-tick presenter's driver.
-    private var preTickPrep: PreTickPrep?
-    /// Main thread: its counters at the last stats line.
-    private var preTickStatsPrev = SurfacePresenter.RingStats()
-    /// The first-picture milestones a prepare took (queue), for the flip that shows them (main).
-    private let presentedFirstPicture = Mutex<SessionMilestones?>(nil)
-    private let presentedFirstPictureReady = Atomic<Bool>(false)
-
-    /// Main thread: a presenter for the canvas view — the four-surface ring prepared as frames
-    /// land (`RuntimeToggle.viewerPreTickPrep`, with `viewerMotionPlayoutDelay`'s pacer), else the
-    /// two-surface pool the view blits on each display tick.
-    public func makePresenter(grid: TileGrid) -> SurfacePresenter {
-        // Surfaces made ahead during the handshake (Wave 8.3), when they're for this grid.
-        let prepared = takePreparedSurfaces(for: grid)
-        guard preTickPrepOn else { return SurfacePresenter(grid: grid, reusing: prepared) }
-        return SurfacePresenter(grid: grid, reusing: prepared, preTick: true,
-                                playout: motionPlayoutOn ? MotionPlayoutPacer() : nil)
-    }
-
-    /// Main thread: keep `presenter` prepared on `queue` as frames land (`PreTickPrep`), so the
-    /// view's display tick only flips (`SurfacePresenter.tick`). A two-surface presenter, or nil,
-    /// stops it. `onLateFrame` (main): a prepare finished after a display tick found it mid-copy;
-    /// flip `presenter.takeLate()` now.
-    public func attachPresenter(_ presenter: SurfacePresenter?, onLateFrame: @escaping @MainActor () -> Void) {
-        preTickPrep?.cancel()
-        preTickPrep = nil
-        guard let presenter, presenter.preTick else {
-            queue.async { [weak self] in self?.session.onApplied = nil }
-            return
-        }
-        let prep = PreTickPrep(presenter: presenter, engine: engine, queue: queue,
-                               beforePrepare: { [weak self] in self?.stashFirstPicture() },
-                               onLate: { MainActor.assumeIsolated { onLateFrame() } })
-        preTickPrep = prep
-        preTickStatsPrev = presenter.ringStats
-        queue.async { [weak self] in self?.session.onApplied = { prep.applied() } }
-        prep.kick() // a new presenter's first prepare copies the whole canvas
-    }
-
-    /// Main thread: the attached presenter deferred a prepare (`needsPrepare`); run it again.
-    public func kickPrepare() { preTickPrep?.kick() }
-
-    /// Queue, before each pre-tick prepare: the first picture's milestones, for the flip.
-    private func stashFirstPicture() {
-        guard !firstPictureTaken, let first = takeFirstPicture() else { return }
-        presentedFirstPicture.withLock { $0 = first }
-        presentedFirstPictureReady.store(true, ordering: .sequentiallyConsistent)
-    }
-
-    /// Main thread, pre-tick path: the first-picture milestones, once, at the first flip after
-    /// content landed (then `logFirstPicture`). The two-surface path takes them in its blit hop.
-    public func takePresentedFirstPicture() -> SessionMilestones? {
-        guard presentedFirstPictureReady.load(ordering: .sequentiallyConsistent) else { return nil }
-        presentedFirstPictureReady.store(false, ordering: .sequentiallyConsistent)
-        return presentedFirstPicture.withLock { value in
-            defer { value = nil }
-            return value
-        }
-    }
-
-    /// The stats line's pre-tick fields since the last line (empty without a pre-tick presenter).
-    private func preTickFields() -> String {
-        guard let prep = preTickPrep else { return "" }
-        let now = prep.presenter.ringStats, was = preTickStatsPrev
-        preTickStatsPrev = now
-        let paced = now.pacedFrames - was.pacedFrames
-        let holdMS = paced > 0 ? Double(now.holdUS - was.holdUS) / Double(paced) / 1000 : 0
-        return " pretick_prepared=\(now.prepared - was.prepared) pretick_coalesced=\(now.coalesced - was.coalesced)"
-            + " pretick_deferred=\(now.deferred - was.deferred) pretick_in_use_waits=\(now.inUseWaits - was.inUseWaits)"
-            + " pretick_in_use_replaced=\(now.inUseReplaced - was.inUseReplaced)"
-            + " pretick_tick_flips=\(now.tickFlips - was.tickFlips) pretick_late_flips=\(now.lateFlips - was.lateFlips)"
-            + " playout_held_ticks=\(now.heldTicks - was.heldTicks) playout_paced=\(paced)"
-            + String(format: " playout_hold_ms_mean=%.1f", holdMS)
-    }
-
     /// Main thread: whether the input probe runs (`InputProbe`) — the canvas
     /// view then hands each landed present's surface to `probePresented`.
     public var inputProbeActive: Bool { inputProbe != nil }
@@ -1069,7 +988,6 @@ public final class ViewerController: @unchecked Sendable {
         telemetryStallMaxUS = 0; telemetryStalls50 = 0; telemetryStalls250 = 0
         let local = "presents=\(presents) \(g2g) \(blit) \(flip) \(gaps) \(stall)"
             + " occluded=\(occluded ? 1 : 0) paused=\(pausedNow ? 1 : 0) presented_scale_pct=\(lastSentScalePct)"
-            + preTickFields()
         let previous = telemetryPrevStats
         queue.async { [weak self] in
             guard let self else { return }

@@ -118,10 +118,6 @@ public final class ViewerSession: @unchecked Sendable {
     public var onDarkoBulkStream: ((_ data: Data, _ arrivalUS: UInt64) -> Void)?
     /// `queue`: the bulk stream ended mid-session (a partial message is garbage).
     public var onDarkoBulkStreamReset: (() -> Void)?
-    /// `queue`: after each control message, datagram or video chunk from the transport has been
-    /// applied to the engine. The pre-tick present path (§5, Wave 8.2) hangs its prepare trigger
-    /// here; nil (the default) costs a check.
-    public var onApplied: (() -> Void)?
     /// QUIC's RTT estimate (RFC 9002): smoothed and minimum, µs; nil until
     /// the first ACK. Any thread.
     public var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? { transport.transportRTT }
@@ -270,17 +266,14 @@ public final class ViewerSession: @unchecked Sendable {
         // form an engine ↔ transport cycle that leaks a whole session (canvas,
         // cache, VT session) per reconnect. (The transport also drops its
         // callbacks at teardown.)
-        transport.onControl = { [weak engine, weak self] data in
+        transport.onControl = { [weak engine] data in
             engine?.handleControl(data, nowUS: MonotonicClock.nowUS)
-            self?.onApplied?()
         }
-        transport.onDatagram = { [weak engine, weak self] data in
+        transport.onDatagram = { [weak engine] data in
             engine?.handleDatagram(data, nowUS: MonotonicClock.nowUS)
-            self?.onApplied?()
         }
-        transport.onVideo = { [weak engine, weak self] data in
+        transport.onVideo = { [weak engine] data in
             engine?.handleVideo(data, nowUS: MonotonicClock.nowUS)
-            self?.onApplied?()
         }
         transport.onVideoReset = { [weak engine] in
             engine?.resetVideoStream()
