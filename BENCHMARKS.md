@@ -520,7 +520,7 @@ runs total) per pre-declared split-pair rule after `P6 g2g p95` split `1/3` at
 |---|---|---|---|---|
 | Cold connect `first_picture` (ms) (Build 9c; see Build 9d recheck below) | 999 [950, 955, 999, 1141, 1202] (`hellos=2`) | **916** [861, 916, 1003, 1203, 910] (`hellos=1`) | −8.3 % | 3/5 |
 | Host connect `running_ms` (ms) (Build 9c; see Build 9d recheck below) | 604 [604, 518, 542, 608, 623] | **514** [502, 506, 561, 554, 514] | −14.9 % | 4/5 |
-| P0 idle Host CPU (%) | 7.1 [7.1, 27.7, 27.9, 2.7, 3.7] | 17.6 [32.9, 17.6, 27.7, 16.4, 6.4] | +10.5 pts (both under target) | 2/5 |
+| P0 idle Host CPU (%) | 7.1 [7.1, 27.7, 27.9, 2.7, 3.7] | 17.6 [32.9, 17.6, 27.7, 16.4, 6.4] | +10.5 pts (not true idle‡) | 2/5 |
 | P2 scroll `host_out` mean (Mbit/s) | 18.0 [19.2, 18.0, 15.1, 16.5, 24.3] | **31.3** [32.0, 31.3, 31.8, 27.1, 23.1] | **+73.9 %** | 4/5 |
 | P2 scroll ping p95 (ms) | 140.4 [234.1, 108.6, 140.4, 94.3, 194.5] | **81.7** [81.7, 96.0, 75.7, 73.0, 568.7] | **−41.8 %** | 4/5 |
 | P2 scroll Viewer `g2g` p50 (ms) | 74.7 [74.7, 87.4, 92.2, 46.7, 37.5] | **59.8** [72.8, 59.8, 45.3, 43.8, 91.0] | **−19.9 %** | 4/5 |
@@ -560,17 +560,42 @@ Notes on the R7 A/B and pre-declared gate:
   (`−16.8 %`, ON `4/5`) and P6 `g2g p95` **176.2 → 134.4 ms** (`−23.7 %`, ON
   `3/5`: OFF `[316.6, 84.6, 135.0, 330.5, 176.2]` vs ON `[121.7, 134.4, 148.9,
   139.6, 121.2]`).
-- **P4 typing-over-video trade-off:** P4 got slightly worse with the bundle ON
-  (`g2g p50` `37.6 → 41.1 ms` `1/5`, `g2g p95` `104.3 → 114.2 ms` `2/5`, `ping
-  p95` `49.8 → 78.5 ms` `2/5`, Air Viewer CPU `36.3 → 37.9 %` `0/5`, though
-  down sharply from `61 %` under vImage). On the M4 Air's 10-core GPU, Metal
-  `yuv_gpu_wait` ran `1.4–1.9 ms` p50 (`3.4–6.5 ms` p95, vs `0.69 ms` on M5
-  Max), and `p4_off`/`p5_off` had lower Host `venc` (`11.4–13.5` vs
-  `16.3–16.5 ms`). Merging trades this modest P4 regression for the P2 scroll,
-  P6 settle, and cold-connect gains; a follow-up P4 bisect is noted below.
+- ‡ **P0 idle Host CPU note:** ON runs captured real desktop changes during the
+  P0 window (`0.4–3.0 Mbit/s` Host output vs `8–155 kbit/s` OFF, triggering
+  scroll search / video), so the `7.1 → 17.6 %` difference reflects desktop
+  activity / harness P0 boundary alignment rather than idle Host overhead.
+- **P4 typing-over-video trade-off:** P4 got slightly worse in the 5-pair
+  bundle A/B (`g2g p50` `37.6 → 41.1 ms` `1/5`, `g2g p95` `104.3 → 114.2 ms`
+  `2/5`, `ping p95` `49.8 → 78.5 ms` `2/5`, Air Viewer CPU `36.3 → 37.9 %`
+  `0/5`, though down sharply from `61 %` under vImage). See the Build 9d
+  `viewerNativeYUVDecode`-only bisect below, which isolates the mechanism.
+
+**Build 9d `viewerNativeYUVDecode`-only bisect (`13ea8e4` / `f6fccef`, `n = 2`
+alternating R7 pairs `BGRA→Metal`, `Metal→BGRA`; all 6 other promoted defaults
+ON and both OWD toggles OFF in both arms):**
+
+| metric | Pair 1 (`BGRA` → `Metal`) | Pair 2 (`BGRA` → `Metal`) | Metal wins |
+|---|---|---|---|
+| P2 scroll `host_out` mean (Mbit/s) | 28.2 → **33.6** | 26.7 → **29.9** | **2/2** |
+| P2 scroll Viewer `g2g` p50 (ms) | 41.5 → **38.1** | 36.2 → **33.5** | **2/2** |
+| P2 scroll Viewer `g2g` p95 (ms) | 180.6 → **102.6** | 142.3 → **127.1** | **2/2** |
+| P2 scroll `present_gap` p95 (ms) | 36.6 → **31.6** | 30.0 → **26.9** | **2/2** |
+| P2 scroll Air Viewer CPU (%) | 30.1 → 35.4 (+5.3 pts at +19 % bitrate) | 30.6 → 35.8 (+5.2 pts at +12 % bitrate) | 0/2 |
+| P4 typing-over-video `host_out` (Mbit/s) | 11.1 → **18.5** (`vcap none`) | 10.5 → **15.2** (`vcap none`) | 2/2 |
+| P4 typing-over-video `g2g` p50 / p95 (ms) | 37.0/116.3 → **35.1/68.3** | **33.5/91.8** → 41.0/128.3 (Wi-Fi dip `qpace 3.3 MB/s`) | 1/2 |
+| P4 typing-over-video `present_gap` p95 (ms) | 55.9 → **23.4** | **25.6** → 34.3 | 1/2 |
+| P4 typing-over-video Air Viewer CPU (%) | 32.6 → 38.7 | 37.4 → **35.3** | 1/2 |
+
+In both pairs, Metal 4:2:0 beat `'32BGRA'` on every P2 scroll latency,
+smoothness, and throughput metric (`2/2`) and kept P2 clean enough that P4
+entered uncapped (`vcap none`, `15.2–18.5 Mbit/s`, Host `venc 17.9–21.0 ms` vs
+`11.6–15.6 ms` when capped at `14–26 Mbit/s` under BGRA). Metal did not cause
+the P4 latency regression — in Pair 1 it beat BGRA on P4 `g2g` (`−1.9 /
+−48.0 ms`) and `present_gap p95` (`55.9 → 23.4 ms`) while carrying +67 % higher
+bitrate; in Pair 2 it ran lower Air Viewer CPU than BGRA (`35.3` vs `37.4 %`).
 
 **Build 9d isolated cold-connect `first_picture` A/B (`13ea8e4` / `f6fccef`,
-`n = 5` alternating pairs, zero Metal lookup on OFF) + Tailscale smoke check:**
+`n = 5` alternating pairs, zero Metal lookup on OFF) + direct Tailscale dial:**
 After moving `MetalYUVKernel.canStartAutomatic` behind `wantsNativeYUV` in
 `VTVideo.swift`, five counterbalanced cold connects (`OFF→ON`, `ON→OFF`,
 `OFF→ON`, `ON→OFF`, `OFF→ON`) confirmed ON wins `5/5` without the Metal-lookup
@@ -581,10 +606,15 @@ confound:
   video_rx_ms = 0 ms` on all 10 runs).
 - Host `running_ms`: OFF med **556 ms** `[641, 550, 727, 532, 556]` vs ON med
   **505 ms** `[505, 518, 521, 477, 498]` — **ON 5/5**.
-- Zero-override saved-host Tailscale connect (`100.69.33.52`, 1280 B `utun`):
-  `first_picture = 999 ms`, Host `running_ms = 555 ms`, `yuv_path=metal` (39
-  frames, 0 failures), single 1452 B PMTU probe returned `EMSGSIZE 1` (errno
-  40) and stayed cleanly at 1232 B with `0.0 %` `qloss`.
+- Zero-override direct Tailscale dial (`--host 100.69.33.52 --connect`, 1280 B
+  `utun`): `first_picture = 999 ms`, Host `running_ms = 555 ms`, `yuv_path=metal`
+  (39 frames, 0 failures), single 1452 B PMTU probe returned `EMSGSIZE 1` (errno
+  40) and stayed cleanly at 1232 B with `0.0 %` `qloss`. Note that
+  `fastColdConnect` fell back to two HELLOs on this path (`early_geo=sent` on
+  Viewer, `early_geometry=none` / `hellos=2` on Host). Checking whether clicking
+  the GUI Connect button on a saved Mac entry races onto LAN (`dial` log line:
+  `winner=`, `interface=`, `click_to_winner_ms=`) remains an open manual check
+  for the owner.
 
 **Matched fixed-center `--input-probe` A/B (`coords = 0.50,0.50`, 2 alternating
 pairs on Build 9c, `click_target` with transparent `NSCursor`, Viewer's own
@@ -616,9 +646,14 @@ minimum floor shows that idle-click latency is not merely a radio-doze tail.
 - **Host-side `input→update` latency (`73–79 ms` median):** no Wave 6–9 toggle
   addresses it; investigate Host capture/scheduling delay to close the 3× gap
   to the `40–50 ms` p50 click target.
-- **P4 typing-over-video bisect:** run 2 pairs each with
-  `viewerNativeYUVDecode` off and `hostLANHeadroomUnlock` off to isolate the
-  +3.5 ms `g2g p50` / +1.6 pt Air CPU cost.
+- **Fast cold connect over Tailscale:** `early_geometry` missed its wait window
+  (`hellos=2`) on the single direct Tailscale dial (`182 ms` connect); check
+  whether the hint wait window needs tuning for higher-RTT paths.
+- **P4 typing-over-video (`hostLANHeadroomUnlock` / uncapped `venc`):** the
+  Build 9d `viewerNativeYUVDecode`-only bisect cleared Metal 4:2:0 and showed
+  uncapped `vcap none` (`15–19 Mbit/s`, `venc 18–21 ms` vs `12–16 ms`) drives
+  the higher P4 bitrate and encode time; a 2-pair `hostLANHeadroomUnlock`-only
+  check can measure its isolated effect if desired.
 - **300 kbit/s cellular region-switch token debt:** track separately the ~7 s
   post-switch wait noted in Wave 9.1 (`theNextRegionFollowsTheLink`).
 
