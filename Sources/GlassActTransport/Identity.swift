@@ -537,6 +537,25 @@ public final class KnownHosts: Sendable {
         try persist(snapshot)
     }
 
+    /// Pins `host:port` to `fingerprint` only when this device holds nothing for it in any spelling
+    /// (`Pin.none`): true when it did. A key already held, or spellings that disagree
+    /// (`Pin.conflicting`, kept on disk until the user settles them), are left as they are: a fork's
+    /// saved-Mac dial still pins its directory key for the session, but never overwrites a local pin
+    /// unasked (darko-display Wave 10B-2 re-review). Checked and written under one lock.
+    @discardableResult
+    public func seed(host: String, port: UInt16, fingerprint: String) throws -> Bool {
+        let fp = QUICIdentity.normalize(fingerprint)
+        guard fp.count == 64, fp.allSatisfy(\.isHexDigit) else { throw QUICError.invalidFingerprint }
+        let snapshot = entries.withLock { map -> [String: String]? in
+            guard Self.pin(in: map, host: host, port: port) == .none else { return nil }
+            map[Self.key(host: host, port: port)] = fp
+            return map
+        }
+        guard let snapshot else { return false }
+        try persist(snapshot)
+        return true
+    }
+
     /// Forgets `host:port` in every spelling of it.
     public func forget(host: String, port: UInt16) throws {
         let canonical = Self.key(host: host, port: port)

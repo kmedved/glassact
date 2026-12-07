@@ -322,6 +322,17 @@ import GlassActTestSupport
         for spelling in ["2001:db8::89", "2001:db8:0:0:0:0:0:89", "2001:0db8::0089"] {
             #expect(settled.fingerprint(host: spelling, port: 4433) == c, "\(spelling)")
         }
+        // A saved Mac's directory key is seeded only where nothing is pinned: never over spellings
+        // that disagree, never over a key held.
+        try Data("2001:db8::89:4433 \(a)\n2001:db8:0:0:0:0:0:89:4433 \(b)\nmac.local:4433 \(c)\n".utf8).write(to: url)
+        let seeded = KnownHosts(url: url)
+        #expect(try !seeded.seed(host: "2001:0db8::89", port: 4433, fingerprint: c), "conflicting: left alone")
+        #expect(try !seeded.seed(host: "2001:db8::89", port: 4433, fingerprint: c))
+        #expect(KnownHosts(url: url).pin(host: "2001:db8::89", port: 4433) == .conflicting([a, b]), "both kept")
+        #expect(try !seeded.seed(host: "mac.local", port: 4433, fingerprint: a), "a key held: left alone")
+        #expect(seeded.fingerprint(host: "mac.local", port: 4433) == c)
+        #expect(try seeded.seed(host: "[2001:DB8::99]", port: 4433, fingerprint: a), "nothing held: seeded")
+        #expect(KnownHosts(url: url).fingerprint(host: "2001:db8:0:0:0:0:0:99", port: 4433) == a)
         // Spellings that agree aren't a conflict.
         try Data("2001:db8::7:4433 \(a)\n2001:db8:0:0:0:0:0:7:4433 \(a)\n".utf8).write(to: url)
         let agreeing = KnownHosts(url: url)
