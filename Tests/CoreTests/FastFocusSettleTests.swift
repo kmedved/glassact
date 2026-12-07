@@ -239,6 +239,20 @@ import GlassActTestSupport
         #expect(h.canvasMatchesFrame())
     }
 
+    /// Every INPUT that carries the pointer moves the focus: a move, a click, a wheel or trackpad
+    /// scroll, and a trackpad scroll with its phases (Wave 8.1's kind 8); a key doesn't.
+    @Test func everyPointerInputMovesTheFocus() {
+        let (h, _, _) = session(seed: 7309, fast: true)
+        let cols = h.host.grid.cols
+        for (n, kind) in ([1, 2, 3, 4, 7, 8] as [UInt8]).enumerated() {
+            let x = 64 * (n + 1) + 5, y = 64 * 2 + 5
+            h.host.noteFocusPointer(kind: kind, x: x, y: y)
+            #expect(h.host.focusPointerTile == 2 * cols + (n + 1), "kind \(kind)")
+        }
+        h.host.noteFocusPointer(kind: 5, x: 0, y: 0)
+        #expect(h.host.focusPointerTile == 2 * cols + 6, "a key leaves it")
+    }
+
     /// No pointer this session: the focus is the middle of the region's latest change — a box in
     /// the lower right (columns 8–15, rows 6–11), centred on tile (12, 9), not the screen's middle.
     @Test func withoutAPointerTheLatestChangeIsTheFocus() {

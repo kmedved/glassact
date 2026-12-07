@@ -1227,7 +1227,7 @@ extension HostEngine {
     /// pixels) moves the fast settle's focus to the tile under it.
     func noteFocusPointer(kind: UInt8, x: Int, y: Int) {
         switch kind {
-        case 1, 2, 3, 4, 7:
+        case 1, 2, 3, 4, 7, 8: // (8: a trackpad scroll with its phases, Wave 8.1)
             let col = min(x / TileGrid.tileSize, grid.cols - 1)
             let row = min(y / TileGrid.tileSize, grid.rows - 1)
             focusPointerTile = max(0, row) * grid.cols + max(0, col)

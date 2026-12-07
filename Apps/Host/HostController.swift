@@ -1418,7 +1418,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // may only watch. A release of something it doesn't hold is input
         // like any other: it would end the person's own drag, or lift
         // their modifier.
+        // A trackpad gesture's end with no delta (Wave 8.1) lets go of a gesture this session holds
+        // open, as an up does a button: a release too, and no remote input.
+        let gestureEnd = kind == 8 && phasedScrolls.gesture.ends(
+            PhasedScroll(a: Int32(truncatingIfNeeded: a), b: Int32(truncatingIfNeeded: b)))
         let release = (kind == 3 && mouseButtonsDown & (1 << b) != 0) || (kind == 6 && keysDown.contains(canvasX))
+            || gestureEnd
         if let denial = agentAccess.admit(agentInput: agentInput && !release) {
             if kind != 1 { agentAudit.denied(Self.inputName(kind), denial.reason) }
             return
@@ -1430,7 +1435,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                            + (kind == 2 ? " button \(b) count \(max(1, a))" : "") + (kind == 4 || kind == 7 || kind == 8 ? " by \(by)" : ""))
         }
         guard ensureAccessibility() else { return }
-        if kind == 2 || kind == 4 || kind == 5 || kind == 7 || kind == 8 { noteRemoteInputIfLocked() }
+        if kind == 2 || kind == 4 || kind == 5 || kind == 7 || (kind == 8 && !gestureEnd) { noteRemoteInputIfLocked() }
         if !loggedFirstInject {
             loggedFirstInject = true
             onStatus("remote input active (first event kind \(kind))")
@@ -4571,6 +4576,7 @@ extension HostController: HostControls {
         let k = kind & InputFlags.kindMask
         let held = (k == 3 && (0...2).contains(b) && mouseButtonsDown & (1 << Int(b)) != 0)
             || (k == 6 && keysDown.contains(Int(x)))
+            || (k == 8 && phasedScrolls.gesture.ends(PhasedScroll(a: a, b: b))) // an open trackpad gesture's end
         guard held else { return }
         injectInput(kind: Int(k), canvasX: Int(x), canvasY: Int(y), a: Int(a), b: Int(b))
     }

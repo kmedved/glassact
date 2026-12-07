@@ -131,6 +131,20 @@ public struct ScrollGestureState: Sendable, Equatable {
         }
     }
 
+    /// Whether `scroll` only ends what is open, with no delta: the fingers' gesture ended or
+    /// cancelled while it's open, or the momentum ended or cancelled while it coasts. Such an event
+    /// is a release, as a button up is (the Host admits it as one, and a synthetic one a session's
+    /// input lease makes, darko-display's `SyntheticRelease.scrollGestureEnd`); it can't start
+    /// or move anything.
+    public func ends(_ scroll: PhasedScroll) -> Bool {
+        guard scroll.dx == 0, scroll.dy == 0 else { return false }
+        switch (scroll.phase, scroll.momentum) {
+        case (.ended, .none), (.cancelled, .none): return fingersOpen
+        case (.none, .ended), (.none, .cancelled): return momentumOpen
+        default: return false
+        }
+    }
+
     /// The events that end whatever is open, in order, and nothing open after: the fingers'
     /// gesture is cancelled (it never finished), the momentum ended. Without a delta.
     public mutating func close() -> [PhasedScroll] {

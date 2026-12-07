@@ -127,4 +127,26 @@ import GlassActWire
         // a gesture with no phases leaves nothing open
         #expect(!after([(.none, .none), (.none, .none)]).isOpen)
     }
+
+    /// What counts as a release (the Host admits it as one, and a session's input lease ends an open
+    /// gesture with one): a zero-delta end of the part that is open, nothing else.
+    @Test func onlyAZeroDeltaEndOfWhatsOpenEndsIt() {
+        var fingers = ScrollGestureState()
+        fingers.note(PhasedScroll(dx: 3, dy: 4, phase: .began, momentum: .none))
+        var coasting = ScrollGestureState()
+        coasting.note(PhasedScroll(dx: 0, dy: 9, phase: .none, momentum: .began))
+        let closed = ScrollGestureState()
+        func scroll(_ p: WireScrollPhase, _ m: WireMomentumPhase, dy: Int16 = 0) -> PhasedScroll {
+            PhasedScroll(dx: 0, dy: dy, phase: p, momentum: m)
+        }
+        #expect(fingers.ends(scroll(.cancelled, .none)) && fingers.ends(scroll(.ended, .none)))
+        #expect(!fingers.ends(scroll(.cancelled, .none, dy: 5)), "with a delta it scrolls: not a release")
+        #expect(!fingers.ends(scroll(.none, .ended)), "the momentum isn't the open part")
+        #expect(!fingers.ends(scroll(.began, .none)) && !fingers.ends(scroll(.changed, .none)))
+        #expect(coasting.ends(scroll(.none, .ended)) && coasting.ends(scroll(.none, .cancelled)))
+        #expect(!coasting.ends(scroll(.cancelled, .none)), "the fingers aren't open")
+        #expect(!closed.ends(scroll(.cancelled, .none)) && !closed.ends(scroll(.none, .ended)), "nothing open")
+        // The lease's synthetic ends (darko-display `SyntheticRelease.scrollGestureEnd`): a = 0, b = 4 or 3 << 8.
+        #expect(fingers.ends(PhasedScroll(a: 0, b: 4)) && coasting.ends(PhasedScroll(a: 0, b: 3 << 8)))
+    }
 }
