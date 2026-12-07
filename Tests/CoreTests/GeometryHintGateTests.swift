@@ -173,7 +173,7 @@ import GlassActWire
 @Suite struct SurfacePresenterPreparedTests {
     @Test func aMatchingPairIsTakenAndPresents() {
         let grid = TileGrid(width: 200, height: 130)
-        let prepared = SurfacePresenter.Prepared(grid: grid)
+        let prepared = SurfacePresenter.PreparedSurfaces(grid: grid)
         for surface in prepared.surfaces {
             surface.lock(options: .readOnly, seed: nil)
             let bytes = UnsafeRawBufferPointer(start: surface.baseAddress, count: surface.allocationSize)
@@ -191,7 +191,7 @@ import GlassActWire
     }
 
     @Test func anotherSizeMakesItsOwn() {
-        let prepared = SurfacePresenter.Prepared(grid: TileGrid(width: 3024, height: 1964))
+        let prepared = SurfacePresenter.PreparedSurfaces(grid: TileGrid(width: 3024, height: 1964))
         let presenter = SurfacePresenter(grid: TileGrid(width: 2880, height: 1800), reusing: prepared)
         #expect(!presenter.reusedPreparedSurfaces)
         #expect(!SurfacePresenter(grid: TileGrid(width: 64, height: 64)).reusedPreparedSurfaces)

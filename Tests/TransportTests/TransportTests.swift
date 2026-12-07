@@ -247,6 +247,20 @@ import Testing
         #expect(viewer.split(separator: " ").count == RuntimeToggle.viewerExperiments.count)
     }
 
+    /// Wave 8.2's Viewer toggles: off by default, named as documented, and in the Viewer's
+    /// `experiments` line.
+    @Test func theViewerExperimentsLineNamesTheWave82Toggles() {
+        let viewer = RuntimeToggle.logLine(RuntimeToggle.viewerExperiments)
+        let toggles: [(RuntimeToggle, String, String)] = [
+            (.viewerPreTickPrep, "glassact.viewer.preTickPrep", "GLASSACT_VIEWER_PRE_TICK_PREP"),
+            (.viewerMotionPlayoutDelay, "glassact.viewer.motionPlayoutDelay", "GLASSACT_VIEWER_MOTION_PLAYOUT_DELAY"),
+        ]
+        for (toggle, key, variable) in toggles {
+            #expect(toggle.defaultsKey == key && toggle.environmentVariable == variable && !toggle.defaultOn)
+            #expect(viewer.contains("\(key)=off"))
+        }
+    }
+
     /// Wave 7.1's timer: under the tight burst a pacing wake a few ms out keeps a 200 µs slide and at
     /// most 250 µs of leeway; anything else (or the toggle off) as before.
     @Test func theTightBurstKeepsShortPacingWakesApart() {

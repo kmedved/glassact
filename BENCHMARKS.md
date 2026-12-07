@@ -383,6 +383,8 @@ the numbers and the reasoning.
 | In-place scroll, ACK walk, xxh64 fast path | kept | viewer scroll CPU 3224 → 1922 ms | [entry](#review-pass-section-5-performance-2026-09-26) |
 | Present blit off the main thread | kept | Viewer main blocked 89–92 % → 0 % | [blit](#present-blit-off-the-main-thread-2026-09-27), [A/B](#live-ab-viewer-main-thread-same-machine-loopback-2026-09-27) |
 | Present blit in spans (neighbouring tiles of a row from the same buffer in one copy per pixel row) and no display-link hop while idle (`wantsBlit`) | kept (darko-display fork) | full 5K blit 2.47 → 0.89 ms (M5 Max, release); an idle picture's 120 Hz link 240 queue hops a second → 0 | [entry](#present-blit-in-spans-and-no-idle-display-link-hops-darko-display-fork-2026-12-03) |
+| Pre-tick prep: the Viewer's next surface prepared on the apply queue as frames land, the display tick only flips (`glassact.viewer.preTickPrep`) | A/B, off by default (darko-display fork) | a four-surface ring, not three: against the real window server a three-surface ring with the in-use guard had nothing it could write on 71–160 of 240 ticks, four on none; prepare and tick allocate nothing; not measured live | [entry](#pre-tick-prep-the-viewers-next-surface-prepared-as-frames-land-and-a-motion-playout-pacer-darko-display-fork-wave-82-2026-12-06) |
+| Motion playout pacer: up to a frame of hold during sustained jittery video (`glassact.viewer.motionPlayoutDelay`) | A/B, off by default (darko-display fork) | no hold for typing, clicks, lossless updates or motion's first 5 frames; holds ≤ a frame; not measured live | [entry](#pre-tick-prep-the-viewers-next-surface-prepared-as-frames-land-and-a-motion-playout-pacer-darko-display-fork-wave-82-2026-12-06) |
 | Carry skipped captures' damage forward | kept | fixes tiles left stale until touched; bytes unchanged | [entry](#stale-tiles-damage-from-skipped-captures-is-carried-forward-2026-09-30) |
 | Hot-map churn keyed on hash changes, not "un-ACKed" | kept | 1 s RTT sessions converge; photos loop 14 → 9 regions | [entry](#high-rtt-convergence-hot-map-read-un-acked-as-churn-2026-08-10) |
 | Allocation-free scroll path (preallocated signatures, votes, probe buffers; pooled marks) | kept | `maybeEmitScroll` 779–2,097 → 2 allocations per tick (the SCROLL `Data`); timing unchanged | [entry](#allocation-free-scroll-ticks-2026-10-18) |
@@ -414,6 +416,76 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Pre-tick prep: the Viewer's next surface prepared as frames land, and a motion playout pacer (darko-display fork, Wave 8.2) (2026-12-06)
+
+Two Viewer A/Bs, both off by default (DESIGN §5 "Pre-tick prep", "Motion
+playout delay"). `glassact.viewer.preTickPrep` / `GLASSACT_VIEWER_PRE_TICK_PREP`:
+the two-surface path blits only after the display tick fires (the tick
+hops to the apply queue, the blit runs, a second hop flips mid-interval), so
+a frame that landed early in an interval still waits for the tick, the blit
+and two hops. Pre-tick prep copies into a ring surface on the apply queue as
+the frame lands, and the tick only flips (`SurfacePresenter(preTick:)`,
+`PreTickPrep`). `glassact.viewer.motionPlayoutDelay` /
+`GLASSACT_VIEWER_MOTION_PLAYOUT_DELAY` (acts only with pre-tick prep): up to
+one frame of hold during sustained jittery video (`MotionPlayoutPacer`).
+
+**The window server holds surfaces past the flip: four surfaces, not three.**
+Before choosing the ring's size, `scripts/surface-ring-probe` set IOSurfaces
+as a layer's contents on an M5 Max MacBook Pro (a 160-point window, a flip a
+display tick, `IOSurface.isInUse` read every tick). The shown surface read in
+use at every tick (149/149). A surface flipped away from was free again 1 to
+4 ticks later (with the machine busy, up to 14, and once 31). The ring's
+rule against the real window server (write only a surface not shown, not
+flipped away from this tick and not in use), 240 ticks a run:
+
+| ring | load average | flips | ticks with no surface it may write |
+|---|---|---|---|
+| 3 surfaces | 50–80 (three runs) | 94, 80, 87 | 146, 160, 153 |
+| 3 surfaces | 12–13 (two runs) | 169, 160 | 71, 80 |
+| 4 surfaces | 50–80 (three runs) | 240, 240, 240 | 0, 0, 0 |
+| 4 surfaces | 12–13 (two runs) | 240, 240 | 0, 0 |
+
+So the ring has four surfaces (`SurfacePresenter.ringSize`): three plus the
+guard would drop most frames at a frame a tick. The guard stays: the
+two-surface path writes a surface one tick after flipping away from it,
+which this probe says the window server often still holds. A use count
+still held 8 ticks after the flip is overridden (`inUseOverrides`, logged),
+so a stuck count can't freeze the picture. A tick that finds the next frame
+mid-copy, or waiting for a surface, has it flipped the moment it's ready
+(`takeLate`), as the two-surface path always flips, so pre-tick prep is
+never later than it.
+
+**Cost.** Prepare (drain, per-surface backlogs, the pacer, the span copy,
+publishing), a tick with and without a flip, and the trigger a delivery arms
+allocate nothing once warm (`INV_7_preTickPrepareTickAndTriggerAllocateNothing`,
+release; it lives in `ScrollAllocationTests` because `MallocCounter` owns the
+process's one `malloc_logger` hook, and a suite of its own ran alongside the
+scroll test, which then found the hook busy and silently measured nothing).
+The copy is the existing span copy, once per prepared frame plus a surface's
+catch-up of what it missed (its backlog), so a frame a tick costs what the
+two-surface blit did. Memory: four canvas-sized surfaces against two
+(2880×1864: 86 MB against 43; 5K: 236 against 118).
+
+**Not measured live yet.** No Air glass-to-glass A/B has run. What it should
+remove per frame: the blit and both queue hops after the tick (0.1–2 ms of
+copy at the Air's canvas, plus whatever the apply queue was doing), and
+the frames whose mid-interval flip missed the next vsync. The session log's
+stats line carries `pretick_*` counters (prepared, coalesced, deferred,
+in-use waits and overrides, tick and late flips) and `playout_*` (held
+ticks, paced frames, mean hold) for the A/B.
+
+**Playout pacer.** Pure and deterministic (`MotionPlayoutPacerTests`): no
+hold for lossless-only updates, clicks, typing, the first 5 video frames,
+video under 25 fps, transit spread ≤ 4 ms, or within 500 ms of input; under
+uniform 0–12 ms jitter the spread of playout phases (arrival + hold − capture)
+falls under 9 ms against the arrivals' 12; holds never exceed a frame in a
+20,000-arrival fuzz. In the ring, a held frame isn't coalesced into and input
+releases it on the next tick (`aPacedFrameWaitsItsTurn`). Not measured live.
+
+Tests: `SurfacePresenterRingTests` (9), `PresentPrepTests` (4),
+`MotionPlayoutPacerTests` (11), the INV-7 test above, and the toggles in
+`RuntimeToggleTests`; each was checked against mutations of the code it pins.
 
 ### A 16 KB pacer burst ceiling past startup (darko-display fork, Wave 7.1, A/B off) (2026-12-06)
 

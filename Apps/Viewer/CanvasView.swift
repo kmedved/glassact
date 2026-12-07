@@ -9,7 +9,9 @@ import GlassActTransport
 /// canvas's own queue — via `SurfacePresenter` (two IOSurfaces, buffer-age
 /// dirty union), and the main thread only flips the content layer's
 /// contents when it completes. Main never copies pixels or waits on apply
-/// work.
+/// work. With pre-tick prep (`RuntimeToggle.viewerPreTickPrep`, Wave 8.2)
+/// the presenter is a four-surface ring the controller keeps prepared on
+/// the engine's queue as frames land, and each tick only flips.
 ///
 /// Two presentation modes share one content layer (so the cursor sublayer and
 /// input mapping are mode-agnostic):
@@ -44,6 +46,8 @@ final class CanvasView: NSView {
     /// that shrank (auto-scale) fits instead of sitting in a corner.
     private let panMode: Bool
     /// Blit state, engine-queue confined; replaced (never mutated) on main.
+    /// A pre-tick one (`preTick`) is prepared by the controller as frames
+    /// land (`attachPresenter`) and only ticked here.
     private var presenter: SurfacePresenter
     /// Bumped by `reconfigure`: a blit started for an older presenter is
     /// dropped when it lands.
@@ -88,7 +92,7 @@ final class CanvasView: NSView {
         self.controller = controller
         self.grid = grid
         self.panMode = panMode
-        presenter = SurfacePresenter(grid: grid, reusing: controller.takePreparedSurfaces(for: grid)) // Wave 8.3
+        presenter = controller.makePresenter(grid: grid)
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = true // clip the panned content to the window
@@ -185,7 +189,8 @@ final class CanvasView: NSView {
     /// blit still running for the old presenter is dropped when it lands.
     func reconfigure(grid newGrid: TileGrid) {
         grid = newGrid
-        presenter = SurfacePresenter(grid: newGrid, reusing: controller.takePreparedSurfaces(for: newGrid))
+        presenter = controller.makePresenter(grid: newGrid)
+        if link != nil { attachPresenter() }
         presenterGeneration += 1
         panX = 0
         panY = 0
@@ -197,11 +202,19 @@ final class CanvasView: NSView {
         let link = displayLink(target: self, selector: #selector(present))
         link.add(to: .main, forMode: .common)
         self.link = link
+        attachPresenter()
     }
 
     func stopPresenting() {
         link?.invalidate()
         link = nil
+        if presenter.preTick { controller.attachPresenter(nil) { } }
+    }
+
+    /// A pre-tick presenter is kept prepared by the controller while presenting.
+    private func attachPresenter() {
+        guard presenter.preTick else { return }
+        controller.attachPresenter(presenter) { [weak self] in self?.presentLateFrame() }
     }
 
     // MARK: - Geometry
@@ -352,11 +365,20 @@ final class CanvasView: NSView {
             layoutContent()
             updateCursorLayer()
         }
+        let presenter = self.presenter
+        // Pre-tick: the frame was prepared as it landed; the tick only flips
+        // it (lock-free when there's none). A prepare that found no surface
+        // to write is retried from here.
+        if presenter.preTick {
+            let frame = presenter.tick()
+            if presenter.needsPrepare { controller.kickPrepare() }
+            if let frame { flip(frame) }
+            return
+        }
         // One blit at a time, started on a display tick: the surface it
         // writes was flipped away from at least one tick earlier. Nothing
         // new (asked lock-free): no hop to the engine's queue and back, so
         // an idle picture costs the display link nothing.
-        let presenter = self.presenter
         let engine = controller.engine
         guard !blitInFlight, presenter.wantsBlit(from: engine) else { return }
         blitInFlight = true
@@ -378,6 +400,18 @@ final class CanvasView: NSView {
     private func blitLanded(_ frame: SurfacePresenter.Frame?, generation: Int) {
         blitInFlight = false
         guard generation == presenterGeneration, let frame else { return }
+        flip(frame)
+    }
+
+    /// Main thread, pre-tick: a prepare a display tick caught mid-copy finished; flip it now
+    /// rather than a tick later.
+    private func presentLateFrame() {
+        guard link != nil, presenter.preTick, let frame = presenter.takeLate() else { return }
+        flip(frame)
+    }
+
+    /// Main thread: show `frame`, and report it (telemetry, the input probe, glass-to-glass).
+    private func flip(_ frame: SurfacePresenter.Frame) {
         contentLayer.contents = frame.surface
         let flippedUS = SurfacePresenter.uptimeUS()
         controller.recordPresent(blitUS: frame.blitUS,
@@ -387,6 +421,9 @@ final class CanvasView: NSView {
         updateCursorLayer()
         if !frame.captureTimestampsUS.isEmpty {
             controller.recordGlassToGlass(captureTimestampsUS: frame.captureTimestampsUS, presentedUS: MonotonicClock.nowUS)
+        }
+        if presenter.preTick, let first = controller.takePresentedFirstPicture() {
+            controller.logFirstPicture(first, presentedUS: MonotonicClock.nowUS)
         }
     }
 
