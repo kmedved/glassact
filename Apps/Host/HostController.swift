@@ -3700,8 +3700,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // dozing through the first round trips made a cold LAN connect read
         // as a thin link (Diag 4, 2026-12-06).
         let keepAwakeOn = RuntimeToggle.hostGatewayKeepAwake.isOn
-        onStatus("darko: experiments \(RuntimeToggle.hostGatewayKeepAwake.logField) "
-                 + "\(RuntimeToggle.wifiVideoServiceType.logField) \(RuntimeToggle.probedPMTU1452.logField)")
+        onStatus("darko: experiments \(RuntimeToggle.logLine(RuntimeToggle.hostExperiments))")
         keepAwake.setEnabled(keepAwakeOn)
         if keepAwakeOn {
             keepAwake.setStatusHandler { [weak self] line in self?.onStatus("darko: \(line)") }

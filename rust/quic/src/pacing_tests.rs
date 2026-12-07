@@ -5,10 +5,11 @@ use crate::conn::{Connection, StreamPriority};
 use crate::recovery::{Controller, PACE_MIN_BURST, SentPacket};
 use crate::sim::test_keys;
 
-/// A window and a pacing rate that stay put.
+/// A window and a pacing rate that stay put (and, for the burst ceiling's tests, startup or not).
 struct Fixed {
     cwnd: u64,
     rate: u64,
+    startup: bool,
 }
 
 impl Controller for Fixed {
@@ -20,6 +21,9 @@ impl Controller for Fixed {
     fn pacing_rate(&self, _: u64) -> Option<u64> {
         Some(self.rate)
     }
+    fn in_startup(&self) -> bool {
+        self.startup
+    }
 }
 
 const MTU: usize = 1452;
@@ -28,8 +32,24 @@ const RATE: u64 = 2_000_000;
 fn pair(cwnd: u64, rate: u64) -> (Connection<Fixed>, Connection<Fixed>) {
     let (hk, vk) = test_keys(b"pacing").unwrap();
     (
-        Connection::with_controller(hk, MTU, Fixed { cwnd, rate }),
-        Connection::with_controller(vk, MTU, Fixed { cwnd, rate }),
+        Connection::with_controller(
+            hk,
+            MTU,
+            Fixed {
+                cwnd,
+                rate,
+                startup: false,
+            },
+        ),
+        Connection::with_controller(
+            vk,
+            MTU,
+            Fixed {
+                cwnd,
+                rate,
+                startup: false,
+            },
+        ),
     )
 }
 
@@ -431,4 +451,56 @@ fn normal_streams_in_open_order_or_taking_turns() {
             );
         }
     }
+}
+
+/// The largest send between two pacing wakes after the first, and the rate, for a 600 KB write at
+/// `rate` with `max_burst` (0: none) and the controller `startup` or not.
+fn burst_run(rate: u64, max_burst: u64, startup: bool) -> (usize, u64, bool) {
+    let (hk, _) = test_keys(b"pacing").unwrap();
+    let mut host = Connection::with_controller(
+        hk,
+        MTU,
+        Fixed {
+            cwnd: 4 << 20,
+            rate,
+            startup,
+        },
+    );
+    host.pacer.set_max_burst(max_burst);
+    let video = host.open_stream(true, StreamPriority::Normal).unwrap();
+    host.stream_write(video, &vec![0x56; 600_000]);
+    let (_, first) = drain(&mut host, 0);
+    let (mut now, mut sent, mut largest) = (0u64, first, 0usize);
+    while host.stream_unsent(video) > 0 {
+        let t = host.timeout().expect("paced data must arm the timer");
+        assert!(t > now, "a wake at {t} µs, not after {now} µs");
+        now = t;
+        host.on_timeout(now);
+        let (_, bytes) = drain(&mut host, now);
+        largest = largest.max(bytes);
+        sent += bytes;
+    }
+    (largest, (sent - first) as u64 * 1_000_000 / now, host.pacer.capped())
+}
+
+/// Wave 7.1: at 10 MB/s the bucket holds 40 KB, and each wake sends half of it (~20 KB). With a
+/// 16 KB ceiling past startup, each wake sends ~8 KB, at the same rate, and the rate is still the
+/// controller's own (`capped` stays false, so its probing goes on).
+#[test]
+fn a_burst_ceiling_sends_smaller_steps_at_the_same_rate() {
+    let (open, open_rate, _) = burst_run(10_000_000, 0, false);
+    assert!(open >= 18_000, "without a ceiling: {open} B a wake");
+    let (capped, rate, ceiling_capped) = burst_run(10_000_000, 16 * 1024, false);
+    assert!(capped <= 8 * 1024 + 2 * MTU, "with a 16 KB ceiling: {capped} B a wake");
+    assert!((9_500_000..=10_500_000).contains(&rate), "{rate} B/s");
+    assert!((9_500_000..=10_500_000).contains(&open_rate), "{open_rate} B/s");
+    assert!(!ceiling_capped, "the rate is the controller's");
+}
+
+/// In startup the ceiling waits: the bursts are as without one.
+#[test]
+fn a_burst_ceiling_waits_out_startup() {
+    let (open, _, _) = burst_run(10_000_000, 0, true);
+    let (startup, _, _) = burst_run(10_000_000, 16 * 1024, true);
+    assert_eq!(startup, open, "startup: {startup} B a wake vs {open} B");
 }

@@ -646,6 +646,17 @@ pub unsafe extern "C" fn gq_set_max_pacing_rate(conn: *mut GqConn, bytes_per_s: 
     unsafe { &mut (*conn).0 }.pacer.set_max_rate(bytes_per_s);
 }
 
+/// A ceiling on the pacer's burst, bytes, once the controller leaves startup; 0 removes it.
+/// Clamped to 16..=256 KB. The rate is untouched (`Pacer::set_max_burst`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_set_max_pace_burst(conn: *mut GqConn, bytes: u64) {
+    if conn.is_null() {
+        return;
+    }
+    // SAFETY: `conn` is valid.
+    unsafe { &mut (*conn).0 }.pacer.set_max_burst(bytes);
+}
+
 /// Turns the stack's pacer on (the default) or off, for A/B measurements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gq_set_pacing(conn: *mut GqConn, enabled: bool) {

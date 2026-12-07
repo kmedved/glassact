@@ -868,7 +868,9 @@ final class RustQUICConnection: @unchecked Sendable {
             }
         }
         guard let ptr else { return nil }
-        return RustQUICConnection(raw: ptr, queue: queue, egress: egress)
+        let conn = RustQUICConnection(raw: ptr, queue: queue, egress: egress)
+        if RuntimeToggle.wifiTightPacerBurst.isOn { conn.useTightPacerBurst() }
+        return conn
     }
 
     static func peekDCID(_ pkt: UnsafePointer<UInt8>, count: Int) -> (dcid: Data, isInitial: Bool)? {
@@ -1007,6 +1009,21 @@ final class RustQUICConnection: @unchecked Sendable {
     func setMaxPacingRate(bytesPerSecond: UInt64) {
         guard let raw else { return }
         gq_set_max_pacing_rate(raw, bytesPerSecond)
+    }
+
+    /// The Host's burst ceiling (A/B `RuntimeToggle.wifiTightPacerBurst`, Wave 7.1).
+    static let tightPaceBurstBytes: UInt64 = 16 * 1024
+    /// Live 4K, Studio → Air on 6 GHz (Build 7): at 8.6–10.1 MB/s the pacer's 4 ms bursts were
+    /// 33–39 KB and the path queued (srtt 113–139 ms); Probe B's paced sender passed 16 KB bursts
+    /// at 100 Mbit/s with no loss where 48 KB ones lost 18.7 %. With this on, the stack bursts at
+    /// most 16 KB once its controller leaves startup (its rate untouched), and `updateTimer` keeps
+    /// the ~1 ms half-burst wakes that takes from coalescing back into one large burst.
+    private(set) var tightPacerBurst = false
+
+    func useTightPacerBurst() {
+        guard let raw else { return }
+        tightPacerBurst = true
+        gq_set_max_pace_burst(raw, Self.tightPaceBurstBytes)
     }
 
     // MARK: - Stream & datagram operations
@@ -1312,10 +1329,13 @@ final class RustQUICConnection: @unchecked Sendable {
             }
             return
         }
+        let deltaUS = deadline > nowUS ? deadline - nowUS : 0
+        let slack = Self.timerSlack(deltaUS: deltaUS, tightBurst: tightPacerBurst)
         // Coalesce small forward deadline slides (PTO/idle moving slightly later on every
         // ACK/send during a burst) so we don't pay a kernel kevent syscall per packet.
         // Earlier deadlines always schedule immediately so ACK/loss timers never slip.
-        if scheduledDeadlineUS != .max && deadline >= scheduledDeadlineUS && deadline &- scheduledDeadlineUS <= 2_000 {
+        if scheduledDeadlineUS != .max && deadline >= scheduledDeadlineUS
+            && deadline &- scheduledDeadlineUS <= slack.slideUS {
             return
         }
         let timer: any DispatchSourceTimer
@@ -1331,10 +1351,20 @@ final class RustQUICConnection: @unchecked Sendable {
             protocolTimer = timer
         }
         scheduledDeadlineUS = deadline
-        let deltaUS = deadline > nowUS ? deadline - nowUS : 0
         let clampedUS = Int(min(deltaUS, 60_000_000))
-        let leewayUS = min(max(clampedUS / 4, 100), 1_000)
-        timer.schedule(deadline: .now() + .microseconds(clampedUS), leeway: .microseconds(leewayUS))
+        timer.schedule(deadline: .now() + .microseconds(clampedUS), leeway: .microseconds(slack.leewayUS))
+    }
+
+    /// For a deadline `deltaUS` out: how far a later deadline may slide before the timer is set
+    /// again, and the timer's leeway. A pacing wake a few ms out under the tight burst
+    /// (`tightPacerBurst`) gets 200 µs and ≤ 250 µs: slid or leeway'd by a ms, two half-burst steps
+    /// would merge into one burst again.
+    static func timerSlack(deltaUS: UInt64, tightBurst: Bool) -> (slideUS: UInt64, leewayUS: Int) {
+        let clampedUS = Int(min(deltaUS, 60_000_000))
+        if tightBurst && deltaUS < 4_000 {
+            return (200, min(max(clampedUS / 8, 100), 250))
+        }
+        return (2_000, min(max(clampedUS / 4, 100), 1_000))
     }
 
     private func onTimerFired() {

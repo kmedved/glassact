@@ -122,6 +122,10 @@ void gq_set_pacing(gq_conn_t *conn, bool enabled);
 /// 0 removes it; values under 16 KB/s count as 16 KB/s. Data the ceiling holds back doesn't age
 /// the bandwidth estimate.
 void gq_set_max_pacing_rate(gq_conn_t *conn, uint64_t bytes_per_s);
+/// A ceiling on the pacer's burst (bytes) once the congestion controller leaves startup, e.g. 16 KB
+/// on a Wi-Fi link whose buffer overflows on larger bursts at the same rate. 0 removes it; clamped to
+/// 16..=256 KB. The pacing rate and the controller's probing are untouched.
+void gq_set_max_pace_burst(gq_conn_t *conn, uint64_t bytes);
 size_t gq_local_cid(const gq_conn_t *conn, uint8_t *out);
 bool gq_peek_dcid(const uint8_t *pkt, size_t pkt_len, size_t local_cid_len,
                   uint8_t *dcid_out, size_t *dcid_len, bool *is_initial);

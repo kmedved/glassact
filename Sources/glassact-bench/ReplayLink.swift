@@ -321,12 +321,15 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
         var last: UInt64 = 0
         var rate = 0
         var burst = minBurst
+        /// `Pacer::set_max_burst` (Wave 7.1, `--quic-pace-burst-kb`): 0 for none; applies past startup.
+        var maxBurstCap = 0
 
-        mutating func update(nowUS: UInt64, rate newRate: Int) {
+        mutating func update(nowUS: UInt64, rate newRate: Int, startup: Bool = false) {
             if rate > 0 && nowUS > last { tokens += Int64(min(nowUS - last, 10_000_000)) * Int64(rate) }
             last = max(last, nowUS)
             rate = min(max(newRate, 1), 10_000_000_000)
             burst = min(max(rate * Self.burstUS / 1_000_000, Self.minBurst), Self.maxBurst)
+            if maxBurstCap > 0 && !startup { burst = min(burst, maxBurstCap) }
             tokens = min(tokens, Int64(burst) * Self.micro)
         }
         var ready: Bool { tokens > 0 }
@@ -468,7 +471,8 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     private var pendingDatagramArrivals = 0
 
     init(faults: FaultConfig, bytesPerSecond: Int, bufferBytes: Int, fixedCwnd: Int?,
-         hostPowerSave: (minUS: UInt64, maxUS: UInt64)?, stackPaces: Bool = false, stalls: Stalls? = nil) {
+         hostPowerSave: (minUS: UInt64, maxUS: UInt64)?, stackPaces: Bool = false, stackMaxBurst: Int = 0,
+         stalls: Stalls? = nil) {
         self.faults = faults
         self.stalls = stalls
         rate = bytesPerSecond
@@ -480,7 +484,10 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
         hostPowerSaveRNG = BenchRNG(seed: faults.seed ^ 0x4850_5253_4156_4531)
         cc = DeliveryRate(mds: Self.mds)
         if let fixedCwnd { cc.cwnd = fixedCwnd }
-        if stackPaces { stackPacer = StackPacer() }
+        if stackPaces {
+            stackPacer = StackPacer()
+            stackPacer!.maxBurstCap = stackMaxBurst > 0 ? min(max(stackMaxBurst, StackPacer.minBurst), StackPacer.maxBurst) : 0
+        }
         host.link = self
         viewer.link = self
     }
@@ -565,7 +572,7 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     /// rust/quic's `pace_update`: the stack pacer's rate from the controller, refilled to now.
     private func stackPacerUpdate() {
         guard stackPacer != nil else { return }
-        stackPacer!.update(nowUS: nowUS, rate: stackRateNow())
+        stackPacer!.update(nowUS: nowUS, rate: stackRateNow(), startup: !cc.filled && fixedCwnd == nil)
     }
 
     /// The ceiling QUICTransport sets on the stack's pacer (`gq_set_max_pacing_rate`): the

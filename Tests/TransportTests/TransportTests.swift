@@ -235,6 +235,27 @@ import Testing
         #expect(RuntimeToggle.resolve(environment: "maybe", defaults: true), "an unknown word is ignored")
     }
 
+    /// Every Host toggle is in its session's `experiments` line, the Wave 7 ones included.
+    @Test func theHostExperimentsLineNamesEveryToggle() {
+        let line = RuntimeToggle.logLine(RuntimeToggle.hostExperiments)
+        #expect(line.contains("glassact.transport.wifiTightPacerBurst=off"))
+        #expect(RuntimeToggle.wifiTightPacerBurst.environmentVariable == "GLASSACT_WIFI_TIGHT_PACER_BURST")
+        #expect(!RuntimeToggle.wifiTightPacerBurst.defaultOn)
+        #expect(line.split(separator: " ").count == RuntimeToggle.hostExperiments.count)
+    }
+
+    /// Wave 7.1's timer: under the tight burst a pacing wake a few ms out keeps a 200 µs slide and at
+    /// most 250 µs of leeway; anything else (or the toggle off) as before.
+    @Test func theTightBurstKeepsShortPacingWakesApart() {
+        #expect(RustQUICConnection.timerSlack(deltaUS: 900, tightBurst: false) == (2_000, 225))
+        #expect(RustQUICConnection.timerSlack(deltaUS: 900, tightBurst: true) == (200, 112))
+        #expect(RustQUICConnection.timerSlack(deltaUS: 3_999, tightBurst: true) == (200, 250))
+        #expect(RustQUICConnection.timerSlack(deltaUS: 400, tightBurst: true) == (200, 100))
+        #expect(RustQUICConnection.timerSlack(deltaUS: 4_000, tightBurst: true) == (2_000, 1_000),
+                "a PTO or idle deadline: as before")
+        #expect(RustQUICConnection.timerSlack(deltaUS: 50_000_000, tightBurst: true) == (2_000, 1_000))
+    }
+
     @Test func theVideoServiceTypeMarksASocket() {
         let fd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
         #expect(fd >= 0)

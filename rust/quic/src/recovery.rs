@@ -573,6 +573,10 @@ pub struct Pacer {
     max_rate: u64,
     /// The ceiling, not the controller, set the rate.
     capped: bool,
+    /// The application's ceiling on the burst (bytes), 0 for none (`set_max_burst`).
+    max_burst: u64,
+    /// The controller is still in startup: the burst ceiling waits (`set_startup`).
+    startup: bool,
 }
 
 impl Default for Pacer {
@@ -585,6 +589,8 @@ impl Default for Pacer {
             burst: PACE_MIN_BURST,
             max_rate: 0,
             capped: false,
+            max_burst: 0,
+            startup: false,
         }
     }
 }
@@ -616,6 +622,28 @@ impl Pacer {
         self.capped
     }
 
+    /// An application ceiling on the burst, bytes (0: none), within `PACE_MIN_BURST`..=
+    /// `PACE_MAX_BURST`: a Wi-Fi link whose drop-tail buffer overflows on a 32–48 KB burst at the
+    /// rate a 16 KB one passes cleanly (darko-display Wave 7.1). It applies once the controller
+    /// leaves startup (`set_startup`): the startup's bursts are how the window grows. It changes
+    /// only the burst — the rate, `capped`, and so the controller's probing, stay as they are.
+    pub fn set_max_burst(&mut self, bytes: u64) {
+        self.max_burst = if bytes == 0 {
+            0
+        } else {
+            bytes.clamp(PACE_MIN_BURST, PACE_MAX_BURST)
+        };
+    }
+
+    pub fn max_burst(&self) -> u64 {
+        self.max_burst
+    }
+
+    /// Whether the controller is still in startup, for the next `update` (`set_max_burst`).
+    pub fn set_startup(&mut self, startup: bool) {
+        self.startup = startup;
+    }
+
     /// Refills to `now` at the rate in effect since the last update, then sets the rate (under
     /// the application's ceiling).
     pub fn update(&mut self, now: u64, rate: u64) {
@@ -628,6 +656,9 @@ impl Pacer {
         let rate = if self.capped { self.max_rate } else { rate };
         self.rate = rate.clamp(1, 10_000_000_000);
         self.burst = (self.rate * PACE_BURST_US / 1_000_000).clamp(PACE_MIN_BURST, PACE_MAX_BURST);
+        if self.max_burst > 0 && !self.startup {
+            self.burst = self.burst.min(self.max_burst);
+        }
         self.tokens = self.tokens.min(self.burst as i64 * MICRO);
     }
 
@@ -1174,6 +1205,32 @@ impl<C: Controller> Recovery<C> {
 #[cfg(test)]
 mod pacer_tests {
     use super::*;
+
+    /// The burst ceiling (darko-display Wave 7.1): past startup, a 16 KB ceiling holds a 10 MB/s
+    /// rate's 40 KB burst to 16 KB and leaves the rate (and `capped`) alone; in startup it waits;
+    /// it stays within the burst bounds; 0 removes it.
+    #[test]
+    fn a_burst_ceiling_applies_past_startup_and_leaves_the_rate() {
+        let mut p = Pacer::default();
+        p.set_max_burst(16 * 1024);
+        p.update(0, 10_000_000);
+        assert_eq!((p.burst(), p.rate(), p.capped()), (16 * 1024, 10_000_000, false));
+        p.set_startup(true);
+        p.update(1_000, 10_000_000);
+        assert_eq!(p.burst(), 40_000, "startup's bursts are how the window grows");
+        p.set_startup(false);
+        p.update(2_000, 10_000_000);
+        assert_eq!(p.burst(), 16 * 1024);
+        p.update(3_000, 2_000_000);
+        assert_eq!(p.burst(), PACE_MIN_BURST, "under the ceiling: as before");
+        p.set_max_burst(1);
+        assert_eq!(p.max_burst(), PACE_MIN_BURST, "never under the floor");
+        p.set_max_burst(u64::MAX);
+        assert_eq!(p.max_burst(), PACE_MAX_BURST);
+        p.set_max_burst(0);
+        p.update(4_000, 10_000_000);
+        assert_eq!(p.burst(), 40_000, "removed");
+    }
 
     #[test]
     fn burst_scales_with_the_rate_within_its_bounds() {

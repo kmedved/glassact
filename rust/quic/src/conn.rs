@@ -1037,6 +1037,7 @@ impl<C: Controller> Connection<C> {
             let (n, d) = if self.rec.cc.in_startup() { (2, 1) } else { (5, 4) };
             cwnd * 1_000_000 * n / d / srtt
         });
+        self.pacer.set_startup(self.rec.cc.in_startup());
         self.pacer.update(now, rate.max(floor));
     }
 

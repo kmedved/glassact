@@ -61,7 +61,24 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// The Host's gateway keep-awake (`GatewayKeepAwake`, role host).
     public static let hostGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.host.gatewayKeepAwake",
                                                            environmentVariable: "GLASSACT_HOST_GATEWAY_KEEP_AWAKE")
+
+    /// Wave 7.1: the Host's QUIC pacer bursts at most 16 KB once its controller leaves startup, and
+    /// its connection timer stops coalescing the short pacing wakes that would merge them back
+    /// (`RustQUICConnection.tightPacerBurst`). Off by default.
+    public static let wifiTightPacerBurst = RuntimeToggle(defaultsKey: "glassact.transport.wifiTightPacerBurst",
+                                                          environmentVariable: "GLASSACT_WIFI_TIGHT_PACER_BURST")
     /// The Viewer's gateway keep-awake (`GatewayKeepAwake`, role viewer).
     public static let viewerGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.viewer.gatewayKeepAwake",
                                                              environmentVariable: "GLASSACT_VIEWER_GATEWAY_KEEP_AWAKE")
+
+    /// The Host's A/B toggles, in the order its session's `experiments` line logs them.
+    public static let hostExperiments: [RuntimeToggle] = [
+        hostGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, hostHotTileFastCodec, hostLosslessScrollLease,
+        wifiTightPacerBurst,
+    ]
+
+    /// `key=on|off` for each of `toggles`, space-separated.
+    public static func logLine(_ toggles: [RuntimeToggle]) -> String {
+        toggles.map(\.logField).joined(separator: " ")
+    }
 }
