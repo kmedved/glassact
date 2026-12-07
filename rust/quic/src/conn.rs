@@ -41,6 +41,16 @@ pub const MAX_DATAGRAM: usize = 1400;
 pub const MAX_MTU_PROBE: usize = 1472;
 /// A probe neither acknowledged nor declared lost this long (or three PTOs, if longer) failed.
 const MTU_PROBE_TIMEOUT_US: u64 = 1_000_000;
+/// Black-hole detection (RFC 8899 §4.3, RFC 9000 §14.4) once a larger size is validated: this many
+/// packets above the base size declared lost, with none above it acknowledged meanwhile, while the
+/// path still carries base-size ones (one acknowledged): the route may have stopped carrying the
+/// larger size, so back to the base size, and the larger size probed again `MTU_REPROBE_US` later
+/// (an outage that dropped everything can look the same; the re-probe puts it back). A PTO
+/// meanwhile sends at the base size until a larger packet is acknowledged again, so a transfer of
+/// nothing but full-size packets still finds out. After `MTU_MAX_BLACK_HOLES` the base size stays.
+const MTU_BLACK_HOLE_LOSSES: u32 = 5;
+const MTU_REPROBE_US: u64 = 30_000_000;
+const MTU_MAX_BLACK_HOLES: u64 = 3;
 
 /// Path MTU probing (RFC 9000 §14.3, a one-step DPLPMTUD): where the connection's packet size stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,7 +62,8 @@ pub enum MtuState {
     Probing,
     /// A probe of the larger size was acknowledged: packets go out at that size.
     Validated,
-    /// The probe was lost or timed out: the size stays as it was.
+    /// The probe was lost or timed out, or the validated size stopped getting through (a black
+    /// hole): the size is the base one.
     Failed,
 }
 
@@ -64,6 +75,13 @@ struct MtuProbe {
     sent_at: u64,
     /// Set by the ACK and loss events (`Ev`): acknowledged (true) or lost (false).
     outcome: Option<bool>,
+    /// Black-hole watch while `Validated` (`MTU_BLACK_HOLE_LOSSES`): packets above the base size
+    /// declared lost, base-size ones acknowledged, and PTOs, since one above it was last
+    /// acknowledged; and whether one above it was acknowledged in the events just applied.
+    big_lost: u32,
+    small_acked: u32,
+    ptos: u32,
+    big_acked: bool,
 }
 const MIN_INITIAL_UDP: usize = 1200;
 
@@ -158,6 +176,8 @@ pub struct Stats {
     pub ptos: u64,
     /// `poll_transmit` calls where the pacer held 1-RTT data back.
     pub paced: u64,
+    /// Validated path MTUs given up for the base size (`Connection::watch_mtu_black_hole`).
+    pub mtu_black_holes: u64,
 }
 
 /// What a queued datagram costs the window beyond its payload, in its own packet: the short
@@ -318,6 +338,8 @@ pub struct Connection<C = NewReno> {
     /// The packet size the connection was made with: a path change returns to it (`reset_mtu`).
     base_max_packet: usize,
     mtu: MtuProbe,
+    /// After a black hole (`watch_mtu_black_hole`): when to probe the size it gave up again, and that size.
+    mtu_reprobe: Option<(u64, usize)>,
     peer_max_udp: usize,
     peer_max_datagram_frame: usize,
     peer_ack_delay_exponent: u32,
@@ -429,12 +451,27 @@ struct Ev<'a> {
     /// The probe under way (`MtuProbe::pn`): only its own ACK or loss decides it. One sent before a
     /// `reset_mtu` (the old path's) resolves nothing on the new path.
     mtu_pn: Option<u64>,
+    /// The base size while a larger one is validated (the black-hole watch), else None.
+    mtu_watch: Option<usize>,
+    /// The watch's counts (`MtuProbe::big_lost`, `small_acked`, `big_acked`).
+    mtu_big_lost: &'a mut u32,
+    mtu_small_acked: &'a mut u32,
+    mtu_big_acked: &'a mut bool,
 }
 
 impl Events for Ev<'_> {
     fn acked(&mut self, space: Space, p: &SentPacket) {
         if p.mtu_probe && self.mtu_pn == Some(p.pn) {
             *self.mtu_outcome = Some(true);
+        }
+        if let Some(base) = self.mtu_watch
+            && p.size > 0
+        {
+            if p.size as usize > base {
+                *self.mtu_big_acked = true;
+            } else {
+                *self.mtu_small_acked += 1;
+            }
         }
         for c in p.chunks() {
             if c.stream == STREAM_CRYPTO {
@@ -466,6 +503,11 @@ impl Events for Ev<'_> {
     fn lost(&mut self, space: Space, p: &SentPacket) {
         if p.mtu_probe && self.mtu_pn == Some(p.pn) {
             *self.mtu_outcome = Some(false);
+        }
+        if let Some(base) = self.mtu_watch
+            && p.size as usize > base
+        {
+            *self.mtu_big_lost += 1;
         }
         for c in p.chunks() {
             if c.stream == STREAM_CRYPTO {
@@ -562,6 +604,7 @@ impl<C: Controller> Connection<C> {
             max_packet,
             base_max_packet: max_packet,
             mtu: MtuProbe::default(),
+            mtu_reprobe: None,
             peer_max_udp: max_packet,
             peer_max_datagram_frame: MAX_DATAGRAM + 8,
             peer_ack_delay_exponent: LOCAL_ACK_DELAY_EXPONENT,
@@ -680,6 +723,7 @@ impl<C: Controller> Connection<C> {
             max_packet: cfg.max_packet.max(MIN_INITIAL_UDP),
             base_max_packet: cfg.max_packet.max(MIN_INITIAL_UDP),
             mtu: MtuProbe::default(),
+            mtu_reprobe: None,
             peer_max_udp: MIN_INITIAL_UDP,
             peer_max_datagram_frame: 0,
             peer_ack_delay_exponent: 3,
@@ -790,6 +834,7 @@ impl<C: Controller> Connection<C> {
             max_packet: cfg.max_packet.max(MIN_INITIAL_UDP),
             base_max_packet: cfg.max_packet.max(MIN_INITIAL_UDP),
             mtu: MtuProbe::default(),
+            mtu_reprobe: None,
             peer_max_udp: MIN_INITIAL_UDP,
             peer_max_datagram_frame: 0,
             peer_ack_delay_exponent: 3,
@@ -916,15 +961,29 @@ impl<C: Controller> Connection<C> {
         self.max_packet
     }
 
+    /// What `poll_transmit` fills a packet to: `max_packet`, but the base size after a PTO while a
+    /// larger size is validated, until a larger packet is acknowledged again (the black-hole watch's
+    /// evidence: if base-size packets get through and larger ones don't, the route stopped carrying
+    /// them; a stall delays both alike).
+    fn send_packet_size(&self) -> usize {
+        if self.mtu.state == MtuState::Validated && self.mtu.ptos > 0 {
+            self.base_max_packet
+        } else {
+            self.max_packet
+        }
+    }
+
     /// A new path: back to the size the connection was made with, unprobed. A probe in flight is
     /// forgotten: its ACK or loss, if one comes, decides nothing, a later probe's included (`Ev`
     /// matches the probe's packet number).
     pub fn reset_mtu(&mut self) {
         self.max_packet = self.base_max_packet;
         self.mtu = MtuProbe::default();
+        self.mtu_reprobe = None;
     }
 
-    fn apply_mtu_outcome(&mut self) {
+    fn apply_mtu_outcome(&mut self, now: u64) {
+        self.watch_mtu_black_hole(now);
         match self.mtu.outcome.take() {
             Some(true) if self.mtu.state == MtuState::Probing && self.mtu.pn.is_some() => {
                 self.max_packet = self.mtu.size;
@@ -936,6 +995,35 @@ impl<C: Controller> Connection<C> {
                 self.mtu.pn = None;
             }
             _ => {}
+        }
+    }
+
+    /// The black-hole watch (`MTU_BLACK_HOLE_LOSSES`), after a batch of ACK or loss events: a packet
+    /// above the base size acknowledged clears it (the size still gets through: a loss burst was
+    /// congestion, or a stall delayed everything alike); otherwise enough of them lost while
+    /// base-size ones get through falls back to the base size, with a re-probe of the larger one
+    /// `MTU_REPROBE_US` later (`poll_transmit`); after `MTU_MAX_BLACK_HOLES`, `Failed` for good on
+    /// this path (a new path, `reset_mtu`, may probe again). What was lost is resent at the base
+    /// size, as any lost data.
+    fn watch_mtu_black_hole(&mut self, now: u64) {
+        let m = &mut self.mtu;
+        if m.state != MtuState::Validated {
+            return;
+        }
+        if m.big_acked {
+            (m.big_lost, m.small_acked, m.ptos, m.big_acked) = (0, 0, 0, false);
+            return;
+        }
+        if m.big_lost >= MTU_BLACK_HOLE_LOSSES && m.small_acked > 0 {
+            let size = self.max_packet;
+            self.max_packet = self.base_max_packet;
+            self.stats.mtu_black_holes += 1;
+            let again = self.stats.mtu_black_holes < MTU_MAX_BLACK_HOLES;
+            self.mtu = MtuProbe {
+                state: if again { MtuState::Base } else { MtuState::Failed },
+                ..MtuProbe::default()
+            };
+            self.mtu_reprobe = again.then_some((now + MTU_REPROBE_US, size));
         }
     }
 
@@ -1643,12 +1731,16 @@ impl<C: Controller> Connection<C> {
                         send_max_data: &mut self.send_max_data,
                         mtu_outcome: &mut self.mtu.outcome,
                         mtu_pn: self.mtu.pn,
+                        mtu_watch: (self.mtu.state == MtuState::Validated).then_some(self.base_max_packet),
+                        mtu_big_lost: &mut self.mtu.big_lost,
+                        mtu_small_acked: &mut self.mtu.small_acked,
+                        mtu_big_acked: &mut self.mtu.big_acked,
                     };
                     if self.rec.on_ack(space, now, &a, delay, &mut ev).is_err() {
                         self.abort_transport(ERR_PROTOCOL_VIOLATION, frame::ACK, b"bad ack");
                         return Err(Malformed);
                     }
-                    self.apply_mtu_outcome();
+                    self.apply_mtu_outcome(now);
                 }
                 Frame::Crypto { offset, data } => {
                     // Cap CRYPTO reassembly at 64 KiB per space (INV-6).
@@ -2132,10 +2224,23 @@ impl<C: Controller> Connection<C> {
             key_discard,
             self.idle_deadline(),
             self.pace_release_at(),
+            self.mtu_deadline(),
         ]
         .into_iter()
         .flatten()
         .min()
+    }
+
+    /// When `poll_transmit` has path-MTU work even on a quiet connection: a black hole's re-probe
+    /// (`mtu_reprobe`), or the moment a probe in flight counts as failed. (Without it, a probe
+    /// lost with nothing sent after it would wait on unrelated traffic to be found failed.)
+    fn mtu_deadline(&self) -> Option<u64> {
+        if self.closing.is_some() || !self.established {
+            return None;
+        }
+        let probe = (self.mtu.state == MtuState::Probing && self.mtu.pn.is_some())
+            .then(|| self.mtu.sent_at + MTU_PROBE_TIMEOUT_US.max(3 * self.rec.pto_period()) + 1);
+        [self.mtu_reprobe.map(|(t, _)| t), probe].into_iter().flatten().min()
     }
 
     pub fn on_timeout(&mut self, now: u64) {
@@ -2174,12 +2279,19 @@ impl<C: Controller> Connection<C> {
                 send_max_data: &mut self.send_max_data,
                 mtu_outcome: &mut self.mtu.outcome,
                 mtu_pn: self.mtu.pn,
+                mtu_watch: (self.mtu.state == MtuState::Validated).then_some(self.base_max_packet),
+                mtu_big_lost: &mut self.mtu.big_lost,
+                mtu_small_acked: &mut self.mtu.small_acked,
+                mtu_big_acked: &mut self.mtu.big_acked,
             };
             if let Some(space) = self.rec.on_timeout(now, is_client, has_hs, &mut ev) {
                 self.stats.ptos += 1;
                 self.spaces[space as usize].probes = 2;
+                if self.mtu.state == MtuState::Validated {
+                    self.mtu.ptos += 1;
+                }
             }
-            self.apply_mtu_outcome();
+            self.apply_mtu_outcome(now);
         }
     }
 
@@ -2194,7 +2306,7 @@ impl<C: Controller> Connection<C> {
         if self.closing.as_ref().is_some_and(|c| c.sent) {
             return None;
         }
-        let max_udp = self.max_packet.min(self.peer_max_udp).min(out.len());
+        let max_udp = self.send_packet_size().min(self.peer_max_udp).min(out.len());
         let amp_cap = if self.addr_validated {
             max_udp
         } else {
@@ -2223,6 +2335,14 @@ impl<C: Controller> Connection<C> {
         let closing_app = self.closing.as_ref().is_some_and(|c| !c.sent && c.space == Space::App);
         if !self.established && !closing_app {
             return None;
+        }
+        if let Some((at, size)) = self.mtu_reprobe
+            && now >= at
+        {
+            self.mtu_reprobe = None;
+            if self.mtu.state == MtuState::Base {
+                self.probe_mtu(size);
+            }
         }
         if self.mtu.state == MtuState::Probing && self.closing.is_none() && self.addr_validated {
             if self.mtu.pn.is_some() {

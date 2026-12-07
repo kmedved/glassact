@@ -418,6 +418,40 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### Path MTU black-hole fallback (darko-display fork, Wave 9) (2026-12-07)
+
+**Why.** `probedPMTU1452` (Wave 6A-2) was validated live: 1452-byte packets on
+the home 6 GHz LAN, Build 7. It stayed off by default for one reason, written
+into its own code: nothing caught a route that later stops carrying 1452
+while giving no sign of it. A Wi-Fi to tunnel change behind the same address,
+say, with no NAT rebinding and no `EMSGSIZE`. Every full-size packet would
+then be lost for the rest of the session, retransmissions included.
+
+**What changed.** rust/quic now watches for that while 1452 is validated
+(RFC 8899 §4.3):
+- **Falls back:** five full-size packets declared lost, none acknowledged
+  meanwhile, while a base-size one gets through. The connection drops to 1232.
+- **Base-size sends after a PTO:** they continue until a full-size packet is
+  acknowledged again, so a transfer of nothing but full-size packets still
+  produces the evidence.
+- **Re-probe:** 1452 is probed again 30 s later, on the connection's timer.
+  After three black holes, 1232 stays.
+
+**Tests** (`rust/quic/src/handshake_tests.rs`, pair simulation). The
+mutation checks are listed in the commit.
+
+| case | result |
+|---|---|
+| 1452 validated, then the route drops > 1300 (bulk transfer) | falls back to 1232, transfer completes; the 30 s re-probe fails, stays 1232 (`Failed`) |
+| the same without the watch | the stream never completes |
+| a 1.5 s stall, nothing lost (PTOs during it) | stays 1452; full-size sends resume once the pre-stall packets are acknowledged |
+| 5 % random loss, a 3 KB write every 10 ms for 6 s | stays 1452, 0 black holes |
+| a 400 ms outage dropping everything, then 35 s of traffic | 1452 again within the re-probe (the outage can read as a black hole: 1232 for ≤ 30 s) |
+
+**Cost.** A false alarm (an outage that dropped every packet) costs at most
+30 s at 1232. The cost is packet count, not bytes: about 18 % more packets,
+about 2 % more header bytes.
+
 ### Native 4:2:0 decode: VideoToolbox to '420v', vImage to BGRA (darko-display fork, Wave 8.2) (2026-12-06)
 
 `VTRegionDecoder` asked VideoToolbox for '32BGRA', so the media engine's 4:2:0

@@ -1996,6 +1996,27 @@ Network.framework peer-to-peer or USB link will (M3). QUIC doesn't change.
   ChannelData + 48 B of IPv6/UDP fits a 1280 MTU) the client's Initial is
   exactly 1200 and the datagram payload 1168 (`handshake_and_bulk_at_max_packet_1200`,
   `QUICRemoteAdmissionTests`).
+- **Path MTU probe** (darko-display Wave 6A-2, `RuntimeToggle.probedPMTU1452`).
+  The UDP sockets set "don't fragment". Once the handshake is confirmed, each
+  end sends one 1452-byte probe (`gq_probe_mtu`, RFC 9000 §14.3). It travels
+  outside the congestion window, and its loss is neither a congestion event
+  nor a counted loss. On its ACK that end sends up to 1452; the tile budget
+  stays 1200. A new path (NAT rebinding) or an `EMSGSIZE` returns to the base
+  size (`gq_reset_mtu`).
+  - **Black holes** (Wave 9; RFC 8899 §4.3): a route that silently stops
+    carrying the validated size, with no new address and no `EMSGSIZE`. While
+    validated, rust/quic watches its losses.
+  - **Detection:** five packets above the base size are declared lost with
+    none above it acknowledged meanwhile, while a base-size one gets through.
+    The route then no longer carries the larger size, so the connection falls
+    back to the base size.
+  - **Evidence when every packet is full-size:** after a PTO it sends at the
+    base size until a larger packet is acknowledged again. A stall delays both
+    sizes alike, so the pre-stall packets' ACKs lift it.
+  - **Re-probe:** an outage that dropped everything looks the same once it
+    ends, so the larger size is probed again 30 s later, on the connection's
+    timer. A route that still drops it stays at the base size (`Failed`).
+    After three black holes the base size stays for the connection.
 - **Viewer.** `QUICTransport.connect(path:fingerprint:identity:queue:)` dials
   over a connected path: `glassact-2` only (a path has no `port + 1` for the
   legacy tunnel), no SNI. The transport owns the path from there and cancels

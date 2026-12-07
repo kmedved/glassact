@@ -1001,6 +1001,20 @@ fn mtu_pair(client_accepts: u64, path_mtu: usize) -> Pair {
     p
 }
 
+/// `us` of the session: a 3000-byte write on `s` from the server, then everything due in the next
+/// `us` (the clock ends there even when nothing is due), what reached the client consumed.
+fn session_step(p: &mut Pair, s: u64, us: u64, received: &mut usize) {
+    p.server.stream_write(s, &[9u8; 3000]);
+    let end = p.now + us;
+    p.drive(us, |p| {
+        let n = p.client.stream_readable(s).len();
+        p.client.stream_consume(s, n);
+        *received += n;
+        false
+    });
+    p.now = p.now.max(end);
+}
+
 /// 256 KiB from the server on a stream, delivered whole.
 fn bulk_s2c(p: &mut Pair) {
     let payload: Vec<u8> = (0..256 * 1024u32).map(|i| (i.wrapping_mul(97) >> 3) as u8).collect();
@@ -1066,6 +1080,168 @@ fn a_probe_the_path_drops_leaves_the_size_and_no_loss_counted() {
         p.largest_s2c <= 1232,
         "packets stay at the base size: {}",
         p.largest_s2c
+    );
+}
+
+/// A black hole (RFC 8899 §4.3): after 1452 was validated the route starts dropping everything over
+/// 1300 — no `EMSGSIZE`, no new address, so no `reset_mtu`. The transfer is nothing but full-size
+/// packets: their PTO sends at the base size, which gets through, and its ACK declares the full-size
+/// ones lost, so the connection falls back to the base size and the transfer completes. Without the
+/// watch every full-size packet, retransmissions included, is lost for good and the stream never
+/// finishes.
+#[test]
+fn a_validated_size_the_route_stops_carrying_falls_back() {
+    let mut p = mtu_pair(1452, usize::MAX);
+    assert!(p.server.probe_mtu(1452));
+    p.drive(2_000_000, |p| p.server.mtu_state() != MtuState::Probing);
+    assert_eq!(
+        (p.server.mtu_state(), p.server.max_packet()),
+        (MtuState::Validated, 1452)
+    );
+    p.path_mtu = 1300; // the route changes under the connection
+    bulk_s2c(&mut p);
+    assert_eq!(
+        (p.server.mtu_state(), p.server.max_packet()),
+        (MtuState::Base, 1232),
+        "back to the base size"
+    );
+    assert_eq!(p.server.stats.mtu_black_holes, 1);
+    // 30 s later it probes 1452 again; the route still drops it, so the size stays.
+    p.drive(40_000_000, |p| p.server.mtu_state() == MtuState::Failed);
+    assert_eq!((p.server.mtu_state(), p.server.max_packet()), (MtuState::Failed, 1232));
+    p.largest_s2c = 0;
+    bulk_s2c(&mut p);
+    assert!(
+        p.largest_s2c <= 1232,
+        "packets stay at the base size: {}",
+        p.largest_s2c
+    );
+}
+
+/// An outage that drops everything for 400 ms on a validated path can look like a black hole once
+/// it ends (full-size packets lost, the PTO's base-size one acknowledged). Either way the larger
+/// size is back within the re-probe's 30 s, and the transfer completes.
+#[test]
+fn an_outage_that_drops_everything_keeps_or_regains_the_size() {
+    let mut p = mtu_pair(1452, usize::MAX);
+    assert!(p.server.probe_mtu(1452));
+    p.drive(2_000_000, |p| p.server.mtu_state() != MtuState::Probing);
+    assert_eq!(p.server.mtu_state(), MtuState::Validated);
+    let s = p.server.open_stream(true, StreamPriority::Normal).unwrap();
+    let mut received = 0usize;
+    let mut writes = 0usize;
+    let outage = (p.now + 500_000, p.now + 900_000);
+    while p.now < outage.1 + 35_000_000 {
+        p.loss_pct = if p.now >= outage.0 && p.now < outage.1 { 100 } else { 0 };
+        session_step(&mut p, s, 10_000, &mut received);
+        writes += 1;
+    }
+    p.loss_pct = 0;
+    p.drive(10_000_000, |p| {
+        let n = p.client.stream_readable(s).len();
+        p.client.stream_consume(s, n);
+        received += n;
+        received == writes * 3000
+    });
+    assert_eq!(received, writes * 3000);
+    assert!(p.server.stats.ptos > 0, "setup: the outage made PTOs");
+    assert_eq!(
+        (p.server.mtu_state(), p.server.max_packet()),
+        (MtuState::Validated, 1452),
+        "black holes {}",
+        p.server.stats.mtu_black_holes
+    );
+}
+
+/// A stall (everything held, nothing lost) on a validated path isn't a black hole: its PTOs send at
+/// the base size meanwhile, but the full-size packets from before it are acknowledged once it ends,
+/// so the size stays.
+#[test]
+fn a_stall_keeps_a_validated_size() {
+    let mut p = mtu_pair(1452, usize::MAX);
+    assert!(p.server.probe_mtu(1452));
+    p.drive(2_000_000, |p| p.server.mtu_state() != MtuState::Probing);
+    let payload: Vec<u8> = (0..64 * 1024u32).map(|i| i as u8).collect();
+    let s = p.server.open_stream(true, StreamPriority::Normal).unwrap();
+    p.server.stream_write(s, &payload);
+    p.server.stream_finish(s);
+    // Everything the server sends in the next 1.5 s arrives at its end, in order.
+    let mut buf = [0u8; 2048];
+    let stall_end = p.now + 1_500_000;
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    while p.now < stall_end {
+        while let Some(n) = p.server.poll_transmit(p.now, &mut buf) {
+            held.push(buf[..n].to_vec());
+        }
+        p.now += 1_000;
+        if p.server.timeout().is_some_and(|t| t <= p.now) {
+            p.server.on_timeout(p.now);
+        }
+    }
+    assert!(p.server.stats.ptos > 0, "setup: the stall made PTOs");
+    assert!(
+        held.iter().any(|pkt| pkt.len() <= 1232) && held.iter().any(|pkt| pkt.len() > 1232),
+        "setup: full-size packets before the PTO, base-size ones after"
+    );
+    for pkt in held {
+        p.enqueue(false, pkt);
+    }
+    let mut received = 0usize;
+    p.drive(10_000_000, |p| {
+        let n = p.client.stream_readable(s).len();
+        p.client.stream_consume(s, n);
+        received += n;
+        p.client.stream_finished(s)
+    });
+    assert_eq!(received, payload.len());
+    assert_eq!(
+        (
+            p.server.mtu_state(),
+            p.server.max_packet(),
+            p.server.stats.mtu_black_holes
+        ),
+        (MtuState::Validated, 1452, 0)
+    );
+    p.largest_s2c = 0;
+    bulk_s2c(&mut p);
+    assert!(p.largest_s2c > 1232, "full-size packets again: {}", p.largest_s2c);
+}
+
+/// Random loss on a path that carries 1452 is congestion, not a black hole: full-size packets keep
+/// getting acknowledged between the losses, so the validated size stays. The traffic is a session's:
+/// a 3 KB write every 10 ms (two full-size packets and a short one), not a saturating bulk transfer,
+/// so base-size packets are acknowledged throughout, as the watch's evidence needs.
+#[test]
+fn random_loss_keeps_a_validated_size() {
+    let mut p = mtu_pair(1452, usize::MAX);
+    assert!(p.server.probe_mtu(1452));
+    p.drive(2_000_000, |p| p.server.mtu_state() != MtuState::Probing);
+    assert_eq!(p.server.mtu_state(), MtuState::Validated);
+    p.loss_pct = 5;
+    let s = p.server.open_stream(true, StreamPriority::Normal).unwrap();
+    let mut received = 0usize;
+    for _ in 0..600 {
+        session_step(&mut p, s, 10_000, &mut received);
+    }
+    p.drive(10_000_000, |p| {
+        let n = p.client.stream_readable(s).len();
+        p.client.stream_consume(s, n);
+        received += n;
+        received == 600 * 3000
+    });
+    assert_eq!(received, 600 * 3000);
+    assert!(
+        p.server.rec.lost_packets > 40,
+        "setup: losses ({})",
+        p.server.rec.lost_packets
+    );
+    assert_eq!(
+        (
+            p.server.mtu_state(),
+            p.server.max_packet(),
+            p.server.stats.mtu_black_holes
+        ),
+        (MtuState::Validated, 1452, 0)
     );
 }
 
