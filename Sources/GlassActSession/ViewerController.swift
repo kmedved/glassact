@@ -343,13 +343,8 @@ public final class ViewerController: @unchecked Sendable {
 
     // MARK: - Present surfaces made during the handshake (Wave 8.3)
 
-    private struct PreparedSurfaces: Sendable {
-        var generation = 0
-        var grid: TileGrid?
-        var made: SurfacePresenter.PreparedSurfaces?
-    }
     /// Any thread: the flip pair being made (or made) ahead of the session window.
-    private let preparedSurfaces = Mutex(PreparedSurfaces())
+    private let preparedSurfaces = Mutex(PreparedSlot<SurfacePresenter.PreparedSurfaces>())
     /// Main thread: what the session window's presenter got (`first_picture`'s `surfaces=`).
     private var presenterSurfaces = "-"
 
@@ -357,31 +352,18 @@ public final class ViewerController: @unchecked Sendable {
     /// `grid` off main, in the handshake's shadow, replacing a pair made (or being made) for
     /// another grid. Nothing waits on it: a window that comes first makes its own.
     public func prepareSurfaces(for grid: TileGrid) {
-        let generation: Int? = preparedSurfaces.withLock { state in
-            guard state.grid != grid else { return nil }
-            state.generation += 1
-            state.grid = grid
-            state.made = nil
-            return state.generation
-        }
-        guard let generation else { return }
+        guard let generation = preparedSurfaces.withLock({ $0.begin(grid: grid) }) else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let made = SurfacePresenter.PreparedSurfaces(grid: grid)
-            self?.preparedSurfaces.withLock { state in
-                if state.generation == generation { state.made = made }
-            }
+            self?.preparedSurfaces.withLock { $0.finish(generation: generation, made) }
         }
     }
 
     /// Main thread: the pair made ahead for `grid`, once, or nil (none, not made yet, or for
-    /// another size: the presenter then makes its own, as it always did).
+    /// another size: the presenter then makes its own, as it always did). Either way the slot is
+    /// done: a pair still being made is dropped when it finishes, not held.
     public func takePreparedSurfaces(for grid: TileGrid) -> SurfacePresenter.PreparedSurfaces? {
-        let made: SurfacePresenter.PreparedSurfaces? = preparedSurfaces.withLock { state in
-            guard let made = state.made, made.matches(grid) else { return nil }
-            state.made = nil
-            state.grid = nil
-            return made
-        }
+        let made = preparedSurfaces.withLock { $0.take(grid: grid) }
         presenterSurfaces = made != nil ? "prepared" : RuntimeToggle.fastColdConnect.isOn ? "allocated" : "-"
         return made
     }
@@ -1117,3 +1099,37 @@ public protocol ViewerPasteboard: AnyObject {
     /// The host's clipboard text, replacing this device's.
     func setText(_ text: String)
 }
+
+/// Something made ahead for a grid, off the thread that takes it (Wave 8.3: the Viewer's flip pair,
+/// made during the handshake). `begin` starts one for a grid (nil: one for it is already under way
+/// or made); `finish` keeps what `begin`'s generation made, unless something moved the slot on since;
+/// `take` hands it over once, when it's for the grid asked, and either way moves the slot on, so a
+/// thing still being made is dropped when it finishes instead of held for a window that never asks
+/// again (at 4K, two canvas-sized IOSurfaces). Value type; the caller keeps it under its lock.
+struct PreparedSlot<Payload> {
+    private(set) var generation = 0
+    private(set) var grid: TileGrid?
+    private(set) var made: Payload?
+
+    mutating func begin(grid: TileGrid) -> Int? {
+        guard self.grid != grid else { return nil }
+        generation += 1
+        self.grid = grid
+        made = nil
+        return generation
+    }
+
+    mutating func finish(generation: Int, _ payload: Payload) {
+        if generation == self.generation, grid != nil { made = payload }
+    }
+
+    mutating func take(grid: TileGrid) -> Payload? {
+        let hit = self.grid == grid ? made : nil
+        generation += 1
+        self.grid = nil
+        made = nil
+        return hit
+    }
+}
+
+extension PreparedSlot: Sendable where Payload: Sendable {}
