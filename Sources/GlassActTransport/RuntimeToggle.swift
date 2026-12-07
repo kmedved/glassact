@@ -201,6 +201,12 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let hostExpressTileSlot = RuntimeToggle(defaultsKey: "glassact.host.expressTileSlot",
                                                           environmentVariable: "GLASSACT_HOST_EXPRESS_TILE_SLOT")
 
+    /// Wave 10B: the Host posts the Viewer's input (CGEvent) from a serial queue of its own instead
+    /// of the engine's (`HostInputInjector`), in arrival order and with the held keys and buttons
+    /// kept there, so a slow post never holds an encode tick, nor a tick a post. Off by default.
+    public static let hostInputInjectionQueue = RuntimeToggle(defaultsKey: "glassact.host.inputInjectionQueue",
+                                                              environmentVariable: "GLASSACT_HOST_INPUT_INJECTION_QUEUE")
+
     /// The Viewer's gateway keep-awake (`GatewayKeepAwake`, role viewer). Off by default.
     public static let viewerGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.viewer.gatewayKeepAwake",
                                                              environmentVariable: "GLASSACT_VIEWER_GATEWAY_KEEP_AWAKE")
@@ -266,7 +272,7 @@ public struct RuntimeToggle: Sendable, Equatable {
         wifiTightPacerBurst, thinLinkPacerBurst, hostForwardOWDQueueControl, hostForwardOWDTelemetry, hostVideoHEVC444,
         hostLANHeadroomUnlock, hostVideoGenerationSkip, hostFastFocusSettle, fastColdConnect, hostMotionScaleLadder,
         hostThinLinkMotionRelief, hostThinLinkSettleBudget,
-        hostVideoBurstBound, hostVideoSessionReuse, hostTwoTickVideoForm, hostIdleRegionLossless, hostExpressTileSlot,
+        hostVideoBurstBound, hostVideoSessionReuse, hostTwoTickVideoForm, hostIdleRegionLossless, hostInputInjectionQueue, hostExpressTileSlot,
     ]
 
     /// The Viewer's A/B toggles, in the order its session's `experiments` line logs them.

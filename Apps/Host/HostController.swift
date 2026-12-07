@@ -209,19 +209,22 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var displayReapplyPending = false
     private var geometrySettled = false // one handshake geometry cycle per arm
     private var captureModified = false // display switched OR capture downscaled — restore on disconnect
-    private var mouseButtonsDown = 0 // bitmask (bit 0 L, 1 R, 2 other) — drag vs move
-    /// Keys this session pressed and hasn't released (encode queue).
-    private var keysDown: Set<Int> = []
-    /// Posts this session's phased scrolls (INPUT kind 8) and keeps the trackpad gesture they
-    /// opened and haven't ended (encode queue): ended by `releaseHeldInput`.
-    private var phasedScrolls = PhasedScrollPoster()
+    /// The Viewer's input into this Mac (`HostInputInjector`, DESIGN §15 "Input injection"): the keys
+    /// and buttons this session pressed and hasn't released, the trackpad gesture its phased scrolls
+    /// left open, and every post. On a serial queue of its own with Wave 10B's
+    /// `RuntimeToggle.hostInputInjectionQueue` (read at launch), in arrival order, each at the
+    /// mapping `encodeQueue` had when it arrived (`inputMapping`); without it inline on
+    /// `encodeQueue`, as before. Called from `encodeQueue` only.
+    private lazy var inputInjector = HostInputInjector(queue: inputQueue, poster: self)
+    /// The injector's own queue (nil: inline on `encodeQueue`), fixed at launch.
+    private let inputQueue: DispatchQueue? = RuntimeToggle.hostInputInjectionQueue.isOn
+        ? DispatchQueue(label: "glassact.host.input", qos: .userInteractive) : nil
     /// The source of every key event the Host posts: a private one, with its
     /// own key-state table, as macOS Screen Sharing's agent posts from. The
     /// events are what a nil source gives (the keyboard type included), but
     /// the Host's keys don't mix into the session's combined state.
     private let keySource = CGEventSource(stateID: .privateState)
-    /// The held press's click count: a double-click-drag selects by word.
-    private var heldClickState: Int64 = 1
+    // The injector's posting context (its queue, or `encodeQueue` inline): one-time warnings.
     private var warnedNoAccessibility = false
     private var loggedFirstInject = false // one-time "input works" log line
     // Single-window mode (main-thread). The viewer drives the pick: it asks
@@ -1417,106 +1420,16 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         return (mode.pixelWidth, mode.pixelHeight)
     }
 
+    /// encodeQueue: the shared picture as the next input should land on it.
+    private var inputMapping: HostInputInjector.Mapping {
+        HostInputInjector.Mapping(originX: Double(contentOrigin.x), originY: Double(contentOrigin.y),
+                                  width: captureWidth, height: captureHeight, singleWindow: singleWindowID != 0,
+                                  fallbackScale: Double(pixelScale))
+    }
+
+    /// encodeQueue: a remote input event, to the injector (in arrival order).
     private func injectInput(kind rawKind: Int, canvasX: Int, canvasY: Int, a: Int, b: Int) {
-        let raw = UInt8(truncatingIfNeeded: rawKind)
-        let kind = Int(raw & InputFlags.kindMask)
-        let agentInput = raw & InputFlags.agent != 0 || agentAccess.sessionIsAgent
-        // Releasing what this session holds always goes through (a denied
-        // mouse-up would leave a button stuck down), except for a key that
-        // may only watch. A release of something it doesn't hold is input
-        // like any other: it would end the person's own drag, or lift
-        // their modifier.
-        // A trackpad gesture's end with no delta (Wave 8.1) lets go of a gesture this session holds
-        // open, as an up does a button: a release too, and no remote input.
-        let gestureEnd = kind == 8 && phasedScrolls.gesture.ends(
-            PhasedScroll(a: Int32(truncatingIfNeeded: a), b: Int32(truncatingIfNeeded: b)))
-        let release = (kind == 3 && mouseButtonsDown & (1 << b) != 0) || (kind == 6 && keysDown.contains(canvasX))
-            || gestureEnd
-        if let denial = agentAccess.admit(agentInput: agentInput && !release) {
-            if kind != 1 { agentAudit.denied(Self.inputName(kind), denial.reason) }
-            return
-        }
-        if agentInput, kind == 2 || kind == 4 || kind == 5 || kind == 7 || kind == 8 {
-            let phased = PhasedScroll(a: Int32(truncatingIfNeeded: a), b: Int32(truncatingIfNeeded: b))
-            let by = kind == 8 ? "\(phased.dx),\(phased.dy)" : "\(a),\(b)"
-            agentAudit.log("\(agentTag) \(Self.inputName(kind)) \(kind == 5 ? Self.auditKey(code: canvasX, flags: a) : "at \(canvasX),\(canvasY)")"
-                           + (kind == 2 ? " button \(b) count \(max(1, a))" : "") + (kind == 4 || kind == 7 || kind == 8 ? " by \(by)" : ""))
-        }
-        guard ensureAccessibility() else { return }
-        if kind == 2 || kind == 4 || kind == 5 || kind == 7 || (kind == 8 && !gestureEnd) { noteRemoteInputIfLocked() }
-        if !loggedFirstInject {
-            loggedFirstInject = true
-            onStatus("remote input active (first event kind \(kind))")
-        }
-        let scale = mappingScale
-        // (sharing a display, the pointer stays on it: a drag past the picture's edge
-        // doesn't land on a neighbouring screen the viewer can't see)
-        let (canvasX, canvasY) = singleWindowID == 0
-            ? PointerInput.onPicture(kind: kind, x: canvasX, y: canvasY, width: captureWidth, height: captureHeight)
-            : (canvasX, canvasY)
-        let gx = contentOrigin.x + CGFloat(canvasX) / scale
-        let gy = contentOrigin.y + CGFloat(canvasY) / scale
-        let pt = CGPoint(x: gx, y: gy)
-        switch kind {
-        case 1: // move (or drag if a button is held)
-            if mouseButtonsDown != 0 {
-                let (type, button) = draggedTypeForHeldButton()
-                post(mouse: type, at: pt, button: button, clickState: heldClickState)
-            } else {
-                post(mouse: .mouseMoved, at: pt, button: .left)
-            }
-        case 2, 3: // down / up
-            let button: CGMouseButton = b == 1 ? .right : (b == 2 ? .center : .left)
-            let bit = 1 << b
-            if kind == 2 { mouseButtonsDown |= bit } else { mouseButtonsDown &= ~bit }
-            let type: CGEventType
-            switch (kind, button) {
-            case (2, .left): type = .leftMouseDown
-            case (3, .left): type = .leftMouseUp
-            case (2, .right): type = .rightMouseDown
-            case (3, .right): type = .rightMouseUp
-            case (2, _): type = .otherMouseDown
-            default: type = .otherMouseUp
-            }
-            // The viewer's click count (0 is read as 1): a double-click is
-            // two downs/ups with click state 1 then 2 — stamped 1 every
-            // time, apps would see only single clicks.
-            let clickState = Int64(max(1, min(a, 32)))
-            if kind == 2 { heldClickState = clickState }
-            post(mouse: type, at: pt, button: button, clickState: clickState)
-        case 4, 7: // scroll: 4 = lines (wheel mouse), 7 = points (trackpad)
-            if let ev = CGEvent(scrollWheelEvent2Source: nil, units: kind == 7 ? .pixel : .line,
-                                wheelCount: 2, wheel1: Int32(b), wheel2: Int32(a), wheel3: 0) {
-                ev.post(tap: .cghidEventTap)
-            }
-        case 8: // a trackpad's scroll in points with its gesture's phases (§3.8 kind 8)
-            let scroll = PhasedScroll(a: Int32(truncatingIfNeeded: a), b: Int32(truncatingIfNeeded: b))
-            phasedScrolls.post(scroll) { $0.post(tap: .cghidEventTap) }
-        case 5, 6: // key down / up
-            // A down for a key already down is the Viewer's key repeat: mark it
-            // one, as a keyboard's repeats are (and Screen Sharing's), so apps
-            // and VMs don't read it as a fresh press.
-            let repeated = kind == 5 && keysDown.contains(canvasX)
-            if kind == 5 { keysDown.insert(canvasX) } else { keysDown.remove(canvasX) }
-            if let ev = CGEvent(keyboardEventSource: keySource, virtualKey: CGKeyCode(canvasX),
-                                keyDown: kind == 5) {
-                if repeated { ev.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
-                // Keep the flags a key carries itself (numeric pad and
-                // function on arrows and the like), which an agent's flags
-                // may leave out; replacing them made a ← unlike a real one.
-                // Not for modifier keys (54–63): fn's own flag would keep fn
-                // held through its key-up.
-                let own = (54...63).contains(canvasX) ? []
-                    : ev.flags.intersection([.maskNumericPad, .maskSecondaryFn])
-                // And each held modifier's side, as a keyboard's events carry
-                // it: a virtual machine's view goes by those bits (⌘V reached a
-                // VM as V without them).
-                let flags = KeyModifiers.posted(UInt32(bitPattern: Int32(a)), heldKeyCodes: keysDown)
-                ev.flags = CGEventFlags(rawValue: UInt64(flags)).union(own)
-                ev.post(tap: .cghidEventTap)
-            }
-        default: break
-        }
+        inputInjector.input(kind: rawKind, x: canvasX, y: canvasY, a: a, b: b, mapping: inputMapping)
     }
 
     /// Main: agent policy changed (toggle, pause, time limit, session) —
@@ -1566,9 +1479,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// apps take at once; never splitting a surrogate pair). Newlines and
     /// tabs press Return and Tab, so forms submit and fields advance the way
     /// typing does.
-    private func injectText(_ text: String) {
+    func postText(_ text: String) {
         guard ensureAccessibility() else { return }
-        noteRemoteInputIfLocked()
+        noteRemoteInputIfLockedFromInjector()
         func press(_ code: CGKeyCode) {
             for down in [true, false] {
                 CGEvent(keyboardEventSource: keySource, virtualKey: code, keyDown: down)?.post(tap: .cghidEventTap)
@@ -1606,33 +1519,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// phased scrolls left open is ended too, so no app keeps tracking it.
     private func releaseHeldInput(because reason: String = "session ended") {
         dispatchPrecondition(condition: .onQueue(encodeQueue))
-        if phasedScrolls.endOpenGesture(through: { $0.post(tap: .cghidEventTap) }) > 0 {
-            onStatus("\(reason) mid-scroll — ended the trackpad gesture")
-        }
-        defer {
-            keysDown.removeAll()
-            mouseButtonsDown = 0
-        }
-        guard (!keysDown.isEmpty || mouseButtonsDown != 0), AXIsProcessTrusted() else { return }
-        for code in keysDown {
-            guard let ev = CGEvent(keyboardEventSource: keySource, virtualKey: CGKeyCode(code), keyDown: false) else { continue }
-            ev.flags = []
-            ev.post(tap: .cghidEventTap)
-        }
-        let at = CGEvent(source: nil)?.location ?? .zero
-        for (bit, type, button) in [(0, CGEventType.leftMouseUp, CGMouseButton.left),
-                                    (1, .rightMouseUp, .right), (2, .otherMouseUp, .center)]
-        where mouseButtonsDown & (1 << bit) != 0 {
-            post(mouse: type, at: at, button: button)
-        }
-        onStatus("\(reason) with input held — released \(keysDown.count) key(s)"
-                 + (mouseButtonsDown != 0 ? " and the mouse" : ""))
-    }
-
-    private func draggedTypeForHeldButton() -> (CGEventType, CGMouseButton) {
-        if mouseButtonsDown & 0b010 != 0 { return (.rightMouseDragged, .right) }
-        if mouseButtonsDown & 0b100 != 0 { return (.otherMouseDragged, .center) }
-        return (.leftMouseDragged, .left)
+        inputInjector.releaseAll(reason: reason, mayPost: { AXIsProcessTrusted() }, pointer: {
+            let at = CGEvent(source: nil)?.location ?? .zero
+            return (Double(at.x), Double(at.y))
+        })
     }
 
     private func post(mouse type: CGEventType, at pt: CGPoint,
@@ -2153,13 +2043,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// encodeQueue. Puts the pointer at `point` (global points) after a display pick: a drag
     /// if the viewer holds a button, so a drag can carry a window to the other display.
     private func placePointer(at point: CGPoint) {
-        guard AXIsProcessTrusted() else { return }
-        if mouseButtonsDown != 0 {
-            let (type, button) = draggedTypeForHeldButton()
-            post(mouse: type, at: point, button: button, clickState: heldClickState)
-        } else {
-            post(mouse: .mouseMoved, at: point, button: .left)
-        }
+        inputInjector.placePointer(x: Double(point.x), y: Double(point.y), mayPost: { AXIsProcessTrusted() })
     }
 
     /// Main thread. DISPLAY_LIST: every display capture can see but the Host's own virtual
@@ -3526,7 +3410,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 return
             }
             self.agentAudit.log("\(self.agentTag) typed \(text.count) characters")
-            self.injectText(text)
+            self.inputInjector.text(text)
         }
         engine.onAgentState = { [weak self, weak engine] active, rawLabel in
             guard let self else { return }
@@ -4637,14 +4521,19 @@ extension HostController: HostControls {
         }
     }
 
+    /// `noteRemoteInputIfLocked` from a post (the injector's queue, or `encodeQueue` inline).
+    private func noteRemoteInputIfLockedFromInjector() {
+        if inputQueue == nil {
+            noteRemoteInputIfLocked()
+        } else {
+            encodeQueue.async { [weak self] in self?.noteRemoteInputIfLocked() }
+        }
+    }
+
     func injectSyntheticRelease(kind: UInt8, x: Int32, y: Int32, a: Int32, b: Int32) {
         dispatchPrecondition(condition: .onQueue(encodeQueue))
-        let k = kind & InputFlags.kindMask
-        let held = (k == 3 && (0...2).contains(b) && mouseButtonsDown & (1 << Int(b)) != 0)
-            || (k == 6 && keysDown.contains(Int(x)))
-            || (k == 8 && phasedScrolls.gesture.ends(PhasedScroll(a: a, b: b))) // an open trackpad gesture's end
-        guard held else { return }
-        injectInput(kind: Int(k), canvasX: Int(x), canvasY: Int(y), a: Int(a), b: Int(b))
+        // Held or not is decided in its turn, after every input before it (`HostInputInjector`).
+        inputInjector.syntheticRelease(kind: kind, x: x, y: y, a: a, b: b, mapping: inputMapping)
     }
 
     // MARK: Remote paths (DESIGN §6.10, §13)
@@ -4844,5 +4733,111 @@ extension HostController: HostControls {
         let waiters = exclusionWaiters
         exclusionWaiters = []
         MainActor.assumeIsolated { for done in waiters { done(ok) } }
+    }
+}
+
+// MARK: - Input posting (Wave 10B: `HostInputInjector`'s poster)
+
+/// Quartz posting for `HostInputInjector`: on its queue, or `encodeQueue` inline (one at a time either
+/// way). The decisions — held keys and buttons, drags, repeats, modifier sides, releases — are the
+/// injector's; the policy (agents, Accessibility, the locked-screen note) and Quartz are here.
+extension HostController: HostInputPoster {
+    func admit(rawKind raw: UInt8, kind: Int, x canvasX: Int, y canvasY: Int, a: Int, b: Int,
+               release: Bool, gestureEnd: Bool) -> Bool {
+        let agentInput = raw & InputFlags.agent != 0 || agentAccess.sessionIsAgent
+        // Releasing what this session holds always goes through (a denied
+        // mouse-up would leave a button stuck down), except for a key that
+        // may only watch. A release of something it doesn't hold is input
+        // like any other: it would end the person's own drag, or lift
+        // their modifier.
+        if let denial = agentAccess.admit(agentInput: agentInput && !release) {
+            if kind != 1 { agentAudit.denied(Self.inputName(kind), denial.reason) }
+            return false
+        }
+        if agentInput, kind == 2 || kind == 4 || kind == 5 || kind == 7 || kind == 8 {
+            let phased = PhasedScroll(a: Int32(truncatingIfNeeded: a), b: Int32(truncatingIfNeeded: b))
+            let by = kind == 8 ? "\(phased.dx),\(phased.dy)" : "\(a),\(b)"
+            agentAudit.log("\(agentTag) \(Self.inputName(kind)) \(kind == 5 ? Self.auditKey(code: canvasX, flags: a) : "at \(canvasX),\(canvasY)")"
+                           + (kind == 2 ? " button \(b) count \(max(1, a))" : "") + (kind == 4 || kind == 7 || kind == 8 ? " by \(by)" : ""))
+        }
+        guard ensureAccessibility() else { return false }
+        if kind == 2 || kind == 4 || kind == 5 || kind == 7 || (kind == 8 && !gestureEnd) { noteRemoteInputIfLockedFromInjector() }
+        if !loggedFirstInject {
+            loggedFirstInject = true
+            onStatus("remote input active (first event kind \(kind))")
+        }
+        return true
+    }
+
+    /// Canvas pixels per display point (`mappingScale` for `mapping`): a full display's measured
+    /// from its current size, so a refused display-mode switch can't put clicks off.
+    func scale(for mapping: HostInputInjector.Mapping) -> Double {
+        guard !mapping.singleWindow, mapping.width > 0 else { return mapping.fallbackScale }
+        var display = CGMainDisplayID()
+        var count: UInt32 = 0
+        let probe = CGPoint(x: mapping.originX + 1, y: mapping.originY + 1)
+        if CGGetDisplaysWithPoint(probe, 1, &display, &count) != .success || count == 0 {
+            display = CGMainDisplayID()
+        }
+        let w = CGDisplayBounds(display).width
+        return w > 0 ? Double(mapping.width) / Double(w) : mapping.fallbackScale
+    }
+
+    func postMouse(_ event: HostInputInjector.MouseEvent, button: Int, x: Double, y: Double, clickState: Int64) {
+        let mouse: CGMouseButton = button == 1 ? .right : (button == 2 ? .center : .left)
+        let type: CGEventType
+        switch (event, mouse) {
+        case (.moved, _): type = .mouseMoved
+        case (.dragged, .right): type = .rightMouseDragged
+        case (.dragged, .center): type = .otherMouseDragged
+        case (.dragged, _): type = .leftMouseDragged
+        case (.down, .left): type = .leftMouseDown
+        case (.down, .right): type = .rightMouseDown
+        case (.down, _): type = .otherMouseDown
+        case (.up, .left): type = .leftMouseUp
+        case (.up, .right): type = .rightMouseUp
+        case (.up, _): type = .otherMouseUp
+        }
+        post(mouse: type, at: CGPoint(x: x, y: y), button: event == .moved ? .left : mouse, clickState: clickState)
+    }
+
+    func postScroll(pixels: Bool, wheel1: Int32, wheel2: Int32) {
+        CGEvent(scrollWheelEvent2Source: nil, units: pixels ? .pixel : .line,
+                wheelCount: 2, wheel1: wheel1, wheel2: wheel2, wheel3: 0)?.post(tap: .cghidEventTap)
+    }
+
+    func postPhasedScroll(_ scroll: PhasedScroll) -> Bool {
+        guard let event = scroll.makeCGEvent() else { return false }
+        event.post(tap: .cghidEventTap)
+        return true
+    }
+
+    func postKey(code: Int, down: Bool, repeated: Bool, modifiers: UInt32) {
+        guard let ev = CGEvent(keyboardEventSource: keySource, virtualKey: CGKeyCode(code), keyDown: down) else { return }
+        if repeated { ev.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
+        // Keep the flags a key carries itself (numeric pad and
+        // function on arrows and the like), which an agent's flags
+        // may leave out; replacing them made a ← unlike a real one.
+        // Not for modifier keys (54–63): fn's own flag would keep fn
+        // held through its key-up.
+        let own = (54...63).contains(code) ? []
+            : ev.flags.intersection([.maskNumericPad, .maskSecondaryFn])
+        // And each held modifier's side, as a keyboard's events carry
+        // it: a virtual machine's view goes by those bits (⌘V reached a
+        // VM as V without them).
+        ev.flags = CGEventFlags(rawValue: UInt64(modifiers)).union(own)
+        ev.post(tap: .cghidEventTap)
+    }
+
+    func postKeyRelease(code: Int) {
+        guard let ev = CGEvent(keyboardEventSource: keySource, virtualKey: CGKeyCode(code), keyDown: false) else { return }
+        ev.flags = []
+        ev.post(tap: .cghidEventTap)
+    }
+
+    func releasedHeldInput(keys: [Int], mouseButtons: Int, gestureEvents: Int, reason: String) {
+        if gestureEvents > 0 { onStatus("\(reason) mid-scroll — ended the trackpad gesture") }
+        guard !keys.isEmpty || mouseButtons != 0 else { return }
+        onStatus("\(reason) with input held — released \(keys.count) key(s)" + (mouseButtons != 0 ? " and the mouse" : ""))
     }
 }

@@ -3164,6 +3164,27 @@ as `send-busy-skips`, and the captures ScreenCaptureKit's latest slot
 superseded before the encode queue took them as `superseded`: both were
 `capture-drops` before.
 
+**Input injection** (Wave 10B; `GlassActShare.HostInputInjector`). The Host
+posts the Viewer's input (INPUT, TEXT_INPUT, a synthetic release, the release
+of everything at a session's end, a display pick's pointer placement) through
+one injector, which keeps what this session holds (keys, buttons, the held
+press's click count, the trackpad gesture its phased scrolls left open) and
+decides each post (a drag while a button is held, a key repeat, each held
+modifier's side, a release); the app's `HostInputPoster` holds the policy
+(agents and their audit, Accessibility, the locked-screen note) and Quartz.
+With `RuntimeToggle.hostInputInjectionQueue` (an A/B, off by default; read
+at launch) every step runs on a serial queue of its own, in the order it was
+asked from `encodeQueue`; off, inline on `encodeQueue`, as before. The
+engine still parses INPUT on `encodeQueue` (the handshake gate, §13, and
+`onFilterInput`/`onFilterInputAt`, darko-display's input lease, keep their
+arrival order there); each input carries the mapping `encodeQueue` had when
+it arrived (`Mapping`: the picture's origin and size, one window or a
+display), so a resize or a display pick before it in the control stream moves
+it and none after it does, and the display is measured on the injector's
+queue. A slow post (the window server busy) then holds no encode tick, and a
+tick (an encoder starting, VP8L) holds no post. `HostInputInjectorTests`
+drive it with a recording poster.
+
 **Engine knobs** (Host, engine queue, set per engine — a rebuilt engine
 starts with upstream's defaults, so the app re-applies them, below):
 - `lossyFirstPaintEnabled` (default true): the cold start's q90 first paint
@@ -3353,7 +3374,9 @@ conforms):
   the button, at canvas `(x, y)`, mapped and clamped as the Viewer's own
   release would be) that this session's input pressed and hasn't released,
   bypassing `onFilterInput`; anything else is a no-op, so nothing the person
-  at the Mac holds is lifted. darko-display's input lease releases the
+  at the Mac holds is lifted. (With the input queue below, it is that
+  queue's next step, and whether it holds is decided in its turn, after
+  every input asked before it.) darko-display's input lease releases the
   session's held keys and buttons once, at the last accepted pointer
   position, when a lease generation expires.
 - `attachRemotePath(_:)` (main): hands an ICE path to the listener's server

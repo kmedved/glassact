@@ -1,0 +1,218 @@
+public import Foundation
+public import GlassActWire
+import GlassActCore
+
+/// What the Host's input injection asks of the Mac (`HostInputInjector`): the Host app posts
+/// through Quartz (`CGEvent.post(tap: .cghidEventTap)`); tests record. Called on the injector's
+/// queue (or, inline, on the caller's), one at a time, in the order the inputs arrived.
+public protocol HostInputPoster: AnyObject {
+    /// Whether this input may go to the Mac (the Host's agent policy, its audit, Accessibility,
+    /// the locked-screen note). `release`: it lets go of a key, button or trackpad gesture this
+    /// session holds; `gestureEnd`: a phased scroll that only ends the open gesture.
+    func admit(rawKind: UInt8, kind: Int, x: Int, y: Int, a: Int, b: Int, release: Bool, gestureEnd: Bool) -> Bool
+    /// Canvas pixels per display point for `mapping` (the Host measures the shared display now).
+    func scale(for mapping: HostInputInjector.Mapping) -> Double
+    /// A mouse event at a global point. `button`: 0 left, 1 right, 2 other; `clickState` 0: none set.
+    func postMouse(_ event: HostInputInjector.MouseEvent, button: Int, x: Double, y: Double, clickState: Int64)
+    /// A wheel's lines (`pixels` false, INPUT kind 4) or a trackpad's points (kind 7).
+    func postScroll(pixels: Bool, wheel1: Int32, wheel2: Int32)
+    /// A trackpad's scroll with its gesture's phases (kind 8); false when Quartz couldn't make it.
+    func postPhasedScroll(_ scroll: PhasedScroll) -> Bool
+    /// A key down or up, a repeat or not, with the modifier flags `KeyModifiers.posted` gave.
+    func postKey(code: Int, down: Bool, repeated: Bool, modifiers: UInt32)
+    /// A held key let go by `releaseAll`: its up with no flags at all.
+    func postKeyRelease(code: Int)
+    /// Unicode text, typed (TEXT_INPUT).
+    func postText(_ text: String)
+    /// `releaseAll` let go of `keys` keys, `mouse` buttons and `gesture` trackpad events.
+    func releasedHeldInput(keys: [Int], mouseButtons: Int, gestureEvents: Int, reason: String)
+}
+
+/// The Host's injection of the Viewer's input into this Mac (darko-display Wave 10B, DESIGN §15
+/// "Input injection"): the keys and buttons this session holds, the trackpad gesture its phased
+/// scrolls left open, and every post, on one serial queue of its own
+/// (`RuntimeToggle.hostInputInjectionQueue`) or inline on the caller's (the engine's queue: the toggle
+/// off, as before). Each call is one step, run after every step asked before it: inputs, typed text,
+/// a synthetic release, a release of everything and a pointer placement stay in the order they
+/// arrived, and each lands at the mapping the engine's queue had when it arrived, so a resize or a
+/// display pick before an input in the control stream moves the input too, and none after it does.
+/// A slow post (the window server busy) then never holds an encode tick, nor a tick a post.
+///
+/// Confinement: `@unchecked Sendable`, every held-state field touched only by steps, which run one at
+/// a time on `queue` (or on the caller's queue inline, which must then be serial: the engine's).
+public final class HostInputInjector: @unchecked Sendable {
+    /// Where an input lands: the shared picture as the engine's queue knew it when the input arrived.
+    public struct Mapping: Sendable, Equatable {
+        /// The picture's top-left in global display points.
+        public var originX: Double
+        public var originY: Double
+        /// The picture's size in canvas pixels (0 before one).
+        public var width: Int
+        public var height: Int
+        /// One window shared, not a display: pointer input isn't kept on the picture.
+        public var singleWindow: Bool
+        /// Canvas pixels per point where the display isn't measured (one window; no picture yet).
+        public var fallbackScale: Double
+
+        public init(originX: Double, originY: Double, width: Int, height: Int, singleWindow: Bool, fallbackScale: Double) {
+            (self.originX, self.originY, self.width, self.height) = (originX, originY, width, height)
+            (self.singleWindow, self.fallbackScale) = (singleWindow, fallbackScale)
+        }
+    }
+
+    public enum MouseEvent: Sendable, Equatable {
+        case moved, down, up, dragged
+    }
+
+    /// The queue the steps run on; nil: inline, on the caller's.
+    public let queue: DispatchQueue?
+    /// Weak: the Host's poster is the controller that owns this injector.
+    private weak var poster: (any HostInputPoster)?
+
+    // Held state (steps only).
+    /// Buttons this session pressed and hasn't released: bit 0 left, 1 right, 2 other.
+    public private(set) var mouseButtonsDown = 0
+    /// Keys this session pressed and hasn't released.
+    public private(set) var keysDown: Set<Int> = []
+    /// The held press's click count: a double-click-drag selects by word.
+    public private(set) var heldClickState: Int64 = 1
+    /// The trackpad gesture this session's phased scrolls left open.
+    public private(set) var gesture = ScrollGestureState()
+
+    /// `queue` nil: every step runs inline on the caller's (serial) queue.
+    public init(queue: DispatchQueue?, poster: any HostInputPoster) {
+        self.queue = queue
+        self.poster = poster
+    }
+
+    private func step(_ work: @escaping @Sendable () -> Void) {
+        if let queue { queue.async(execute: work) } else { work() }
+    }
+
+    /// Waits for every step asked so far (inline: nothing to wait for). Not from `queue`.
+    public func drain() {
+        queue?.sync {}
+    }
+
+    /// The Viewer's INPUT (§3.5): `kind` with its flags, canvas `x`/`y` (a key's code in `x`).
+    public func input(kind rawKind: Int, x: Int, y: Int, a: Int, b: Int, mapping: Mapping) {
+        step { [self] in post(rawKind: rawKind, x: x, y: y, a: a, b: b, mapping: mapping) }
+    }
+
+    /// TEXT_INPUT, typed.
+    public func text(_ text: String) {
+        step { [self] in poster?.postText(text) }
+    }
+
+    /// A release this session's input lease makes (darko-display, `HostControls.injectSyntheticRelease`):
+    /// posted only if, when its turn comes, this session holds what it releases (a key, kind 6; a
+    /// button, kind 3; the open trackpad gesture's end, kind 8); anything else is nothing.
+    public func syntheticRelease(kind: UInt8, x: Int32, y: Int32, a: Int32, b: Int32, mapping: Mapping) {
+        step { [self] in
+            let k = kind & InputFlags.kindMask
+            let held = (k == 3 && (0...2).contains(b) && mouseButtonsDown & (1 << Int(b)) != 0)
+                || (k == 6 && keysDown.contains(Int(x)))
+                || (k == 8 && gesture.ends(PhasedScroll(a: a, b: b)))
+            guard held else { return }
+            post(rawKind: Int(k), x: Int(x), y: Int(y), a: Int(a), b: Int(b), mapping: mapping)
+        }
+    }
+
+    /// The session ended, or its key was made view only: lets go of every key and button it
+    /// holds (at the pointer's position, `at`) and ends its open trackpad gesture.
+    /// `mayPost` false (no Accessibility): forgets them without posting, as before.
+    public func releaseAll(reason: String, mayPost: @escaping @Sendable () -> Bool,
+                           pointer: @escaping @Sendable () -> (x: Double, y: Double)) {
+        step { [self] in
+            guard let poster else { return }
+            var gestureEvents = 0
+            for scroll in gesture.close() where poster.postPhasedScroll(scroll) { gestureEvents += 1 }
+            let keys = keysDown.sorted()
+            let buttons = mouseButtonsDown
+            keysDown.removeAll()
+            mouseButtonsDown = 0
+            guard (!keys.isEmpty || buttons != 0) && mayPost() else {
+                if gestureEvents > 0 { poster.releasedHeldInput(keys: [], mouseButtons: 0, gestureEvents: gestureEvents, reason: reason) }
+                return
+            }
+            for code in keys { poster.postKeyRelease(code: code) }
+            let at = pointer()
+            for bit in 0..<3 where buttons & (1 << bit) != 0 {
+                poster.postMouse(.up, button: bit, x: at.x, y: at.y, clickState: 0)
+            }
+            poster.releasedHeldInput(keys: keys, mouseButtons: buttons, gestureEvents: gestureEvents, reason: reason)
+        }
+    }
+
+    /// Puts the pointer at a global point after a display pick: a drag if this session holds a
+    /// button (so a drag can carry a window to the other display), else a move.
+    public func placePointer(x: Double, y: Double, mayPost: @escaping @Sendable () -> Bool) {
+        step { [self] in
+            guard let poster else { return }
+            guard mayPost() else { return }
+            if mouseButtonsDown != 0 {
+                poster.postMouse(.dragged, button: heldButton, x: x, y: y, clickState: heldClickState)
+            } else {
+                poster.postMouse(.moved, button: 0, x: x, y: y, clickState: 0)
+            }
+        }
+    }
+
+    /// The button a drag carries: right, else other, else left.
+    private var heldButton: Int {
+        mouseButtonsDown & 0b010 != 0 ? 1 : mouseButtonsDown & 0b100 != 0 ? 2 : 0
+    }
+
+    /// One input, decided and posted (a step).
+    private func post(rawKind: Int, x canvasX: Int, y canvasY: Int, a: Int, b: Int, mapping: Mapping) {
+        guard let poster else { return }
+        let raw = UInt8(truncatingIfNeeded: rawKind)
+        let kind = Int(raw & InputFlags.kindMask)
+        // Releasing what this session holds always goes through, except for a key that may only
+        // watch (the poster's policy). A trackpad gesture's end with no delta (Wave 8.1) lets go
+        // of a gesture this session holds open, as an up does a button.
+        let phased = PhasedScroll(a: Int32(truncatingIfNeeded: a), b: Int32(truncatingIfNeeded: b))
+        let gestureEnd = kind == 8 && gesture.ends(phased)
+        let release = (kind == 3 && mouseButtonsDown & (1 << b) != 0)
+            || (kind == 6 && keysDown.contains(canvasX)) || gestureEnd
+        guard poster.admit(rawKind: raw, kind: kind, x: canvasX, y: canvasY, a: a, b: b,
+                           release: release, gestureEnd: gestureEnd) else { return }
+        let scale = poster.scale(for: mapping)
+        // (sharing a display, the pointer stays on it: a drag past the picture's edge doesn't
+        // land on a neighbouring screen the viewer can't see)
+        let (cx, cy) = mapping.singleWindow ? (canvasX, canvasY)
+            : PointerInput.onPicture(kind: kind, x: canvasX, y: canvasY, width: mapping.width, height: mapping.height)
+        let gx = mapping.originX + Double(cx) / scale
+        let gy = mapping.originY + Double(cy) / scale
+        switch kind {
+        case 1: // move (or drag if a button is held)
+            if mouseButtonsDown != 0 {
+                poster.postMouse(.dragged, button: heldButton, x: gx, y: gy, clickState: heldClickState)
+            } else {
+                poster.postMouse(.moved, button: 0, x: gx, y: gy, clickState: 0)
+            }
+        case 2, 3: // down / up
+            let button = b == 1 ? 1 : (b == 2 ? 2 : 0)
+            let bit = 1 << b
+            if kind == 2 { mouseButtonsDown |= bit } else { mouseButtonsDown &= ~bit }
+            // The viewer's click count (0 is read as 1): a double-click is two downs/ups with click
+            // state 1 then 2 — stamped 1 every time, apps would see only single clicks.
+            let clickState = Int64(max(1, min(a, 32)))
+            if kind == 2 { heldClickState = clickState }
+            poster.postMouse(kind == 2 ? .down : .up, button: button, x: gx, y: gy, clickState: clickState)
+        case 4, 7: // scroll: 4 = lines (wheel mouse), 7 = points (trackpad)
+            poster.postScroll(pixels: kind == 7, wheel1: Int32(truncatingIfNeeded: b), wheel2: Int32(truncatingIfNeeded: a))
+        case 8: // a trackpad's scroll in points with its gesture's phases (§3.8 kind 8)
+            if poster.postPhasedScroll(phased) { gesture.note(phased) }
+        case 5, 6: // key down / up
+            // A down for a key already down is the Viewer's key repeat: marked one, as a keyboard's
+            // repeats are (and Screen Sharing's), so apps and VMs don't read it as a fresh press.
+            let repeated = kind == 5 && keysDown.contains(cx)
+            if kind == 5 { keysDown.insert(cx) } else { keysDown.remove(cx) }
+            // Each held modifier's side, as a keyboard's events carry it (`KeyModifiers.posted`).
+            let flags = KeyModifiers.posted(UInt32(bitPattern: Int32(truncatingIfNeeded: a)), heldKeyCodes: keysDown)
+            poster.postKey(code: cx, down: kind == 5, repeated: repeated, modifiers: flags)
+        default: break
+        }
+    }
+}

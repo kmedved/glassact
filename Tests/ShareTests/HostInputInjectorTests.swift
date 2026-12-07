@@ -1,0 +1,157 @@
+import Foundation
+import Testing
+import GlassActWire
+@testable import GlassActShare
+
+/// darko-display Wave 10B, input injection on a queue of its own (`HostInputInjector`,
+/// `RuntimeToggle.hostInputInjectionQueue`): every post in the order its input arrived, at the
+/// mapping the engine's queue had then, with the held keys, buttons and trackpad gesture kept on
+/// that queue; inline (the toggle off) as before, on the caller's.
+@Suite struct HostInputInjectorTests {
+    /// Records every post, optionally slowly (the window server busy).
+    final class Recorder: HostInputPoster, @unchecked Sendable {
+        let lock = NSLock()
+        var posts: [String] = []
+        var delayUS: UInt32 = 0
+        var denyKinds: Set<Int> = []
+        var postingThreads: Set<String> = []
+        private func record(_ s: String) {
+            if delayUS > 0 { usleep(delayUS) }
+            lock.withLock {
+                posts.append(s)
+                postingThreads.insert(Thread.isMainThread ? "main" : String(cString: __dispatch_queue_get_label(nil)))
+            }
+        }
+        var recorded: [String] { lock.withLock { posts } }
+        func admit(rawKind: UInt8, kind: Int, x: Int, y: Int, a: Int, b: Int, release: Bool, gestureEnd: Bool) -> Bool {
+            !denyKinds.contains(kind) || release
+        }
+        func scale(for mapping: HostInputInjector.Mapping) -> Double { mapping.fallbackScale }
+        func postMouse(_ event: HostInputInjector.MouseEvent, button: Int, x: Double, y: Double, clickState: Int64) {
+            record("mouse \(event) b\(button) \(Int(x)),\(Int(y)) c\(clickState)")
+        }
+        func postScroll(pixels: Bool, wheel1: Int32, wheel2: Int32) { record("scroll \(pixels ? "px" : "lines") \(wheel1),\(wheel2)") }
+        func postPhasedScroll(_ scroll: PhasedScroll) -> Bool {
+            record("phased \(scroll.phase) \(scroll.momentum) \(scroll.dx),\(scroll.dy)")
+            return true
+        }
+        func postKey(code: Int, down: Bool, repeated: Bool, modifiers: UInt32) {
+            record("key \(code) \(down ? "down" : "up")\(repeated ? " repeat" : "") m\(modifiers)")
+        }
+        func postKeyRelease(code: Int) { record("release key \(code)") }
+        func postText(_ text: String) { record("text \(text)") }
+        func releasedHeldInput(keys: [Int], mouseButtons: Int, gestureEvents: Int, reason: String) {
+            record("released \(keys) m\(mouseButtons) g\(gestureEvents) \(reason)")
+        }
+    }
+
+    /// A display shared at the origin, 2 canvas pixels a point; `x` moves its origin.
+    static func mapping(x: Double = 0, width: Int = 2000) -> HostInputInjector.Mapping {
+        .init(originX: x, originY: 0, width: width, height: 1000, singleWindow: false, fallbackScale: 2)
+    }
+
+    /// From the engine's queue, a click, a drag, a resize (the mapping moves), more input and a
+    /// synthetic release, all through a poster 20 ms a post: the posts come in arrival order on the
+    /// injector's queue, each at its own arrival's mapping, while the engine's queue never waits.
+    @Test func postsInArrivalOrderAtEachArrivalsMappingWithoutHoldingTheCaller() {
+        let poster = Recorder()
+        poster.delayUS = 20_000
+        let injector = HostInputInjector(queue: DispatchQueue(label: "test.input"), poster: poster)
+        let engine = DispatchQueue(label: "test.engine")
+        var callerUS: UInt64 = 0
+        engine.sync {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            injector.input(kind: 2, x: 100, y: 100, a: 1, b: 0, mapping: Self.mapping())        // down
+            injector.input(kind: 1, x: 300, y: 100, a: 0, b: 0, mapping: Self.mapping())        // drag
+            injector.input(kind: 1, x: 300, y: 100, a: 0, b: 0, mapping: Self.mapping(x: 1000)) // after a display pick
+            injector.input(kind: 3, x: 5000, y: 100, a: 1, b: 0, mapping: Self.mapping(x: 1000)) // up, past the picture
+            injector.input(kind: 5, x: 55, y: 0, a: 0x100000, b: 0, mapping: Self.mapping())   // ⌘ down
+            injector.text("hi")
+            injector.syntheticRelease(kind: 6, x: 55, y: 0, a: 0, b: 0, mapping: Self.mapping()) // the lease lets ⌘ go
+            injector.syntheticRelease(kind: 6, x: 55, y: 0, a: 0, b: 0, mapping: Self.mapping()) // nothing held now
+            callerUS = (DispatchTime.now().uptimeNanoseconds - t0) / 1000
+        }
+        #expect(callerUS < 20_000, "the engine's queue doesn't wait for the posts (\(callerUS) µs)")
+        injector.drain()
+        #expect(poster.recorded == [
+            "mouse down b0 50,50 c1",
+            "mouse dragged b0 150,50 c1",
+            "mouse dragged b0 1150,50 c1",
+            "mouse up b0 1999,50 c1", // (kept on the picture: x 3998 of 2000 pixels clamps to its last)
+            "key 55 down m1048584",
+            "text hi",
+            "key 55 up m0",
+        ])
+        #expect(poster.lock.withLock { poster.postingThreads } == ["test.input"])
+        #expect(injector.keysDown.isEmpty && injector.mouseButtonsDown == 0)
+    }
+
+    /// Inline (the toggle off): each post happens before the call returns, on the caller's queue.
+    @Test func inlineEveryPostIsDoneBeforeTheCallReturns() {
+        let poster = Recorder()
+        let injector = HostInputInjector(queue: nil, poster: poster)
+        injector.input(kind: 2, x: 10, y: 10, a: 2, b: 1, mapping: Self.mapping())
+        #expect(poster.recorded == ["mouse down b1 5,5 c2"])
+        injector.input(kind: 1, x: 20, y: 10, a: 0, b: 0, mapping: Self.mapping())
+        #expect(poster.recorded.last == "mouse dragged b1 10,5 c2", "a held right button drags")
+        injector.input(kind: 3, x: 20, y: 10, a: 2, b: 1, mapping: Self.mapping())
+        injector.input(kind: 1, x: 30, y: 10, a: 0, b: 0, mapping: Self.mapping())
+        #expect(poster.recorded.last == "mouse moved b0 15,5 c0")
+        injector.input(kind: 5, x: 0, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        injector.input(kind: 5, x: 0, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        #expect(poster.recorded.suffix(2) == ["key 0 down m0", "key 0 down repeat m0"], "a second down is a repeat")
+    }
+
+    /// A denied input changes nothing held; a release of what this session holds always goes.
+    @Test func aDeniedInputHoldsNothingAReleaseAlwaysGoes() {
+        let poster = Recorder()
+        let injector = HostInputInjector(queue: nil, poster: poster)
+        injector.input(kind: 5, x: 12, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        poster.denyKinds = [5, 6, 2]
+        injector.input(kind: 5, x: 13, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        injector.input(kind: 2, x: 0, y: 0, a: 1, b: 0, mapping: Self.mapping())
+        #expect(injector.keysDown == [12] && injector.mouseButtonsDown == 0, "denied: nothing held")
+        injector.input(kind: 6, x: 12, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        #expect(poster.recorded == ["key 12 down m0", "key 12 up m0"], "the release went")
+        #expect(injector.keysDown.isEmpty)
+    }
+
+    /// The session's end lets go of every held key and button at the pointer, and ends the open
+    /// trackpad gesture; without Accessibility it only forgets them.
+    @Test func releaseAllLetsGoOfEverythingHeld() {
+        let poster = Recorder()
+        let injector = HostInputInjector(queue: DispatchQueue(label: "test.input.release"), poster: poster)
+        injector.input(kind: 5, x: 56, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        injector.input(kind: 5, x: 3, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        injector.input(kind: 2, x: 0, y: 0, a: 1, b: 2, mapping: Self.mapping())
+        let began = PhasedScroll(dx: 0, dy: -3, phase: .began, momentum: .none)
+        injector.input(kind: 8, x: 0, y: 0, a: Int(began.a), b: Int(began.b), mapping: Self.mapping())
+        injector.releaseAll(reason: "session ended", mayPost: { true }, pointer: { (7, 9) })
+        injector.drain()
+        #expect(Array(poster.recorded.suffix(5)) == [
+            "phased cancelled none 0,0",
+            "release key 3",
+            "release key 56",
+            "mouse up b2 7,9 c0",
+            "released [3, 56] m4 g1 session ended",
+        ])
+        #expect(injector.keysDown.isEmpty && injector.mouseButtonsDown == 0 && !injector.gesture.isOpen)
+
+        let quiet = Recorder()
+        let other = HostInputInjector(queue: nil, poster: quiet)
+        other.input(kind: 5, x: 3, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        other.releaseAll(reason: "x", mayPost: { false }, pointer: { (0, 0) })
+        #expect(quiet.recorded == ["key 3 down m0"] && other.keysDown.isEmpty, "no Accessibility: forgotten, not posted")
+    }
+
+    /// A display pick's pointer placement drags while a button is held.
+    @Test func placingThePointerDragsWhileHeld() {
+        let poster = Recorder()
+        let injector = HostInputInjector(queue: nil, poster: poster)
+        injector.placePointer(x: 1, y: 2, mayPost: { true })
+        injector.input(kind: 2, x: 0, y: 0, a: 1, b: 0, mapping: Self.mapping())
+        injector.placePointer(x: 3, y: 4, mayPost: { true })
+        injector.placePointer(x: 5, y: 6, mayPost: { false })
+        #expect(poster.recorded == ["mouse moved b0 1,2 c0", "mouse down b0 0,0 c1", "mouse dragged b0 3,4 c1"])
+    }
+}
