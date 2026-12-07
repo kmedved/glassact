@@ -438,12 +438,41 @@ public final class KnownHosts: Sendable {
             guard parts.count == 2 else { continue }
             let fp = QUICIdentity.normalize(String(parts[1]))
             guard fp.count == 64, fp.allSatisfy(\.isHexDigit) else { continue }
-            // A key written under another spelling of an IPv6 address (before `canonicalHost`) is read
-            // back under the canonical one; the first of two spellings kept.
-            let key = Self.canonicalKey(String(parts[0]))
-            if loaded[key] == nil { loaded[key] = fp }
+            // As written: a key an older Viewer wrote under another spelling of an IPv6 address
+            // (before `canonicalHost`) stays as it is, never merged into or dropped for another.
+            loaded[String(parts[0])] = fp
         }
         entries = Mutex(loaded)
+    }
+
+    /// What this device holds for `host:port`, across every spelling of it (`canonicalHost`).
+    public enum Pin: Equatable, Sendable {
+        case none
+        case key(String)
+        /// Two spellings of one IPv6 address hold different keys (written by a Viewer from before
+        /// canonical keys). Neither is picked for another spelling: the user chooses (a key typed, a
+        /// saved key forgotten in Settings), or `remember` replaces both. Each spelling's own key
+        /// still pins a dial of exactly that spelling, as it did (`fingerprint`).
+        case conflicting([String])
+    }
+
+    public func pin(host: String, port: UInt16) -> Pin {
+        entries.withLock { Self.pin(in: $0, host: host, port: port) }
+    }
+
+    static func pin(in map: [String: String], host: String, port: UInt16) -> Pin {
+        let canonical = key(host: host, port: port)
+        var keys = Set<String>()
+        for (stored, fp) in map where canonicalKey(stored) == canonical { keys.insert(fp) }
+        if keys.count > 1 { return .conflicting(keys.sorted()) }
+        return keys.first.map(Pin.key) ?? .none
+    }
+
+    /// Whether two spellings of `host:port` hold different keys (`Pin.conflicting`): a dial of it
+    /// that has no key of its own must not trust on first use.
+    public func isConflicted(host: String, port: UInt16) -> Bool {
+        if case .conflicting = pin(host: host, port: port) { return true }
+        return false
     }
 
     public static func key(host: String, port: UInt16) -> String {
@@ -480,22 +509,42 @@ public final class KnownHosts: Sendable {
         return Self.key(host: String(key[..<colon]), port: port)
     }
 
+    /// The key pinned for `host:port` in any spelling of it (`pin`). Where two spellings hold
+    /// different keys (`Pin.conflicting`), only the key written under exactly this spelling (as
+    /// before canonical keys); nil for any other spelling (`isConflicted` says why), never one
+    /// picked by file order.
     public func fingerprint(host: String, port: UInt16) -> String? {
-        entries.withLock { $0[Self.key(host: host, port: port)] }
+        entries.withLock { map in
+            switch Self.pin(in: map, host: host, port: port) {
+            case .none: return nil
+            case .key(let fp): return fp
+            case .conflicting: return map["\(host.lowercased()):\(port)"]
+            }
+        }
     }
 
+    /// Pins `host:port` to `fingerprint` under its canonical key, replacing what any other spelling
+    /// of it held (resolving `Pin.conflicting`).
     public func remember(host: String, port: UInt16, fingerprint: String) throws {
         let fp = QUICIdentity.normalize(fingerprint)
         guard fp.count == 64, fp.allSatisfy(\.isHexDigit) else { throw QUICError.invalidFingerprint }
+        let canonical = Self.key(host: host, port: port)
         let snapshot = entries.withLock { map -> [String: String] in
-            map[Self.key(host: host, port: port)] = fp
+            map = map.filter { stored, _ in Self.canonicalKey(stored) != canonical }
+            map[canonical] = fp
             return map
         }
         try persist(snapshot)
     }
 
+    /// Forgets `host:port` in every spelling of it.
     public func forget(host: String, port: UInt16) throws {
-        try forget(key: Self.key(host: host, port: port))
+        let canonical = Self.key(host: host, port: port)
+        let snapshot = entries.withLock { map -> [String: String] in
+            map = map.filter { stored, _ in Self.canonicalKey(stored) != canonical }
+            return map
+        }
+        try persist(snapshot)
     }
 
     /// Forget by `key(host:port:)`, as listed by `all`.

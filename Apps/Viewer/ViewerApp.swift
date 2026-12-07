@@ -603,6 +603,15 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         // (remembered once a session actually comes up — see rememberHostKeyIfNew).
         let fingerprint = pinned?.fingerprint
             ?? (typed.isEmpty ? (knownHosts.fingerprint(host: host, port: port) ?? "") : typed)
+        // Other spellings of this address hold different saved keys (written
+        // by an older Viewer): never trust on first use, and never pick one.
+        if fingerprint.isEmpty, knownHosts.isConflicted(host: host, port: port) {
+            model.notice = .init(kind: .problem, text: "Different keys are saved for \(host).",
+                                 detail: "Enter its host key under Advanced, or forget the keys you don’t trust "
+                                    + "in Settings › Known Hosts.")
+            model.showAdvanced = true
+            return
+        }
         trustingOnFirstUse = fingerprint.isEmpty
         dialHost = host
         dialPort = port

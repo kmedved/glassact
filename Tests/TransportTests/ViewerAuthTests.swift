@@ -282,13 +282,51 @@ import GlassActTestSupport
         #expect(hosts.fingerprint(host: "fe80::1", port: 4433) == nil)
         #expect(KnownHosts.key(host: "Mac.Local", port: 4433) == "mac.local:4433", "a name: lower-cased, as before")
         #expect(KnownHosts.key(host: "192.168.50.89", port: 4433) == "192.168.50.89:4433")
-        // A file written under another spelling (before canonical keys) still pins it.
+        // A file written under another spelling (before canonical keys) still pins it, kept as written.
         try Data("2001:db8:0:0:0:0:0:90:4433 \(fp)\n".utf8).write(to: url)
         let reread = KnownHosts(url: url)
         #expect(reread.fingerprint(host: "2001:db8::90", port: 4433) == fp)
-        #expect(reread.all.map(\.key) == ["2001:db8::90:4433"])
+        #expect(reread.pin(host: "[2001:db8::90]", port: 4433) == .key(fp))
+        #expect(reread.all.map(\.key) == ["2001:db8:0:0:0:0:0:90:4433"])
         try reread.forget(host: "2001:0db8::90", port: 4433)
-        #expect(KnownHosts(url: url).fingerprint(host: "2001:db8::90", port: 4433) == nil)
+        #expect(KnownHosts(url: url).fingerprint(host: "2001:db8::90", port: 4433) == nil, "every spelling forgotten")
+    }
+
+    /// Two spellings of one IPv6 address holding different keys (an older Viewer's file): both kept
+    /// on disk, neither picked by file order for another spelling (`isConflicted`: no trust on first
+    /// use), each still pinning its own spelling as before; `remember` settles it for every spelling
+    /// (darko-display Wave 10B-2 re-review).
+    @Test func knownHostsNeverPickBetweenSpellingsThatDisagree() throws {
+        let fm = FileManager.default
+        let url = fm.temporaryDirectory.appendingPathComponent("glassact-known-\(UInt64.random(in: 0...UInt64.max))")
+        defer { try? fm.removeItem(at: url) }
+        let a = String(repeating: "ab", count: 32), b = String(repeating: "cd", count: 32)
+        let c = String(repeating: "ef", count: 32)
+        try Data("2001:db8::89:4433 \(a)\n2001:db8:0:0:0:0:0:89:4433 \(b)\n".utf8).write(to: url)
+        let hosts = KnownHosts(url: url)
+        #expect(hosts.pin(host: "2001:db8::89", port: 4433) == .conflicting([a, b]))
+        #expect(hosts.fingerprint(host: "2001:db8::89", port: 4433) == a, "its own spelling's key, as before")
+        #expect(hosts.fingerprint(host: "2001:db8:0:0:0:0:0:89", port: 4433) == b)
+        #expect(hosts.fingerprint(host: "2001:0db8::0089", port: 4433) == nil, "another spelling: neither")
+        #expect(hosts.isConflicted(host: "2001:0db8::0089", port: 4433))
+        #expect(!hosts.isConflicted(host: "2001:db8::90", port: 4433))
+        // Another host's change rewrites the file: both spellings are still there.
+        try hosts.remember(host: "mac.local", port: 4433, fingerprint: c)
+        let kept = KnownHosts(url: url)
+        #expect(kept.all.map(\.key) == ["2001:db8:0:0:0:0:0:89:4433", "2001:db8::89:4433", "mac.local:4433"])
+        #expect(kept.pin(host: "2001:db8::89", port: 4433) == .conflicting([a, b]))
+        // Remembering a key (a pinned dial, a confirmed key change) settles every spelling.
+        try kept.remember(host: "[2001:DB8::89]", port: 4433, fingerprint: c)
+        let settled = KnownHosts(url: url)
+        #expect(settled.all.map(\.key) == ["2001:db8::89:4433", "mac.local:4433"])
+        for spelling in ["2001:db8::89", "2001:db8:0:0:0:0:0:89", "2001:0db8::0089"] {
+            #expect(settled.fingerprint(host: spelling, port: 4433) == c, "\(spelling)")
+        }
+        // Spellings that agree aren't a conflict.
+        try Data("2001:db8::7:4433 \(a)\n2001:db8:0:0:0:0:0:7:4433 \(a)\n".utf8).write(to: url)
+        let agreeing = KnownHosts(url: url)
+        #expect(agreeing.pin(host: "2001:0db8::7", port: 4433) == .key(a))
+        #expect(agreeing.fingerprint(host: "2001:0db8::7", port: 4433) == a)
     }
 
     /// Trust on first use: no pin → the dial succeeds and reports the key the
