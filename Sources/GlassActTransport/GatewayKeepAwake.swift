@@ -3,6 +3,7 @@ public import Network
 import GlassActSync
 #if os(macOS)
 import IOKit.ps
+import notify
 #endif
 
 // MARK: - Gateway keep-awake (darko-display Wave 6A-1, an A/B behind toggles)
@@ -125,6 +126,18 @@ public struct KeepAwakePolicy: Sendable, Equatable {
             && lastActivityUS != 0 && KeepAwakePolicy.elapsed(since: lastActivityUS, nowUS: nowUS) < idleTimeoutUS
     }
 
+    /// Off for the battery alone (Wave 10B-2 review): plugged in, it would run on the next
+    /// activity. The keep-awake keeps asking the power source meanwhile, so plugging a laptop
+    /// back in resumes it for the live session; off for anything else as well, there's nothing
+    /// to wait for.
+    public func waitsForPower(nowUS: UInt64, path: KeepAwakePath) -> Bool {
+        guard onBattery else { return false }
+        var plugged = self
+        plugged.onBattery = false
+        plugged.lastActivityUS = max(nowUS, 1)
+        return plugged.armed(nowUS: nowUS, path: path)
+    }
+
     /// `nowUS - thenUS`, 0 when `thenUS` is later: a stamp another thread stored after `nowUS` was read.
     @inline(__always)
     public static func elapsed(since thenUS: UInt64, nowUS: UInt64) -> UInt64 {
@@ -155,6 +168,8 @@ public final class GatewayKeepAwake: @unchecked Sendable {
         /// Sockets built (one per eligible path or gateway change).
         public var sockets = 0
         public var armed = false
+        /// Off for the battery alone, asking the power source again (`KeepAwakePolicy.waitsForPower`).
+        public var waitingForPower = false
         public var eligible = false
         public var gateway = ""
     }
@@ -175,6 +190,13 @@ public final class GatewayKeepAwake: @unchecked Sendable {
     private var routeDead = false
     private var lastBatteryCheckUS: UInt64 = 0
     private let onBatteryPower: @Sendable () -> Bool
+    /// While it waits for power: the power source asked again this often (wall time).
+    private let powerRecheckUS: UInt64
+    private var powerTimer: (any DispatchSourceTimer)?
+    #if os(macOS)
+    /// The system's power-source notification (`kIOPSNotifyPowerSource`), while `start`ed.
+    private var powerNotifyToken: Int32 = NOTIFY_TOKEN_INVALID
+    #endif
     private var stats = Stats()
     private let activityUS = Atomic<UInt64>(0)
     /// Set while it's idle-asleep: the next activity hops to the queue to wake it.
@@ -187,17 +209,23 @@ public final class GatewayKeepAwake: @unchecked Sendable {
     ///   `batteryCheckIntervalUS` while it's being evaluated, for either role (Wave 10B-2: a Viewer
     ///   laptop unplugged doesn't run a 10 ms timer either). The Mac's power source by default;
     ///   never on battery elsewhere, as before.
-    /// - `port`, `monitorsPath`, `clock`, `onBattery`: tests (a loopback "gateway", an injected
-    ///   path, a fake power source).
+    ///   Off for the battery alone, it doesn't wait for some other event to ask again (Wave 10B-2
+    ///   review): the system's power-source notification asks at once (macOS, while `start`ed,
+    ///   with `monitorsPath`), and it asks every `powerRecheckUS` meanwhile in any case, so a
+    ///   laptop plugged back in resumes it for the live session.
+    /// - `port`, `monitorsPath`, `clock`, `onBattery`, `powerRecheckUS`: tests (a loopback
+    ///   "gateway", an injected path, a fake power source, a quicker recheck).
     public init(role: Role, enabled: Bool, lastTrafficUS: (@Sendable () -> UInt64)? = nil,
                 port: UInt16 = GatewayKeepAwake.discardPort, monitorsPath: Bool = true,
                 clock: @escaping @Sendable () -> UInt64 = { MonotonicClock.nowUS },
-                onBattery: @escaping @Sendable () -> Bool = GatewayKeepAwake.systemOnBattery) {
+                onBattery: @escaping @Sendable () -> Bool = GatewayKeepAwake.systemOnBattery,
+                powerRecheckUS: UInt64 = GatewayKeepAwake.batteryCheckIntervalUS) {
         self.role = role
         self.port = port
         self.lastTrafficUS = lastTrafficUS
         self.clock = clock
         self.onBatteryPower = onBattery
+        self.powerRecheckUS = max(powerRecheckUS, 1_000)
         self.monitors = monitorsPath
         queue = DispatchQueue(label: "glassact.keepawake", qos: .userInteractive)
         policy = KeepAwakePolicy(idleTimeoutUS: role == .host ? KeepAwakePolicy.hostIdleTimeoutUS
@@ -208,10 +236,14 @@ public final class GatewayKeepAwake: @unchecked Sendable {
     deinit {
         monitor?.cancel()
         timer?.cancel()
+        powerTimer?.cancel()
+        #if os(macOS)
+        if powerNotifyToken != NOTIFY_TOKEN_INVALID { notify_cancel(powerNotifyToken) }
+        #endif
         if fd >= 0 { close(fd) }
     }
 
-    /// Starts watching the path (nothing is sent until the policy arms it).
+    /// Starts watching the path, and the power source (nothing is sent until the policy arms it).
     public func start() {
         queue.async { [self] in
             guard policy.enabled, monitor == nil, monitors else { return }
@@ -219,6 +251,16 @@ public final class GatewayKeepAwake: @unchecked Sendable {
             m.pathUpdateHandler = { [weak self] p in self?.apply(path: KeepAwakePath(p)) }
             m.start(queue: queue)
             monitor = m
+            #if os(macOS)
+            // Plugged in or unplugged: asked again at once, not at the next check.
+            var token: Int32 = NOTIFY_TOKEN_INVALID
+            if powerNotifyToken == NOTIFY_TOKEN_INVALID,
+               notify_register_dispatch(kIOPSNotifyPowerSource, &token, queue, { [weak self] _ in
+                   self?.recheckPower()
+               }) == UInt32(NOTIFY_STATUS_OK) {
+                powerNotifyToken = token
+            }
+            #endif
         }
     }
 
@@ -227,6 +269,12 @@ public final class GatewayKeepAwake: @unchecked Sendable {
         queue.async { [self] in
             monitor?.cancel()
             monitor = nil
+            #if os(macOS)
+            if powerNotifyToken != NOTIFY_TOKEN_INVALID {
+                notify_cancel(powerNotifyToken)
+                powerNotifyToken = NOTIFY_TOKEN_INVALID
+            }
+            #endif
             policy.sessionLive = false
             reevaluate()
         }
@@ -281,16 +329,41 @@ public final class GatewayKeepAwake: @unchecked Sendable {
         }
     }
 
-    private func reevaluate() {
+    /// The power source may have changed (its notification, or the recheck while it waits for
+    /// power): asked now, whatever the check interval.
+    private func recheckPower() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        reevaluate(askingPower: true)
+    }
+
+    private func reevaluate(askingPower: Bool = false) {
         let now = clock()
         policy.lastActivityUS = activityUS.load(ordering: .relaxed)
         // Both roles (Wave 10B-2): an AC-powered Viewer may keep its radio awake, an unplugged one doesn't.
-        if lastBatteryCheckUS == 0
+        if askingPower || lastBatteryCheckUS == 0
             || KeepAwakePolicy.elapsed(since: lastBatteryCheckUS, nowUS: now) >= Self.batteryCheckIntervalUS {
             lastBatteryCheckUS = max(now, 1)
             policy.onBattery = onBatteryPower()
         }
         let armed = policy.armed(nowUS: now, path: path) && !routeDead
+        // Off for the battery alone: nothing else would ask the power source again (no timer
+        // ticks, and activity doesn't hop here), so a slow recheck does until that changes.
+        let waitingForPower = !routeDead && policy.waitsForPower(nowUS: now, path: path)
+        stats.waitingForPower = waitingForPower
+        if waitingForPower {
+            if powerTimer == nil {
+                let t = DispatchSource.makeTimerSource(queue: queue)
+                let interval = Int(powerRecheckUS)
+                t.schedule(deadline: .now() + .microseconds(interval), repeating: .microseconds(interval),
+                           leeway: .microseconds(interval / 10))
+                t.setEventHandler { [weak self] in self?.recheckPower() }
+                t.resume()
+                powerTimer = t
+            }
+        } else {
+            powerTimer?.cancel()
+            powerTimer = nil
+        }
         stats.eligible = path.eligible
         stats.gateway = path.gateway?.description ?? ""
         // Asleep for want of activity alone (fresh activity would arm it):

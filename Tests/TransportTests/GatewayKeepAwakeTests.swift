@@ -55,6 +55,31 @@ import GlassActSync
         }
     }
 
+    /// Wave 10B-2 review: off for the battery alone, it waits for power (asking the power source
+    /// again); off for anything else as well, there's nothing to wait for. Activity needn't be
+    /// fresh: plugged back in, the next activity arms it.
+    @Test func onlyTheBatteryHoldingItOffWaitsForPower() {
+        var p = KeepAwakePolicy(idleTimeoutUS: KeepAwakePolicy.viewerIdleTimeoutUS)
+        let path = wifi()
+        p.enabled = true
+        p.sessionLive = true
+        p.lastActivityUS = 1_000_000
+        #expect(!p.waitsForPower(nowUS: 1_000_000, path: path), "on AC: armed, nothing to wait for")
+        p.onBattery = true
+        #expect(p.waitsForPower(nowUS: 1_000_000, path: path))
+        #expect(p.waitsForPower(nowUS: 100_000_000, path: path), "idle as well: still the battery's")
+        var noActivity = p
+        noActivity.lastActivityUS = 0
+        #expect(noActivity.waitsForPower(nowUS: 1_000_000, path: path))
+        #expect(!p.waitsForPower(nowUS: 1_000_000, path: .none), "an ineligible path too")
+        for change: (inout KeepAwakePolicy) -> Void in [{ $0.enabled = false }, { $0.sessionLive = false },
+                                                        { $0.paused = true }, { $0.foreground = false }] {
+            var q = p
+            change(&q)
+            #expect(!q.waitsForPower(nowUS: 1_000_000, path: path))
+        }
+    }
+
     /// Activity stamped by another thread after the clock was read (`noteActivity` racing `reevaluate`
     /// or the timer) is fresh: a wrapping `now - stamp` read it as ~2^64 µs old and put the keep-awake
     /// to sleep on fresh activity.
@@ -207,5 +232,48 @@ import GlassActSync
         #expect(receiver.drain().isEmpty, "stopped on battery")
         #expect(!keep.currentStats.armed)
         keep.stop()
+    }
+
+    /// Wave 10B-2 review: a live session on a laptop unplugged and plugged back in. Off for the
+    /// battery alone, it asks the power source again (every `powerRecheckUS` here; the system's
+    /// power-source notification asks at once in the app) and resumes with nothing else
+    /// happening: no activity, no setter, the clock still. It stops asking once it's on, and
+    /// once the session ends.
+    @Test(arguments: [GatewayKeepAwake.Role.viewer, .host])
+    func pluggedBackInItResumesForTheLiveSession(role: GatewayKeepAwake.Role) {
+        let receiver = Receiver()
+        let now = Atomic<UInt64>(5_000_000)
+        let battery = Atomic<Bool>(true)
+        let keep = GatewayKeepAwake(role: role, enabled: true, port: receiver.port, monitorsPath: false,
+                                    clock: { now.load(ordering: .relaxed) },
+                                    onBattery: { battery.load(ordering: .relaxed) }, powerRecheckUS: 20_000)
+        keep.injectPath(loopback())
+        keep.setSessionLive(true)
+        keep.noteActivity()
+        usleep(100_000)
+        #expect(receiver.drain().isEmpty, "unplugged: nothing sent")
+        let unplugged = keep.currentStats
+        #expect(!unplugged.armed && unplugged.waitingForPower, "off for the battery alone: it keeps asking")
+
+        battery.store(false, ordering: .relaxed) // plugged back in, and nothing else
+        usleep(150_000)
+        let plugged = keep.currentStats
+        #expect(plugged.armed, "resumed")
+        #expect(!plugged.waitingForPower, "on: nothing to wait for")
+        #expect(receiver.drain().count >= 3, "sending again")
+
+        battery.store(true, ordering: .relaxed)
+        now.store(now.load(ordering: .relaxed) + GatewayKeepAwake.batteryCheckIntervalUS, ordering: .relaxed)
+        keep.noteActivity()
+        usleep(60_000) // the next tick asks the power source: unplugged again
+        #expect(keep.currentStats.waitingForPower)
+        keep.stop()
+        usleep(30_000)
+        let stopped = keep.currentStats
+        #expect(!stopped.armed && !stopped.waitingForPower, "the session ended: nothing to wait for")
+        battery.store(false, ordering: .relaxed)
+        _ = receiver.drain()
+        usleep(100_000)
+        #expect(receiver.drain().isEmpty && !keep.currentStats.armed, "no session, plugged in: still off")
     }
 }
