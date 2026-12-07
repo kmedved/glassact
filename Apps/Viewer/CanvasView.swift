@@ -514,24 +514,24 @@ final class CanvasView: NSView {
     override func mouseExited(with event: NSEvent)       { lastMouseView = nil }
 
     // Fractional scroll carried to the next event (a slow trackpad swipe
-    // is mostly sub-point deltas; rounding each alone drops them).
-    private var scrollRemainderX: CGFloat = 0
-    private var scrollRemainderY: CGFloat = 0
+    // is mostly sub-point deltas; rounding each alone drops them), and with
+    // phases the gesture sent so far.
+    private var scrollForwarder = ScrollForwarder()
 
     /// Precise devices (trackpad, Magic Mouse) report points → input kind 7
     /// (host posts pixel units); a wheel mouse reports lines → kind 4. Sent
-    /// as lines, a trackpad swipe would scroll ~10× too far.
+    /// as lines, a trackpad swipe would scroll ~10× too far. With
+    /// `RuntimeToggle.viewerScrollPhases` and a Host that takes them, a
+    /// precise device's go as kind 8, with the gesture's phases and momentum
+    /// (`ScrollForwarder`).
     override func scrollWheel(with event: NSEvent) {
-        guard let (cx, cy) = canvasPoint(event) else { return }
-        scrollRemainderX += event.scrollingDeltaX
-        scrollRemainderY += event.scrollingDeltaY
-        let dx = scrollRemainderX.rounded(.towardZero)
-        let dy = scrollRemainderY.rounded(.towardZero)
-        scrollRemainderX -= dx
-        scrollRemainderY -= dy
-        guard dx != 0 || dy != 0 else { return }
-        controller.sendInput(kind: event.hasPreciseScrollingDeltas ? 7 : 4,
-                             x: cx, y: cy, a: Int(dx), b: Int(dy))
+        let point = canvasPoint(event).map { (x: $0.0, y: $0.1) }
+        guard let input = scrollForwarder.scroll(
+            at: point, deltaX: Double(event.scrollingDeltaX), deltaY: Double(event.scrollingDeltaY),
+            precise: event.hasPreciseScrollingDeltas, phase: event.phase.rawValue,
+            momentumPhase: event.momentumPhase.rawValue, phased: controller.sendsScrollPhases)
+        else { return }
+        controller.sendInput(kind: input.kind, x: input.x, y: input.y, a: input.a, b: input.b)
     }
 
     /// Key equivalents (⌘C, ⌘Q…) belong to the remote Mac while this view

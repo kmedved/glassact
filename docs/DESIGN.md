@@ -373,12 +373,17 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 12 | hostDisplaySize | the viewer shows the shared display's size: a host sends it HOST_DISPLAY (§3.5). Only the viewer's bit matters |
 | 25 | videoArrivalReports | darko-display (§15, Wave 7.2): the host asks for VIDEO_ARRIVAL, and the viewer sends it to a host whose HELLO carries the bit (§4.9 forward one-way delay). Both sides advertise it |
 | 26 | videoHEVC444 | darko-display fork (§15, Wave 7.5): HEVC regions may be Main 4:4:4 (codec 1, the same VIDEO_START and frames; the parameter sets say 4:4:4). A Viewer advertises it only when opted in and it decodes 4:4:4 in hardware; a Host, when opted in. With both, a region forms 4:4:4 when the link has proven the headroom (§4.6), else 4:2:0. Bits 24–28 are the fork's (24 darko-display's own) |
+| 27 | scrollPhases | fork bit (§15): the host posts INPUT kind 8, a trackpad scroll with its gesture's phases. Only the host's bit matters: a viewer sends kind 8 only when the host's HELLO carries it, kind 7 otherwise |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
 **Enums:**
 - **INPUT kinds** (low 7 bits): 1 move, 2 down / 3 up (a = clicks, b = button),
   4 scroll in lines / 7 scroll in points (a = dx, b = dy), 5 keyDown / 6 keyUp
-  (a = CGKeyCode, b = CGEventFlags).
+  (a = CGKeyCode, b = CGEventFlags), 8 scroll in points with its gesture's
+  phases (fork, §15; only to a host with caps bit 27): a = dx i16, dy i16; b =
+  phase u8 (0 none, 1 began, 2 changed, 3 ended, 4 cancelled, 5 may begin,
+  6 stationary), momentum u8 (0 none, 1 began, 2 changed, 3 ended,
+  4 cancelled), 16 reserved bits (0). Unknown phase values read as none.
   - Flag `0x80` marks agent-generated input, which the host runs through agent
     policy (§14).
   - Sharing a display, the host clamps a move's or click's x and y to the
@@ -2499,6 +2504,33 @@ windows with less work.
   `VideoRegionEncoder.setChroma444` / `chroma444Active` default to no-op /
   false, so a wrapping encoder (`HostSessionExtension.wrapEncoder`) must
   forward them, or its regions stay 4:2:0.
+- Trackpad scroll phases (Wave 8.1): caps bit 27 (`WireCaps.scrollPhases`)
+  and INPUT kind 8 (`PhasedScroll`, §3.8), a precise scroll with the
+  gesture's `NSEvent.phase` and `momentumPhase` packed into INPUT's fixed 13
+  bytes, so it passes every `(kind, x, y, a, b)` hook below unchanged. The
+  Host app always advertises the bit (decoding is harmless: only a viewer
+  that opts in sends kind 8) and posts kind 8 as kind 7's pixel scroll with
+  `scrollWheelEventIsContinuous` 1 and Quartz's scroll and momentum phases
+  (`PhasedScroll.makeCGEvent`: stationary posts as changed, a momentum
+  cancel as its end). `PhasedScrollPoster` keeps the gesture its posts left
+  open; `releaseHeldInput` (the session ended, or its key was made view
+  only) ends it, the fingers' gesture cancelled and the momentum ended, so
+  no app keeps tracking a gesture whose end never came. The engine counts a
+  kind 8 that scrolls toward input → update latency, as kind 7.
+  The Viewer sends kind 8 only with `RuntimeToggle.viewerScrollPhases`
+  (`glassact.viewer.scrollPhases` / `GLASSACT_VIEWER_SCROLL_PHASES`, off by
+  default, read as each session starts running) and the host's bit
+  (`ViewerController.sendsScrollPhases`); otherwise its scrolling is kind
+  4/7 exactly as before. `ScrollForwarder` (the Mac Viewer's `scrollWheel`)
+  maps the AppKit phases, sends every start and end of a gesture or its
+  momentum even without a delta (may begin, began, ended, cancelled;
+  changed or stationary only with a whole point), starts the carried
+  sub-point fraction over at each start and drops it at each end, and keeps
+  an open gesture's events, at the last position, after the pointer leaves
+  the picture, so the Host sees it end. A wheel's lines stay kind 4.
+  darko-display's input lease (`onPrepareInput`, below) sees kind 8 as a
+  scroll, not a release: a paused lease may drop a gesture's end, which the
+  next gesture or the session's end then closes.
 
 **Handshake order.** `ViewerEngine.onHello` fires on every HELLO, with its
 caps, before the engine answers: a DARKO_EXT sent from it reaches the host

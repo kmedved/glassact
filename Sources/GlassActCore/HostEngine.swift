@@ -1294,6 +1294,9 @@ public final class HostEngine: @unchecked Sendable {
                 // Downs, scrolls and key-downs are what change the screen.
                 switch kind & 0x7F {
                 case 2, 4, 5, 7: noteInputArrived(nowUS: nowUS)
+                // A phased scroll (§3.8 kind 8) only when it scrolls: a phase boundary
+                // without a delta may change nothing on screen.
+                case PhasedScroll.kind where PhasedScroll(a: a, b: b).movesContent: noteInputArrived(nowUS: nowUS)
                 default: break
                 }
                 onInput?(Int(kind), Int(x), Int(y), Int(a), Int(b))

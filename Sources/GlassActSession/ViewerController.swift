@@ -370,6 +370,10 @@ public final class ViewerController: @unchecked Sendable {
         didSet { if singleWindow != oldValue { noteGeometryRequest(displayPicker.geometryMode) } }
     }
     private var sessionRunning = false
+    /// Main thread: this session sends a trackpad's scrolls with their phases (INPUT kind 8,
+    /// `ScrollForwarder`): `RuntimeToggle.viewerScrollPhases` was on as it started running and
+    /// the Host's HELLO carries `WireCaps.scrollPhases`. False otherwise, and between sessions.
+    public private(set) var sendsScrollPhases = false
     /// Main thread: the host ended the session on purpose (shared window
     /// closed) — show why, don't redial.
     public var onHostEndedSession: ((String) -> Void)?
@@ -605,6 +609,7 @@ public final class ViewerController: @unchecked Sendable {
             DispatchQueue.main.async { [weak self] in // nothing to pick until the next session's list
                 guard let self else { return }
                 self.sessionRunning = false
+                self.sendsScrollPhases = false
                 self.displayPicker.sessionEnded()
                 self.onDisplayPickerChanged?()
                 self.inputProbe?.stop()
@@ -650,6 +655,12 @@ public final class ViewerController: @unchecked Sendable {
         session.onRunning = { [weak self] caps in
             guard let self else { return }
             self.sessionRunning = true
+            let scrollPhasesOn = RuntimeToggle.viewerScrollPhases.isOn
+            self.sendsScrollPhases = ScrollForwarder.sendsPhases(toggleOn: scrollPhasesOn, hostCaps: caps)
+            if scrollPhasesOn {
+                SessionLog.shared.write("scroll_phases", "host=\(caps & WireCaps.scrollPhases != 0 ? 1 : 0)"
+                    + " sending=\(self.sendsScrollPhases ? 1 : 0)")
+            }
             if self.displayPicker.sessionStarted(hostLists: caps & WireCaps.displayList != 0) {
                 self.session.selectDisplay(0)
             }

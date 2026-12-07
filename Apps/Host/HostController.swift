@@ -212,6 +212,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var mouseButtonsDown = 0 // bitmask (bit 0 L, 1 R, 2 other) — drag vs move
     /// Keys this session pressed and hasn't released (encode queue).
     private var keysDown: Set<Int> = []
+    /// Posts this session's phased scrolls (INPUT kind 8) and keeps the trackpad gesture they
+    /// opened and haven't ended (encode queue): ended by `releaseHeldInput`.
+    private var phasedScrolls = PhasedScrollPoster()
     /// The source of every key event the Host posts: a private one, with its
     /// own key-state table, as macOS Screen Sharing's agent posts from. The
     /// events are what a nil source gives (the keyboard type included), but
@@ -1383,12 +1386,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             if kind != 1 { agentAudit.denied(Self.inputName(kind), denial.reason) }
             return
         }
-        if agentInput, kind == 2 || kind == 4 || kind == 5 || kind == 7 {
+        if agentInput, kind == 2 || kind == 4 || kind == 5 || kind == 7 || kind == 8 {
+            let phased = PhasedScroll(a: Int32(truncatingIfNeeded: a), b: Int32(truncatingIfNeeded: b))
+            let by = kind == 8 ? "\(phased.dx),\(phased.dy)" : "\(a),\(b)"
             agentAudit.log("\(agentTag) \(Self.inputName(kind)) \(kind == 5 ? Self.auditKey(code: canvasX, flags: a) : "at \(canvasX),\(canvasY)")"
-                           + (kind == 2 ? " button \(b) count \(max(1, a))" : "") + (kind == 4 || kind == 7 ? " by \(a),\(b)" : ""))
+                           + (kind == 2 ? " button \(b) count \(max(1, a))" : "") + (kind == 4 || kind == 7 || kind == 8 ? " by \(by)" : ""))
         }
         guard ensureAccessibility() else { return }
-        if kind == 2 || kind == 4 || kind == 5 || kind == 7 { noteRemoteInputIfLocked() }
+        if kind == 2 || kind == 4 || kind == 5 || kind == 7 || kind == 8 { noteRemoteInputIfLocked() }
         if !loggedFirstInject {
             loggedFirstInject = true
             onStatus("remote input active (first event kind \(kind))")
@@ -1434,6 +1439,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                                 wheelCount: 2, wheel1: Int32(b), wheel2: Int32(a), wheel3: 0) {
                 ev.post(tap: .cghidEventTap)
             }
+        case 8: // a trackpad's scroll in points with its gesture's phases (§3.8 kind 8)
+            let scroll = PhasedScroll(a: Int32(truncatingIfNeeded: a), b: Int32(truncatingIfNeeded: b))
+            phasedScrolls.post(scroll) { $0.post(tap: .cghidEventTap) }
         case 5, 6: // key down / up
             // A down for a key already down is the Viewer's key repeat: mark it
             // one, as a keyboard's repeats are (and Screen Sharing's), so apps
@@ -1486,7 +1494,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         case 1: "move"
         case 2: "mouse down"
         case 3: "mouse up"
-        case 4, 7: "scroll"
+        case 4, 7, 8: "scroll"
         case 5: "key down"
         case 6: "key up"
         default: "input \(kind)"
@@ -1544,9 +1552,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// Encode queue. The session ended (a dropped connection never sends the
     /// ups), or its key was made view only (its ups are refused): let go of
     /// every key and button it still held, so nothing, a ⌘ above all, stays
-    /// down for the person here or the next session.
+    /// down for the person here or the next session. A trackpad gesture its
+    /// phased scrolls left open is ended too, so no app keeps tracking it.
     private func releaseHeldInput(because reason: String = "session ended") {
         dispatchPrecondition(condition: .onQueue(encodeQueue))
+        if phasedScrolls.endOpenGesture(through: { $0.post(tap: .cghidEventTap) }) > 0 {
+            onStatus("\(reason) mid-scroll — ended the trackpad gesture")
+        }
         defer {
             keysDown.removeAll()
             mouseButtonsDown = 0
@@ -3366,6 +3378,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             | WireCaps.logUpload
             | WireCaps.agentControl | WireCaps.displayList
             | (VirtualDisplay.isAvailable ? WireCaps.virtualDisplay : 0)
+            // (always: posting kind 8 is this Host's; a viewer sends it only with its own toggle on)
+            | WireCaps.scrollPhases
         engine.rateLimit = Self.rateLimit(forMbit: bandwidthLimitMbit)
         if !video {
             onStatus("GLASSACT_TILE_ONLY: video off — lossless tiles only")

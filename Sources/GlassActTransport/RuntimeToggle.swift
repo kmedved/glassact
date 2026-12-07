@@ -86,6 +86,12 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// (`ViewerVideoDecoders.offerHEVC444`). Off by default.
     public static let viewerVideoHEVC444 = RuntimeToggle(defaultsKey: "glassact.viewer.videoHEVC444",
                                                          environmentVariable: "GLASSACT_VIEWER_VIDEO_HEVC_444")
+    /// Wave 8.1: the Viewer sends a trackpad's scroll with its gesture's phases and momentum (INPUT
+    /// kind 8, `PhasedScroll`) to a Host whose HELLO carries `WireCaps.scrollPhases`, so the Host's
+    /// apps scroll it as a gesture (elastic edges, momentum) rather than as bare pixel deltas. Off,
+    /// or to any other Host: kind 7, as before. Read as each session starts running.
+    public static let viewerScrollPhases = RuntimeToggle(defaultsKey: "glassact.viewer.scrollPhases",
+                                                         environmentVariable: "GLASSACT_VIEWER_SCROLL_PHASES")
 
     /// The Host's A/B toggles, in the order its session's `experiments` line logs them.
     public static let hostExperiments: [RuntimeToggle] = [
@@ -95,7 +101,7 @@ public struct RuntimeToggle: Sendable, Equatable {
 
     /// The Viewer's A/B toggles, in the order its session's `experiments` line logs them.
     public static let viewerExperiments: [RuntimeToggle] = [
-        viewerGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, viewerVideoHEVC444,
+        viewerGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, viewerVideoHEVC444, viewerScrollPhases,
     ]
 
     /// `key=on|off` for each of `toggles`, space-separated.
