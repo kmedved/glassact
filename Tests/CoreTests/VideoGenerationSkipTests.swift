@@ -155,10 +155,11 @@ import GlassActCodec
     /// An exact canvas, then a 64 Mbit/s path with a 1 MB buffer the stalls hold. `encoders`: the
     /// host's encoders are theirs (`GatedEncoder`), else the plain mock.
     static func session(skip: Bool, bytesPerSecond: Int = 8_000_000, seed: UInt64 = 7420,
-                        encoders: Encoders? = nil, selective: Bool = true) -> Harness {
+                        encoders: Encoders? = nil, factory: ((UInt8) -> any VideoRegionEncoder?)? = nil,
+                        selective: Bool = true) -> Harness {
         var rng = SplitMix64(seed: seed)
         let h = Harness(width: width, height: height, video: true,
-                        encoderFactory: encoders.map { e in { e.make($0) } })
+                        encoderFactory: factory ?? encoders.map { e in { e.make($0) } })
         h.host.selectiveInitialClaims = selective
         h.host.videoGenerationSkip = skip
         h.host.handoffStillUS = 200_000
@@ -746,5 +747,116 @@ import GlassActCodec
         #expect(h.host.regionChroma == (accepts ? .full : .encoderRefused))
         #expect(h.host.regionChroma.isFull == replacement.chroma444Active)
         #expect(changes == (accepts ? [] : [MockVideoEncoder.mockCodecID]), "the status line hears of a change")
+    }
+
+    // MARK: - An encoder that can't run beside its replacement (Wave 7.4B review)
+
+    /// Glass Act's AV1 (`HybridRegionEncoder`) as a skip meets it: the process's one encoder,
+    /// which each `start` takes over (`Shared.claim`), and a stream that lost it delivers nothing
+    /// (an empty frame a submit). `shares` false: each encoder has its own, as VideoToolbox's
+    /// and libaom's do.
+    final class OneEncoder {
+        let shares: Bool
+        private(set) var owner = 0
+        private var tokens = 0
+        private(set) var made: [OwnedEncoder] = []
+
+        init(shares: Bool) { self.shares = shares }
+
+        func make(_ codec: UInt8) -> OwnedEncoder {
+            let e = OwnedEncoder(codecID: codec, process: self)
+            made.append(e)
+            return e
+        }
+
+        func claim() -> Int {
+            tokens += 1
+            owner = tokens
+            return tokens
+        }
+    }
+
+    final class OwnedEncoder: VideoRegionEncoder {
+        let inner: MockVideoEncoder
+        unowned let process: OneEncoder
+        private(set) var token = 0
+        private(set) var started = false
+        private(set) var stopped = false
+        /// Frames out, and deliveries empty because a later start took the encoder.
+        private(set) var frames = 0
+        private(set) var lost = 0
+
+        init(codecID: UInt8, process: OneEncoder) {
+            inner = MockVideoEncoder(codecID: codecID)
+            self.process = process
+        }
+
+        var codecID: UInt8 { inner.codecID }
+        var supportsConcurrentReplacement: Bool { !process.shares }
+        var owns: Bool { !process.shares || process.owner == token }
+
+        func start(width: Int, height: Int, onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
+            token = process.claim()
+            started = inner.start(width: width, height: height) { [weak self] data, sync, config in
+                guard let self, self.owns else {
+                    self?.lost += 1
+                    return onFrame([], false, nil)
+                }
+                self.frames += 1
+                onFrame(data, sync, config)
+            }
+            return started
+        }
+
+        func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
+            inner.encode(bgra: bgra, forceSync: forceSync, timeUS: timeUS)
+        }
+
+        /// (As Glass Act's AV1: stopping doesn't give the encoder back to the stream it was taken from.)
+        func stop() {
+            stopped = true
+            inner.stop()
+        }
+    }
+
+    /// A region on an encoder that can't run beside its replacement (Glass Act's AV1) is never
+    /// skipped. Its replacement's start would take the encoder from the region's stream, and a
+    /// skip that then didn't happen (here a transport whose restarts are spent, as QUIC's 16 a
+    /// connection) would leave the region delivering nothing until it dissolved. With encoders
+    /// of their own (`shares` false) the same stall does ask for a replacement, the transport
+    /// refuses, and the region's stream goes on as before.
+    @Test(arguments: [true, false])
+    func aRegionOnAnEncoderThatCantRunBesideItsReplacementIsNeverSkipped(shares: Bool) {
+        var rng = SplitMix64(seed: 7433)
+        let process = OneEncoder(shares: shares)
+        let h = Self.session(skip: true, factory: { process.make($0) })
+        Self.animate(h, &rng, forUS: 1_500_000)
+        #expect(h.host.activeVideoRegionCount == 1, "setup: the strip's region")
+        guard let region = h.host.regionEncoder as? OwnedEncoder else {
+            Issue.record("setup: the region's encoder")
+            return
+        }
+        #expect(region.supportsConcurrentReplacement == !shares)
+        h.link.videoRestartsLeft = 0
+        let (made, generation, dissolved, frames) = (process.made.count, h.host.regionGeneration,
+                                                     h.host.stats.videoRegionsDissolved, region.frames)
+        let asked = Self.stallThen(h, &rng) { process.made.count > made }
+        Self.animate(h, &rng, forUS: 1_000_000)
+        if shares {
+            #expect(!asked && process.made.count == made, "no replacement made, so none started")
+            #expect(h.host.stats.videoGenerationSkipsRefused == 0)
+        } else {
+            #expect(asked, "setup: the stall's skip came due and asked for a replacement")
+            #expect(process.made.count == made + 1 && process.made.last!.started && process.made.last!.stopped,
+                    "setup: started, then stopped at the refusal")
+            #expect(h.host.stats.videoGenerationSkipsRefused == 1, "setup: the transport refused")
+        }
+        #expect(h.link.videoRestarts == 0 && h.host.stats.videoGenerationSkips == 0)
+        #expect(region.lost == 0, "the region's stream lost the encoder to a replacement")
+        #expect(region.frames > frames, "the region's stream went on after the stall")
+        #expect(h.host.regionEncoder === region && h.host.regionGeneration == generation)
+        #expect(h.host.activeVideoRegionCount == 1 && h.host.stats.videoRegionsDissolved == dissolved)
+        Self.still(h)
+        #expect(h.canvasMatchesFrame())
     }
 }

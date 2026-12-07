@@ -225,15 +225,19 @@ public final class InProcLink: @unchecked Sendable {
     private(set) var videoInFlightToBBytes = 0
     /// Host video stream restarts (`InProcTransport.restartVideoStream`).
     public private(set) var videoRestarts = 0
+    /// Restarts still allowed (`restartVideo`); nil: any number. QUICTransport allows
+    /// `maxVideoStreamRestarts` a connection and then refuses.
+    public var videoRestartsLeft: Int?
 
     /// The host abandons its video stream (`InProcTransport.restartVideoStream`), as
     /// QUICTransport's restart resets it: video still waiting for the bottleneck or on its way
     /// is gone, and the viewer is told (`onVideoReset`) at the latency the video channel has,
     /// ahead of anything sent after. Sends from now on don't queue behind the old stream's
     /// deliveries (the bottleneck still holds whatever had entered it). Not while severed or
-    /// silenced.
+    /// silenced, nor once `videoRestartsLeft` runs out.
     func restartVideo() -> Bool {
-        guard !blocked(fromA: true) else { return false }
+        guard !blocked(fromA: true), (videoRestartsLeft ?? 1) > 0 else { return false }
+        videoRestartsLeft = videoRestartsLeft.map { $0 - 1 }
         videoRestarts += 1
         pending.removeAll { $0.channel == .video && !$0.toA }
         videoInFlightToBBytes = 0

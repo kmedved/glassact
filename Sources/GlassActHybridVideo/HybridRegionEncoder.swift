@@ -141,6 +141,13 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     private var picturesSinceMargin = 0
     private var roundTripMSE: Double?
 
+    /// No: a region's `start` takes the process's one encoder over (`Shared.claim`), and the
+    /// stream it took it from delivers nothing from then on. A generation skip's replacement,
+    /// started beside the region's encoder, would leave the region without video if the skip then
+    /// didn't happen (a refused restart, a skip no longer due), so the skip leaves these regions
+    /// alone (`VideoRegionEncoder.supportsConcurrentReplacement`).
+    public var supportsConcurrentReplacement: Bool { false }
+
     /// `callbackQueue` must be the host engine's confining queue (the VideoRegionEncoder threading
     /// contract).
     public init(callbackQueue: DispatchQueue, colour: I420Converter.Colour = .bt709Full, chroma444: Bool = false) {

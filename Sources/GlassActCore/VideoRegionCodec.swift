@@ -88,6 +88,14 @@ public protocol VideoRegionEncoder: AnyObject {
     /// since each one waiting is a frame of latency. Default `HostEngine.videoMaxPendingFrames`
     /// (2); at most `HostEngine.videoPendingFramesCap`.
     var maxPendingFrames: Int { get }
+    /// Whether another encoder of this one's codec may start while this one still runs. A
+    /// generation skip's replacement starts beside the region's encoder, which goes on until the
+    /// transport restarts the stream, and goes on as before if it won't or the skip is no longer
+    /// due (`HostEngine.beginGenerationSkip`). False for an encoder whose `start` takes over what
+    /// the running one uses (Glass Act's AV1, `HybridRegionEncoder`: the process's one Metal
+    /// encoder, one stream at a time): the skip leaves its regions alone. Default true; a
+    /// wrapping encoder forwards it.
+    var supportsConcurrentReplacement: Bool { get }
     func stop()
 }
 
@@ -110,6 +118,7 @@ public extension VideoRegionEncoder {
     var chroma444Active: Bool { false }
     func setPTSGapCap(_ us: UInt64?) {}
     var maxPendingFrames: Int { HostEngine.videoMaxPendingFrames }
+    var supportsConcurrentReplacement: Bool { true }
 }
 
 /// Video regions — viewer-side per-region decoder session. Same threading contract:

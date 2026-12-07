@@ -34,6 +34,18 @@ import GlassActWire
         #expect(back.encoder(forCodec: VideoCodec.av1) is AOMRegionEncoder)
     }
 
+    /// A generation skip starts its replacement beside the region's encoder (§4.6). VideoToolbox's
+    /// and libaom's each run their own session; Glass Act's AV1 takes the process's one encoder
+    /// from the stream running on it, so its regions are never skipped.
+    @Test func onlyGlassActsAV1CantRunBesideItsReplacement() {
+        if #available(macOS 27, *) {
+            #expect(!HybridRegionEncoder(callbackQueue: Self.queue).supportsConcurrentReplacement)
+        }
+        let encoders = HostVideoEncoders(choice: .libaom, callbackQueue: Self.queue, glassActAvailable: false, libaomAvailable: true)
+        #expect(encoders.encoder(forCodec: VideoCodec.hevc)?.supportsConcurrentReplacement == true)
+        #expect(encoders.encoder(forCodec: VideoCodec.av1)?.supportsConcurrentReplacement == true)
+    }
+
     /// Glass Act's AV1 only once its kernels have compiled: before, a region takes HEVC (the
     /// engine's next codec) instead of waiting on the compile in the engine's queue.
     @Test(.enabled(if: HostVideoEncoders.glassActAvailable, "needs macOS 27 and an Apple-silicon GPU"))

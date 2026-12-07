@@ -13,9 +13,10 @@ import GlassActWire
 /// generation in place, as a codec upgrade does (`upgradeRegionCodec`): a new encoder of the
 /// same codec, the transport resets the old stream and opens a new one
 /// (`GlassActTransport.restartVideoStream`), and a VIDEO_START and a sync frame of the newest
-/// capture go first on it. No STOP and no repaint. The Viewer keeps the overlay it shows until
-/// the new generation's sync frame decodes over it, and drops whatever of the old generation
-/// still reaches it (§5).
+/// capture go first on it. No STOP and no repaint. Not for a region whose encoder can't run
+/// beside a second one (`VideoRegionEncoder.supportsConcurrentReplacement`: Glass Act's AV1).
+/// The Viewer keeps the overlay it shows until the new generation's sync frame decodes over it,
+/// and drops whatever of the old generation still reaches it (§5).
 ///
 /// The replacement encoder starts without holding the engine's queue (`VideoRegionEncoder.startAsync`:
 /// VideoToolbox makes its session on its own queue, which can take up to its 2 s start timeout), at
@@ -46,12 +47,16 @@ extension HostEngine {
     }
 
     /// Observes the stream (`VideoGenerationSkip.observe`) and judges the skip now: the engine's
-    /// offset the viewer has (`delivered`) when it's due, else nil.
+    /// offset the viewer has (`delivered`) when it's due, else nil. Never for a region whose
+    /// encoder can't run beside its replacement (`supportsConcurrentReplacement` false: Glass
+    /// Act's AV1, whose start would take the one encoder from the region's stream before the
+    /// skip is sure to happen).
     func generationSkipDue(nowUS: UInt64) -> UInt64? {
         guard videoGenerationSkip, !videoRestartRefused, let unacked = transport.videoUnackedBytes else { return nil }
         genSkip.observe(nowUS: nowUS, handed: videoHandedBytes, unsent: transport.videoBacklogBytes, unacked: unacked)
         let delivered = videoHandedBytes &- min(videoHandedBytes, UInt64(max(0, unacked)))
         guard state == .running, regionActive, regionStartSent, !contentPaused,
+              regionEncoder?.supportsConcurrentReplacement == true,
               regionStartOffset <= delivered, !regionQuietDue(nowUS: nowUS) else { return nil }
         let syncFrames = stats.videoRegionsFormed + stats.videoRefreshes + stats.videoSyncRequestSyncs
             + stats.videoCodecUpgrades + stats.videoGenerationSkips

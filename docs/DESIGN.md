@@ -828,12 +828,18 @@ first negotiated codec whose encoder starts; START carries its id.
     own queue, which can take up to its 2 s start timeout, and answers on
     the engine's; an encoder without it starts inline, as before, and a
     wrapping encoder must forward it). One at a time (`genSkipPrep`; one
-    that hasn't answered in 3 s is given up). Nothing of the skip happens
-    until it answers, and the old stream goes on meanwhile. Then the skip
-    is judged again from scratch on what the transport says now: the same
-    region, generation, rect and codec, not paused, not past its quiet
-    limit, and still due. Otherwise the new encoder is stopped and nothing
-    changes (`videoGenerationSkipsAbandoned`).
+    that hasn't answered in 3 s is given up). Never for a region whose
+    encoder can't run beside a second one
+    (`supportsConcurrentReplacement` false: Glass Act's AV1, whose start
+    takes the process's one Metal encoder from the stream running on it).
+    Its replacement would leave the region without video whenever the skip
+    then didn't happen (a refused restart, a skip no longer due). Nothing
+    of the skip happens until it answers, and the old stream goes on
+    meanwhile. Then the skip is judged again from scratch on what the
+    transport says now: the same region, generation, rect and codec, not
+    paused, not past its quiet limit, and still due. Otherwise the new
+    encoder is stopped and nothing changes
+    (`videoGenerationSkipsAbandoned`).
   - **Claims** stay as an upgrade's (`collectUpgradeClaims`), plus the tiles
     whose last REVEAL the Viewer may not have got (`revealStreamOffset` past
     what it acknowledged): gone with the old stream, they may still show its
