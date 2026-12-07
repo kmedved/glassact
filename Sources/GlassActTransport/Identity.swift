@@ -546,9 +546,10 @@ public final class KnownHosts: Sendable {
         guard fp.count == 64, fp.allSatisfy(\.isHexDigit) else { throw QUICError.invalidFingerprint }
         let canonical = Self.key(host: host, port: port)
         try entries.withLock { map in
-            map = map.filter { stored, _ in Self.canonicalKey(stored) != canonical }
-            map[canonical] = fp
-            try persist(map)
+            var next = map.filter { stored, _ in Self.canonicalKey(stored) != canonical }
+            next[canonical] = fp
+            try persist(next)
+            map = next
         }
     }
 
@@ -563,8 +564,10 @@ public final class KnownHosts: Sendable {
         guard fp.count == 64, fp.allSatisfy(\.isHexDigit) else { throw QUICError.invalidFingerprint }
         return try entries.withLock { map in
             guard Self.pin(in: map, host: host, port: port) == .none else { return false }
-            map[Self.key(host: host, port: port)] = fp
-            try persist(map)
+            var next = map
+            next[Self.key(host: host, port: port)] = fp
+            try persist(next)
+            map = next
             return true
         }
     }
@@ -573,16 +576,19 @@ public final class KnownHosts: Sendable {
     public func forget(host: String, port: UInt16) throws {
         let canonical = Self.key(host: host, port: port)
         try entries.withLock { map in
-            map = map.filter { stored, _ in Self.canonicalKey(stored) != canonical }
-            try persist(map)
+            let next = map.filter { stored, _ in Self.canonicalKey(stored) != canonical }
+            try persist(next)
+            map = next
         }
     }
 
     /// Forget by `key(host:port:)`, as listed by `all`.
     public func forget(key: String) throws {
         try entries.withLock { map in
-            map[key] = nil
-            try persist(map)
+            var next = map
+            next[key] = nil
+            try persist(next)
+            map = next
         }
     }
 
@@ -591,8 +597,10 @@ public final class KnownHosts: Sendable {
         entries.withLock { map in map.keys.sorted().map { ($0, map[$0]!) } }
     }
 
-    /// Writes the whole file; called with `entries` locked, so mutations replace the file in the
-    /// order they took the lock and none writes back a copy older than another's.
+    /// Writes the whole file (an atomic replace); called with `entries` locked, so mutations replace
+    /// the file in the order they took the lock and none writes back a copy older than another's.
+    /// Each mutation writes its new map first and takes it into memory only once the file has it: a
+    /// write that fails leaves both as they were (darko-display Wave 10B-2 sign-off).
     private func persist(_ map: [String: String]) throws {
         let text = map.keys.sorted().map { "\($0) \(map[$0]!)\n" }.joined()
         try Data(text.utf8).write(to: url, options: .atomic)

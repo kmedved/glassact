@@ -372,6 +372,28 @@ import GlassActTestSupport
         #expect(after.pin(host: "2001:db8::89", port: 4433) == .key(c))
     }
 
+    /// A write that fails changes nothing in memory either: every mutation writes its new map first
+    /// and takes it only once the file has it (darko-display Wave 10B-2 sign-off).
+    @Test func knownHostsChangeNothingWhenTheWriteFails() throws {
+        let fm = FileManager.default
+        let url = fm.temporaryDirectory.appendingPathComponent("glassact-known-\(UInt64.random(in: 0...UInt64.max))")
+        defer { try? fm.removeItem(at: url) }
+        let a = String(repeating: "ab", count: 32), b = String(repeating: "cd", count: 32)
+        try Data("mac.local:4433 \(a)\n2001:db8::89:4433 \(a)\n".utf8).write(to: url)
+        let hosts = KnownHosts(url: url)
+        // The file can't be replaced any more: a directory stands where it was.
+        try fm.removeItem(at: url)
+        try fm.createDirectory(at: url, withIntermediateDirectories: false)
+        #expect(throws: (any Error).self) { try hosts.remember(host: "mac.local", port: 4433, fingerprint: b) }
+        #expect(throws: (any Error).self) { try hosts.seed(host: "studio.local", port: 4433, fingerprint: b) }
+        #expect(throws: (any Error).self) { try hosts.forget(host: "2001:0db8::89", port: 4433) }
+        #expect(throws: (any Error).self) { try hosts.forget(key: "mac.local:4433") }
+        #expect(hosts.fingerprint(host: "mac.local", port: 4433) == a, "the key the file had")
+        #expect(hosts.pin(host: "studio.local", port: 4433) == .none)
+        #expect(hosts.fingerprint(host: "2001:db8:0:0:0:0:0:89", port: 4433) == a)
+        #expect(hosts.all.map(\.key) == ["2001:db8::89:4433", "mac.local:4433"])
+    }
+
     /// Trust on first use: no pin → the dial succeeds and reports the key the
     /// host presented, for the caller to remember.
     @Test func unpinnedDialTrustsOnFirstUseAndReportsTheKey() throws {
