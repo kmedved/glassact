@@ -1,3 +1,4 @@
+public import CoreVideo
 import Foundation
 import GlassActCodec
 
@@ -146,6 +147,38 @@ public protocol VideoRegionDecoder: AnyObject {
     func decode(_ data: [UInt8], sync: Bool,
                 onPixels: (_ pixels: UnsafeRawBufferPointer, _ bytesPerRow: Int) -> Void) -> Bool
     func stop()
+
+    // darko-display Wave 10C-2, the zero-copy GPU composite (§5 "Zero-copy GPU composite").
+
+    /// Asked before `start`, when the engine composites video on the GPU and the region qualifies
+    /// (tile-aligned, HEVC): deliver each 8-bit 4:2:0 frame as decoded — VideoToolbox's own '420v'
+    /// buffer at the stream's coded size, to `decode(_:sync:onPixels:onNativeFrame:)`'s
+    /// `onNativeFrame` — instead of BGRA at the region's size. A decoder that can't ignores it.
+    func requestNativeFrames()
+    /// Whether the session `start` made delivers native frames (after `requestNativeFrames`).
+    var deliversNativeFrames: Bool { get }
+    /// The engine gave its GPU composite up: BGRA again. A decoder that must rebuild its session
+    /// for it reports the frames until its next sync frame undecodable (so a SYNC_REQUEST).
+    func endNativeFrames()
+    /// `decode`, with native frames (`deliversNativeFrames`) going to `onNativeFrame` — unlocked,
+    /// valid for the call (the engine retains what it keeps) — and BGRA to `onPixels` as ever.
+    @discardableResult
+    func decode(_ data: [UInt8], sync: Bool,
+                onPixels: (_ pixels: UnsafeRawBufferPointer, _ bytesPerRow: Int) -> Void,
+                onNativeFrame: (_ frame: CVPixelBuffer) -> Void) -> Bool
+}
+
+/// Decoders without native frames (every one but VideoToolbox's): BGRA only.
+extension VideoRegionDecoder {
+    public func requestNativeFrames() {}
+    public var deliversNativeFrames: Bool { false }
+    public func endNativeFrames() {}
+    @discardableResult
+    public func decode(_ data: [UInt8], sync: Bool,
+                       onPixels: (_ pixels: UnsafeRawBufferPointer, _ bytesPerRow: Int) -> Void,
+                       onNativeFrame: (_ frame: CVPixelBuffer) -> Void) -> Bool {
+        decode(data, sync: sync, onPixels: onPixels)
+    }
 }
 
 /// Deterministic stand-in codec for the trace/golden rig (tests and

@@ -27,6 +27,8 @@ public enum VideoConversionPath: Int, Sendable, CaseIterable {
     case metal
     /// '420v' converted by vImage.
     case vImage
+    /// '420v' not converted at all: handed to the GPU composite as decoded (darko-display Wave 10C-2).
+    case native
 
     /// The session log's word for it.
     public var name: String {
@@ -34,6 +36,7 @@ public enum VideoConversionPath: Int, Sendable, CaseIterable {
         case .bgra: "bgra"
         case .metal: "metal"
         case .vImage: "vimage"
+        case .native: "native"
         }
     }
 }
@@ -488,31 +491,37 @@ public final class VideoConversionTelemetry: @unchecked Sendable {
         public var bgra = 0
         public var metal = 0
         public var vImage = 0
+        /// Frames handed to the GPU composite unconverted (Wave 10C-2).
+        public var native = 0
         /// The GPU conversions' waits (commit to completion), µs.
         public var gpuWaitsUS: [UInt64] = []
 
-        public init(bgra: Int = 0, metal: Int = 0, vImage: Int = 0, gpuWaitsUS: [UInt64] = []) {
+        public init(bgra: Int = 0, metal: Int = 0, vImage: Int = 0, native: Int = 0, gpuWaitsUS: [UInt64] = []) {
             self.bgra = bgra
             self.metal = metal
             self.vImage = vImage
+            self.native = native
             self.gpuWaitsUS = gpuWaitsUS
         }
 
         /// `yuv_path`: the one path frames took, `mixed`, or `none`.
         public var path: String {
-            let taken = [(bgra, VideoConversionPath.bgra), (metal, .metal), (vImage, .vImage)].filter { $0.0 > 0 }
+            let taken = [(bgra, VideoConversionPath.bgra), (metal, .metal), (vImage, .vImage), (native, .native)]
+                .filter { $0.0 > 0 }
             return taken.count == 1 ? taken[0].1.name : taken.isEmpty ? "none" : "mixed"
         }
 
-        /// `yuv_path=… yuv_metal=… yuv_vimage=… yuv_bgra=… yuv_gpu_wait_n=… _p50_ms …` for the stats line.
+        /// `yuv_path=… yuv_metal=… yuv_vimage=… yuv_bgra=… [yuv_native=…] yuv_gpu_wait_n=… _p50_ms …`
+        /// for the stats line (`yuv_native` only once a frame took the GPU composite).
         public var fields: String {
             "yuv_path=\(path) yuv_metal=\(metal) yuv_vimage=\(vImage) yuv_bgra=\(bgra) "
+                + (native > 0 ? "yuv_native=\(native) " : "")
                 + (LatencySummary(gpuWaitsUS)?.fields("yuv_gpu_wait") ?? "yuv_gpu_wait_n=0")
         }
     }
 
     private struct State {
-        var bgra = 0, metal = 0, vImage = 0
+        var bgra = 0, metal = 0, vImage = 0, native = 0
         var waits = ContiguousArray<UInt32>(repeating: 0, count: VideoConversionTelemetry.waitCapacity)
         var waitCount = 0
     }
@@ -531,6 +540,7 @@ public final class VideoConversionTelemetry: @unchecked Sendable {
                     s.waitCount += 1
                 }
             case .vImage: s.vImage += 1
+            case .native: s.native += 1
             }
         }
     }
@@ -538,8 +548,8 @@ public final class VideoConversionTelemetry: @unchecked Sendable {
     /// Everything since the last drain, and a fresh start.
     public func drain() -> Snapshot {
         state.withLock { s in
-            defer { s.bgra = 0; s.metal = 0; s.vImage = 0; s.waitCount = 0 }
-            return Snapshot(bgra: s.bgra, metal: s.metal, vImage: s.vImage,
+            defer { s.bgra = 0; s.metal = 0; s.vImage = 0; s.native = 0; s.waitCount = 0 }
+            return Snapshot(bgra: s.bgra, metal: s.metal, vImage: s.vImage, native: s.native,
                             gpuWaitsUS: s.waits[0..<s.waitCount].map { UInt64($0) })
         }
     }

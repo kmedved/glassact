@@ -1,6 +1,6 @@
 public import Foundation
 import CoreMedia
-import CoreVideo
+public import CoreVideo
 import GlassActTransport
 import GlassActWire
 import GlassActSync
@@ -641,6 +641,17 @@ public final class VTRegionDecoder: VideoRegionDecoder {
     /// AV1, and HEVC coded smaller than its region (the motion scale): the session outputs at
     /// the region's size (see `createSession`).
     private(set) var scalesToRegion = false
+    /// darko-display Wave 10C-2, the zero-copy GPU composite (`requestNativeFrames`): asked for
+    /// before `start`, and kept until `endNativeFrames`.
+    private var wantsNativeFrames = false
+    /// The session delivers native frames: '420v' at the stream's coded size (`codedWidth` ×
+    /// `codedHeight`), no width or height asked of VideoToolbox, so a reduced stream isn't scaled
+    /// up and nothing converts it; the engine's GPU composite reads its planes in place.
+    private(set) var nativeFrames = false
+    /// The stream's picture size (HEVC): its format description's, cropped to its clean aperture
+    /// (the coded size less the encoder's block padding: 3840×2160, not the 3840×2176 coded).
+    private(set) var codedWidth = 0
+    private(set) var codedHeight = 0
     /// Hardware or nothing (the 4:4:4 probe): no software fallback.
     private let requireHardware: Bool
 
@@ -701,6 +712,8 @@ public final class VTRegionDecoder: VideoRegionDecoder {
         self.width = width
         self.height = height
         scalesToRegion = codec == VideoCodec.av1
+        nativeFrames = false
+        (codedWidth, codedHeight) = (0, 0)
         wantsNativeYUV = nativeYUVOverride ?? RuntimeToggle.viewerNativeYUVDecode.isOn
         yuvConverter = nil
         didProbeMetalAvailability = false
@@ -775,6 +788,9 @@ public final class VTRegionDecoder: VideoRegionDecoder {
         // up, as it does a reduced AV1 frame. A stream at its region's size decodes as before
         // (an encoder's block padding only ever makes the coded size larger, never smaller).
         let coded = CMVideoFormatDescriptionGetDimensions(desc)
+        let picture = CMVideoFormatDescriptionGetPresentationDimensions(desc, usePixelAspectRatio: false,
+                                                                        useCleanAperture: true)
+        (codedWidth, codedHeight) = (Int(picture.width.rounded()), Int(picture.height.rounded()))
         scalesToRegion = Self.isReducedHEVC(codedWidth: Int(coded.width), codedHeight: Int(coded.height),
                                             width: width, height: height)
         return createSession(with: desc)
@@ -792,6 +808,31 @@ public final class VTRegionDecoder: VideoRegionDecoder {
     var didProbeMetalAvailability = false
 
     private func createSession(with desc: CMVideoFormatDescription) -> Bool {
+        // darko-display Wave 10C-2: native frames for the GPU composite, where asked for and the
+        // stream is 8-bit 4:2:0 HEVC no larger than its region: '420v', IOSurface-backed and
+        // Metal-compatible (the composite wraps its planes as textures), and no width or height,
+        // so VideoToolbox outputs the coded size (a reduced stream isn't scaled up here: the
+        // composite's sampler scales it). Refused, the region decodes as without.
+        if wantsNativeFrames, CMFormatDescriptionGetMediaSubType(desc) == kCMVideoCodecType_HEVC,
+           codedWidth > 0, codedHeight > 0, codedWidth <= width, codedHeight <= height,
+           codedWidth % 2 == 0, codedHeight % 2 == 0, Self.isEightBit420(desc) {
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+                kCVPixelBufferMetalCompatibilityKey: true,
+            ]
+            var s: VTDecompressionSession?
+            if VTDecompressionSessionCreate(allocator: nil, formatDescription: desc, decoderSpecification: nil,
+                                            imageBufferAttributes: attrs as CFDictionary, outputCallback: nil,
+                                            decompressionSessionOut: &s) == noErr, let s {
+                nativeFrames = true
+                decodesNativeYUV = false
+                session = s
+                return true
+            }
+            wantsNativeFrames = false
+        }
+        nativeFrames = false
         // AV1 at the region's size: VideoToolbox scales a reduced frame (coded smaller than the
         // region, with the region as its render size) up to it itself, which it otherwise outputs
         // at its coded size; its scaling scores as vImage's Lanczos (BENCHMARKS "reduced frames
@@ -865,6 +906,14 @@ public final class VTRegionDecoder: VideoRegionDecoder {
     @discardableResult
     public func decode(_ data: [UInt8], sync: Bool,
                        onPixels: (_ pixels: UnsafeRawBufferPointer, _ bytesPerRow: Int) -> Void) -> Bool {
+        decode(data, sync: sync, onPixels: onPixels, onNativeFrame: { _ in })
+    }
+
+    /// `decode`, a native frame (`nativeFrames`) going to `onNativeFrame` as VideoToolbox gave it.
+    @discardableResult
+    public func decode(_ data: [UInt8], sync: Bool,
+                       onPixels: (_ pixels: UnsafeRawBufferPointer, _ bytesPerRow: Int) -> Void,
+                       onNativeFrame: (_ frame: CVPixelBuffer) -> Void) -> Bool {
         guard let formatDescription, !data.isEmpty else { return false }
         if awaitingSync && !sync { return false }
         if session == nil, !createSession(with: formatDescription) { return false }
@@ -896,9 +945,11 @@ public final class VTRegionDecoder: VideoRegionDecoder {
             }
             return submit != noErr ? submit : result.status
         }
+        // (a native frame is the stream's coded size; anything else the region's)
+        let (outWidth, outHeight) = nativeFrames ? (codedWidth, codedHeight) : (width, height)
         guard status == noErr, let imageBuffer = result.image,
-              CVPixelBufferGetWidth(imageBuffer) == width,
-              CVPixelBufferGetHeight(imageBuffer) == height else {
+              CVPixelBufferGetWidth(imageBuffer) == outWidth,
+              CVPixelBufferGetHeight(imageBuffer) == outHeight else {
             VTDecompressionSessionInvalidate(session)
             self.session = nil
             awaitingSync = true
@@ -906,6 +957,14 @@ public final class VTRegionDecoder: VideoRegionDecoder {
             return false
         }
         awaitingSync = false
+        if nativeFrames {
+            // The GPU composite's: handed over as decoded (it retains what it keeps).
+            guard CVPixelBufferGetPixelFormatType(imageBuffer) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                  CVPixelBufferGetPlaneCount(imageBuffer) == 2 else { return false }
+            conversionTelemetry.record(.native, gpuWaitUS: 0)
+            onNativeFrame(imageBuffer)
+            return true
+        }
         if CVPixelBufferGetPixelFormatType(imageBuffer) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
             // Native 4:2:0: converted into the converter's packed BGRA (it locks the buffer only
             // for vImage; the GPU reads the planes in place).
@@ -959,6 +1018,29 @@ public final class VTRegionDecoder: VideoRegionDecoder {
         formatDescription = nil
         yuvConverter = nil
         decodesNativeYUV = false
+        nativeFrames = false
+    }
+
+    // MARK: - Native frames (darko-display Wave 10C-2)
+
+    public func requestNativeFrames() { wantsNativeFrames = true }
+
+    public var deliversNativeFrames: Bool { nativeFrames }
+
+    /// The GPU's own time on the last frame native 4:2:0 converted on the GPU, µs (0: none; the bench).
+    public var lastConversionGPUTimeUS: UInt64 { yuvConverter?.lastGPUTimeUS ?? 0 }
+
+    /// Back to the region's own BGRA (the engine's GPU composite gave up): a native session is
+    /// rebuilt as one without native frames, and like any rebuilt session it drops frames until
+    /// the next sync frame (`decode` reports them undecodable, so the engine asks for one).
+    public func endNativeFrames() {
+        wantsNativeFrames = false
+        guard nativeFrames else { return }
+        nativeFrames = false
+        if let session { VTDecompressionSessionInvalidate(session) }
+        session = nil
+        awaitingSync = true
+        if let formatDescription { _ = createSession(with: formatDescription) } // retried lazily if this fails
     }
 
     // MARK: - Native 4:2:0 (Wave 8.2)
