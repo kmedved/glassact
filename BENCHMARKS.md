@@ -199,6 +199,7 @@ the numbers and the reasoning.
 | Codec demote/promote ladder (AV1 ⇄ HEVC on CPU pressure) | removed 2026-10-13, with AV1 | quality barely moves AV1 encode speed (57–64 fps across cq) | [P6b](#p6b--av1-regions-shipped-adaptive-hevc-fallback-2026-08-05), [cq lever](#quality-vs-speed-vs-bandwidth-at-5k--the-cq-lever-is-bandwidth-not-framerate-2026-08-07) |
 | The Viewer's VideoToolbox decode to '420v' with vImage's conversion to BGRA, not '32BGRA' (`glassact.viewer.nativeYUVDecode`) | superseded by Metal below (vImage kept as warm-up fallback only) | decode + conversion + overlay copy 3.67 → 2.61 ms at 2880×1864, 7.62 → 4.97 at 5K (M5 Max); about 1 dB lower PSNR on text-like content (vImage repeats chroma), higher on gradients | [entry](#native-420-decode-videotoolbox-to-420v-vimage-to-bgra-darko-display-fork-wave-82-2026-12-06) |
 | Native 4:2:0's conversion on the GPU (a Metal kernel), not vImage, where a Metal GPU shares memory with the CPU | kept, default-on on Apple Silicon Macs (`os(macOS) && arch(arm64)`) since Wave 9c/9d (startup + runtime BGRA fallback gate; opt-in on Intel Macs and iOS/iPadOS until device-tested) | M5 Max, frames at 60 fps, decode + conversion + overlay copy: process CPU 3.87 → 0.69 ms a frame at 4K (VideoToolbox's own BGRA 0.64), 5.49 → 1.12 at 5K; wall 3.09 → 3.45 ms at 4K (BGRA 4.76), 4.58 → 4.97 at 5K; live M4 Air Build 9c (`n=5` pairs): 10,788 Metal / 0 vImage / 0 BGRA frames, 0 decode failures, `yuv_gpu_wait` p50 1.4–1.9 ms, Air Viewer CPU +1.6–1.8 pts vs BGRA (vs 61 % under vImage) | [Wave 9.2](#native-420-on-the-gpu-a-metal-kernel-not-vimage-darko-display-fork-wave-92-2026-12-07), [Wave 9c/9d](#wave-9c9d-promotion-verification-counterbalanced-wi-fi-ab-115-quic-replays-and-owd-hold-darko-display-fork-wave-9c9d-2026-12-07) |
+| The Viewer's zero-copy GPU composite: native HEVC 4:2:0 frames kept as decoded ('420v' at the coded size, no VideoToolbox conversion or upscale), one Metal pass a present into a three-surface ring (`glassact.viewer.zeroCopyGPUComposite`, Wave 10C-2) | built, **off** (A/B; live A/B next) | M5 Max, 4K full-screen video at 60 fps, a present (decode + apply + present): process CPU 3.43–4.41 → 0.43–0.54 ms at 100 %, 4.02–4.35 → 0.51–0.53 ms at 50 % coded; CPU copy 66.4 MB → 0; apply queue 6.7–7.5 → 2.7–2.9 ms (100 %), 8.2–8.4 → 1.5–1.6 ms (50 %); the pass's own GPU time 0.32 ms p50 (2.3–3.7 p95, clocked down between frames); a present allocates exactly a bare Metal submission (6 async, 4 sync) | [entry](#zero-copy-gpu-composite-native-420-frames-composited-by-one-metal-pass-a-present-darko-display-fork-wave-10c-2-ab-off-2026-12-07) |
 | Pinned full-screen video (P8) | kept, the only mode | first live run (AV1 then): 0.3–15 Mbit moving, 5–35 KB/s calm | [entry](#p8-pinned-mode--first-live-session-2026-08-07) |
 | Per-tile handoff inside a live region | kept | cursor-drag video coverage 90.1 → 41.5 % for +0.5 % bytes | [entry](#per-tile-handoff-inside-a-live-video-region-2026-10-10) |
 | Ungated record handoffs | rejected | photos 38 → 95 MB, host encode p95 5 → 20 ms | [entry](#per-tile-handoff-inside-a-live-video-region-2026-10-10) |
@@ -424,6 +425,70 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Zero-copy GPU composite: native 4:2:0 frames composited by one Metal pass a present (darko-display fork, Wave 10C-2, A/B off) (2026-12-07)
+
+Before (Wave 9c's product, `viewerNativeYUVDecode` on): every video frame is decoded by
+VideoToolbox to '420v' — scaled up to the region by VideoToolbox first when the Host coded it
+smaller (Wave 10A's motion scale) — converted to packed BGRA by a Metal kernel the apply queue
+waits for, copied into the overlay tile by tile, and copied again out of the overlay into the back
+surface by the presenter: two full-frame CPU copies (66 MB at 4K) a present on the apply queue.
+`RuntimeToggle.viewerZeroCopyGPUComposite` (DESIGN §5 "Zero-copy GPU composite"; off by default):
+an 8-bit 4:2:0 HEVC region that's tile-aligned keeps each frame as VideoToolbox decoded it ('420v'
+at the stream's picture size, no width or height asked, so no VideoToolbox upscale), its planes
+wrapped once by a `CVMetalTextureCache`; the tiles it wins name it instead of taking pixels; and the
+presenter (three surfaces, a ring) copies only canvas and overlay tiles, then one compute pass
+samples the planes (bilinear, clamped: the reduced stream scales up in the sampler), converts
+(video range, BT.709/601 as tagged) and writes the video tiles into the surface, handing it over
+from its completion handler — the apply queue doesn't wait.
+
+Bench: `glassact-bench gpucomposite` (new), M5 Max (macOS 27), 3840×2160, a synthetic screen
+(gradients under text-like strokes, a 640×480 noise box moving 24 px a frame) coded once by the
+Host's hardware HEVC encoder at 100 % (132 KB a frame) and 50 % (1920×1080, 52 KB a frame); 240
+frames an arm after 8 of warm-up, the two arms alternating frame by frame, a frame every 16.667 ms;
+each arm its own engine, VideoToolbox decoder and presenter. A present = the video message applied
+(decode included) and the present made. Two runs (other agents were building on the machine; the
+second run's off arm was ~0.8 ms slower throughout):
+
+| scale | arm | apply queue p50 / p95 (ms) | surface ready p50 / p95 | thread CPU p50 | process CPU p50 / p95 | CPU copy a present | GPU p50 / p95 | allocs (all threads) |
+|---|---|---|---|---|---|---|---|---|
+| 100 % | off | 6.71 / 9.94 · 7.54 / 10.24 | = apply queue | 3.23 · 4.19 | 3.43 / 4.44 · 4.41 / 5.22 | 66.4 MB | 0.16 / 1.14 (conversion) | 105 |
+| 100 % | on | 2.69 / 4.09 · 2.88 / 4.05 | 3.62 / 6.37 · 3.72 / 6.94 | 0.23 · 0.29 | 0.43 / 0.54 · 0.54 / 0.66 | 0 | 0.32 / 2.92 · 0.32 / 3.70 (composite) | 107 |
+| 50 % | off | 8.35 / 15.75 · 8.25 / 10.72 | = apply queue | 3.77 · 4.09 | 4.02 / 4.68 · 4.35 / 5.12 | 66.4 MB | 0.16 / 1.12 | 105 |
+| 50 % | on | 1.57 / 5.33 · 1.53 / 2.54 | 2.50 / 6.57 · 2.34 / 6.00 | 0.28 · 0.27 | 0.53 / 0.61 · 0.51 / 0.66 | 0 | 0.31 / 2.68 · 0.31 / 2.35 | 108 |
+
+- **CPU: −87 % a present** (process 3.4–4.4 → 0.4–0.5 ms), the two 33 MB copies gone; what's
+  left is VideoToolbox's submit and the encode. At 50 % the apply queue also skips VideoToolbox's
+  upscale (the 1080p frame is decoded, not 4K): 8.3 → 1.5 ms.
+- **Latency to a ready surface: −45 % at 100 %, −70 % at 50 %** (p50 6.7–7.5 → 3.6–3.7 ms and
+  8.3 → 2.3–2.5 ms). The pass itself is 0.32 ms of GPU; its p95 (2.3–3.7 ms) is the GPU clocking
+  down between frames at 60 fps, as Wave 9.2's conversion saw.
+- **Allocations:** a present allocates on the apply queue exactly what a bare Metal submission
+  with the same calls does — 6 with a completion handler, 4 waited (`GPUCompositeTests.INV_7_
+  steadyStatePresentAllocatesOnlyMetalsSubmission`, release): no textures, buffers or Swift
+  allocations of its own (dropping the tile list's kept capacity makes it 13 / 11, and the test
+  fails). Across all threads a present is +2–3 (the two plane wraps a frame, the handler).
+- **Parity** (`GPUCompositeTests`): every presented surface against the CPU composite of the same
+  canvas, overlay and frames — lossless tiles exact; video tiles within 2 a channel at full scale,
+  and within 2 of a reference bilinear upscale at 67, 50 and 33 % — through partial claims, a
+  dissolve's repaint, a frame that loses the stamp gate, REVEAL, STOP's lingering frame, a smaller
+  new generation over it, an AV1 (BGRA) region in the same presents, an odd canvas (456×298) and a
+  new presenter's full composite at each step. Real VideoToolbox frames (640×360, a height HEVC pads to 368):
+  mean |Δ| 1.36 against the CPU composite at 100 % (chroma interpolated where the CPU repeats it),
+  1.56 against VideoToolbox's own upscale at 50 %. Mutation-checked: nearest filtering, Cb/Cr swapped, the region's origin ignored, the
+  reveal gate skipped, a buffer-age union missing older drains, no materialization on fallback, a
+  new generation reusing a shown entry, BT.601 always, video range ignored — each fails a test. (The
+  stamp gate dropped on native frames alone is an equivalent mutant: `overlayShows` re-checks
+  `newer(overlaySeq, tileSeq)` at present time and a region's stamps only increase.)
+- **Fallbacks** (each tested): no device, a kernel or texture cache that won't be made, planes or a
+  surface that won't wrap, a pass that reports an error — the CPU composite, once a session, what
+  the GPU showed materialized into the overlay first.
+- **Off: byte-identical.** Without the toggle the engine takes no native frames, the presenter is
+  the two-surface blit unchanged, the stats line is unchanged (its `gpu_composite_*` and
+  `yuv_native` fields appear only in a session that asked).
+- **Live A/B next** (Studio Host → M4 Air Viewer, 4K, Wi-Fi; and a reduced-stream run with
+  `hostMotionScaleLadder`): Viewer CPU, `blit` / `gpu_composite` / `blit_to_flip`, present gap,
+  g2g, and no `gpu_composite fallback=` lines. Default stays off until then.
 
 ### Wave 10A: cellular motion scale, thin-link relief, settle budget, pacer burst — the rig's cellular rows (darko-display fork) (2026-12-07)
 
