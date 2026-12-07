@@ -240,7 +240,7 @@ extension HostEngine {
         let syncFrames = stats.videoRegionsFormed + stats.videoRefreshes + stats.videoSyncRequestSyncs
             + stats.videoCodecUpgrades + stats.videoGenerationSkips
         let keyframeBytes = syncFrames > 0 ? stats.videoSyncBytesSent / syncFrames : 0
-        return (tileBytes, keyframeBytes, max(1, governor.rate(rateLimit)), max(linkCapacityBytesPerSecond, videoRate.rate))
+        return (tileBytes, keyframeBytes, max(1, thinLinkSettleRate), max(linkCapacityBytesPerSecond, videoRate.rate))
     }
 
     /// The settle's cost (`judgeSettle`): the still tiles' repaint at the tile
@@ -407,7 +407,7 @@ extension HostEngine {
             let seen = lastObservedHash[idx]
             if seen != 0 && h != seen && h != ledger[idx].ackedHash { churning += 1 }
         }
-        if demand >= Self.pinnedFormMinTiles && churning >= Self.pinnedFormMinTiles {
+        if demand >= Self.pinnedFormMinTiles && churning >= Self.pinnedFormMinTiles && !thinLinkHoldsReform(nowUS: nowUS) {
             formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
             if regionActive {
                 stats.videoSaturatedForms += 1
@@ -441,7 +441,7 @@ extension HostEngine {
                 // A verified scroll's residual fits the tile budget: the
                 // scrolled content stays exact (the lossless scroll lease).
                 stats.scrollLeaseFormationsHeld += 1
-            } else {
+            } else if !thinLinkHoldsReform(nowUS: nowUS) {
                 formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
                 if regionActive { return }
             }
@@ -2112,6 +2112,10 @@ extension HostEngine {
                   + "repaint=\(repainted) keptInFlight=\(kept) bytesOut=\(stats.bytesOut)")
         stats.videoRegionsDissolved += 1
         stats.videoDissolveRepaintTiles += repainted
+        if thinLinkSettleBudget {
+            noteThinLinkDissolve(box: (c0, r0, c1, r1), revealed: compare ? revealBits : nil,
+                                 repaint: repainted + kept, nowUS: lastDissolveUS)
+        }
         onVideoCodecChanged?(nil)
     }
 

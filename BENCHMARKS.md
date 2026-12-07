@@ -353,6 +353,7 @@ the numbers and the reasoning.
 | A real-time stream priority for the audio lane (`StreamPriority::RealTime`: after control, one packet of pacer borrow, half of control's reserve) | kept | power-save sim: audio p95 58 → 69 ms, control unchanged; audio no longer takes control's whole reserve after a stall (up to 150 ms of control delay in 2/10 seeds) | [entry](#a-real-time-priority-for-the-audio-lane-darko-display-fork-wave-2-2026-12-05) |
 | Still text under a live region: a pass from `tick` judges the settle's cost; costly links get paced handoff records from 1 s; dissolves keep in-flight records (the re-sharpen and 30 s hold are built but off, Wave 2b) | kept | hotspot-quic VT: still periods exact 6/8 → 8/8 (bursts), 0/12 → 12/12 (switch); to exact p50 6.5 → 1.25 s; dissolve repaint 16,384 → 64 tiles; reading forms 8 → 2 | [entry](#still-text-under-a-live-region-records-one-re-sharpen-a-hold-darko-display-fork-wave-2-2026-12-05) |
 | A still region held 30 s with one re-sharpen (`settleHold`) | built, off | hotspot InProc panel vt exact 3.05 → 5.55 s, desk vt rung 2/3, panel mock rung 1/3 (off: 2.90 s, 0/3, 0/3); without the re-sharpen panel mock still fired 1/3 | [entry](#still-region-settle-a-record-gate-that-reads-the-path-now-the-hold-off-darko-display-fork-wave-2b-2026-12-05) |
+| Thin-link settle budget: background repaint at 55 % of the measured link while input/video is recent, nearest the pointer, 3 s re-form hold after a costly dissolve (`hostThinLinkSettleBudget`) | built, off (Wave 10A) | InProc 4 Mbit/s: repaint's busiest second 0.97 → 0.56 of the link, worst queue 188 → 50 ms; rig cellular typing-4k exact after the last frame 7.6/6.4/14.9 → 3.2/3.3/12.2 s (mock) and 15.0 → 8.9 s (vt), queue p95 +41 ms on mock s1 and +15 ms on vt; desk and LAN rows identical | [entry](#thin-link-settle-budget-the-background-repaint-under-the-link-nearest-the-pointer-a-3-s-re-form-hold-darko-display-fork-wave-10a-ab-off-2026-12-07) |
 | Video stamps a gap of at most 70 ms past the last frame while the link has room (`VideoPTSClock`) | kept | typing vt degraded runs 10/36 → 0/36, worst g2g p95 1347 → 253 ms; per-frame hq p95 +38 ms vs Wave 1's good runs; thin links unchanged | [entry](#video-stamps-a-capped-gap-on-a-roomy-link-the-datagram-share-caps-the-rate-not-the-estimate-darko-display-fork-wave-2-2026-12-05) |
 | VideoToolbox: QP ceiling off; DataRateLimits 0.1 / 0.25 s; a 250 ms stamp cap; clamped (catch-up) stamps | rejected | degraded runs 9 [7], 9 [5], 4 [5], 7 [7]; clamped stamps gave catch-up frames ~3× their bits | [entry](#video-stamps-a-capped-gap-on-a-roomy-link-the-datagram-share-caps-the-rate-not-the-estimate-darko-display-fork-wave-2-2026-12-05) |
 | rust/quic DeliveryRate: ACK-aggregation allowance after startup, estimate-rate pacing above the base window, overestimate avoidance, an overflow loss guard | kept | jittery LAN 0.13 → 8.7 MB/s (10.8–11.1 between stalls); cellular steady drops 14 → 11, goodput +14 %, frame p95 372 → 304 ms; a hard rate drop on a steady link spills once (36 → 112, 14 → 85) | [entry](#jittery-wi-fi-lan-deliveryrate-covers-ack-aggregation-darko-display-fork-wave-3-2026-12-05) |
@@ -420,6 +421,50 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Thin-link settle budget: the background repaint under the link, nearest the pointer, a 3 s re-form hold (darko-display fork, Wave 10A, A/B off) (2026-12-07)
+
+Live (iPhone hotspot, ~2.5–4.8 Mbit/s, 4K, Hybrid Auto): the governor paced a still region's
+records and then a 2,026-tile dissolve repaint at 0.79–0.95 MB/s against a viewer-measured
+~3.25 Mbit/s; SRTT 88 → 360 ms, input → update 575 ms, Viewer g2g max 2,235 ms, and a region
+re-formed ~2 s after the dissolve (then dissolved again, 1,371 tiles). `RuntimeToggle.hostThinLinkSettleBudget`
+(DESIGN §4.6 "Thin-link settle budget"): on a link whose `LinkEstimate` capacity × 0.55 is under
+the governor's rate, background repaint tiles spend their own bucket at 55 % of the capacity
+while input or video was within 2 s, the owed pass goes nearest the pointer first, a settle is
+costed at that rate, and a costly dissolve holds off re-formation for 3 s while its repaint is
+unconfirmed.
+
+In-process (`ThinLinkSettleBudgetTests`, 768×512, 4 Mbit/s bottleneck with 200 ms of buffer,
+governor capped at 1 MB/s; off → on): the repaint's busiest second 483 KB → 279 KB of tiles
+(0.97 → 0.56 of the link, the repaint then taking ~2 s instead of ~1); worst bottleneck queue from 1 s after motion 188 → 50 ms; keystroke tiles
+landed in ≤ 23 ms with each sent on its own tick; the dissolve repaint's first batch carries the
+pointer's tile (off: the rotor's raster order, starting at d² 52–136 from it); a re-form 200 ms
+after a costly dissolve went at 3.0–3.2 s instead of at once. Off is byte-identical to `0fb9c8f`
+on three pinned scenarios.
+
+Rig (glassact-bench at this commit, `--mode loop`, cellular `--link-mbit 4 --link-buffer-ms 200
+--latency 40-75 --quic-sender --power-save 20-130 --power-save-host 20-130 --quic-pacer
+--quic-pace-burst-kb 16`; off = toggle unset, which is byte-identical to `0fb9c8f` on every mock
+row and differs on the vt rows only in their wall-clock encode/decode timings):
+
+| row | exact after last frame | queue p95 / worst | one-way p95 | video msg p95 / g2g p50·p95 | tiles deferred (gov) |
+|---|---|---|---|---|---|
+| desk-4k mock s1–3 | identical (1,600 / 1,100 / 1,100 ms) | identical | identical | identical | identical |
+| desk-4k vt s1 | identical (2,650 ms) | identical | identical | identical | identical |
+| typing-4k mock s1 | 7,550 → 3,150 ms | 143 → 184 / 198 → 199 ms | 233 → 244 ms | 9,060 → 9,091 ms | 200,882 → 171,099 |
+| typing-4k mock s2 | 6,400 → 3,300 ms | 130 → 126 / 199 → 199 ms | 239 → 238 ms | 9,026 → 9,051 ms | 196,067 → 176,289 |
+| typing-4k mock s3 | 14,900 → 12,200 ms | 143 → 144 / 199 → 199 ms | 203 → 204 ms | 9,157 → 9,178 ms | 276,088 → 269,597 |
+| typing-4k vt s1 | 14,950 → 8,850 ms | 142 → 157 / 199 → 199 ms | 214 → 253 ms | g2g 4,549·5,355 → 4,351·5,383 ms (frames 4 → 3) | 274,866 → 228,148 |
+| desk-4k, typing-4k mock, LAN `--latency 2-4` | identical | – | – | – | identical |
+
+On the rig the thin condition held only through the cold start's dissolve (the governor at
+1–1.5 MB/s for ~1.5 s, the capacity 0.2–0.4 MB/s); the rest of each trace the governor sat at its
+0.03–0.05 MB/s floor under the QUIC sender's datagram share, so the budget had nothing to pace
+(4–6 K tile-ticks deferred, 3–66 KB sent under it). The typing rows' change is mostly the hold
+(39 formations put off after the cold start's costly dissolve; one 2 MB vt sync frame fewer).
+Counting a held re-form as quick (the 6.3 s quiet limit) put typing's exact 3.6–6.1 s later on
+2 of 3 seeds, so it isn't. Replays send no INPUT: the budget's activity is video alone there, and
+the focus is the region's latest change. Kept off: the live hotspot A/B decides.
 
 ### Wave 9c/9d promotion verification: counterbalanced Wi-Fi A/B, 115 QUIC replays, and OWD hold (darko-display fork, Wave 9c/9d) (2026-12-07)
 

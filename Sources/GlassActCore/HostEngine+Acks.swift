@@ -281,6 +281,7 @@ extension HostEngine {
         // ACKs land here and are correctly ignored.
         guard ledger.commit(idx, seq: batches[batchIndex].frameSeq, hash: tileEntry.hash) else { return }
         noteExactCopyConfirmed(idx, seq: batches[batchIndex].frameSeq)
+        if thinBackground[idx] { clearThinBackground(idx) } // (a dissolve's repaint landed)
         traceTile(idx, "host commitAck seq=\(batches[batchIndex].frameSeq) hash=\(String(tileEntry.hash, radix: 16))")
         // The viewer verifiably applied these pixels — promote them into
         // the ACKed shadow canvas.

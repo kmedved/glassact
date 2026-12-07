@@ -157,6 +157,14 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let hostFastFocusSettle = RuntimeToggle(defaultsKey: "glassact.host.fastFocusSettle",
                                                           environmentVariable: "GLASSACT_HOST_FAST_FOCUS_SETTLE",
                                                           defaultOn: true)
+
+    /// Wave 10A: on a link the viewer measured thinner than the tile governor's rate
+    /// (`HostEngine.thinLinkSettleBudget`), the background repaint (a dissolve's, a still region's
+    /// handoff records) is paced at most at `HostEngine.thinLinkBackgroundShare` of the link while
+    /// input or video was recent, goes nearest the pointer first, and a costly dissolve's repaint
+    /// holds off a re-formation for `HostEngine.thinLinkReformHoldUS`. Off by default until benched.
+    public static let hostThinLinkSettleBudget = RuntimeToggle(defaultsKey: "glassact.host.thinLinkSettleBudget",
+                                                               environmentVariable: "GLASSACT_HOST_THIN_LINK_SETTLE_BUDGET")
     /// The Viewer's gateway keep-awake (`GatewayKeepAwake`, role viewer). Off by default.
     public static let viewerGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.viewer.gatewayKeepAwake",
                                                              environmentVariable: "GLASSACT_VIEWER_GATEWAY_KEEP_AWAKE")
@@ -212,7 +220,7 @@ public struct RuntimeToggle: Sendable, Equatable {
         hostGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, hostHotTileFastCodec, hostLosslessScrollLease,
         wifiTightPacerBurst, thinLinkPacerBurst, hostForwardOWDQueueControl, hostForwardOWDTelemetry, hostVideoHEVC444,
         hostLANHeadroomUnlock, hostVideoGenerationSkip, hostFastFocusSettle, fastColdConnect, hostMotionScaleLadder,
-        hostThinLinkMotionRelief,
+        hostThinLinkMotionRelief, hostThinLinkSettleBudget,
     ]
 
     /// The Viewer's A/B toggles, in the order its session's `experiments` line logs them.

@@ -339,7 +339,8 @@ import Testing
         let off: [RuntimeToggle] = [.viewerGatewayKeepAwake, .wifiVideoServiceType, .hostLosslessScrollLease,
                                     .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
                                     .hostMotionScaleLadder, .hostThinLinkMotionRelief,
-                                    .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases, .thinLinkPacerBurst]
+                                    .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases, .thinLinkPacerBurst,
+                                    .hostThinLinkSettleBudget]
         #elseif os(macOS)
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec]
@@ -347,7 +348,7 @@ import Testing
                                     .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
                                     .hostMotionScaleLadder, .hostThinLinkMotionRelief,
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases,
-                                    .viewerNativeYUVDecode, .thinLinkPacerBurst]
+                                    .viewerNativeYUVDecode, .thinLinkPacerBurst, .hostThinLinkSettleBudget]
         #else
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .hostHotTileFastCodec]
@@ -355,7 +356,7 @@ import Testing
                                     .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
                                     .hostMotionScaleLadder, .hostThinLinkMotionRelief,
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases,
-                                    .fastColdConnect, .viewerNativeYUVDecode, .thinLinkPacerBurst]
+                                    .fastColdConnect, .viewerNativeYUVDecode, .thinLinkPacerBurst, .hostThinLinkSettleBudget]
         #endif
         for toggle in on { #expect(toggle.defaultOn, "\(toggle.defaultsKey)") }
         for toggle in off { #expect(!toggle.defaultOn, "\(toggle.defaultsKey)") }

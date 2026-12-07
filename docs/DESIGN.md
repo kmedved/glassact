@@ -1142,6 +1142,40 @@ starts its handoff 250 ms after its last change (`fastSettleStillUS`):
   tie with the forming frame), so motion that goes on over those tiles backs
   their next record off (2 s): those still wait for the dissolve.
 
+**Thin-link settle budget** (Wave 10A; an A/B, `thinLinkSettleBudget`,
+`RuntimeToggle.hostThinLinkSettleBudget`, `glassact.host.thinLinkSettleBudget`
+or `GLASSACT_HOST_THIN_LINK_SETTLE_BUDGET`, off by default;
+`HostEngine+ThinLinkSettle`). Live (an iPhone hotspot, 4K, the link measured at
+~3.25 Mbit/s) the governor paced a dissolve's 2,026-tile repaint at 0.79–0.95 MB/s,
+about twice the link: input and video queued behind it (SRTT 88 → 360 ms, input →
+update 575 ms), and a region re-formed ~2 s later with the repaint still in
+flight. With the toggle on, on a *thin* link (a viewer-reported capacity,
+§4.9 `LinkEstimate`, whose `thinLinkBackgroundShare` (55 %) is under the
+governor's rate; no reading, or a governor at or under that share: nothing
+changes):
+- **Background budget.** While input (any INPUT, a move too, or text) or video
+  (a live region, or one dissolved) was within 2 s, the owed pass's background
+  tiles — a dissolve's repaint (its unrevealed tiles, until a copy is
+  confirmed) and handoff records (`handoffDue`) — spend a bucket of their own,
+  refilled at 55 % of the capacity, holding 100 ms of it, starting empty, and
+  charged the bytes packed. Its deferrals aren't the governor's (no growth, no
+  `hostLimited` reading of its own pace) but count as pending work. Only those
+  tiles wait on it: fresh tiles (typing, the cursor's damage) never do, nor does
+  other owed work (a carried tile, a loss repair of anything else).
+- **Nearest the focus first.** The owed pass goes by squared distance from the
+  focus (the pointer, else the region's latest change: the fast settle's
+  focus), whether or not the fast focus settle engaged; a counting sort over
+  preallocated scratch each tick.
+- **Costed at that rate.** `settleCostInputs` takes the lower of the governor's
+  rate and the budget's, so a still period and the fast settle's gate judge
+  the repaint as it will run.
+- **Re-form hold.** A dissolve whose repaint is costly at that rate
+  (`settleCost`, ≥ 0.5 s) holds off any formation (all three paths) for 3 s of
+  engine time (`thinLinkReformHoldUS`) while any of its repaint is
+  unconfirmed; motion meanwhile goes by lossless tiles. The re-form after it
+  is past the re-form window, so it keeps the 2.1 s quiet limit (counted a
+  quick re-form, its 6.3 s limit put typing's exact seconds later in replay).
+
 **Re-sharpen:** a forced sync frame is sent once the region has been quiet for ≥ 1 s
 and the last sync is ≥ 5 s old, provided either:
 - the damage since that sync covers ≥ 1/10 of the region, or

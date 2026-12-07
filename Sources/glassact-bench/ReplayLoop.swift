@@ -681,6 +681,13 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     tiles deferred \(host.stats.governorDeferredTiles)
       settled: \(settled)   canvas byte-identical: \(identical)
     """)
+    // The thin-link settle budget (§4.6), when the engine read its toggle on
+    // (`GLASSACT_HOST_THIN_LINK_SETTLE_BUDGET`): off, nothing is printed.
+    if host.thinLinkSettleBudget {
+        print("  thin-link settle budget: on  deferred \(host.stats.thinLinkDeferredTiles)  "
+              + "background \(formatBytes(host.stats.thinLinkBackgroundBytes))  "
+              + "costly dissolves \(host.stats.thinLinkCostlyDissolves)  re-forms held \(host.stats.thinLinkReformsHeld)")
+    }
     // What a bandwidth experiment compares: where the bytes went, how deep
     // the bottleneck queued, and how long a still screen took to be exact.
     let videoDeltaBytes = host.stats.videoBytesSent - host.stats.videoSyncBytesSent

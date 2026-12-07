@@ -33,6 +33,14 @@ public struct HostStats: Sendable {
     public var fastFocusSettles = 0
     public var fastFocusRecords = 0
     public var fastFocusWavesBlocked = 0
+    /// The thin-link settle budget (§4.6, `HostEngine.thinLinkSettleBudget`): background repaint
+    /// tiles it held for a later tick, the bytes of background tiles sent while it paced them,
+    /// dissolves it judged costly on a thin link (each arms the re-form hold), and formations
+    /// that hold put off.
+    public var thinLinkDeferredTiles = 0
+    public var thinLinkBackgroundBytes = 0
+    public var thinLinkCostlyDissolves = 0
+    public var thinLinkReformsHeld = 0
     /// Tiles a dissolve sent again (its repaint; ~0 once records settled).
     public var videoDissolveRepaintTiles = 0
     public var videoRegionsDissolved = 0
@@ -735,6 +743,36 @@ public final class HostEngine: @unchecked Sendable {
     var fastSettleKeyCounts = ContiguousArray<Int32>()
     var fastSettleWave = ContiguousArray<Int32>()
     var fastSettleMarks = ContiguousArray<Bool>()
+    /// The thin-link settle budget (Wave 10A, A/B `RuntimeToggle.hostThinLinkSettleBudget`, off by
+    /// default; §4.6 "Thin-link settle budget", `HostEngine+ThinLinkSettle`): on a link the viewer
+    /// measured thinner than the tile governor's rate, the background repaint is paced under the
+    /// link while input or video is recent, goes nearest the pointer first, and a costly
+    /// dissolve's repaint holds off a re-formation. Off: nothing changes. Read from the toggle
+    /// when the engine is made.
+    public var thinLinkSettleBudget = RuntimeToggle.hostThinLinkSettleBudget.isOn
+    /// When the last INPUT (any kind, a move too) or text arrived (engine time; 0: none).
+    var lastInputUS: UInt64 = 0
+    /// Per tile: owed as a dissolve's repaint (set by `noteThinLinkDissolve`, cleared once a
+    /// copy is confirmed); with `handoffDue`, what the budget counts as background. And how many.
+    var thinBackground = ContiguousArray<Bool>()
+    var thinBackgroundCount = 0
+    /// The background budget's bucket (bytes, may run into bounded debt), its cap, and its last
+    /// refill (0: not pacing).
+    var thinBudgetTokens = 0
+    var thinBudgetCap = 0
+    var thinBudgetRefillUS: UInt64 = 0
+    /// What a background tile costs, as the budget's packed tiles measured it (0: none yet, the
+    /// governor's estimate stands in): a repaint's tiles can be far smaller than the session's
+    /// mean, which admitted a twentieth of the budget's bytes.
+    var thinTileEstimate = 0
+    /// Scratch for ordering a tick's owed tiles nearest the focus (`orderOwedNearestFocus`):
+    /// worklist positions by squared tile distance, and the counting sort's histogram (all zero
+    /// between uses). Sized from the grid at init.
+    var thinOwedOrder = ContiguousArray<Int32>()
+    var thinOwedKeyCounts = ContiguousArray<Int32>()
+    /// No region forms before this (engine time; 0: no hold) while the costly dissolve's repaint
+    /// is unconfirmed.
+    var thinReformHoldUntilUS: UInt64 = 0
     var regionSelectiveClaims = false
     /// The formation's claims (ascending tile indices), and the scratch its
     /// hashes go through: settled tiles to hash, their hashes, and each by
@@ -1230,6 +1268,9 @@ public final class HostEngine: @unchecked Sendable {
                                               + (grid.rows - 1) * (grid.rows - 1) + 1)
         fastSettleWave.reserveCapacity(grid.count)
         fastSettleMarks = ContiguousArray(repeating: false, count: grid.count)
+        thinBackground = ContiguousArray(repeating: false, count: grid.count)
+        thinOwedOrder = ContiguousArray(repeating: 0, count: grid.count)
+        thinOwedKeyCounts = ContiguousArray(repeating: 0, count: fastSettleKeyCounts.count)
         encodeWorkers = (0..<max(2, min(12, ProcessInfo.processInfo.activeProcessorCount - 2))).map { _ in EncodeWorker() }
         qualTiles.reserveCapacity(grid.count)
         qualHashes.reserveCapacity(grid.count)
@@ -1447,6 +1488,7 @@ public final class HostEngine: @unchecked Sendable {
                     if !filter(kind, Int32(x), Int32(y), a, b, nowUS) { break }
                 } else if let filter = onFilterInput, !filter(kind, Int32(x), Int32(y), a, b) { break }
                 noteFocusPointer(kind: kind & 0x7F, x: Int(x), y: Int(y))
+                lastInputUS = max(nowUS, 1)
                 // Moves don't count: the viewer draws the pointer itself.
                 // Downs, scrolls and key-downs are what change the screen.
                 switch kind & 0x7F {
@@ -1472,6 +1514,7 @@ public final class HostEngine: @unchecked Sendable {
                 onViewerLog?(name, offset, total, data)
             case let .textInput(text):
                 noteInputArrived(nowUS: nowUS)
+                lastInputUS = max(nowUS, 1)
                 onTextInput?(text)
             case let .agentState(active, label):
                 onAgentState?(active, label)
@@ -2077,7 +2120,8 @@ public final class HostEngine: @unchecked Sendable {
                 let seen = lastObservedHash[idx]
                 if seen != 0 && h != seen && h != ledger[idx].ackedHash { freshChurning += 1 }
             }
-            if freshDemand > Self.webpTileLimit && freshChurning >= Self.pinnedFormMinTiles {
+            if freshDemand > Self.webpTileLimit && freshChurning >= Self.pinnedFormMinTiles
+                && !thinLinkHoldsReform(nowUS: nowUS) {
                 videoTickCounter += 1
                 formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
                 if regionActive {
@@ -2146,22 +2190,41 @@ public final class HostEngine: @unchecked Sendable {
         // within each pass.
         var exhaustedAt = -1
         let owedCap = max(estimate, governor.rate(rateLimit) * Self.owedBurstUS / 1_000_000)
+        // The thin-link settle budget (§4.6, off unless `thinLinkSettleBudget`): on a thin link
+        // the owed pass goes nearest the focus first, and while input or video is recent its
+        // background tiles (a dissolve's repaint, handoff records) spend a bucket of their own,
+        // refilled at `thinLinkBackgroundShare` of the link. Fresh tiles never wait on it.
+        let thinCap = thinLinkCapRate()
+        let thinOrdered = thinCap != nil
+        let thinRate = thinLinkBudgetRate(cap: thinCap, nowUS: nowUS)
+        var thinBudget = refillThinBudget(rate: thinRate, nowUS: nowUS, estimate: estimate)
+        let thinCharge = thinTileEstimate > 0 ? thinTileEstimate : estimate
+        var thinDeferred = 0
+        var qualFresh = 0
         for pass in 0..<2 {
+        if pass == 1 { qualFresh = qualTiles.count }
         let lo = pass == 0 ? 0 : worklistFresh
         let span = (pass == 0 ? worklistFresh : worklist.count) - lo
         guard span > 0 else { continue }
+        let ordered = pass == 1 && thinOrdered
+        if ordered { orderOwedNearestFocus(lo: lo, count: span) }
         var start = 0
-        if governor.rotor > 0 {
+        if governor.rotor > 0 && !ordered {
             while start < span && Int(worklist[lo + start]) < governor.rotor { start += 1 }
             if start == span { start = 0 }
         }
         let passBudgetStart = governorBudget
         for n in 0..<span {
-            let i = lo + (start + n) % span
+            let i = ordered ? Int(thinOwedOrder[n]) : lo + (start + n) % span
             let idx = Int(worklist[i])
             let h = hashResults[i]
             reclaimOverlaidTile(idx, hash: h)
-            if ledger.qualifies(idx, hash: h) {
+            if !ledger.qualifies(idx, hash: h) {
+                // (a dissolve's repaint tile already exact: nothing of it left to land)
+                if thinLinkSettleBudget && thinBackground[idx] && ledger[idx].inflightSeq == 0 {
+                    clearThinBackground(idx)
+                }
+            } else {
                 if pass == 0 { freshDemand += 1 }
                 let owedSpent = passBudgetStart - governorBudget
                 guard governorBudget > 0, pass == 0 || owedSpent < owedCap else {
@@ -2184,12 +2247,24 @@ public final class HostEngine: @unchecked Sendable {
                     deferQualifiedTile(idx)
                     continue
                 }
+                if pass == 1 && thinRate != nil && isThinBackground(idx) {
+                    // Not the governor's deferral: the governor isn't the limit here, and
+                    // counted as one its growth and the link's capacity readings would read
+                    // the budget's own pace back (§4.9 `hostLimited`).
+                    guard thinBudget > 0 else {
+                        thinDeferred += 1
+                        deferQualifiedTile(idx)
+                        continue
+                    }
+                    thinBudget -= thinCharge
+                }
                 governorBudget -= estimate
                 qualTiles.append(worklist[i])
                 qualHashes.append(h)
             }
         }
         }
+        stats.thinLinkDeferredTiles += thinDeferred
         governor.rotor = exhaustedAt >= 0 ? exhaustedAt : 0
         if governorDeferred > 0 {
             governor.noteDeferred()
@@ -2310,6 +2385,7 @@ public final class HostEngine: @unchecked Sendable {
 
         // Pack (§4.3 step 7): serial fragmentation + packing (arena order matters).
         var capDeferred = 0
+        var thinBytes = 0, thinTiles = 0 // (the background tiles' real bytes: what the thin budget is charged)
         for q in 0..<qualCount {
             // dgram_cnt is a u16 and one tile can span up to 255 datagrams:
             // stop admitting before the count could overflow (a 6K/8K screen
@@ -2395,6 +2471,10 @@ public final class HostEngine: @unchecked Sendable {
             let logicalLen = prefixLen + body.count
             let fragCnt = max(1, (logicalLen + maxFragPayload - 1) / maxFragPayload)
             precondition(fragCnt <= 255, "tile payload cannot exceed 255 fragments")
+            if thinRate != nil && q >= qualFresh && isThinBackground(idx) {
+                thinBytes += logicalLen + fragCnt * Self.thinLinkRecordOverheadBytes
+                thinTiles += 1
+            }
             var firstDgram = Int32(-1)
             var lastDgram = Int32(-1)
             var offset = 0
@@ -2420,6 +2500,7 @@ public final class HostEngine: @unchecked Sendable {
             qualified += 1
             stats.tilesSent += 1
         }
+        if thinRate != nil { settleThinBudget(bytes: thinBytes, tiles: thinTiles) }
 
         // Video (§4.6): formation, region service
         // (extract/diff/submit) and dissolve. Runs regardless of
@@ -2434,7 +2515,7 @@ public final class HostEngine: @unchecked Sendable {
             noteObservedHashes()
         }
 
-        stats.lastTickQualifiedTiles = qualified + governorDeferred + capDeferred
+        stats.lastTickQualifiedTiles = qualified + governorDeferred + capDeferred + thinDeferred
         guard qualified > 0 else { return } // INV-10: idle = zero bytes
 
         let dgramCnt = packer.finish(frameSeq: frameSeq, captureTimestampUS: captureTimestampUS)
