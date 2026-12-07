@@ -705,7 +705,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     if host.thinLinkSettleBudget {
         print("  thin-link settle budget: on  deferred \(host.stats.thinLinkDeferredTiles)  "
               + "background \(formatBytes(host.stats.thinLinkBackgroundBytes))  "
-              + "costly dissolves \(host.stats.thinLinkCostlyDissolves)  re-forms held \(host.stats.thinLinkReformsHeld)")
+              + "costly dissolves \(host.stats.thinLinkCostlyDissolves)  re-forms held \(host.stats.thinLinkReformsHeld)  "
+              + "holds broken \(host.stats.thinLinkHoldsBroken)")
     }
     // What a bandwidth experiment compares: where the bytes went, how deep
     // the bottleneck queued, and how long a still screen took to be exact.

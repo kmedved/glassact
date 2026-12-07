@@ -407,7 +407,9 @@ extension HostEngine {
             let seen = lastObservedHash[idx]
             if seen != 0 && h != seen && h != ledger[idx].ackedHash { churning += 1 }
         }
-        if demand >= Self.pinnedFormMinTiles && churning >= Self.pinnedFormMinTiles && !thinLinkHoldsReform(nowUS: nowUS) {
+        // (the thin-link hold reads the rects' demand: the sample's, scaled to all of them)
+        if demand >= Self.pinnedFormMinTiles && churning >= Self.pinnedFormMinTiles
+            && !thinLinkHoldsReform(nowUS: nowUS, demand: demand * total / worklist.count, tick: videoTickCounter) {
             formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
             if regionActive {
                 stats.videoSaturatedForms += 1
@@ -441,7 +443,7 @@ extension HostEngine {
                 // A verified scroll's residual fits the tile budget: the
                 // scrolled content stays exact (the lossless scroll lease).
                 stats.scrollLeaseFormationsHeld += 1
-            } else if !thinLinkHoldsReform(nowUS: nowUS) {
+            } else if !thinLinkHoldsReform(nowUS: nowUS, demand: demandCount, tick: videoTickCounter) {
                 formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
                 if regionActive { return }
             }
@@ -1166,9 +1168,15 @@ extension HostEngine {
 
     /// Where the user is looking: the tile under the viewer's pointer, else
     /// the middle of the region's latest change (its tiles changed at or
-    /// after `regionLastChangeUS`).
-    func fastSettleFocus() -> Int {
-        if focusPointerTile >= 0 && focusPointerTile < grid.count { return focusPointerTile }
+    /// after `regionLastChangeUS`). With the thin-link settle budget on, a
+    /// pointer parked for `focusPointerParkedUS` gives way to the latest
+    /// change (`thinLinkFocus`): typing beside it, the text.
+    func fastSettleFocus(nowUS: UInt64) -> Int {
+        if thinLinkSettleBudget {
+            if let tile = thinLinkFocus(nowUS: nowUS) { return tile }
+        } else if focusPointerTile >= 0 && focusPointerTile < grid.count {
+            return focusPointerTile
+        }
         let (c0, r0, c1, r1) = regionTileBox
         var cols = 0, rows = 0, n = 0
         for row in r0...r1 {
@@ -1214,7 +1222,7 @@ extension HostEngine {
     /// mark; schedules nothing unless `schedule`. Returns the wave's size.
     @discardableResult
     func scheduleFastWave(candidates: Int, schedule: Bool, nowUS: UInt64) -> Int {
-        let focus = fastSettleFocus()
+        let focus = fastSettleFocus(nowUS: nowUS)
         if focus != regionSettle.fastFocus { buildFastSettleOrder(focus: focus) }
         let limit = schedule ? fastSettleWaveTiles : 0
         var marked = candidates, scheduled = 0
@@ -1240,13 +1248,14 @@ extension HostEngine {
     }
 
     /// INPUT that carries the pointer (a move, a click, a scroll: canvas
-    /// pixels) moves the fast settle's focus to the tile under it.
-    func noteFocusPointer(kind: UInt8, x: Int, y: Int) {
+    /// pixels) at `nowUS` moves the fast settle's focus to the tile under it.
+    func noteFocusPointer(kind: UInt8, x: Int, y: Int, nowUS: UInt64) {
         switch kind {
         case 1, 2, 3, 4, 7, 8: // (8: a trackpad scroll with its phases, Wave 8.1)
             let col = min(x / TileGrid.tileSize, grid.cols - 1)
             let row = min(y / TileGrid.tileSize, grid.rows - 1)
             focusPointerTile = max(0, row) * grid.cols + max(0, col)
+            focusPointerUS = max(nowUS, 1)
         default:
             break
         }

@@ -247,10 +247,10 @@ import GlassActTestSupport
         let cols = h.host.grid.cols
         for (n, kind) in ([1, 2, 3, 4, 7, 8] as [UInt8]).enumerated() {
             let x = 64 * (n + 1) + 5, y = 64 * 2 + 5
-            h.host.noteFocusPointer(kind: kind, x: x, y: y)
+            h.host.noteFocusPointer(kind: kind, x: x, y: y, nowUS: h.now)
             #expect(h.host.focusPointerTile == 2 * cols + (n + 1), "kind \(kind)")
         }
-        h.host.noteFocusPointer(kind: 5, x: 0, y: 0)
+        h.host.noteFocusPointer(kind: 5, x: 0, y: 0, nowUS: h.now)
         #expect(h.host.focusPointerTile == 2 * cols + 6, "a key leaves it")
     }
 
@@ -265,6 +265,27 @@ import GlassActTestSupport
         #expect(Set(firstSeq.keys) == Set(Self.tiles(box)), "the box's tiles, by record")
         #expect(Set(firstSeq.values).count >= 2, "in waves")
         expectFocusFirst(firstSeq, focus: (12, 9))
+        driveStill(h, ms: 4_000)
+        #expect(h.canvasMatchesFrame())
+    }
+
+    /// With the thin-link settle budget on (§4.6; on a path it doesn't measure thin, so only its
+    /// focus rule): a pointer parked 3 s before the motion stops gives way to the latest change —
+    /// watching motion with the pointer parked aside, the records go nearest the motion (the
+    /// box's middle, as with no pointer) — while one that moved within 3 s still leads.
+    @Test(arguments: [true, false])
+    func aParkedPointerGivesWayToTheMotion(parked: Bool) {
+        var (h, rng, _) = session(seed: 7310, fast: true)
+        h.host.thinLinkSettleBudget = true
+        let box = DirtyRect(x: 512, y: 384, width: 512, height: 384)
+        pointer(h, x: 20, y: 140) // tile (0, 2)
+        if parked { h.run(untilUS: h.now + HostEngine.focusPointerParkedUS) }
+        formThenMove(h, &rng, area: box)
+        let (firstSeq, _, _) = recordOrder(h, ms: 1_000)
+        #expect(h.host.thinLinkCapacity() == nil, "setup: not a thin link")
+        #expect(Set(firstSeq.keys) == Set(Self.tiles(box)), "the box's tiles, by record")
+        #expect(Set(firstSeq.values).count >= 2, "in waves")
+        expectFocusFirst(firstSeq, focus: parked ? (12, 9) : (0, 2))
         driveStill(h, ms: 4_000)
         #expect(h.canvasMatchesFrame())
     }

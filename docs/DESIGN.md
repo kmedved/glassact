@@ -1162,10 +1162,15 @@ or `GLASSACT_HOST_THIN_LINK_SETTLE_BUDGET`, off by default;
 ~3.25 Mbit/s) the governor paced a dissolve's 2,026-tile repaint at 0.79–0.95 MB/s,
 about twice the link: input and video queued behind it (SRTT 88 → 360 ms, input →
 update 575 ms), and a region re-formed ~2 s later with the repaint still in
-flight. With the toggle on, on a *thin* link (a viewer-reported capacity,
-§4.9 `LinkEstimate`, whose `thinLinkBackgroundShare` (55 %) is under the
-governor's rate; no reading, or a governor at or under that share: nothing
-changes):
+flight. With the toggle on, on a *thin* link (nothing changes otherwise):
+- **Thin.** The link has no room (`LinkRoomPolicy`, above), the session has at
+  least two capacity readings (`LinkEstimate` queued spans, §4.9: a Wi-Fi
+  session's first readings went 2.3–2.9 Mbit/s in a startup stall before 26.7), and
+  `thinLinkBackgroundShare` (55 %) of the *fresh* capacity is under the
+  governor's rate. Fresh: the last 10 s of readings (`recentCapacityBytesPerSecond`),
+  else the newest in the minute, raised to what was delivered in the last 10 s
+  if that's more; never the minute's peak, which a link that stepped down
+  (12 → 2 Mbit/s) reads for 60 s.
 - **Background budget.** While input (any INPUT, a move too, or text) or video
   (a live region, or one dissolved) was within 2 s, the owed pass's background
   tiles — a dissolve's repaint (its unrevealed tiles, until a copy is
@@ -1174,20 +1179,41 @@ changes):
   charged the bytes packed. Its deferrals aren't the governor's (no growth, no
   `hostLimited` reading of its own pace) but count as pending work. Only those
   tiles wait on it: fresh tiles (typing, the cursor's damage) never do, nor does
-  other owed work (a carried tile, a loss repair of anything else).
+  other owed work (a carried tile, a loss repair of anything else). A full scan
+  (`dirtyRects` nil: the app's drain ticks on its retained frame, a capture
+  without rects) makes every candidate fresh, so its background tiles go to the
+  owed pass first (`demoteUnchangedThinBackground`): a handoff record always (its
+  tile is still by the region's own diff; its churn baseline is from before the
+  region formed), a repaint tile unless it changed since the dissolve observed
+  it — one typed into stays fresh. Once the activity is 2 s old, a repaint the
+  budget was pacing doesn't snap free: the bucket keeps its debt and its rate
+  ramps over 1.5 s to `thinLinkRelaxShare` (80 %) of the link, where it stays
+  until the repaint lands (snapped off, the governor's rate queued ahead of the
+  next click).
 - **Nearest the focus first.** The owed pass goes by squared distance from the
   focus (the pointer, else the region's latest change: the fast settle's
   focus), whether or not the fast focus settle engaged; a counting sort over
-  preallocated scratch each tick.
+  preallocated scratch each tick. With the toggle on (on any link), a pointer
+  that hasn't moved for 3 s (`focusPointerParkedUS`) gives way to whichever
+  came last of the latest input's change (a fresh tile that changed on a tick
+  answering a key, click or text), the pointer and the region's latest change:
+  typing with the pointer parked aside, the text. The fast settle's waves use
+  the same focus.
 - **Costed at that rate.** `settleCostInputs` takes the lower of the governor's
   rate and the budget's, so a still period and the fast settle's gate judge
   the repaint as it will run.
 - **Re-form hold.** A dissolve whose repaint is costly at that rate
   (`settleCost`, ≥ 0.5 s) holds off any formation (all three paths) for 3 s of
   engine time (`thinLinkReformHoldUS`) while any of its repaint is
-  unconfirmed; motion meanwhile goes by lossless tiles. The re-form after it
-  is past the re-form window, so it keeps the 2.1 s quiet limit (counted a
-  quick re-form, its 6.3 s limit put typing's exact seconds later in replay).
+  unconfirmed; motion meanwhile goes by lossless tiles. Heavy motion ends it
+  early: the second consecutive video tick whose fresh demand is over
+  `webpTileLimit` (a scroll, a page swap; a saturated tick's sampled demand
+  scaled to its rects) forms the region, which held would have gone as the
+  governor's tile burst past the link. The re-form after it is past the
+  re-form window, so it keeps the 2.1 s quiet limit (counted a quick re-form,
+  its 6.3 s limit put typing's exact seconds later in replay).
+  `thinLinkReformsHeld` counts holds that put a formation off (each once),
+  `thinLinkHoldsBroken` the ones heavy motion ended.
 
 **Re-sharpen:** a forced sync frame is sent once the region has been quiet for ≥ 1 s
 and the last sync is ≥ 5 s old, provided either:

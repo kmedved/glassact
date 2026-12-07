@@ -2914,7 +2914,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     }
 
     /// encodeQueue only. Synthetic encode tick from the retained frame while
-    /// captures are quiet but the engine still has deliverable work.
+    /// captures are quiet but the engine still has deliverable work. A full
+    /// scan (`dirtyRects: nil`) on purpose: `[]` (no damage since the last
+    /// capture) would be as true of the retained frame, but the scan also
+    /// re-volunteers any differing tile no owed queue holds. Every tile is
+    /// fresh to it, so the thin-link settle budget moves the scan's unchanged
+    /// background repaint back to the owed pass (DESIGN §4.6).
     private func drainPendingWhileStatic(nowUS: UInt64) {
         guard let engine, engine.state == .running,
               nowUS &- lastCaptureUS > 100_000,          // captures have gone quiet

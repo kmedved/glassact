@@ -35,12 +35,14 @@ public struct HostStats: Sendable {
     public var fastFocusWavesBlocked = 0
     /// The thin-link settle budget (§4.6, `HostEngine.thinLinkSettleBudget`): background repaint
     /// tiles it held for a later tick, the bytes of background tiles sent while it paced them,
-    /// dissolves it judged costly on a thin link (each arms the re-form hold), and formations
-    /// that hold put off.
+    /// dissolves it judged costly on a thin link (each arms the re-form hold), the holds that put
+    /// a formation off (each once, however many ticks it held), and the holds heavy motion ended
+    /// early (`thinLinkHoldBreakTicks`).
     public var thinLinkDeferredTiles = 0
     public var thinLinkBackgroundBytes = 0
     public var thinLinkCostlyDissolves = 0
     public var thinLinkReformsHeld = 0
+    public var thinLinkHoldsBroken = 0
     /// Tiles a dissolve sent again (its repaint; ~0 once records settled).
     public var videoDissolveRepaintTiles = 0
     public var videoRegionsDissolved = 0
@@ -750,8 +752,13 @@ public final class HostEngine: @unchecked Sendable {
     /// the viewer's pointer first. Read from the toggle when the engine is made.
     public var fastFocusSettle = RuntimeToggle.hostFastFocusSettle.isOn
     /// The tile under the viewer's pointer, from the last INPUT that carried
-    /// it (a move, click or scroll; -1: none this session).
+    /// it (a move, click or scroll; -1: none this session), and when (engine time).
     var focusPointerTile = -1
+    var focusPointerUS: UInt64 = 0
+    /// With the thin-link settle budget on: the latest fresh tile that changed on a tick answering
+    /// input (`noteFocusChange`; -1: none), and when — the focus once the pointer is parked.
+    var focusChangeTile = -1
+    var focusChangeUS: UInt64 = 0
     /// The fast settle's scratch, sized from the grid at init: the region's
     /// tiles nearest its focus first (`fastSettleOrder`, built by a counting
     /// sort over squared tile distances, whose histogram is
@@ -789,8 +796,15 @@ public final class HostEngine: @unchecked Sendable {
     var thinOwedOrder = ContiguousArray<Int32>()
     var thinOwedKeyCounts = ContiguousArray<Int32>()
     /// No region forms before this (engine time; 0: no hold) while the costly dissolve's repaint
-    /// is unconfirmed.
+    /// is unconfirmed. The video tick (`videoTickCounter`) of the hold's last heavy tick and how
+    /// many in a row (`thinLinkHoldsReform`), and whether the hold has put a formation off yet.
     var thinReformHoldUntilUS: UInt64 = 0
+    var thinHoldHeavyTick = Int.min / 2
+    var thinHoldHeavyStreak = 0
+    var thinHoldCounted = false
+    /// This tick's candidates came from a full scan (`collectCandidates` with no rects, or not yet
+    /// trusting them): all fresh, the background repaint's too (`demoteUnchangedThinBackground`).
+    var tickFullScan = false
     var regionSelectiveClaims = false
     /// The formation's claims (ascending tile indices), and the scratch its
     /// hashes go through: settled tiles to hash, their hashes, and each by
@@ -1505,7 +1519,7 @@ public final class HostEngine: @unchecked Sendable {
                 if let filter = onFilterInputAt {
                     if !filter(kind, Int32(x), Int32(y), a, b, nowUS) { break }
                 } else if let filter = onFilterInput, !filter(kind, Int32(x), Int32(y), a, b) { break }
-                noteFocusPointer(kind: kind & 0x7F, x: Int(x), y: Int(y))
+                noteFocusPointer(kind: kind & 0x7F, x: Int(x), y: Int(y), nowUS: nowUS)
                 lastInputUS = max(nowUS, 1)
                 // Moves don't count: the viewer draws the pointer itself.
                 // Downs, scrolls and key-downs are what change the screen.
@@ -2156,7 +2170,7 @@ public final class HostEngine: @unchecked Sendable {
                 if seen != 0 && h != seen && h != ledger[idx].ackedHash { freshChurning += 1 }
             }
             if freshDemand > Self.webpTileLimit && freshChurning >= Self.pinnedFormMinTiles
-                && !thinLinkHoldsReform(nowUS: nowUS) {
+                && !thinLinkHoldsReform(nowUS: nowUS, demand: freshDemand, tick: videoTickCounter + 1) {
                 videoTickCounter += 1
                 formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
                 if regionActive {
@@ -2226,12 +2240,15 @@ public final class HostEngine: @unchecked Sendable {
         var exhaustedAt = -1
         let owedCap = max(estimate, governor.rate(rateLimit) * Self.owedBurstUS / 1_000_000)
         // The thin-link settle budget (§4.6, off unless `thinLinkSettleBudget`): on a thin link
-        // the owed pass goes nearest the focus first, and while input or video is recent its
-        // background tiles (a dissolve's repaint, handoff records) spend a bucket of their own,
-        // refilled at `thinLinkBackgroundShare` of the link. Fresh tiles never wait on it.
-        let thinCap = thinLinkCapRate()
-        let thinOrdered = thinCap != nil
-        let thinRate = thinLinkBudgetRate(cap: thinCap, nowUS: nowUS)
+        // the owed pass goes nearest the focus first, and while input or video is recent (then
+        // relaxing, while its repaint is unconfirmed) its background tiles (a dissolve's repaint,
+        // handoff records) spend a bucket of their own, refilled at `thinLinkBackgroundShare` of
+        // the link. Fresh tiles never wait on it; a full scan's unchanged background tiles aren't
+        // fresh.
+        let thinCapacity = thinLinkCapacity()
+        let thinOrdered = thinCapacity != nil
+        let thinRate = thinLinkBudgetRate(capacity: thinCapacity, nowUS: nowUS)
+        if thinRate != nil && tickFullScan { demoteUnchangedThinBackground() }
         var thinBudget = refillThinBudget(rate: thinRate, nowUS: nowUS, estimate: estimate)
         let thinCharge = thinTileEstimate > 0 ? thinTileEstimate : estimate
         var thinDeferred = 0
@@ -2242,7 +2259,7 @@ public final class HostEngine: @unchecked Sendable {
         let span = (pass == 0 ? worklistFresh : worklist.count) - lo
         guard span > 0 else { continue }
         let ordered = pass == 1 && thinOrdered
-        if ordered { orderOwedNearestFocus(lo: lo, count: span) }
+        if ordered { orderOwedNearestFocus(lo: lo, count: span, nowUS: nowUS) }
         var start = 0
         if governor.rotor > 0 && !ordered {
             while start < span && Int(worklist[lo + start]) < governor.rotor { start += 1 }
@@ -2353,6 +2370,9 @@ public final class HostEngine: @unchecked Sendable {
                 // was 22 % of an idle desktop's encode, 25–30 % of its tiles
                 // cache hits).
                 let changed = qualHashes[q] != lastObservedHash[idx]
+                if changed && thinLinkSettleBudget && q < qualFresh && inputPendingSinceUS != 0 {
+                    noteFocusChange(idx, nowUS: nowUS) // (§4.6: where the user is looking, the pointer parked)
+                }
                 let hot = changed ? noteTileChange(idx, nowUS: nowUS) : tileIsHot(idx, nowUS: nowUS)
                 let (_, _, tw, th) = grid.rect(of: idx)
                 if tw == TileGrid.tileSize && th == TileGrid.tileSize && cache.hasStored(hash: qualHashes[q]) {
@@ -3121,7 +3141,9 @@ public final class HostEngine: @unchecked Sendable {
         let scanAll = missedScanAll
         missedScanAll = false
         tickMissedDamage = scanAll || !missedDirtyTiles.isEmpty
+        tickFullScan = false
         guard let rects = dirtyRects, firstBatchSent, !scanAll else {
+            tickFullScan = true
             clearMissedDirty()
             for i in 0..<grid.count where !videoHolds(i) {
                 candidateMark[i] = candidateEpoch

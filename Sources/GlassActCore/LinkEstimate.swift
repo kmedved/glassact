@@ -116,6 +116,17 @@ struct LinkEstimate {
     func recentCapacityBytesPerSecond(nowUS: UInt64) -> Int {
         maxRate(nowUS: nowUS, window: Self.shortWindowUS, queuedOnly: true)
     }
+    /// The newest capacity reading (queued span) in the last ~60 s, whatever
+    /// the ones before it read; 0 with none. A link that stepped down reads
+    /// here as it is now, where `capacityBytesPerSecond` keeps the minute's peak.
+    func latestCapacityBytesPerSecond(nowUS: UInt64) -> Int {
+        var at: UInt64 = 0, rate = 0
+        for s in samples where s.queued && s.atUS != 0 && nowUS &- s.atUS <= Self.longWindowUS && s.atUS >= at {
+            at = s.atUS
+            rate = s.rate
+        }
+        return rate
+    }
 
     private func maxRate(nowUS: UInt64, window: UInt64, queuedOnly: Bool) -> Int {
         var best = 0

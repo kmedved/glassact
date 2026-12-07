@@ -19,7 +19,8 @@ import GlassActTestSupport
 /// tiles are expensive (a dissolve's repaint takes seconds at the link's rate) while the mock
 /// video encoder, which drops those bits, codes it to almost nothing. Every test past the setup
 /// drives explicit dirty rects; the still screen sends no captures, only the app's drain ticks,
-/// here with no rects at all (only owed tiles are candidates; see StrandedTileTests).
+/// here with no rects at all (only owed tiles are candidates; see StrandedTileTests) — except
+/// where a test drives them as the app does, a full scan (`dirtyRects` nil), which it says.
 @Suite struct ThinLinkSettleBudgetTests {
     /// 768×512: 12 × 8 = 96 tiles.
     static let width = 768, height = 512, cols = 12, rows = 8
@@ -51,9 +52,10 @@ import GlassActTestSupport
 
     /// One tile filled with a single colour (a keystroke: tiny on the wire).
     static func solid(_ h: Harness, tile idx: Int, value: UInt8) -> DirtyRect {
-        let (x, y, tw, th) = TileGrid(width: width, height: height).rect(of: idx)
+        let w = h.frame.width
+        let (x, y, tw, th) = TileGrid(width: w, height: h.frame.height).rect(of: idx)
         for r in 0..<th {
-            let o = ((y + r) * width + x) * 4
+            let o = ((y + r) * w + x) * 4
             for i in 0..<(tw * 4) { h.frame.bytes[o + i] = value }
         }
         return DirtyRect(x: x, y: y, width: tw, height: th)
@@ -77,15 +79,17 @@ import GlassActTestSupport
         return (h, rng)
     }
 
-    /// The viewer reported one second queued at both ends delivering `bytesPerSecond` (two
-    /// RECEIVED, `LinkEstimate.noteReceived`): a capacity reading for the next 60 s. Its counters
-    /// are past any real report's, so the viewer's next report starts the span ring over instead
-    /// of measuring a span from these.
+    /// The viewer reported two seconds queued at both ends delivering `bytesPerSecond` (three
+    /// RECEIVED a second apart, `LinkEstimate.noteReceived`): two capacity readings
+    /// (`thinLinkMinReadings`), fresh for 10 s and the newest for 60. Their counters are past
+    /// any real report's, so the viewer's next report starts the span ring over instead of
+    /// measuring a span from these.
     func seedCapacity(_ h: Harness, bytesPerSecond: Int) {
         let base: UInt64 = 1 << 50
-        h.host.linkEstimate.noteReceived(bytes: base, viewerTUS: base, nowUS: h.now, queued: true)
-        h.host.linkEstimate.noteReceived(bytes: base + UInt64(bytesPerSecond), viewerTUS: base + 1_000_000,
-                                         nowUS: h.now, queued: true)
+        for k: UInt64 in 0...2 {
+            h.host.linkEstimate.noteReceived(bytes: base + k * UInt64(bytesPerSecond), viewerTUS: base + k * 1_000_000,
+                                             nowUS: h.now, queued: true)
+        }
     }
 
     /// The viewer's pointer moves to (`x`, `y`) (canvas pixels).
@@ -104,32 +108,33 @@ import GlassActTestSupport
     }
 
     /// A still screen as the Host app drives it: `tick` every millisecond and, at ~30 Hz while the
-    /// engine has work, a drain tick on the last frame. `each` runs after every millisecond with
-    /// the milliseconds driven.
-    func driveStill(_ h: Harness, ms: Int, each: ((Int) -> Void)? = nil) {
+    /// engine has work, a drain tick on the last frame with `rects` (the app's: nil, a full scan).
+    /// `each` runs after every millisecond with the milliseconds driven.
+    func driveStill(_ h: Harness, ms: Int, rects: [DirtyRect]? = [], each: ((Int) -> Void)? = nil) {
         var sinceDrain = 33
         for m in 1...ms {
             h.run(untilUS: h.now + 1_000)
             sinceDrain += 1
             if sinceDrain >= 33, h.host.pendingRepaintTiles > 0 || h.host.openBatchCount > 0
                 || h.host.stats.lastTickQualifiedTiles > 0 {
-                h.encodeFrame(dirtyRects: [])
+                h.encodeFrame(dirtyRects: rects)
                 sinceDrain = 0
             }
             each?(m)
         }
     }
 
-    /// Still screen (drain ticks) until `done` holds, at most `ms`; how long it took (nil: never).
+    /// Still screen (drain ticks with `rects`) until `done` holds, at most `ms`; how long it took
+    /// (nil: never).
     @discardableResult
-    func driveStill(_ h: Harness, upTo ms: Int, until done: () -> Bool) -> Int? {
+    func driveStill(_ h: Harness, upTo ms: Int, rects: [DirtyRect]? = [], until done: () -> Bool) -> Int? {
         var sinceDrain = 33
         for m in 1...ms {
             h.run(untilUS: h.now + 1_000)
             sinceDrain += 1
             if sinceDrain >= 33, h.host.pendingRepaintTiles > 0 || h.host.openBatchCount > 0
                 || h.host.stats.lastTickQualifiedTiles > 0 {
-                h.encodeFrame(dirtyRects: [])
+                h.encodeFrame(dirtyRects: rects)
                 sinceDrain = 0
             }
             if done() { return m }
@@ -138,9 +143,9 @@ import GlassActTestSupport
     }
 
     /// Still screen until exact (at most `ms`), drain ticks only; how long it took (nil: never).
-    func untilExact(_ h: Harness, ms: Int) -> Int? {
+    func untilExact(_ h: Harness, ms: Int, rects: [DirtyRect]? = []) -> Int? {
         var m = 0
-        return driveStill(h, upTo: ms) {
+        return driveStill(h, upTo: ms, rects: rects) {
             m += 1
             return m % 50 == 0 && h.host.activeVideoRegionCount == 0 && h.host.pendingRepaintTiles == 0
                 && h.host.openBatchCount == 0 && h.canvasMatchesFrame()
@@ -185,7 +190,7 @@ import GlassActTestSupport
     /// The budget's gates: a capacity reading whose share is under the governor's rate (else
     /// nothing changes), and input or video within the last 2 s (else an idle screen's repaint
     /// goes at the governor's rate). A settle is costed at the lower of the two rates.
-    @Test func theBudgetPacesOnlyOnAThinLinkWhileInputOrVideoIsRecent() {
+    @Test func theBudgetPacesOnlyOnAThinLinkWhileInputOrVideoIsRecent() throws {
         let (h, _) = session(seed: 10_001, on: true)
         h.encodeFrame(dirtyRects: []) // (the engine reads the link at its encode tick's time)
         let governor = h.host.governor.rate(h.host.rateLimit)
@@ -195,15 +200,17 @@ import GlassActTestSupport
         #expect(h.host.settleCostInputs().tileRate == cap, "a settle is costed at the budget's rate")
 
         let now = h.now
+        let capacity = try #require(h.host.thinLinkCapacity())
         h.host.lastInputUS = 0
         h.host.lastDissolveUS = now - HostEngine.thinLinkActivityWindowUS
-        #expect(h.host.thinLinkBudgetRate(cap: cap, nowUS: now) == nil, "nothing recent: not paced")
+        h.host.thinBudgetRefillUS = 0 // (not pacing: an idle screen's repaint isn't relaxed, it's free)
+        #expect(h.host.thinLinkBudgetRate(capacity: capacity, nowUS: now) == nil, "nothing recent: not paced")
         h.host.lastInputUS = now - HostEngine.thinLinkActivityWindowUS + 1
-        #expect(h.host.thinLinkBudgetRate(cap: cap, nowUS: now) == cap, "input 2 s ago: paced")
+        #expect(h.host.thinLinkBudgetRate(capacity: capacity, nowUS: now) == cap, "input 2 s ago: paced")
         h.host.lastInputUS = 0
         h.host.lastDissolveUS = now - 1_000
-        #expect(h.host.thinLinkBudgetRate(cap: cap, nowUS: now) == cap, "a region dissolved just now: paced")
-        #expect(h.host.thinLinkBudgetRate(cap: nil, nowUS: now) == nil, "not thin: not paced")
+        #expect(h.host.thinLinkBudgetRate(capacity: capacity, nowUS: now) == cap, "a region dissolved just now: paced")
+        #expect(h.host.thinLinkBudgetRate(capacity: nil, nowUS: now) == nil, "not thin: not paced")
 
         h.host.thinLinkSettleBudget = false
         #expect(h.host.thinLinkCapRate() == nil, "off: nothing")
@@ -333,9 +340,10 @@ import GlassActTestSupport
     // MARK: - Nearest the pointer first
 
     /// The dissolve's repaint, with no handoff before it (records off: `handoffStillUS` past the
-    /// quiet limit; the fast focus settle off, so its timing gate never engages): on, every tile's
-    /// first send goes by distance from the pointer, nearest first; off, as today, the rotor's
-    /// raster order.
+    /// quiet limit; the fast focus settle off, so its timing gate never engages), the pointer held
+    /// on one tile (a move there every 500 ms: parked 3 s, it gives way to the latest change,
+    /// `aParkedPointerGivesWayToTheTyping`): on, every tile's first send goes by distance from the
+    /// pointer, nearest first; off, as today, the rotor's raster order.
     @Test(arguments: [true, false])
     func theDissolveRepaintGoesNearestThePointerFirst(on: Bool) {
         var (h, rng) = session(seed: 10_201, on: on)
@@ -349,8 +357,9 @@ import GlassActTestSupport
         // sent the repaint's first batch)
         var seqAtDissolve: UInt32?, seqBefore = h.host.currentFrameSeq
         var firstSeq: [Int: UInt32] = [:]
-        driveStill(h, ms: 8_000) { _ in
+        driveStill(h, ms: 8_000) { ms in
             defer { seqBefore = h.host.currentFrameSeq }
+            if ms % 500 == 0 { h.viewer.sendInput(kind: 1, x: focus.col * 64 + 10, y: focus.row * 64 + 30, a: 0, b: 0) }
             if seqAtDissolve == nil, h.host.stats.videoRegionsDissolved > dissolved {
                 seqAtDissolve = seqBefore
             }
@@ -413,7 +422,8 @@ import GlassActTestSupport
             #expect(h.host.stats.thinLinkCostlyDissolves == 1, "the dissolve was costly on the thin link")
             #expect((3_000_000...3_200_000).contains(reformedAfterUS ?? 0),
                     "re-formed \(reformedAfterUS.map { "\($0 / 1000)" } ?? "never") ms after the dissolve")
-            #expect(h.host.stats.thinLinkReformsHeld > 0)
+            #expect(h.host.stats.thinLinkReformsHeld == 1, "one hold, however many ticks it held")
+            #expect(h.host.stats.thinLinkHoldsBroken == 0, "36 tiles a tick isn't heavy motion")
             #expect(h.host.regionQuietLimit == HostEngine.videoQuietTicksLimit, "past the re-form window: not quick")
         } else {
             #expect((reformedAfterUS ?? .max) < 400_000,
@@ -450,6 +460,447 @@ import GlassActTestSupport
         #expect(h.host.stats.thinLinkReformsHeld == 0)
     }
 
+    // MARK: - The app's full-scan drain
+
+    /// The Host app drains a still screen with full scans (`dirtyRects` nil,
+    /// `HostController.drainPendingWhileStatic`; the bench's drain too), and a capture without
+    /// rects is one: every tile a candidate, all of them fresh. The repaint's tiles haven't changed
+    /// since they were last observed: still background, under the budget (each second ≤ 60 % of
+    /// the link, the bottleneck's queue short), not fresh tiles at the governor's rate. A
+    /// keystroke's tile, found by the same full scan, changed: fresh, on its own tick, landing
+    /// promptly. The screen converges byte-exact.
+    @Test func theAppsFullScanDrainKeepsTheRepaintUnderTheBudget() {
+        var (h, rng) = session(seed: 10_701, on: true)
+        pointer(h, x: 20, y: 20)
+        move(h, &rng)
+        #expect(h.host.activeVideoRegionCount == 1, "setup: a region carries the motion")
+        let dissolved = h.host.stats.videoRegionsDissolved
+        var windows: [Int] = [], windowStart = h.host.stats.tileBytesOut
+        var worstBacklogUS: UInt64 = 0
+        var keyLatenciesMS: [Int] = [], keysSentOnTheirTick = 0, keys = 0
+        var pendingKey: (idx: Int, atMS: Int)?
+        var dissolvedAtMS: Int?
+        let grid = TileGrid(width: Self.width, height: Self.height)
+        driveStill(h, ms: 6_000, rects: nil) { ms in
+            if dissolvedAtMS == nil, h.host.stats.videoRegionsDissolved > dissolved { dissolvedAtMS = ms }
+            if ms >= 1_000 { worstBacklogUS = max(worstBacklogUS, h.link.bottleneckBacklogUS) }
+            if ms % 250 == 0 { h.viewer.sendInput(kind: 1, x: 20 + ms / 100, y: 20, a: 0, b: 0) }
+            if let d = dissolvedAtMS, ms > d, (ms - d) % 500 == 250, keys < 6 {
+                let idx = (Self.rows - 1) * Self.cols + 2 * keys // the bottom row, far from the pointer
+                h.viewer.sendInput(kind: 5, x: 0, y: 0, a: 4, b: 0)
+                h.run(untilUS: h.now + 1_000)
+                _ = Self.solid(h, tile: idx, value: UInt8(16 + keys))
+                h.encodeFrame(dirtyRects: nil) // (a capture without rects: the full scan finds it)
+                if h.host.ledger[idx].inflightHash == XXH64.hash(h.frame.tightTile(idx)) { keysSentOnTheirTick += 1 }
+                pendingKey = (idx, ms)
+                keys += 1
+            }
+            if let key = pendingKey, canvasTileMatches(h, key.idx, grid: grid) {
+                keyLatenciesMS.append(ms - key.atMS)
+                pendingKey = nil
+            }
+            if ms % 1_000 == 0 {
+                windows.append(h.host.stats.tileBytesOut - windowStart)
+                windowStart = h.host.stats.tileBytesOut
+            }
+        }
+        print("thin budget full-scan drain: windows \(windows) worst backlog \(worstBacklogUS / 1000) ms "
+              + "keys \(keyLatenciesMS) ms on-tick \(keysSentOnTheirTick) deferred \(h.host.stats.thinLinkDeferredTiles)")
+        #expect(dissolvedAtMS != nil, "setup: the region dissolved")
+        let busy = windows.filter { $0 > 50_000 }
+        #expect(busy.count >= 2, "setup: a repaint of seconds: \(windows)")
+        #expect(busy.allSatisfy { $0 <= Self.linkRate * 3 / 5 }, "≤ 60 % of the link a second: \(windows)")
+        #expect(worstBacklogUS < 60_000, "the bottleneck's queue stays short: \(worstBacklogUS / 1000) ms")
+        #expect(h.host.stats.thinLinkDeferredTiles > 0, "the full scans' repaint waited on the budget")
+        #expect(keys == 6 && keysSentOnTheirTick == 6, "each keystroke's tile goes on its own tick: \(keysSentOnTheirTick)")
+        #expect(keyLatenciesMS.count == 6 && keyLatenciesMS.allSatisfy { $0 <= 40 }, "keystrokes land promptly: \(keyLatenciesMS) ms")
+        #expect(untilExact(h, ms: 15_000, rects: nil) != nil, "the repaint converges")
+        #expect(h.canvasMatchesFrame())
+    }
+
+    /// The full scan's split, alone: of a tick's fresh candidates, the dissolve's repaint tiles
+    /// whose hash is the one last observed (or never observed) and every handoff record (its
+    /// baseline is from before the region formed) move behind the rest, which keep their order; a
+    /// repaint tile that changed (typing into it) stays fresh.
+    @Test func aFullScanMovesOnlyUnchangedBackgroundTilesToTheOwedPass() {
+        let (host, _) = makeRunningHost(width: Self.width, height: Self.height)
+        host.thinLinkSettleBudget = true
+        // Tiles 0…10 fresh: 2, 5 and 7 a dissolve's repaint (5 never observed, 7 changed since it
+        // was observed), 8 and 9 handoff records (9's baseline stale).
+        host.worklist = ContiguousArray((0..<11).map { Int32($0) })
+        host.hashResults = ContiguousArray((0..<11).map { 100 + UInt64($0) })
+        host.worklistFresh = 11
+        for idx in [2, 5, 7] {
+            host.thinBackground[idx] = true
+            host.thinBackgroundCount += 1
+        }
+        host.handoffDue[8] = true
+        host.handoffDue[9] = true
+        for idx in 0..<11 where idx != 5 { host.lastObservedHash[idx] = 100 + UInt64(idx) }
+        host.lastObservedHash[7] = 1 // (it showed something else last time: changed)
+        host.lastObservedHash[9] = 1
+        #expect(host.demoteUnchangedThinBackground() == 4)
+        #expect(host.worklistFresh == 7)
+        #expect(Array(host.worklist[0..<7]) == [0, 1, 3, 4, 6, 7, 10], "the fresh keep their order; 7 changed")
+        #expect(Set(host.worklist[7...]) == [2, 5, 8, 9], "unchanged repaint, never observed, handoff records")
+        for i in 0..<11 { #expect(host.hashResults[i] == 100 + UInt64(host.worklist[i]), "hashes move with tiles") }
+        for idx in [2, 5, 7] { host.clearThinBackground(idx) }
+        host.handoffDue[8] = false
+        host.handoffDue[9] = false
+    }
+
+    /// 1536×896: 24 × 14 = 336 tiles, over `webpTileLimit` when they all change, and a repaint
+    /// (~2 MB) that outlasts the 2 s of activity after its dissolve.
+    static let bigWidth = 1536, bigHeight = 896, bigCols = 24
+    static let bigAll = DirtyRect(x: 0, y: 0, width: bigWidth, height: bigHeight)
+
+    /// A session on the thin link as `session` makes one (the toggle on), on the 1536×896 screen.
+    func bigSession(seed: UInt64) -> (Harness, SplitMix64) {
+        var rng = SplitMix64(seed: seed)
+        let h = Harness(width: Self.bigWidth, height: Self.bigHeight, video: true, fastLink: true)
+        h.link.bottleneck = Self.thin
+        h.host.rateLimit = .capped(bytesPerSecond: 1_000_000)
+        h.host.thinLinkSettleBudget = true
+        Self.noise(h, Self.bigAll, &rng)
+        h.encodeFrame()
+        #expect(h.settle(maxSimMS: 90_000), "setup: the cold start settles")
+        h.run(untilUS: h.now + 2_500_000)
+        #expect(h.canvasMatchesFrame(), "setup: exact")
+        seedCapacity(h, bytesPerSecond: Self.linkRate)
+        return (h, rng)
+    }
+
+    // MARK: - What counts as thin
+
+    /// A host to script the link's readings on: the toggle on, the governor capped at 1 MB/s, and
+    /// no RECEIVED reports but the ones scripted.
+    func linkHost() -> HostEngine {
+        let (host, _) = makeRunningHost(width: Self.width, height: Self.height)
+        host.thinLinkSettleBudget = true
+        host.rateLimit = .capped(bytesPerSecond: 1_000_000)
+        return host
+    }
+
+    /// The viewer's side of scripted RECEIVED reports: its byte counter and clock.
+    struct ScriptedViewer { var bytes: UInt64 = 1 << 40, tUS: UInt64 = 1 << 40 }
+
+    /// `seconds` of the viewer's reports, every 250 ms, while the link delivers `bitsPerSecond`
+    /// (0: idle, no reports), queued at both ends as given; host time `atUS` goes with them, and
+    /// the link's room is judged once a second as `tick` does. `each` runs after every second.
+    func report(_ host: HostEngine, _ v: inout ScriptedViewer, atUS: inout UInt64, seconds: Int,
+                bitsPerSecond: Int, queued: Bool, each: (() -> Void)? = nil) {
+        for q in 1...(seconds * 4) {
+            atUS += 250_000
+            v.tUS += 250_000
+            if bitsPerSecond > 0 {
+                v.bytes += UInt64(bitsPerSecond / 32)
+                host.linkEstimate.noteReceived(bytes: v.bytes, viewerTUS: v.tUS, nowUS: atUS, queued: queued)
+            }
+            guard q % 4 == 0 else { continue }
+            host.lastEncodeNowUS = atUS
+            _ = host.linkRoom.noteSecond(
+                deliveredBytesPerSecond: host.linkEstimate.deliveredBytesPerSecond(nowUS: atUS),
+                recentCapacityBytesPerSecond: host.linkEstimate.recentCapacityBytesPerSecond(nowUS: atUS),
+                reports: host.linkReports)
+            each?()
+        }
+    }
+
+    /// A Wi-Fi session's startup stall: its first readings go 2.3–2.9 Mbit/s, queued, then the
+    /// link delivers 26.7 Mbit/s for a second (the cold start's burst) and the screen goes quiet.
+    /// The minute's peak (`linkCapacityBytesPerSecond`) is the stall's for the next minute, and
+    /// alone it read thin; once the link has room, the budget never paces.
+    @Test func aWiFiStartupStallIsntAThinLink() {
+        let host = linkHost()
+        var v = ScriptedViewer(), t: UInt64 = 1_000_000
+        for bps in [2_300_000, 2_900_000, 2_600_000] {
+            report(host, &v, atUS: &t, seconds: 1, bitsPerSecond: bps, queued: true)
+        }
+        #expect(!host.linkRoom.hasRoom, "setup: no room yet")
+        #expect(host.thinLinkCapacity() != nil, "the stall alone reads thin")
+        report(host, &v, atUS: &t, seconds: 1, bitsPerSecond: 26_700_000, queued: false)
+        #expect(host.linkRoom.hasRoom, "setup: the burst proves room")
+        var thinAt: [Int] = [], stale: [Int] = []
+        var second = 0
+        report(host, &v, atUS: &t, seconds: 50, bitsPerSecond: 0, queued: false) {
+            second += 1
+            if host.thinLinkCapacity() != nil { thinAt.append(second) }
+            stale.append(host.linkCapacityBytesPerSecond)
+        }
+        #expect(host.linkRoom.hasRoom, "setup: a quiet screen keeps the room")
+        #expect(stale.allSatisfy { $0 >= 2_300_000 / 8 && $0 <= 2_900_000 / 8 * 21 / 20 },
+                "setup: the minute's peak is the stall's all along")
+        #expect(thinAt.isEmpty, "with room, never thin: \(thinAt)")
+    }
+
+    /// One capacity reading isn't enough: the second is.
+    @Test func oneCapacityReadingIsntEnough() {
+        let host = linkHost()
+        let base: UInt64 = 1 << 40
+        host.lastEncodeNowUS = 3_000_000
+        for k: UInt64 in 0...1 {
+            host.linkEstimate.noteReceived(bytes: base + k * 300_000, viewerTUS: base + k * 1_000_000,
+                                           nowUS: 1_000_000 + k * 1_000_000, queued: true)
+        }
+        #expect(host.linkEstimate.queuedSamples == 1, "setup: one reading")
+        #expect(host.thinLinkCapacity() == nil)
+        host.linkEstimate.noteReceived(bytes: base + 600_000, viewerTUS: base + 2_000_000, nowUS: 3_000_000, queued: true)
+        #expect(host.thinLinkCapacity() == 300_000, "two: thin")
+    }
+
+    /// A cellular link steps down, 12 → 2 Mbit/s. Once its room is gone (the 10 s the delivered
+    /// rate remembers 12 Mbit/s, then 3 thin seconds) the budget works from the link as it is now,
+    /// 2 Mbit/s, while the minute's peak still reads 12 (its share, 0.83 MB/s, would pace nothing).
+    @Test func aStepDownFollowsTheFreshCapacity() {
+        let host = linkHost()
+        var v = ScriptedViewer(), t: UInt64 = 1_000_000
+        report(host, &v, atUS: &t, seconds: 10, bitsPerSecond: 12_000_000, queued: true)
+        #expect(host.linkRoom.hasRoom, "setup: 12 Mbit/s has room")
+        var capacities: [Int] = []
+        report(host, &v, atUS: &t, seconds: 40, bitsPerSecond: 2_000_000, queued: true) {
+            capacities.append(host.thinLinkCapacity() ?? 0)
+        }
+        #expect(!host.linkRoom.hasRoom, "setup: 2 Mbit/s hasn't")
+        #expect(host.linkCapacityBytesPerSecond == 1_500_000, "setup: the minute's peak is still 12 Mbit/s")
+        let roomGone = capacities.firstIndex { $0 != 0 } ?? capacities.count
+        #expect(roomGone <= 14, "thin \(roomGone + 1) s after the step: \(capacities)")
+        #expect(capacities[roomGone...].allSatisfy { $0 == 250_000 }, "the link as it is: \(capacities)")
+    }
+
+    /// What the link delivered lately, a lower bound on it, raises a lower capacity reading: 2 s
+    /// queued at 2 Mbit/s, then a second's burst at 3 Mbit/s that the host didn't hold back (too
+    /// short a clean span to disprove the readings).
+    @Test func whatWasDeliveredLatelyRaisesTheReading() {
+        let host = linkHost()
+        var v = ScriptedViewer(), t: UInt64 = 1_000_000
+        report(host, &v, atUS: &t, seconds: 3, bitsPerSecond: 2_000_000, queued: true)
+        #expect(host.thinLinkCapacity() == 250_000, "setup: the readings")
+        report(host, &v, atUS: &t, seconds: 1, bitsPerSecond: 3_000_000, queued: false)
+        #expect(host.linkEstimate.recentCapacityBytesPerSecond(nowUS: t) == 250_000, "setup: the readings stand")
+        #expect(host.thinLinkCapacity() == 375_000)
+    }
+
+    /// The bucket's rate once activity subsides with a repaint the budget was pacing still
+    /// unconfirmed: the share until 2 s after the last input or dissolve, then a ramp over 1.5 s to
+    /// 80 % of the link, which stands until the repaint lands. A repaint it wasn't pacing (an idle
+    /// screen's) or one that landed: not paced.
+    @Test func afterActivityTheBudgetRampsToEightyPercentOfTheLink() {
+        let host = linkHost()
+        let capacity = 500_000, cap = HostEngine.thinLinkShare(capacity), relaxed = 400_000
+        let t0: UInt64 = 10_000_000, window = HostEngine.thinLinkActivityWindowUS, ramp = HostEngine.thinLinkRelaxRampUS
+        host.lastInputUS = t0
+        host.thinBudgetRefillUS = t0 // (pacing)
+        host.thinBackgroundCount = 1 // (a repaint unconfirmed)
+        defer { host.thinBackgroundCount = 0 }
+        func rate(_ us: UInt64) -> Int? { host.thinLinkBudgetRate(capacity: capacity, nowUS: t0 + us) }
+        #expect(rate(window - 1) == cap)
+        #expect(rate(window) == cap, "the ramp starts at the share")
+        #expect(rate(window + ramp / 3) == cap + (relaxed - cap) / 3)
+        #expect(rate(window + ramp) == relaxed)
+        #expect(rate(window + 20 * ramp) == relaxed, "and stays there")
+        host.lastDissolveUS = t0 + ramp // (a dissolve later than the input: activity until then)
+        #expect(rate(window + ramp / 3) == cap)
+        host.lastDissolveUS = 0
+        host.thinBudgetRefillUS = 0
+        #expect(rate(window + ramp) == nil, "a repaint the budget wasn't pacing: the governor's")
+        host.thinBudgetRefillUS = t0
+        host.thinBackgroundCount = 0
+        #expect(rate(window + ramp) == nil, "the repaint landed")
+    }
+
+    /// The session goes idle mid-repaint: the last input, then nothing. The budget doesn't let go
+    /// at once: its rate ramps to 80 % of the link, keeping its bucket (never restarted until the
+    /// repaint lands), so the bottleneck's queue stays short and a click 2.1 s after the last
+    /// activity (100 ms after the window) lands promptly. Snapped off at 2 s (the build before),
+    /// the governor's rate queued 28 ms ahead of the click and 125 ms at worst.
+    @Test func goingIdleMidRepaintRelaxesTheBudget() {
+        // The big screen: its repaint outlasts the 2 s of activity after the dissolve.
+        var (h, rng) = bigSession(seed: 10_801)
+        pointer(h, x: 20, y: 20)
+        move(h, &rng, area: Self.bigAll, ticks: 30)
+        let dissolved = h.host.stats.videoRegionsDissolved
+        driveStill(h, upTo: 4_000) { h.host.stats.videoRegionsDissolved > dissolved }
+        #expect(h.host.stats.videoRegionsDissolved == dissolved + 1, "setup: the region dissolved")
+        #expect(h.host.stats.thinLinkCostlyDissolves == 1, "setup: a costly repaint")
+        let idleAtUS = max(h.host.lastInputUS, h.host.lastDissolveUS) + HostEngine.thinLinkActivityWindowUS
+        var worstBacklogUS: UInt64 = 0, restarts = 0, peakRate = 0
+        driveStill(h, upTo: 6_000) {
+            if h.now >= idleAtUS {
+                worstBacklogUS = max(worstBacklogUS, h.link.bottleneckBacklogUS)
+                if h.host.thinBudgetRefillUS == 0 && h.host.thinBackgroundCount > 0 { restarts += 1 }
+            }
+            return h.now >= idleAtUS + 100_000
+        }
+        #expect(h.host.thinBackgroundCount > 0, "setup: the repaint still going at the click")
+        let backlogAtClickMS = h.link.bottleneckBacklogUS / 1000
+        // The click: its button lights up (one tile, in the middle).
+        let idx = 7 * Self.bigCols + 12
+        h.viewer.sendInput(kind: 2, x: 12 * 64 + 10, y: 7 * 64 + 10, a: 0, b: 0)
+        h.run(untilUS: h.now + 1_000)
+        let rect = Self.solid(h, tile: idx, value: 200)
+        h.encodeFrame(dirtyRects: [rect])
+        #expect(h.host.ledger[idx].inflightHash == XXH64.hash(h.frame.tightTile(idx)), "the click's tile went on its tick")
+        let grid = TileGrid(width: Self.bigWidth, height: Self.bigHeight)
+        let landedMS = driveStill(h, upTo: 1_000) { canvasTileMatches(h, idx, grid: grid) }
+        // (the click is input: 2 s of the share again, then the ramp, to the repaint's end)
+        let clickIdleAtUS = h.host.lastInputUS + HostEngine.thinLinkActivityWindowUS
+        var rates: [Int] = []
+        driveStill(h, upTo: 12_000) {
+            worstBacklogUS = max(worstBacklogUS, h.link.bottleneckBacklogUS)
+            if h.host.thinBudgetRefillUS == 0 && h.host.thinBackgroundCount > 0 { restarts += 1 }
+            if h.now >= clickIdleAtUS, h.host.thinBudgetRefillUS != 0 { peakRate = max(peakRate, h.host.thinBudgetCap * 10) }
+            if h.now >= clickIdleAtUS, (h.now - clickIdleAtUS) % 250_000 < 1_000 { rates.append(h.host.thinBudgetRefillUS == 0 ? 0 : h.host.thinBudgetCap * 10) }
+            return h.host.thinBackgroundCount == 0
+        }
+        print("thin budget idle rates /250ms from the click's idle: \(rates) tiles left \(h.host.thinBackgroundCount) "
+              + "costly \(h.host.stats.thinLinkCostlyDissolves) governor \(h.host.governor.rate(h.host.rateLimit))")
+        print("thin budget idle mid-repaint: backlog at click \(backlogAtClickMS) ms, click landed \(landedMS.map { "\($0)" } ?? "never") ms, "
+              + "worst backlog \(worstBacklogUS / 1000) ms, restarts \(restarts), peak bucket rate \(peakRate)")
+        #expect(restarts == 0, "the bucket kept its debt through the relax")
+        #expect(peakRate > HostEngine.thinLinkShare(Self.linkRate), "the rate relaxed past the share")
+        #expect(worstBacklogUS < 60_000, "no standing queue once idle: \(worstBacklogUS / 1000) ms")
+        #expect((landedMS ?? .max) <= 15, "the click lands promptly: \(landedMS.map { "\($0)" } ?? "never") ms")
+        #expect(untilExact(h, ms: 20_000) != nil, "the repaint converges")
+    }
+
+    // MARK: - Heavy motion ends the hold
+
+    /// The hold's bookkeeping alone: it ends on the second consecutive video tick whose demand is
+    /// over `webpTileLimit` (one tick consulted twice counts once; a tick between breaks the run),
+    /// and each hold counts once in `thinLinkReformsHeld` however many ticks it held.
+    @Test func theHoldEndsOnTwoHeavyTicksAndCountsOnce() {
+        let host = linkHost()
+        func arm() {
+            host.thinReformHoldUntilUS = 10_000_000
+            host.thinHoldHeavyTick = Int.min / 2
+            host.thinHoldHeavyStreak = 0
+            host.thinHoldCounted = false
+        }
+        host.thinBackgroundCount = 1
+        defer { host.thinBackgroundCount = 0 }
+        let heavy = HostEngine.webpTileLimit + 1, light = HostEngine.webpTileLimit
+        arm()
+        #expect(host.thinLinkHoldsReform(nowUS: 1, demand: light, tick: 10))
+        #expect(host.thinLinkHoldsReform(nowUS: 2, demand: heavy, tick: 11))
+        #expect(host.thinLinkHoldsReform(nowUS: 2, demand: heavy, tick: 11), "the same tick, a second path: once")
+        #expect(host.thinLinkHoldsReform(nowUS: 3, demand: light, tick: 12), "a tick at the limit breaks the run")
+        #expect(host.thinLinkHoldsReform(nowUS: 4, demand: heavy, tick: 13))
+        #expect(host.thinLinkHoldsReform(nowUS: 5, demand: heavy, tick: 15), "not consecutive")
+        #expect(!host.thinLinkHoldsReform(nowUS: 6, demand: heavy, tick: 16), "two in a row: the hold ends")
+        #expect(host.thinReformHoldUntilUS == 0)
+        #expect(!host.thinLinkHoldsReform(nowUS: 7, demand: light, tick: 17), "and stays ended")
+        #expect(host.stats.thinLinkReformsHeld == 1, "one hold, six ticks held")
+        #expect(host.stats.thinLinkHoldsBroken == 1)
+        arm()
+        #expect(host.thinLinkHoldsReform(nowUS: 8, demand: light, tick: 20))
+        #expect(host.stats.thinLinkReformsHeld == 2, "the next hold counts again")
+        #expect(host.stats.thinLinkHoldsBroken == 1)
+    }
+
+    /// A scroll 300 ms after a costly dissolve, every tile changing each capture: the hold ends on
+    /// its second heavy tick and a region forms (held 3 s, the scroll would go as lossless tiles at
+    /// the governor's rate, past the link). The hold counted once.
+    @Test func aScrollDuringTheHoldFormsARegionAtOnce() {
+        var (h, rng) = bigSession(seed: 10_901)
+        let all = Self.bigAll
+        pointer(h, x: 700, y: 400)
+        move(h, &rng, area: all, ticks: 30)
+        #expect(h.host.activeVideoRegionCount == 1, "setup: a region")
+        let dissolved = h.host.stats.videoRegionsDissolved
+        driveStill(h, upTo: 4_000) {
+            h.host.stats.videoRegionsDissolved > dissolved && h.host.lastDissolveUS + 300_000 <= h.now
+        }
+        #expect(h.host.stats.thinLinkCostlyDissolves == 1, "setup: a costly dissolve arms the hold")
+        #expect(h.host.thinReformHoldUntilUS > h.now, "setup: inside the hold")
+        let formed = h.host.stats.videoRegionsFormed
+        var ticks = 0
+        for _ in 0..<50 where h.host.stats.videoRegionsFormed == formed {
+            Self.noise(h, all, &rng)
+            h.encodeFrame(dirtyRects: [all])
+            ticks += 1
+            h.run(untilUS: h.now + 20_000)
+        }
+        #expect(h.host.stats.videoRegionsFormed == formed + 1, "the scroll formed a region")
+        #expect(ticks <= 3, "on its second heavy tick, not after the hold: \(ticks) ticks")
+        #expect(h.host.stats.thinLinkHoldsBroken == 1)
+        #expect(h.host.stats.thinLinkReformsHeld == 1, "its first tick was held, once")
+    }
+
+    // MARK: - A parked pointer
+
+    /// Where the user is looking, with the toggle on: the pointer while it moved within 3 s; once
+    /// it's parked, whichever came last of the latest input's change, the pointer and the region's
+    /// latest change (nil: the region's). Off: the pointer, however long it's been parked.
+    @Test func aParkedPointerGivesWayToTheLatestChange() {
+        let host = linkHost()
+        let parkedUS = HostEngine.focusPointerParkedUS
+        host.focusPointerTile = 11
+        host.focusPointerUS = 1_000_000
+        host.regionLastChangeUS = 0
+        #expect(host.thinLinkFocus(nowUS: 1_000_000 + parkedUS - 1) == 11, "moved within 3 s")
+        #expect(host.thinLinkFocus(nowUS: 1_000_000 + parkedUS) == 11, "parked, nothing since")
+        host.regionLastChangeUS = 2_000_000
+        #expect(host.thinLinkFocus(nowUS: 1_000_000 + parkedUS - 1) == 11, "moved within 3 s: still the pointer")
+        #expect(host.thinLinkFocus(nowUS: 1_000_000 + parkedUS) == nil, "parked: the region's later change")
+        host.noteFocusChange(84, nowUS: 2_500_000)
+        #expect(host.thinLinkFocus(nowUS: 1_000_000 + parkedUS) == 84, "parked: the typing after it")
+        host.regionLastChangeUS = 2_600_000
+        #expect(host.thinLinkFocus(nowUS: 1_000_000 + parkedUS) == nil, "the region changed since the typing")
+        host.focusPointerUS = 2_700_000
+        #expect(host.thinLinkFocus(nowUS: 2_700_000 + parkedUS) == 11, "parked after both")
+        host.focusPointerTile = -1
+        #expect(host.thinLinkFocus(nowUS: 10_000_000) == nil, "no pointer: the region's latest change")
+        host.noteFocusChange(85, nowUS: 3_000_000)
+        #expect(host.thinLinkFocus(nowUS: 10_000_000) == 85, "no pointer: the typing")
+        #expect(host.fastSettleFocus(nowUS: 10_000_000) == 85)
+        host.thinLinkSettleBudget = false
+        host.focusPointerTile = 11
+        #expect(host.fastSettleFocus(nowUS: 60_000_000) == 11, "off: the pointer, as today")
+    }
+
+    /// The pointer parked (top right) since before the motion, the user types at the far side
+    /// (bottom left) as the region dissolves: the repaint from the keystroke on goes nearest the
+    /// typing, not the parked pointer (a pointer that moved within 3 s still leads:
+    /// `theDissolveRepaintGoesNearestThePointerFirst`).
+    @Test func aParkedPointerGivesWayToTheTyping() {
+        var (h, rng) = session(seed: 10_951, on: true)
+        h.host.fastFocusSettle = false
+        h.host.handoffStillUS = 60_000_000
+        let parked = (col: 11, row: 0), typing = (col: 0, row: 7)
+        pointer(h, x: parked.col * 64 + 10, y: parked.row * 64 + 10)
+        h.run(untilUS: h.now + HostEngine.focusPointerParkedUS)
+        move(h, &rng)
+        let dissolved = h.host.stats.videoRegionsDissolved
+        driveStill(h, upTo: 4_000) { h.host.stats.videoRegionsDissolved > dissolved }
+        #expect(h.host.stats.videoRegionsDissolved == dissolved + 1, "setup: the region dissolved")
+        let key = typing.row * Self.cols + typing.col
+        h.viewer.sendInput(kind: 5, x: 0, y: 0, a: 4, b: 0)
+        h.run(untilUS: h.now + 1_000)
+        let rect = Self.solid(h, tile: key, value: 99)
+        h.encodeFrame(dirtyRects: [rect])
+        #expect(h.host.focusChangeTile == key, "the keystroke's tile is the latest change")
+        #expect(h.host.fastSettleFocus(nowUS: h.now) == key, "…and the focus")
+        let start = h.host.currentFrameSeq &+ 1
+        var firstSeq: [Int: UInt32] = [:]
+        driveStill(h, ms: 8_000) { _ in
+            for idx in 0..<(Self.cols * Self.rows) where firstSeq[idx] == nil {
+                let seq = h.host.ledger[idx].inflightSeq
+                if seq != 0, seq >= start { firstSeq[idx] = seq }
+            }
+        }
+        #expect(firstSeq.count >= Self.cols * Self.rows / 2, "setup: the repaint went on: \(firstSeq.count) tiles")
+        func d2(_ idx: Int) -> Int {
+            let dc = idx % Self.cols - typing.col, dr = idx / Self.cols - typing.row
+            return dc * dc + dr * dr
+        }
+        var inversions = 0
+        for (a, sa) in firstSeq {
+            for (b, sb) in firstSeq where d2(a) < d2(b) && sa > sb { inversions += 1 }
+        }
+        #expect(inversions == 0, "\(inversions) pairs went farther from the typing first")
+        #expect(untilExact(h, ms: 15_000) != nil, "the repaint converges")
+    }
+
     // MARK: - Not a thin link
 
     /// No bottleneck: the link is never measured thin (no queued span), so on changes nothing —
@@ -475,5 +926,43 @@ import GlassActTestSupport
         }
         let on = run(on: true), off = run(on: false)
         #expect(on == off, "on \(on) off \(off)")
+    }
+}
+
+// MARK: - INV-7 (in the serialized allocation suite: `just test-alloc`)
+
+extension ScrollAllocationTests {
+    /// A full scan's thin-link work on a paced repaint — the unchanged background tiles moved to
+    /// the owed pass in place, then ordered nearest the focus over preallocated scratch —
+    /// allocates nothing.
+    @Test func INV_7_aThinLinkFullScanAllocatesNothing() throws {
+        switch MallocCounter.install() {
+        case .installed: break
+        case .missing:
+            Issue.record("libmalloc exports no malloc_logger")
+            return
+        case .busy: return
+        }
+        defer { MallocCounter.uninstall() }
+
+        let suite = ThinLinkSettleBudgetTests()
+        var (h, rng) = suite.session(seed: 10_991, on: true)
+        suite.pointer(h, x: 20, y: 20)
+        suite.move(h, &rng)
+        let dissolved = h.host.stats.videoRegionsDissolved
+        suite.driveStill(h, upTo: 4_000) { h.host.stats.videoRegionsDissolved > dissolved }
+        #expect(h.host.thinBackgroundCount > 0, "setup: the dissolve's repaint is owed")
+        h.encodeFrame(dirtyRects: nil) // a full scan: its candidates and their hashes stay in the scratch
+        h.host.worklistFresh = h.host.worklist.count // (fresh again, as the scan had them)
+        var moved = 0
+        let allocations = try #require(MallocCounter.count {
+            moved = h.host.demoteUnchangedThinBackground()
+            h.host.orderOwedNearestFocus(lo: h.host.worklistFresh, count: h.host.worklist.count - h.host.worklistFresh,
+                                         nowUS: h.now)
+        })
+        #expect(moved > 0, "setup: the scan's repaint tiles moved")
+        if Self.assertsCounts {
+            #expect(allocations == 0, "a thin-link full scan allocated \(allocations)")
+        }
     }
 }
