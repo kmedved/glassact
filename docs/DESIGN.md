@@ -3188,6 +3188,15 @@ main thread:
   once with the window. `settingsPictureSection()`: rows at the end of
   Settings › Picture. `viewMenuItems()`: items at the end of the View menu,
   built once at launch.
+- `connectTyped(_:)` (Wave 10B-2): the connect window's Connect, before the
+  Viewer dials what was typed (or picked from Nearby). `ViewerTypedConnect`
+  carries the host, the checked port, the key typed under Advanced and
+  `dialAsTyped`, the Viewer's own dial of that address as it would have made
+  it. True takes the Connect over: the extension dials through
+  `connect(host:port:fingerprint:name:)`, `dialAsTyped`, or not at all (the
+  first extension to return true wins). False, or a port to fix, and the
+  Viewer dials what was typed, as upstream. A redial and `--connect` aren't
+  asked.
 - `videoDecoders(_:host:port:)`: what the next dial decodes and offers,
   given the Viewer's own choice and the dial's address (so a fork can tell
   a stock Host it has seen before); before that dial's `sessionWillStart`.

@@ -23,6 +23,14 @@ protocol ViewerExtension: AnyObject {
     func settingsPictureSection() -> AnyView?
     /// Items at the end of the View menu. Built once, at launch.
     func viewMenuItems() -> [NSMenuItem]
+    /// The connect window's Connect, for the address typed there (or picked
+    /// from Nearby), before the Viewer dials it. True takes it over (say, to
+    /// race a saved Mac's addresses for it): the extension then dials through
+    /// `ViewerAppControls.connect(host:port:fingerprint:name:)`, or
+    /// `request.dialAsTyped()`, the Viewer's own dial of what was typed, or
+    /// neither. The first extension to return true wins; false, the Viewer
+    /// dials what was typed. Not asked for a redial or `--connect`.
+    func connectTyped(_ request: ViewerTypedConnect) -> Bool
     /// What the next dial, to `host:port`, decodes and offers, given what the
     /// Viewer would. Before that dial's `sessionWillStart`.
     func videoDecoders(_ decoders: ViewerVideoDecoders, host: String, port: UInt16) -> ViewerVideoDecoders
@@ -44,12 +52,26 @@ extension ViewerExtension {
     func connectSection() -> AnyView? { nil }
     func settingsPictureSection() -> AnyView? { nil }
     func viewMenuItems() -> [NSMenuItem] { [] }
+    func connectTyped(_ request: ViewerTypedConnect) -> Bool { false }
     func videoDecoders(_ decoders: ViewerVideoDecoders, host: String, port: UInt16) -> ViewerVideoDecoders {
         decoders
     }
     func makeController(for target: ViewerDialTarget) -> ViewerController? { nil }
     func sessionWillStart(_ controller: ViewerController, host: String, port: UInt16) {}
     func sessionDidEnd() {}
+}
+
+/// The connect window's Connect (`ViewerExtension.connectTyped`): what was
+/// typed, the port checked.
+struct ViewerTypedConnect {
+    var host: String
+    var port: UInt16
+    /// The host key typed under Advanced ("" = none).
+    var typedKey: String
+    /// The Viewer's own dial of `host:port`, as it would have made it then
+    /// (the typed key, else the key remembered for the address, else trust on
+    /// first use). Main thread; ignored while a connection is in progress.
+    var dialAsTyped: @MainActor () -> Void
 }
 
 /// A dial the Viewer is about to make: what its own

@@ -149,7 +149,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         model.restore()
         model.onConnect = { [weak self] in
             self?.extensionDial = nil
-            self?.connect()
+            self?.connectTyped()
         }
         model.onCancel = { [weak self] in self?.cancelConnecting() }
         model.onSignIn = { [weak self] in self?.signIn() }
@@ -495,6 +495,28 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             guard let window = self.connectWindow, let hosting = self.connectHosting else { return }
             HostedWindowSizing.fit(window, hosting)
         }
+    }
+
+    /// The connect window's Connect: a fork's extension may take it over
+    /// (`ViewerExtension.connectTyped`); otherwise, or with a port to fix,
+    /// what was typed is dialed.
+    private func connectTyped() {
+        guard controller == nil else { return }
+        let host = model.trimmedHost
+        guard !host.isEmpty, let port = UInt16(model.port.trimmingCharacters(in: .whitespaces)), port > 0 else {
+            return connect()
+        }
+        let request = ViewerTypedConnect(
+            host: host, port: port, typedKey: model.hostKey.trimmingCharacters(in: .whitespaces),
+            dialAsTyped: { [weak self] in
+                guard let self, self.controller == nil, self.model.phase == .idle else { return }
+                self.extensionDial = nil
+                self.model.host = host
+                self.model.port = String(port)
+                self.connect()
+            })
+        for e in extensions where e.connectTyped(request) { return }
+        connect()
     }
 
     @objc private func connect() {
