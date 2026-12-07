@@ -1015,9 +1015,10 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   delivered (each stream's own epoch), and rate control as a new encoder's
   (quality level 0, no link cap, the last stream's `DataRateLimits` lifted,
   the default base-bitrate and frame-QP ceilings, no stamp-gap cap, and the
-  average bitrate set again, which resets VT's rate control). Its stamps run one frame (16.7 ms) on from the
-  parked stream's last (`VideoPTSClock.restart`): the seconds between two
-  regions would otherwise be the IDR's budget. A size, scale or chroma
+  average bitrate set again, which resets VT's rate control). Its stamps
+  run one frame (16.7 ms) on from the parked stream's last
+  (`VideoPTSClock.restart`): the seconds between two regions would
+  otherwise be the IDR's budget. A size, scale or chroma
   change, or another codec first in line, never reuses; a region on
   another encoder frees the parked one, and one unused for 30 s
   (`videoSessionParkUS`) is stopped. A restarted session whose stream's
