@@ -353,6 +353,9 @@ the numbers and the reasoning.
 | A real-time stream priority for the audio lane (`StreamPriority::RealTime`: after control, one packet of pacer borrow, half of control's reserve) | kept | power-save sim: audio p95 58 → 69 ms, control unchanged; audio no longer takes control's whole reserve after a stall (up to 150 ms of control delay in 2/10 seeds) | [entry](#a-real-time-priority-for-the-audio-lane-darko-display-fork-wave-2-2026-12-05) |
 | Still text under a live region: a pass from `tick` judges the settle's cost; costly links get paced handoff records from 1 s; dissolves keep in-flight records (the re-sharpen and 30 s hold are built but off, Wave 2b) | kept | hotspot-quic VT: still periods exact 6/8 → 8/8 (bursts), 0/12 → 12/12 (switch); to exact p50 6.5 → 1.25 s; dissolve repaint 16,384 → 64 tiles; reading forms 8 → 2 | [entry](#still-text-under-a-live-region-records-one-re-sharpen-a-hold-darko-display-fork-wave-2-2026-12-05) |
 | A still region held 30 s with one re-sharpen (`settleHold`) | built, off | hotspot InProc panel vt exact 3.05 → 5.55 s, desk vt rung 2/3, panel mock rung 1/3 (off: 2.90 s, 0/3, 0/3); without the re-sharpen panel mock still fired 1/3 | [entry](#still-region-settle-a-record-gate-that-reads-the-path-now-the-hold-off-darko-display-fork-wave-2b-2026-12-05) |
+| The motion scale: on a link with no room whose measured cap a moving region's HEVC overshoots (frames at 24 fps > 1.3 × cap, > 30 % network skips, a fresh link observation), code it at 67 → 50 % (33 % at ≤ 1.5 Mbit/s) of its size each way, the Viewer scaling it up (caps bit 30 `videoReducedHEVC`; `hostMotionScaleLadder`) | built, off (Wave 10A) | rig, cellular VT rows, ladder alone: frames 3.5–16.5 → 11–149, g2g p50 464–4900 → 171–583 ms, PSNR of shown frames 33–41 → 17–28 dB; typing-4k (3–5 frames a run) mostly unchanged; toggle off byte-identical | [entry](#wave-10a-cellular-motion-scale-thin-link-relief-settle-budget-pacer-burst-the-rigs-cellular-rows-darko-display-fork-2026-12-07) |
+| Thin-link motion relief: while over budget on a link with no room, a 50 ms stamp-gap cap and frame-QP ceiling 38 (not on a scaled region) (`hostThinLinkMotionRelief`) | built, off (Wave 10A) | rig, cellular VT rows, alone: g2g p50 4900 → 2760 ms (4 Mbit/s panel), 1124 → 453 ms (step desk); frames +0–50 %; PSNR within ±1.7 dB | [entry](#wave-10a-cellular-motion-scale-thin-link-relief-settle-budget-pacer-burst-the-rigs-cellular-rows-darko-display-fork-2026-12-07) |
+| Thin-link pacer burst: ~6 ms of the pacing rate (2-packet floor) under 8 Mbit/s, 16 KiB from 11 Mbit/s, linear between (`thinLinkPacerBurst`) | built, off (Wave 10A) | rig model only (`--quic-pace-burst-adaptive`): engaged on every cellular row (min burst 3.7–5.4 KB), one-way delay ±5 ms, no row better beyond noise; 15 Mbit/s identical | [entry](#wave-10a-cellular-motion-scale-thin-link-relief-settle-budget-pacer-burst-the-rigs-cellular-rows-darko-display-fork-2026-12-07) |
 | Thin-link settle budget: background repaint at 55 % of the measured link while input/video is recent, nearest the pointer, 3 s re-form hold after a costly dissolve (`hostThinLinkSettleBudget`) | built, off (Wave 10A) | InProc 4 Mbit/s: repaint's busiest second 0.97 → 0.56 of the link, worst queue 188 → 50 ms; rig cellular typing-4k exact after the last frame 7.6/6.4/14.9 → 3.2/3.3/12.2 s (mock) and 15.0 → 8.9 s (vt), queue p95 +41 ms on mock s1 and +15 ms on vt; desk and LAN rows identical | [entry](#thin-link-settle-budget-the-background-repaint-under-the-link-nearest-the-pointer-a-3-s-re-form-hold-darko-display-fork-wave-10a-ab-off-2026-12-07) |
 | Video stamps a gap of at most 70 ms past the last frame while the link has room (`VideoPTSClock`) | kept | typing vt degraded runs 10/36 → 0/36, worst g2g p95 1347 → 253 ms; per-frame hq p95 +38 ms vs Wave 1's good runs; thin links unchanged | [entry](#video-stamps-a-capped-gap-on-a-roomy-link-the-datagram-share-caps-the-rate-not-the-estimate-darko-display-fork-wave-2-2026-12-05) |
 | VideoToolbox: QP ceiling off; DataRateLimits 0.1 / 0.25 s; a 250 ms stamp cap; clamped (catch-up) stamps | rejected | degraded runs 9 [7], 9 [5], 4 [5], 7 [7]; clamped stamps gave catch-up frames ~3× their bits | [entry](#video-stamps-a-capped-gap-on-a-roomy-link-the-datagram-share-caps-the-rate-not-the-estimate-darko-display-fork-wave-2-2026-12-05) |
@@ -421,6 +424,68 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Wave 10A: cellular motion scale, thin-link relief, settle budget, pacer burst — the rig's cellular rows (darko-display fork) (2026-12-07)
+
+Live (iPhone hotspot, Air → Studio over Tailscale, 2.5–4.8 Mbit/s, 83–360 ms SRTT, 4K Hybrid Auto,
+2026-12-07): a full-width scroll coded at the QP-34 floor came out at 19–29 KB a frame, the send
+gate turned the overshoot into 15–23 fps and 41–63 skips every 2 s (g2g p50 93 / p95 353 ms), and
+dissolves repainted 1,371–2,026 tiles at the governor's rate, twice the link (SRTT 88 → 360 ms,
+input → update 575 ms). Four A/B toggles, all off by default (DESIGN §4.6, §15): the motion scale
+(`hostMotionScaleLadder`, caps bit 30), thin-link motion relief (`hostThinLinkMotionRelief`), the
+thin-link settle budget (`hostThinLinkSettleBudget`, entry below), and the thin-link pacer burst
+(`thinLinkPacerBurst`, rust/quic). Reviewed twice by four reviewers; the fixes are in this entry's
+code.
+
+Rig: new rows `cell-4m-quic`, `cell-2m-quic` (4 / 2 Mbit/s, 250 ms buffer, one-way latency
+40–75 ms, both radios in power save) and `cell-step-quic` (5 → 3 → 1.5 → 5 Mbit/s with a 3 s
+blackout, `--link-steps`), on panel-4k, typing-4k and desk-4k, tiles and mock at seeds 1–3, vt
+twice. Before: glassact-bench at the rig's commit (`0fb9c8f` + rig, toggles absent). After: at
+`0c2d6d9` (the re-review's last fixes, `88408ec`, came after: a full-screen rect as a full scan, a
+superseded or paused rescale, a stale room bit; unit-tested, not re-benched). `QUIC_EXTRA=
+--quic-pacer --quic-pace-burst-kb 16` throughout, plus `--quic-pace-burst-adaptive` on the on arm.
+Medians across seeds; g2g is the VT score's glass-to-glass (virtual), PSNR its shown frames'.
+
+- **All four off: byte-identical.** 149/149 deterministic (tiles, mock) runs line-for-line equal to
+  the baseline across every QUIC, cellular and golden row (timing lines and the new stats lines
+  aside); golden byte-exact with all four on too.
+- **Cellular VT rows, before → all four on:**
+
+| row | trace | frames | gate skips | g2g p50 / p95 (ms) | exact after last (ms) | PSNR (dB) |
+|---|---|---|---|---|---|---|
+| cell-4m | desk | 13 → 26 | 35 → 23 | 464 / 3678 → 172 / 1761 | 1100 → 1375 | 41.3 → 25.5 |
+| cell-4m | panel | 4.5 → 17.5 | 896 → 885 | 4900 / 5180 → 326 / 5114 | 1350 → 1875 | 33.3 → 24.7 |
+| cell-4m | typing | 4 → 4 | 347 → 346 | 4553 / 5180 → 4348 / 5188 | 7475 → 7800 | 34.3 → 34.3 |
+| cell-2m | desk | 3.5 → 15 | 37.5 → 50.5 | 4009 / 5067 → 215 / 5105 | 1375 → 1625 | 37.0 → 25.8 |
+| cell-2m | panel | 1 → 1 | 898 → 898 | 9660 → 9656 | 2250 → 3725 | 34.3 → 34.3 |
+| cell-2m | typing | 2 → 2 | 349 → 348 | 9313 → 9277 | 5550 → 13950 | 36.1 → 36.1 |
+| cell-step | desk | 16.5 → 48 | 95 → 58 | 1124 / 4994 → 154 / 1680 | 1350 → 1800 | 38.4 → 23.9 |
+| cell-step | panel | 7 → 578 | 2693 → 2162 | 4310 / 6884 → 96 / 274 | 2600 → 2125 | 33.3 → 16.6 |
+| cell-step | typing | 5 → 85 | 697 → 634 | 5070 / 7586 → 129 / 3225 | 10725 → 200 | 34.6 → 17.7 |
+
+- **Which feature does it** (cellular VT rows, each alone): the motion scale carries the frame
+  rate and latency (frames 3.5–16.5 → 11–149, g2g p50 → 171–583 ms on desk and panel, step typing
+  5070 → 2528 ms; PSNR down 8.5–16 dB while moving: the motion is coded at a half or a third each way, the still screen
+  settles lossless as before); relief alone helps modestly (panel 4m g2g p50 4900 → 2760 ms, step
+  desk 1124 → 453 ms, frames +0–50 %, PSNR within ±1.7 dB); the settle budget alone is mixed on these traces (few
+  large dissolves: exact after the last frame 1375 → 5175 ms on 2m desk, 5550 → 14325 ms on 2m
+  typing, but 10725 → 5225 ms on step typing); the pacer burst alone is neutral in the model (its
+  queue is the congestion window's, not the burst's). typing-4k's 2–5 frames a run are too few for
+  the ladder to judge on the 4 and 2 Mbit/s rows.
+- **Tiles-only rows** (no video): the settle budget's pre-review regression on cell-4m typing
+  (exact after the last frame 250 → 11,550 ms) is gone after the review's fixes (250 → 350 ms);
+  of the other cellular tiles rows, cell-2m typing 13,350 → 3,550 ms and cell-4m panel 4,000 →
+  5,400 ms, the rest within ±1.4 s.
+- **Wi-Fi, LAN and other thin rows, all four on:** LAN, lan-quic-ps, lan-quic-stall (but typing
+  vt frames 151 → 140), ethernet and hotspot mock rows identical or within noise. Changed: video-4k
+  vt on hotspot-quic and ethernet-quic (15 Mbit/s, no room) 28 → 110 frames, g2g p50 580 → 177 ms,
+  PSNR 36.7 → 31.3 dB (the ladder steps on a cap ≤ 12 Mbit/s); hotspot-quic typing vt 21 → 13
+  frames, g2g p50 400 → 1078 ms (a regression); thinrtt-1m and truepos desk/typing mock settle
+  slower (exact after the last frame 3250 → 6150, 10500 → 15900 ms: the settle budget on a 1 Mbit/s
+  link); thin-2m/3m video mock exact after the last frame +5 s.
+- **Defaults: all four stay off.** The live order proposed: the motion scale first (the rig's whole
+  win; watch motion softness and the hotspot typing row), relief with it, then the settle budget
+  (judged on live dissolve floods, which these traces rarely have), then the pacer burst.
 
 ### Thin-link settle budget: the background repaint under the link, nearest the pointer, a 3 s re-form hold (darko-display fork, Wave 10A, A/B off) (2026-12-07)
 
