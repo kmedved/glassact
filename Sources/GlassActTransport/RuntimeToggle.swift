@@ -44,9 +44,12 @@ public struct RuntimeToggle: Sendable, Equatable {
 
     /// Path MTU probing (`RustQUICConnection.probeMTUIfEligible`): "don't fragment" on the QUIC UDP
     /// sockets and, once the handshake is confirmed, one 1452-byte probe; on its ACK packets go out at
-    /// 1452 instead of 1232 (the tile budget stays 1200). Each end probes what it sends.
+    /// 1452 instead of 1232 (the tile budget stays 1200). Each end probes what it sends. On by default
+    /// since Wave 9 (validated live in Build 7; rust/quic's black-hole fallback, Wave 9.4, covers a
+    /// route that later stops carrying 1452).
     public static let probedPMTU1452 = RuntimeToggle(defaultsKey: "glassact.transport.probedPMTU1452",
-                                                     environmentVariable: "GLASSACT_PROBED_PMTU_1452")
+                                                     environmentVariable: "GLASSACT_PROBED_PMTU_1452",
+                                                     defaultOn: true)
 
     /// Hot tiles skip VP8L (`HostEngine.hotTileFastCodec`): on by default, off for the A/B's other arm.
     public static let hostHotTileFastCodec = RuntimeToggle(defaultsKey: "glassact.host.hotTileFastCodec",
@@ -58,28 +61,39 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let hostLosslessScrollLease = RuntimeToggle(defaultsKey: "glassact.host.losslessScrollLease",
                                                               environmentVariable: "GLASSACT_HOST_LOSSLESS_SCROLL_LEASE")
 
-    /// The Host's gateway keep-awake (`GatewayKeepAwake`, role host).
+    /// The Host's gateway keep-awake (`GatewayKeepAwake`, role host). On by default since Wave 9 (Build 7:
+    /// idle/typing ping p95 362 → 74 ms); it runs only on unmetered infrastructure Wi-Fi, on AC power,
+    /// with a session live and recently active — never on cellular, a hotspot or Low Data.
     public static let hostGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.host.gatewayKeepAwake",
-                                                           environmentVariable: "GLASSACT_HOST_GATEWAY_KEEP_AWAKE")
+                                                           environmentVariable: "GLASSACT_HOST_GATEWAY_KEEP_AWAKE",
+                                                           defaultOn: true)
 
     /// Wave 7.1: the Host's QUIC pacer bursts at most 16 KB once its controller leaves startup, and
     /// its connection timer stops coalescing the short pacing wakes that would merge them back
-    /// (`RustQUICConnection.tightPacerBurst`). Off by default.
+    /// (`RustQUICConnection.tightPacerBurst`). On by default since Wave 9 (Build 8: bursts 36–58 →
+    /// 16 KB, SRTT 40.7 → 21.6–30.5 ms, ping max 192 → 10–12 ms, 0 % loss; identical on the thin rigs,
+    /// where the ceiling doesn't bind).
     public static let wifiTightPacerBurst = RuntimeToggle(defaultsKey: "glassact.transport.wifiTightPacerBurst",
-                                                          environmentVariable: "GLASSACT_WIFI_TIGHT_PACER_BURST")
+                                                          environmentVariable: "GLASSACT_WIFI_TIGHT_PACER_BURST",
+                                                          defaultOn: true)
     /// Wave 8.3 fast cold connect (DESIGN §4.10), read by each side for itself. The Viewer sends its
     /// handshake geometry early (EARLY_GEOMETRY, 0xD1) and prepares its present surfaces during the
     /// handshake; the Host invites that hint, starts capture at the hinted geometry and answers with
-    /// one final HELLO, and skips a display-mode switch the display is already in. Off by default.
+    /// one final HELLO, and skips a display-mode switch the display is already in. On by default
+    /// since Wave 9 (Build 8: one HELLO, cold connect 1949 → 950–990 ms); a peer without
+    /// `WireCaps.earlyGeometry` gets the old handshake.
     public static let fastColdConnect = RuntimeToggle(defaultsKey: "glassact.transport.fastColdConnect",
-                                                      environmentVariable: "GLASSACT_FAST_COLD_CONNECT")
+                                                      environmentVariable: "GLASSACT_FAST_COLD_CONNECT",
+                                                      defaultOn: true)
 
     /// Wave 7.4: the LAN headroom unlock (`HostEngine.lanHeadroomUnlock`). On a clean link carrying
     /// video at its 34 Mbit/s ceiling, the ceiling rises to 80 Mbit/s, HEVC's base bitrate with it,
     /// and the frame-QP ceiling tightens to 27; all three drop back on the first queue spike or
-    /// pressure. Off by default.
+    /// pressure. On by default since Wave 9 (Build 8: scroll peak 35.5 → 41.2 Mbit/s, typing over
+    /// video 10.0 → 16.7–19.5 Mbit/s); a link that never carries video at the ceiling never unlocks.
     public static let hostLANHeadroomUnlock = RuntimeToggle(defaultsKey: "glassact.host.lanHeadroomUnlock",
-                                                            environmentVariable: "GLASSACT_HOST_LAN_HEADROOM_UNLOCK")
+                                                            environmentVariable: "GLASSACT_HOST_LAN_HEADROOM_UNLOCK",
+                                                            defaultOn: true)
 
     /// Wave 7.4: the skip-to-now generation restart (`HostEngine.videoGenerationSkip`). After a
     /// stall that left the reliable video stream head-of-line blocked behind stale frames, the
@@ -91,9 +105,11 @@ public struct RuntimeToggle: Sendable, Equatable {
 
     /// Wave 7.3: on a path with proven clean headroom, a still region's lossless handoff starts
     /// ~250 ms after its motion stops, nearest the viewer's pointer first (`HostEngine.fastFocusSettle`).
-    /// Off by default.
+    /// On by default since Wave 9 (Build 8: dissolve repaints 2040 → 0–6 tiles, crisp ~250 ms after
+    /// motion stops); a path without proven clean headroom keeps the old timing.
     public static let hostFastFocusSettle = RuntimeToggle(defaultsKey: "glassact.host.fastFocusSettle",
-                                                          environmentVariable: "GLASSACT_HOST_FAST_FOCUS_SETTLE")
+                                                          environmentVariable: "GLASSACT_HOST_FAST_FOCUS_SETTLE",
+                                                          defaultOn: true)
     /// The Viewer's gateway keep-awake (`GatewayKeepAwake`, role viewer).
     public static let viewerGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.viewer.gatewayKeepAwake",
                                                              environmentVariable: "GLASSACT_VIEWER_GATEWAY_KEEP_AWAKE")

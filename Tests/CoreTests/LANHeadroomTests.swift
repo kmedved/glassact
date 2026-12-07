@@ -206,11 +206,12 @@ import GlassActTransport
         encoder.stop()
     }
 
-    @Test func theToggleIsAHostExperimentOffByDefault() {
+    /// On by default since Wave 9 (live-proven in Build 8).
+    @Test func theToggleIsAHostExperimentOnByDefault() {
         let toggle = RuntimeToggle.hostLANHeadroomUnlock
         #expect(toggle.defaultsKey == "glassact.host.lanHeadroomUnlock")
         #expect(toggle.environmentVariable == "GLASSACT_HOST_LAN_HEADROOM_UNLOCK")
-        #expect(!toggle.defaultOn)
+        #expect(toggle.defaultOn)
         #expect(RuntimeToggle.hostExperiments.contains(toggle))
     }
 }

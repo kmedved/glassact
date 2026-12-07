@@ -1078,7 +1078,7 @@ On a cheap link (a LAN: both well under 0.2 s) the region dissolves at its
 quiet limit as before, its revealable tiles back at 1 s; any link ends a
 region at its first small change once every tile is exact (Lifecycle).
 
-**Fast focus settle** (Wave 7.3; an A/B, `fastFocusSettle`, off by default:
+**Fast focus settle** (Wave 7.3; `fastFocusSettle`, on by default since Wave 9:
 `RuntimeToggle.hostFastFocusSettle`, `glassact.host.fastFocusSettle` or
 `GLASSACT_HOST_FAST_FOCUS_SETTLE`). On a cheap link the tiles a still region
 can't reveal wait for its dissolve: live (Build 7, 4K, a clean LAN) the
@@ -1407,9 +1407,9 @@ is the lower of this and the stack's share, below):
 - It starts capped at 3 Mbit/s until the link is measured, then rises ×1.25
   per clean window. The range is 300 kbit/s–34 Mbit/s (`maxRate`; 80 with
   the headroom unlock, below).
-- **LAN headroom unlock** (darko-display Wave 7.4, an A/B:
-  `HostEngine.lanHeadroomUnlock`, `RuntimeToggle.hostLANHeadroomUnlock`, off
-  by default; off, none of this runs). Live 4K on a clean 6 GHz LAN ran at
+- **LAN headroom unlock** (darko-display Wave 7.4:
+  `HostEngine.lanHeadroomUnlock`, `RuntimeToggle.hostLANHeadroomUnlock`, on
+  by default since Wave 9; off, none of this runs). Live 4K on a clean 6 GHz LAN ran at
   the 34 Mbit/s ceiling with room to spare. Once video has carried at least
   half the ceiling, the estimate at it (or the startup ramp past it,
   uncapped), for 8 clean windows in a row (2 s), the ceiling rises to
@@ -1584,7 +1584,7 @@ session never redials.
   - The Host's own switches rebuild capture as they make them, so they
     already match by then and the check does nothing.
 - **Fast cold connect** (darko-display Wave 8.3; `RuntimeToggle.fastColdConnect`,
-  off by default, each side reading its own). A cold connect captured the
+  on by default since Wave 9, each side reading its own). A cold connect captured the
   display at its own size, HELLOed that, took the viewer's geometry from
   HELLO_OK, switched the display's mode (~350 ms), rebuilt capture and HELLOed
   again (`hellos=2`, ~1 s to a picture). With it:
@@ -1956,7 +1956,8 @@ Network.framework peer-to-peer or USB link will (M3). QUIC doesn't change.
   ChannelData + 48 B of IPv6/UDP fits a 1280 MTU) the client's Initial is
   exactly 1200 and the datagram payload 1168 (`handshake_and_bulk_at_max_packet_1200`,
   `QUICRemoteAdmissionTests`).
-- **Path MTU probe** (darko-display Wave 6A-2, `RuntimeToggle.probedPMTU1452`).
+- **Path MTU probe** (darko-display Wave 6A-2, `RuntimeToggle.probedPMTU1452`,
+  on by default since Wave 9).
   The UDP sockets set "don't fragment". Once the handshake is confirmed, each
   end sends one 1452-byte probe (`gq_probe_mtu`, RFC 9000 §14.3). It travels
   outside the congestion window, and its loss is neither a congestion event

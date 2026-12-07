@@ -158,11 +158,12 @@ import GlassActWire
 
     // MARK: - Toggle
 
-    @Test func theToggleIsOffByDefaultAndLoggedOnBothSides() {
+    /// On by default since Wave 9 (live-proven in Build 8).
+    @Test func theToggleIsOnByDefaultAndLoggedOnBothSides() {
         let toggle = RuntimeToggle.fastColdConnect
         #expect(toggle.defaultsKey == "glassact.transport.fastColdConnect")
         #expect(toggle.environmentVariable == "GLASSACT_FAST_COLD_CONNECT")
-        #expect(!toggle.defaultOn)
+        #expect(toggle.defaultOn)
         #expect(RuntimeToggle.hostExperiments.contains(toggle))
         #expect(RuntimeToggle.viewerExperiments.contains(toggle))
     }

@@ -131,11 +131,12 @@ import GlassActTestSupport
 
     // MARK: - The toggle
 
-    @Test func theToggleIsAnOffByDefaultHostExperiment() {
+    /// On by default since Wave 9 (live-proven in Build 8).
+    @Test func theToggleIsAnOnByDefaultHostExperiment() {
         let toggle = RuntimeToggle.hostFastFocusSettle
         #expect(toggle.defaultsKey == "glassact.host.fastFocusSettle")
         #expect(toggle.environmentVariable == "GLASSACT_HOST_FAST_FOCUS_SETTLE")
-        #expect(!toggle.defaultOn)
+        #expect(toggle.defaultOn)
         #expect(RuntimeToggle.hostExperiments.contains(toggle))
         #expect(RuntimeToggle.logLine(RuntimeToggle.hostExperiments).contains("glassact.host.fastFocusSettle="))
         let (host, _) = makeRunningHost(width: 128, height: 128)

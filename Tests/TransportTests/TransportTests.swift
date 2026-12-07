@@ -238,13 +238,27 @@ import Testing
     /// Every Host toggle is in its session's `experiments` line, the Wave 7 ones included.
     @Test func theHostExperimentsLineNamesEveryToggle() {
         let line = RuntimeToggle.logLine(RuntimeToggle.hostExperiments)
-        #expect(line.contains("glassact.transport.wifiTightPacerBurst=off"))
+        #expect(line.contains("glassact.transport.wifiTightPacerBurst=\(RuntimeToggle.wifiTightPacerBurst.isOn ? "on" : "off")"))
         #expect(RuntimeToggle.wifiTightPacerBurst.environmentVariable == "GLASSACT_WIFI_TIGHT_PACER_BURST")
-        #expect(!RuntimeToggle.wifiTightPacerBurst.defaultOn)
         #expect(line.split(separator: " ").count == RuntimeToggle.hostExperiments.count)
         let viewer = RuntimeToggle.logLine(RuntimeToggle.viewerExperiments)
         #expect(viewer.contains("glassact.viewer.gatewayKeepAwake=off"))
         #expect(viewer.split(separator: " ").count == RuntimeToggle.viewerExperiments.count)
+    }
+
+    /// Wave 9's defaults: the toggles live sessions proved (Builds 7–8) are on; the rest stay off
+    /// until a live A/B proves them. Either way the environment or UserDefaults still turns each one
+    /// off or on for an A/B.
+    @Test func theLiveProvenTogglesAreOnByDefaultAndTheRestOff() {
+        let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
+                                   .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec]
+        let off: [RuntimeToggle] = [.viewerGatewayKeepAwake, .wifiVideoServiceType, .hostLosslessScrollLease,
+                                    .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
+                                    .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases, .viewerNativeYUVDecode]
+        for toggle in on { #expect(toggle.defaultOn, "\(toggle.defaultsKey)") }
+        for toggle in off { #expect(!toggle.defaultOn, "\(toggle.defaultsKey)") }
+        let listed = Set((RuntimeToggle.hostExperiments + RuntimeToggle.viewerExperiments).map(\.defaultsKey))
+        #expect(listed == Set((on + off).map(\.defaultsKey)), "every A/B toggle has its default decided here")
     }
 
     /// Wave 8.2's Viewer toggle: off by default, named as documented, and in the Viewer's
