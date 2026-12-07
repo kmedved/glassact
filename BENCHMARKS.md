@@ -198,6 +198,7 @@ the numbers and the reasoning.
 | Partial-screen (hot-map) regions | removed 2026-10-13, superseded by pinned full-screen | photos loop 571 → 63 Mbit after tuning; 17.1 Mbit once regions snapped full-screen | [P6d](#p6d--region-formation-for-paging--verified-scroll-promotion-2026-08-07), [P6e](#p6e--global-send-governor--full-screen-region-snap-2026-08-07) |
 | Codec demote/promote ladder (AV1 ⇄ HEVC on CPU pressure) | removed 2026-10-13, with AV1 | quality barely moves AV1 encode speed (57–64 fps across cq) | [P6b](#p6b--av1-regions-shipped-adaptive-hevc-fallback-2026-08-05), [cq lever](#quality-vs-speed-vs-bandwidth-at-5k--the-cq-lever-is-bandwidth-not-framerate-2026-08-07) |
 | The Viewer's VideoToolbox decode to '420v' with vImage's conversion to BGRA, not '32BGRA' (`glassact.viewer.nativeYUVDecode`) | A/B, off by default (darko-display fork) | decode + conversion + overlay copy 3.67 → 2.61 ms at 2880×1864, 7.62 → 4.97 at 5K (M5 Max); about 1 dB lower PSNR on text-like content (vImage repeats chroma), higher on gradients | [entry](#native-420-decode-videotoolbox-to-420v-vimage-to-bgra-darko-display-fork-wave-82-2026-12-06) |
+| Native 4:2:0's conversion on the GPU (a Metal kernel), not vImage, where a Metal GPU shares memory with the CPU | kept, under the same A/B (darko-display fork, Wave 9.2) | M5 Max, frames at 60 fps, decode + conversion + overlay copy: process CPU 3.87 → 0.69 ms a frame at 4K (VideoToolbox's own BGRA 0.64), 5.49 → 1.12 at 5K; wall 3.09 → 3.45 ms at 4K (BGRA 4.76), 4.58 → 4.97 at 5K; within 1 of vImage on every input | [entry](#native-420-on-the-gpu-a-metal-kernel-not-vimage-darko-display-fork-wave-92-2026-12-07) |
 | Pinned full-screen video (P8) | kept, the only mode | first live run (AV1 then): 0.3–15 Mbit moving, 5–35 KB/s calm | [entry](#p8-pinned-mode--first-live-session-2026-08-07) |
 | Per-tile handoff inside a live region | kept | cursor-drag video coverage 90.1 → 41.5 % for +0.5 % bytes | [entry](#per-tile-handoff-inside-a-live-video-region-2026-10-10) |
 | Ungated record handoffs | rejected | photos 38 → 95 MB, host encode p95 5 → 20 ms | [entry](#per-tile-handoff-inside-a-live-video-region-2026-10-10) |
@@ -489,6 +490,111 @@ Wave 8.3's flip pair made during the handshake
 (`SurfacePresenter.PreparedSurfaces`, `ViewerController.takePreparedSurfaces(for:)`).
 The probe's finding still describes the pool: it writes a surface one tick
 after flipping away from it, which the window server often still holds then.
+
+### Native 4:2:0 on the GPU: a Metal kernel, not vImage (darko-display fork, Wave 9.2) (2026-12-07)
+
+Native 4:2:0 decode (below) cut the M4 Air Viewer's glass-to-glass latency
+live (owner's Build 8, 4K over Wi-Fi: p50/p95 45.7 / 108.1 → 31.4 / 65.3 ms,
+blit p50 0.9 ms, no decode failures) but raised its CPU from 34 % to 61 %:
+vImage's conversion, spread over the CPU's cores. Wave 9.2 moves the
+conversion to the GPU (`NativeYUVConverter`, DESIGN §5 "Native 4:2:0
+decode"): VideoToolbox's two planes are wrapped as textures through a
+`CVMetalTextureCache` (no copy), one compute pass writes packed BGRA straight
+into the decoder's page-aligned scratch (a no-copy `MTLBuffer` over it), and
+`decode` waits for the GPU before handing the scratch to the engine's blit,
+as the vImage path does. vImage stays as the fallback, and BGRA decode behind
+it. Same toggle, off by default; the stats line now says which path ran
+(`yuv_path`, frames per path, `yuv_gpu_wait_*`).
+
+Measured with `glassact-bench yuvconvert --frames 300 --every 16.667` (new)
+on an Apple M5 Max (18-core CPU, 40-core GPU, macOS 27.3): each path's frames
+in turn at a 60 fps cadence, so the CPU and GPU idle between frames as in a
+Viewer. CPU time is the calling thread's and the whole process's
+(`CLOCK_PROCESS_CPUTIME_ID`: vImage's worker threads and Metal's driver
+threads included, which is what the Viewer's CPU meter shows). Medians of
+three runs' medians, ms a frame:
+
+| 3840×2160 | wall | thread CPU | process CPU | GPU wait (GPU's own) | allocations |
+|---|---|---|---|---|---|
+| conversion alone ('420v' IOSurface → packed BGRA): vImage | 0.31 | 0.29 | 2.93 | — | 18 |
+| conversion alone: GPU | 0.72 | 0.055 | 0.12 | 0.68 (0.16) | 20 |
+| through `VTRegionDecoder` + overlay copy: VideoToolbox's '32BGRA' | 4.76 | 0.57 | 0.64 | — | 86 |
+| through `VTRegionDecoder`: '420v' + vImage | 3.09 | 0.87 | 3.87 | — | 102 |
+| through `VTRegionDecoder`: '420v' + GPU | 3.45 | 0.57 | 0.69 | 0.69 | 104 |
+
+| 5120×2880 | wall | thread CPU | process CPU | GPU wait (GPU's own) | allocations |
+|---|---|---|---|---|---|
+| conversion alone: vImage | 0.48 | 0.46 | 4.57 | — | 18 |
+| conversion alone: GPU | 0.89 | 0.048 | 0.11 | 0.86 (0.27) | 20 |
+| through `VTRegionDecoder`: '32BGRA' | 7.18 | 0.96 | 1.04 | — | 86 |
+| through `VTRegionDecoder`: '420v' + vImage | 4.58 | 1.39 | 5.49 | — | 102 |
+| through `VTRegionDecoder`: '420v' + GPU | 4.97 | 0.98 | 1.12 | 0.85 | 104 |
+
+(`through VTRegionDecoder`: the Host's hardware HEVC of a synthetic screen,
+~125 KB a frame, decoded and copied into an overlay-sized buffer as the blit
+copies it.) So the GPU takes 82 % (4K) and 80 % (5K) of the native path's
+process CPU away, leaving it where VideoToolbox's own BGRA path is (+0.05 /
++0.08 ms), and keeps most of native decode's wall-time gain over '32BGRA'
+(−1.31 ms at 4K, −2.21 at 5K, against vImage's −1.67 and −2.61). On this
+18-core Mac vImage's wall time is short (0.31 ms at 4K, run wide), so the
+GPU's wait costs +0.36 / +0.39 ms of wall a frame here; the Air has 4
+performance cores, where vImage's wall time was longer and its CPU competed
+with the rest of the Viewer (the 61 %). The live A/B on the Air decides:
+glass-to-glass against Build 8's 31 ms with the Viewer's CPU against 34 %.
+
+- **The wait.** The GPU's own time is 0.16 ms (4K) and 0.27 ms (5K) at a
+  60 fps cadence (0.07 and 0.16 back to back, the GPU clocked up); the
+  rest of the wait (~0.5 ms) is the submission and the wake-up after it.
+  A thread a 2×2 (one chroma sample, four Ys, two 8-byte writes) rather
+  than a thread a pixel computes the same bytes and waits less at 60 fps:
+  4K 0.77 → 0.71 ms (p95 2.19 → 1.66), 5K 1.20 → 0.90 (p95 4.82 → 1.97).
+  Encoding a frame (two textures, a command buffer, an encoder) takes
+  0.02 ms of CPU.
+- **Exactness.** vImage's own fixed point isn't any simple Q format (Q6–Q20
+  with rounded, floored or ceiled coefficients, and float32, all miss it
+  somewhere). The kernel is integer Q11 with round-to-nearest coefficients,
+  the closest found: over all 2^24 (Y, Cb, Cr), on the GPU, within 1 of
+  vImage on every channel, and 97.46 % (BT.709) / 97.68 % (BT.601) of pixels
+  equal (float32 math: 96.2 %). Same video range, same input handling
+  (vImage doesn't clamp Y or CbCr before the matrix, only the result) and
+  the same repeated chroma, so the quality notes below hold unchanged.
+- **Setup once.** The kernel (device, queue, pipeline) is made once a
+  process, on a background queue when a session's decoders are made: a
+  first compile after an install or OS update took 1.68 s here, later ones
+  3–6 ms (the system's shader cache), and the device 60–120 ms in a fresh
+  process. Until it's ready, frames convert with vImage. Per region: a
+  texture cache and the no-copy buffer. Per frame: the two textures, a
+  command buffer and an encoder, in an autorelease pool.
+- **Allocations.** 20 a frame on the GPU path at 4K (two textures from the
+  cache 12, the command buffer 2, the encoder 1, encoding 1, Metal's
+  completion threads 4), against vImage's 18 (its worker dispatch). The
+  decode around them already allocates 86 a frame (VideoToolbox, CoreMedia).
+  No allocation test covers the video decode path; INV-7's (`just
+  test-alloc`) are the tile paths'.
+- **Not done.** The output as a pooled BGRA `CVPixelBuffer` wrapped as a
+  texture and locked for the blit (the obvious design): the engine wants
+  bytes and a stride, so a no-copy buffer over the scratch gives the same
+  bytes with one texture (6 allocations) and a lock fewer. The GPU writing
+  straight into the overlay, skipping the blit: the per-tile LWW gate and
+  claims live in `VideoRegionTable`, so the kernel would need a tile mask
+  from the engine (a contract change), for the copy every path already
+  has; a follow-up if the Air's CPU is still high.
+- **Tests** (`NativeYUVConversionTests`, 11 tests, 23 cases): the GPU equals
+  the Q11 formula exactly and vImage within 1 at sizes no multiple of the
+  kernel's groups, a 66×1200 and a 1200×34 region, 2×2, each matrix tag;
+  the formula against vImage over all 65 536 chroma pairs; a converter
+  reused over 126 frames across a cache flush; every fallback forced (no
+  device, the pipeline, the texture cache, the kernel still loading, a
+  frame's textures, a GPU error, vImage's setup, vImage and the GPU both
+  failing a frame → BGRA from the next sync frame); a real HEVC stream on
+  the GPU within 1 of the vImage decoder; each decoded frame counted under
+  its path; the stats line's fields. Mutations caught (17 of 17): the
+  kernel's B and R swapped, Cb and Cr swapped, chroma read at the wrong
+  sample, no −16, truncation for rounding, alpha 0, a wrong stride; full-range
+  luma or chroma scaling; the matrices swapped, the tag misread; a GPU
+  failure not redone with vImage, the GPU never given up on; no BGRA
+  fallback, a failed vImage setup still decoding '420v'; the wrong path
+  counted; the GPU never set up.
 
 ### Native 4:2:0 decode: VideoToolbox to '420v', vImage to BGRA (darko-display fork, Wave 8.2) (2026-12-06)
 

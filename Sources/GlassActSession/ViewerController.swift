@@ -996,10 +996,13 @@ public final class ViewerController: @unchecked Sendable {
             let codec = self.engine.activeVideoCodec.map(VideoCodec.name) ?? "off"
             let grid = self.engine.grid.map { "\($0.width)x\($0.height)" } ?? "none"
             let engineFields = stats.intervalFields(since: previous ?? stats, seconds: seconds)
+            // How this interval's video frames got their BGRA (native 4:2:0's GPU or vImage
+            // conversion, or VideoToolbox's own) and the GPU's waits (§5 "Native 4:2:0 decode").
+            let conversion = VideoConversionTelemetry.shared.drain().fields
             DispatchQueue.main.async {
                 self.telemetryPrevStats = stats
                 SessionLog.shared.write("stats", String(format: "interval_s=%.1f", seconds)
-                    + " \(engineFields) \(local) codec=\(codec) canvas=\(grid) host_offset_ms=\(offset)")
+                    + " \(engineFields) \(local) codec=\(codec) canvas=\(grid) host_offset_ms=\(offset) \(conversion)")
             }
         }
     }

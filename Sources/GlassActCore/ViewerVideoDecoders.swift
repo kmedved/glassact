@@ -55,9 +55,11 @@ public struct ViewerVideoDecoders: Sendable {
     }
 
     /// VideoToolbox alone: HEVC, and AV1 when the user opted in and this Mac or iPad decodes it in
-    /// hardware. What a Viewer without Glass Act's decoder offers.
+    /// hardware. What a Viewer without Glass Act's decoder offers. Starts loading native 4:2:0's GPU
+    /// conversion where the toggle is on (`VTRegionDecoder.prepareNativeYUV`).
     public static func videoToolbox(av1: Bool) -> ViewerVideoDecoders {
-        offer(av1: av1, hardwareAV1: VTRegionDecoder.canDecodeAV1, hardware: { VTRegionDecoder() }, glassActAV1: nil,
+        VTRegionDecoder.prepareNativeYUV()
+        return offer(av1: av1, hardwareAV1: VTRegionDecoder.canDecodeAV1, hardware: { VTRegionDecoder() }, glassActAV1: nil,
               hevc444: offerHEVC444)
     }
 

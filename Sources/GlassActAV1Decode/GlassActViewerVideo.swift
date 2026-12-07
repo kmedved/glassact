@@ -6,9 +6,11 @@ public extension ViewerVideoDecoders {
     /// hardware (any Host's), else from `OwnAV1RegionDecoder` (the hybrid's streams: an up-to-date
     /// Host's). The Mac and iPad Viewers' choice.
     /// HEVC 4:4:4 too where the Viewer's toggle is on and it decodes it in hardware
-    /// (`offerHEVC444`, Wave 7.5).
+    /// (`offerHEVC444`, Wave 7.5). Starts loading native 4:2:0's GPU conversion where that toggle is
+    /// on (`VTRegionDecoder.prepareNativeYUV`), so the session's first region needn't wait for it.
     static func glassAct(av1: Bool) -> ViewerVideoDecoders {
-        glassAct(av1: av1, hardwareAV1: VTRegionDecoder.canDecodeAV1, hevc444: offerHEVC444)
+        VTRegionDecoder.prepareNativeYUV()
+        return glassAct(av1: av1, hardwareAV1: VTRegionDecoder.canDecodeAV1, hevc444: offerHEVC444)
     }
 
     /// With the hardware's answer given (tests). Reduced frames with Glass Act's decoder where it

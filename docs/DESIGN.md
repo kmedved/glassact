@@ -1760,11 +1760,30 @@ the bitmap ACK. That covers records that were:
   Host that saw the loss dissolves the region anyway.
 - **Native 4:2:0 decode** (A/B, `RuntimeToggle.viewerNativeYUVDecode`, off
   by default): `VTRegionDecoder` asks VideoToolbox for '420v' instead of
-  '32BGRA' and converts with vImage (the matrix each buffer is tagged with)
-  into a region-sized BGRA scratch, which the table copies as before. Only
-  for 8-bit 4:2:0 streams of even size, as their `hvcC` / `av1C` record says.
-  Faster on Apple silicon; vImage repeats chroma where VideoToolbox filters
-  it (BENCHMARKS "Native 4:2:0 decode").
+  '32BGRA' and converts it into a region-sized BGRA scratch, which the table
+  copies as before. Only for 8-bit 4:2:0 streams of even size, as their
+  `hvcC` / `av1C` record says. The conversion uses the matrix each buffer is
+  tagged with (BT.601, else BT.709), video range, and repeats each chroma
+  sample over its 2×2 where VideoToolbox filters chroma. Faster than
+  '32BGRA' on Apple silicon (BENCHMARKS "Native 4:2:0 decode").
+  - **On the GPU** (Wave 9.2; `NativeYUVConverter`): a Metal kernel reads
+    the two planes in place (a `CVMetalTextureCache`) and writes the
+    scratch itself (a no-copy buffer over it), and `decode` waits for it,
+    since the engine is synchronous. It needs a Metal device that shares
+    memory with the CPU. Its integer arithmetic lands within 1 of vImage's
+    on every input. The kernel is compiled once a process, on a background
+    queue as a session's decoders are made (a first compile takes ~1.7 s);
+    frames convert with vImage until it's ready. It removes vImage's CPU
+    cost: the native path then costs about the CPU '32BGRA' does
+    (BENCHMARKS "Native 4:2:0 on the GPU").
+  - **Fallbacks.** No such device, or a kernel or texture cache that can't
+    be made: vImage. A frame the GPU fails: vImage for that frame; after
+    three in a row, vImage for the region. A frame neither converts:
+    undecodable (so a SYNC_REQUEST), and the decoder decodes to '32BGRA'
+    from then on. vImage's conversions not made: '32BGRA' from the start.
+  - The session log's stats line says which ran (`yuv_path=metal`,
+    `vimage`, `bgra` or `mixed`, with each path's frames) and the GPU's
+    waits (`yuv_gpu_wait_p50_ms` …).
 - **Last resort:** a region still undecodable 2 s after its first failed
   frame fails the session, and the app reconnects. That leaves room for the
   first answer (a round trip plus a sync frame, which on a thin link can

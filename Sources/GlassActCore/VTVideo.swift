@@ -1,4 +1,3 @@
-import Accelerate
 public import Foundation
 import CoreMedia
 import CoreVideo
@@ -614,19 +613,25 @@ public final class VTRegionDecoder: VideoRegionDecoder {
     private let requireHardware: Bool
 
     // Native 4:2:0 decode (Wave 8.2, `RuntimeToggle.viewerNativeYUVDecode`, off by default):
-    // VideoToolbox decodes to its own '420v' and vImage converts to BGRA, instead of VT
-    // converting to '32BGRA' itself (5K: 7.8 → 4.6 ms a frame on an M5 Max, the copy into the
-    // overlay included; BENCHMARKS "Native 4:2:0 decode").
+    // VideoToolbox decodes to its own '420v' and `NativeYUVConverter` converts it to BGRA, on the
+    // GPU where it can (Wave 9.2) and with vImage where it can't, instead of VT converting to
+    // '32BGRA' itself (5K: 7.8 → 4.6 ms a frame on an M5 Max with vImage, the copy into the
+    // overlay included; BENCHMARKS "Native 4:2:0 decode", "Native 4:2:0 on the GPU").
     /// Forced on or off (tests), or nil: the toggle, read at `start`.
     private let nativeYUVOverride: Bool?
+    /// Where native 4:2:0 converts (`.vImage`: the bench, tests).
+    private let conversion: NativeYUVConversion
     private var wantsNativeYUV = false
-    /// The session decodes to '420v' (an 8-bit 4:2:0 stream of even size, and wanted).
+    /// The session decodes to '420v' (an 8-bit 4:2:0 stream of even size, wanted, and convertible).
     private(set) var decodesNativeYUV = false
-    /// The conversion's BGRA output, the region's size, packed: what `onPixels` gets.
-    private var yuvScratch: UnsafeMutableRawBufferPointer?
-    private var conversion709 = vImage_YpCbCrToARGB()
-    private var conversion601 = vImage_YpCbCrToARGB()
-    private var conversionsReady = false
+    /// The conversion and its BGRA output (made with the first '420v' session).
+    private(set) var yuvConverter: NativeYUVConverter?
+    /// Steps of the conversion made to fail (tests), from the next `start`.
+    var nativeYUVFaults: NativeYUVFaults = []
+    /// How the last frame got its BGRA (tests).
+    private(set) var lastConversion: VideoConversionPath?
+    /// Where each frame's path is counted (tests give their own).
+    var conversionTelemetry = VideoConversionTelemetry.shared
 
     /// Written by VT's output handler, which runs synchronously inside
     /// DecodeFrame (no async flag) — before `decode` reads it.
@@ -635,10 +640,21 @@ public final class VTRegionDecoder: VideoRegionDecoder {
         var image: CVImageBuffer?
     }
 
-    /// `nativeYUV`: decode to 4:2:0 and convert with vImage (nil: `RuntimeToggle.viewerNativeYUVDecode`).
-    public init(nativeYUV: Bool? = nil) {
+    /// `nativeYUV`: decode to 4:2:0 and convert to BGRA here (nil: `RuntimeToggle.viewerNativeYUVDecode`),
+    /// where `conversion` says (the product: on the GPU where it can).
+    public init(nativeYUV: Bool? = nil, conversion: NativeYUVConversion = .automatic) {
         requireHardware = false
         nativeYUVOverride = nativeYUV
+        self.conversion = conversion
+    }
+
+    /// Loads native 4:2:0's GPU conversion on a background queue when the Viewer's toggle is on, so
+    /// the first region doesn't wait for it (a session's decoders: `ViewerVideoDecoders`). Its
+    /// kernel's first compile on a Mac takes ~1.7 s, later ones a few ms; until it's loaded,
+    /// frames convert with vImage. Later calls do nothing.
+    public static func prepareNativeYUV() {
+        guard RuntimeToggle.viewerNativeYUVDecode.isOn else { return }
+        MetalYUVKernel.prepare()
     }
 
     /// The hardware-only decoder `canDecodeHEVC444` probes with (Wave 7.5): BGRA out, whatever the
@@ -646,6 +662,7 @@ public final class VTRegionDecoder: VideoRegionDecoder {
     init(requireHardware: Bool) {
         self.requireHardware = requireHardware
         nativeYUVOverride = false
+        conversion = .vImage
     }
 
     public func start(codec: UInt8, config: [UInt8], width: Int, height: Int) -> Bool {
@@ -653,6 +670,7 @@ public final class VTRegionDecoder: VideoRegionDecoder {
         self.height = height
         scalesToRegion = codec == VideoCodec.av1
         wantsNativeYUV = nativeYUVOverride ?? RuntimeToggle.viewerNativeYUVDecode.isOn
+        yuvConverter = nil
         switch codec {
         case VideoCodec.hevc: return startHEVC(config: config)
         case VideoCodec.av1: return startAV1(config: config)
@@ -727,14 +745,22 @@ public final class VTRegionDecoder: VideoRegionDecoder {
         // region, with the region as its render size) up to it itself, which it otherwise outputs
         // at its coded size; its scaling scores as vImage's Lanczos (BENCHMARKS "reduced frames
         // for video"). HEVC as it was.
-        // Native 4:2:0 only where the stream is 8-bit 4:2:0 (a 4:4:4 stream would lose chroma) and
-        // the region's size is even (vImage's 4:2:0 conversion).
-        let yuv = wantsNativeYUV && width % 2 == 0 && height % 2 == 0 && Self.isEightBit420(desc)
+        // Native 4:2:0 only where the stream is 8-bit 4:2:0 (a 4:4:4 stream would lose chroma), the
+        // region's size is even (the 4:2:0 conversions), and the conversion could be made (vImage's,
+        // at least): otherwise '32BGRA', as without the toggle.
+        if wantsNativeYUV, width % 2 == 0, height % 2 == 0, Self.isEightBit420(desc), yuvConverter == nil {
+            yuvConverter = NativeYUVConverter(width: width, height: height, conversion: conversion, faults: nativeYUVFaults)
+        }
+        let yuv = wantsNativeYUV && yuvConverter != nil
         var attrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: yuv ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA,
         ]
+        if yuv {
+            // The GPU wraps the planes as textures: IOSurface-backed and Metal-compatible.
+            attrs[kCVPixelBufferIOSurfacePropertiesKey] = [:] as CFDictionary
+            attrs[kCVPixelBufferMetalCompatibilityKey] = true
+        }
         if scalesToRegion { (attrs[kCVPixelBufferWidthKey], attrs[kCVPixelBufferHeightKey]) = (width, height) }
-        if yuv && !prepareNativeYUV() { return false }
         decodesNativeYUV = yuv
         var s: VTDecompressionSession?
         guard VTDecompressionSessionCreate(
@@ -799,20 +825,41 @@ public final class VTRegionDecoder: VideoRegionDecoder {
             return false
         }
         awaitingSync = false
+        if CVPixelBufferGetPixelFormatType(imageBuffer) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+            // Native 4:2:0: converted into the converter's packed BGRA (it locks the buffer only
+            // for vImage; the GPU reads the planes in place).
+            guard let converter = yuvConverter, let path = converter.convert(imageBuffer) else {
+                fallBackToBGRA()
+                return false
+            }
+            lastConversion = path
+            conversionTelemetry.record(path, gpuWaitUS: converter.lastGPUWaitUS)
+            onPixels(converter.output, width * 4)
+            return true
+        }
         // Hand the engine the decoder's own buffer and stride — it blits
         // straight into the canvas (copying into a tight array first would
         // be a full extra frame copy per frame).
         CVPixelBufferLockBaseAddress(imageBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(imageBuffer, .readOnly) }
-        if CVPixelBufferGetPixelFormatType(imageBuffer) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
-            guard let bgra = convertNativeYUV(imageBuffer) else { return false }
-            onPixels(UnsafeRawBufferPointer(bgra), width * 4)
-            return true
-        }
         guard let base = CVPixelBufferGetBaseAddress(imageBuffer) else { return false }
+        lastConversion = .bgra
+        conversionTelemetry.record(.bgra, gpuWaitUS: 0)
         let stride = CVPixelBufferGetBytesPerRow(imageBuffer)
         onPixels(UnsafeRawBufferPointer(start: base, count: stride * (height - 1) + width * 4), stride)
         return true
+    }
+
+    /// Neither the GPU nor vImage converted a '420v' frame: decode to '32BGRA' from here on, as
+    /// without the toggle. The frame is lost like any undecodable one: `decode` reports false, so
+    /// the engine asks for the sync frame the rebuilt session starts from.
+    private func fallBackToBGRA() {
+        wantsNativeYUV = false
+        yuvConverter = nil
+        if let session { VTDecompressionSessionInvalidate(session) }
+        session = nil
+        awaitingSync = true
+        if let formatDescription { _ = createSession(with: formatDescription) } // retried lazily if this fails
     }
 
     public func stop() {
@@ -821,8 +868,7 @@ public final class VTRegionDecoder: VideoRegionDecoder {
         }
         session = nil
         formatDescription = nil
-        yuvScratch?.deallocate()
-        yuvScratch = nil
+        yuvConverter = nil
         decodesNativeYUV = false
     }
 
@@ -851,54 +897,6 @@ public final class VTRegionDecoder: VideoRegionDecoder {
             return flags & 0x40 == 0 && flags & 0x10 == 0 && flags & 0x08 != 0 && flags & 0x04 != 0
         }
         return false
-    }
-
-    /// The scratch at the region's size and the two conversions (BT.709 and BT.601, video
-    /// range: VideoToolbox tags each decoded buffer with the one it means).
-    private func prepareNativeYUV() -> Bool {
-        if yuvScratch?.count != width * height * 4 {
-            yuvScratch?.deallocate()
-            yuvScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: width * height * 4, alignment: 64)
-        }
-        guard !conversionsReady else { return true }
-        var range = vImage_YpCbCrPixelRange(Yp_bias: 16, CbCr_bias: 128, YpRangeMax: 235, CbCrRangeMax: 240,
-                                            YpMax: 235, YpMin: 16, CbCrMax: 240, CbCrMin: 16)
-        // (vImage's `kvImage_YpCbCrToARGBMatrix_ITU_R_709_2` / `_601_4`, spelled out: Swift 6 won't
-        // read those globals)
-        var bt709 = vImage_YpCbCrToARGBMatrix(Yp: 1, Cr_R: 1.5748, Cr_G: -0.4681, Cb_G: -0.1873, Cb_B: 1.8556)
-        var bt601 = vImage_YpCbCrToARGBMatrix(Yp: 1, Cr_R: 1.402, Cr_G: -0.714136, Cb_G: -0.344136, Cb_B: 1.772)
-        guard vImageConvert_YpCbCrToARGB_GenerateConversion(&bt709, &range, &conversion709, kvImage420Yp8_CbCr8,
-                                                            kvImageARGB8888, vImage_Flags(kvImageNoFlags)) == kvImageNoError,
-              vImageConvert_YpCbCrToARGB_GenerateConversion(&bt601, &range, &conversion601, kvImage420Yp8_CbCr8,
-                                                            kvImageARGB8888, vImage_Flags(kvImageNoFlags)) == kvImageNoError
-        else { return false }
-        conversionsReady = true
-        return true
-    }
-
-    /// A locked '420v' buffer → BGRA in `yuvScratch` (nil: no scratch, or vImage refused it).
-    private func convertNativeYUV(_ image: CVPixelBuffer) -> UnsafeMutableRawBufferPointer? {
-        guard let scratch = yuvScratch, CVPixelBufferGetPlaneCount(image) == 2,
-              let yBase = CVPixelBufferGetBaseAddressOfPlane(image, 0),
-              let cBase = CVPixelBufferGetBaseAddressOfPlane(image, 1) else { return nil }
-        var yp = vImage_Buffer(data: yBase, height: vImagePixelCount(height), width: vImagePixelCount(width),
-                               rowBytes: CVPixelBufferGetBytesPerRowOfPlane(image, 0))
-        var cbcr = vImage_Buffer(data: cBase, height: vImagePixelCount(height / 2), width: vImagePixelCount(width / 2),
-                                 rowBytes: CVPixelBufferGetBytesPerRowOfPlane(image, 1))
-        var out = vImage_Buffer(data: scratch.baseAddress, height: vImagePixelCount(height),
-                                width: vImagePixelCount(width), rowBytes: width * 4)
-        let matrix = CVBufferCopyAttachment(image, kCVImageBufferYCbCrMatrixKey, nil) as? String
-        var permute: (UInt8, UInt8, UInt8, UInt8) = (3, 2, 1, 0) // ARGB → BGRA
-        let status = withUnsafeMutableBytes(of: &permute) { map in
-            matrix == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String)
-                ? vImageConvert_420Yp8_CbCr8ToARGB8888(&yp, &cbcr, &out, &conversion601,
-                                                       map.baseAddress!.assumingMemoryBound(to: UInt8.self), 255,
-                                                       vImage_Flags(kvImageNoFlags))
-                : vImageConvert_420Yp8_CbCr8ToARGB8888(&yp, &cbcr, &out, &conversion709,
-                                                       map.baseAddress!.assumingMemoryBound(to: UInt8.self), 255,
-                                                       vImage_Flags(kvImageNoFlags))
-        }
-        return status == kvImageNoError ? scratch : nil
     }
 
     deinit {

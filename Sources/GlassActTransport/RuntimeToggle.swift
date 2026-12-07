@@ -142,9 +142,9 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let viewerScrollPhases = RuntimeToggle(defaultsKey: "glassact.viewer.scrollPhases",
                                                          environmentVariable: "GLASSACT_VIEWER_SCROLL_PHASES")
 
-    /// Wave 8.2: the Viewer's VideoToolbox decoder outputs its own 4:2:0 ('420v') and vImage
-    /// converts it to BGRA, instead of VideoToolbox converting to '32BGRA' (`VTRegionDecoder`;
-    /// 8-bit 4:2:0 streams only). Off by default.
+    /// Wave 8.2: the Viewer's VideoToolbox decoder outputs its own 4:2:0 ('420v') and converts it
+    /// to BGRA itself, instead of VideoToolbox converting to '32BGRA' (`VTRegionDecoder`; 8-bit
+    /// 4:2:0 streams only): on the GPU where Metal runs (Wave 9.2), else with vImage. Off by default.
     public static let viewerNativeYUVDecode = RuntimeToggle(defaultsKey: "glassact.viewer.nativeYUVDecode",
                                                             environmentVariable: "GLASSACT_VIEWER_NATIVE_YUV_DECODE")
 
