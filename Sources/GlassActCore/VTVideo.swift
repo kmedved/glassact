@@ -772,19 +772,19 @@ public final class VTRegionDecoder: VideoRegionDecoder {
         formatDescription = desc
         // darko-display Wave 10A, the motion scale (`WireCaps.videoReducedHEVC`): a stream coded
         // smaller than its region decodes at the region's size, VideoToolbox scaling each frame
-        // up, as it does a reduced AV1 frame. A stream at its region's size (the parameter sets'
-        // size within a few pixels of padding of it) decodes as before.
+        // up, as it does a reduced AV1 frame. A stream at its region's size decodes as before
+        // (an encoder's block padding only ever makes the coded size larger, never smaller).
         let coded = CMVideoFormatDescriptionGetDimensions(desc)
         scalesToRegion = Self.isReducedHEVC(codedWidth: Int(coded.width), codedHeight: Int(coded.height),
                                             width: width, height: height)
         return createSession(with: desc)
     }
 
-    /// An HEVC stream coded smaller than its `width` × `height` region (the motion scale): more
-    /// than 16 pixels short either way, so an encoder's padding to its block size never reads as
-    /// one.
+    /// An HEVC stream coded smaller than its `width` × `height` region (the motion scale), by any
+    /// amount either way: block padding only makes a coded size larger, so smaller always means
+    /// scaled (a 16-pixel dead zone failed 80×80 at 50 %, coded 64×64).
     static func isReducedHEVC(codedWidth: Int, codedHeight: Int, width: Int, height: Int) -> Bool {
-        codedWidth > 0 && codedHeight > 0 && (codedWidth + 16 < width || codedHeight + 16 < height)
+        codedWidth > 0 && codedHeight > 0 && (codedWidth < width || codedHeight < height)
     }
 
     /// True when `createSession` actually queried `MetalYUVKernel.canStartAutomatic` (test hook so

@@ -81,6 +81,12 @@ extension HostEngine {
     func beginGenerationSkip(nowUS: UInt64) {
         guard let factory = videoEncoderFactory, let encoder = factory(regionCodec) else { return }
         if regionChroma.isFull { encoder.setChroma444(true) }
+        // The motion scale (Wave 10A) carries over: a skip mustn't put a 50 % stream back at full
+        // size on the link that needed it.
+        if !regionChroma.isFull, effectiveMotionScalePercent < 100,
+           regionCodec == VideoCodec.hevc {
+            encoder.setMotionScale(effectiveMotionScalePercent)
+        }
         let prep = GenerationSkipPrep(encoder: encoder, fromGeneration: regionGeneration, rect: regionPixelRect,
                                       codec: regionCodec, sinceUS: nowUS)
         genSkipPrep = prep
@@ -193,6 +199,24 @@ extension HostEngine {
 /// A generation skip's replacement encoder while it starts (`HostEngine.beginGenerationSkip`), and
 /// what the skip was judged on: the region (its generation, rect and codec) it would replace.
 /// Engine queue only; the encoder is the encoder's own until `startAsync` answers.
+/// A motion-scale step's replacement encoder while it starts (`HostEngine.rescaleRegion`).
+final class RescalePrep {
+    let encoder: any VideoRegionEncoder
+    let fromGeneration: UInt32
+    let rect: (x: Int, y: Int, w: Int, h: Int)
+    let codec: UInt8
+    let percent: Int
+
+    init(encoder: any VideoRegionEncoder, fromGeneration: UInt32, rect: (x: Int, y: Int, w: Int, h: Int),
+         codec: UInt8, percent: Int) {
+        self.encoder = encoder
+        self.fromGeneration = fromGeneration
+        self.rect = rect
+        self.codec = codec
+        self.percent = percent
+    }
+}
+
 final class GenerationSkipPrep {
     let encoder: any VideoRegionEncoder
     let fromGeneration: UInt32

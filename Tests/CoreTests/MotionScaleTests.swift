@@ -15,14 +15,18 @@ import GlassActWire
     // MARK: - The ladder (a value type)
 
     /// One second of motion: `frames` delivered of `bytes` each, `skips` captures the gate skipped.
+    /// `fresh`: the window saw a new observation of the link (the evidence counter moved).
     static func window(_ l: inout MotionScaleLadder, at t: UInt64, frames: Int, bytes: Int, skips: Int,
-                       cap: Int?, measured: Bool = true, hasRoom: Bool = false, steps: Bool = true) -> Int? {
+                       cap: Int?, measured: Bool = true, hasRoom: Bool = false, fresh: Bool = true,
+                       steps: Bool = true) -> Int? {
         for _ in 0..<frames {
             l.noteSubmitted()
             l.noteFrame(bytes: bytes)
         }
         for _ in 0..<skips { l.noteNetworkSkip() }
-        return l.evaluate(nowUS: t, capBps: cap, measured: measured, hasRoom: hasRoom, steps: steps)
+        // (A distinct reading each fresh window; a run without fresh ones reads the same 0 throughout.)
+        return l.evaluate(nowUS: t, capBps: cap, measured: measured, hasRoom: hasRoom, evidence: fresh ? Int(t) : 0,
+                          steps: steps)
     }
 
     /// The hotspot's numbers: 25 KB frames at 15 a second with 15 skipped, on a 3 Mbit/s cap (24 fps
@@ -56,7 +60,7 @@ import GlassActWire
     /// Never on a fast link, the startup ramp's cap, a link with room, too few skips, or `steps` false
     /// (which still judges `overBudget`, for the relief).
     @Test func noStepWithoutEvidence() {
-        func run(cap: Int?, measured: Bool = true, hasRoom: Bool = false, skips: Int = 15,
+        func run(cap: Int?, measured: Bool = true, hasRoom: Bool = false, skips: Int = 15, fresh: Bool = true,
                  steps: Bool = true) -> (moves: Int, over: Bool) {
             var l = MotionScaleLadder()
             _ = l.evaluate(nowUS: 1, capBps: cap, measured: measured, hasRoom: hasRoom, steps: steps)
@@ -65,7 +69,7 @@ import GlassActWire
             for _ in 0..<10 {
                 t += MotionScaleLadder.windowUS
                 if Self.window(&l, at: t, frames: 15, bytes: 120_000, skips: skips, cap: cap, measured: measured,
-                               hasRoom: hasRoom, steps: steps) != nil { moves += 1 }
+                               hasRoom: hasRoom, fresh: fresh, steps: steps) != nil { moves += 1 }
             }
             return (moves, l.overBudget)
         }
@@ -75,6 +79,7 @@ import GlassActWire
         #expect(run(cap: 3_000_000, measured: false).moves == 0, "the startup ramp's cap")
         #expect(run(cap: 3_000_000, hasRoom: true).moves == 0, "a link with room")
         #expect(run(cap: 3_000_000, skips: 2).moves == 0, "the gate keeps up")
+        #expect(run(cap: 3_000_000, fresh: false).moves == 0, "no fresh observation of the link (a queue-delay cut alone)")
         let judged = run(cap: 3_000_000, steps: false)
         #expect(judged.moves == 0 && judged.over, "steps off: judged over budget, the level stays")
     }
@@ -117,12 +122,19 @@ import GlassActWire
             _ = Self.window(&room, at: t, frames: 15, bytes: 25_000, skips: 15, cap: 3_000_000)
         }
         #expect(room.percent == 67)
+        // Room, but the gate still skips (a blip, not headroom): no step up.
         var roomMoves = 0
         for _ in 0..<12 {
             t += MotionScaleLadder.windowUS
-            if Self.window(&room, at: t, frames: 0, bytes: 0, skips: 0, cap: 3_000_000, hasRoom: true) != nil { roomMoves += 1 }
+            if Self.window(&room, at: t, frames: 12, bytes: 11_000, skips: 12, cap: 3_000_000, hasRoom: true) != nil { roomMoves += 1 }
         }
-        #expect(room.percent == 100 && roomMoves == 1, "room: up after the dwell")
+        #expect(room.percent == 67 && roomMoves == 0, "room while skips go on: it stays")
+        // Room, and the frames go out without skips: up after five clean windows.
+        for _ in 0..<12 {
+            t += MotionScaleLadder.windowUS
+            if Self.window(&room, at: t, frames: 24, bytes: 11_000, skips: 0, cap: 3_000_000, hasRoom: true) != nil { roomMoves += 1 }
+        }
+        #expect(room.percent == 100 && roomMoves == 1, "room and clean windows: up after the dwell")
     }
 
     // MARK: - The encoder and decoder
@@ -134,18 +146,37 @@ import GlassActWire
         #expect(VTHEVCRegionEncoder.codedSize(width: 3840, height: 2048, percent: 33) == (1266, 676))
         #expect(VTHEVCRegionEncoder.codedSize(width: 128, height: 64, percent: 33) == (64, 64))
         #expect(VTRegionDecoder.isReducedHEVC(codedWidth: 1920, codedHeight: 1024, width: 3840, height: 2048))
+        #expect(VTRegionDecoder.isReducedHEVC(codedWidth: 64, codedHeight: 64, width: 80, height: 80),
+                "a reduction under 16 px is still one (80 × 80 at 50 % codes the 64 × 64 floor)")
+        #expect(VTRegionDecoder.isReducedHEVC(codedWidth: 144, codedHeight: 108, width: 160, height: 120))
         #expect(!VTRegionDecoder.isReducedHEVC(codedWidth: 3840, codedHeight: 2048, width: 3840, height: 2048))
         #expect(!VTRegionDecoder.isReducedHEVC(codedWidth: 3840, codedHeight: 2176, width: 3840, height: 2160),
                 "an encoder's padding is not a reduced stream")
         #expect(WireCaps.videoReducedHEVC == 1 << 30)
     }
 
-    /// The real thing, end to end: VideoToolbox's HEVC coded at half size each way, decoded by the
-    /// Viewer's decoder at the region's size (BGRA, and native 4:2:0 through vImage), close to the
-    /// source — a smooth picture a downscale round trip keeps.
-    @Test(arguments: [false, true])
-    func aHalfSizeStreamDecodesAtTheRegionsSize(nativeYUV: Bool) throws {
-        let (width, height) = (512, 256)
+    struct RoundTrip: Sendable, CustomStringConvertible {
+        let width: Int, height: Int, percent: Int, nativeYUV: Bool, gpu: Bool
+        var description: String { "\(width)×\(height) @ \(percent) % \(nativeYUV ? (gpu ? "420v metal" : "420v vImage") : "BGRA")" }
+    }
+
+    /// The real thing, end to end: VideoToolbox's HEVC coded smaller than its region, decoded by the
+    /// Viewer's decoder at the region's size — BGRA, native 4:2:0 through vImage, and native 4:2:0 on
+    /// the GPU (the product's path, where Metal runs) — close to the source: a smooth picture a
+    /// downscale round trip keeps. Sizes that aren't multiples of 16, and one whose reduction is
+    /// under 16 px (80 × 80 at 50 % codes the 64 × 64 floor).
+    @Test(arguments: [
+        RoundTrip(width: 512, height: 256, percent: 50, nativeYUV: false, gpu: false),
+        RoundTrip(width: 512, height: 256, percent: 50, nativeYUV: true, gpu: false),
+        RoundTrip(width: 512, height: 256, percent: 50, nativeYUV: true, gpu: true),
+        RoundTrip(width: 510, height: 254, percent: 67, nativeYUV: true, gpu: true),
+        RoundTrip(width: 510, height: 254, percent: 67, nativeYUV: false, gpu: false),
+        RoundTrip(width: 80, height: 80, percent: 50, nativeYUV: true, gpu: true),
+        RoundTrip(width: 80, height: 80, percent: 50, nativeYUV: false, gpu: false),
+    ])
+    func aReducedStreamDecodesAtTheRegionsSize(_ c: RoundTrip) throws {
+        let (width, height) = (c.width, c.height)
+        let gpuHere = c.gpu && NativeYUVConverter.loadKernel()
         var source = [UInt8](repeating: 0, count: width * height * 4)
         for y in 0..<height {
             for x in 0..<width {
@@ -158,14 +189,17 @@ import GlassActWire
         }
         let queue = DispatchQueue(label: "motion.scale.test")
         let encoder = VTHEVCRegionEncoder(callbackQueue: queue)
-        encoder.setMotionScale(50)
+        encoder.setMotionScale(c.percent)
         var frames: [([UInt8], Bool, [UInt8]?)] = []
         let done = DispatchSemaphore(value: 0)
         #expect(encoder.start(width: width, height: height) { data, sync, config in
             frames.append((data, sync, config))
             done.signal()
         })
-        #expect(encoder.motionScalePercent == 50 && encoder.codedWidth == 256 && encoder.codedHeight == 128)
+        let coded = VTHEVCRegionEncoder.codedSize(width: width, height: height, percent: c.percent)
+        #expect(encoder.motionScalePercent == c.percent && encoder.codedWidth == coded.width
+                    && encoder.codedHeight == coded.height)
+        #expect(coded.width < width && coded.height < height, "setup: a reduced stream")
         for i in 0..<3 {
             source.withUnsafeBytes { encoder.encode(bgra: $0, forceSync: i == 0, timeUS: UInt64(i) * 33_333) }
             #expect(done.wait(timeout: .now() + 5) == .success)
@@ -175,7 +209,7 @@ import GlassActWire
         let config = try #require(first.2)
         #expect(first.1, "a sync frame first")
 
-        let decoder = VTRegionDecoder(nativeYUV: nativeYUV, conversion: .vImage)
+        let decoder = VTRegionDecoder(nativeYUV: c.nativeYUV, conversion: c.gpu ? .automatic : .vImage)
         #expect(decoder.start(codec: VideoCodec.hevc, config: config, width: width, height: height))
         #expect(decoder.scalesToRegion, "coded at half size: the session outputs the region's size")
         var worst = 0.0
@@ -199,6 +233,11 @@ import GlassActWire
             }
             #expect(ok && wellFormed)
         }
+        if c.nativeYUV {
+            #expect(decoder.lastConversion == (gpuHere ? .metal : .vImage), "\(String(describing: decoder.lastConversion))")
+        } else {
+            #expect(decoder.lastConversion == .bgra)
+        }
         decoder.stop()
         #expect(delivered == 3)
         let psnr = 10 * log10(255 * 255 / max(worst, 1e-9))
@@ -213,7 +252,12 @@ import GlassActWire
         final class Log {
             var scales: [Int] = []
             var qps: [Int?] = []
+            /// Each frame-QP ceiling asked for, with the scale of the encoder it went to.
+            var qpsByScale: [(scale: Int, qp: Int?)] = []
             var gapCaps: [UInt64?] = []
+            /// Starts answer only when the test says (`pendingStarts`), as VideoToolbox's do later.
+            var deferStarts = false
+            var pendingStarts: [() -> Void] = []
         }
         let log: Log
         let fullBytes: Int
@@ -240,7 +284,15 @@ import GlassActWire
             sent = true
             onFrame?([UInt8](repeating: 0x5A, count: n), sync, config)
         }
-        func setMaxFrameQP(_ qp: Int?) { log.qps.append(qp) }
+        func startAsync(width: Int, height: Int, onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void,
+                        completion: @escaping (Bool) -> Void) {
+            let ok = start(width: width, height: height, onFrame: onFrame)
+            if log.deferStarts { log.pendingStarts.append { completion(ok) } } else { completion(ok) }
+        }
+        func setMaxFrameQP(_ qp: Int?) {
+            log.qps.append(qp)
+            log.qpsByScale.append((scale, qp))
+        }
         func setPTSGapCap(_ us: UInt64?) { log.gapCaps.append(us) }
         func stop() { onFrame = nil }
     }
@@ -262,10 +314,9 @@ import GlassActWire
         func stop() {}
     }
 
-    /// A whole-screen random change at 25 captures a second, over a 3 Mbit/s bottleneck, for `seconds`.
-    static func runThin(ladder: Bool, relief: Bool, viewerOffers: Bool, bottleneck: Bool = true,
-                        seconds: Int = 14, ceiling: Int? = nil, log: SizedEncoder.Log = .init()) -> Harness {
-        var rng = SplitMix64(seed: 10_01)
+    /// The thin-link rig: a 1024 × 512 screen on HEVC-id `SizedEncoder`s, over a 3 Mbit/s bottleneck.
+    static func makeThin(ladder: Bool, relief: Bool, viewerOffers: Bool, bottleneck: Bool = true,
+                         ceiling: Int? = nil, log: SizedEncoder.Log) -> Harness {
         let caps = WireCaps.videoHEVC | (viewerOffers ? WireCaps.videoReducedHEVC : 0)
         let h = Harness(width: 1024, height: 512, video: true, hostCodecs: [VideoCodec.hevc],
                         encoderFactory: { _ in SizedEncoder(log: log, fullBytes: 30_000) },
@@ -275,12 +326,160 @@ import GlassActWire
         h.host.thinLinkMotionRelief = relief
         h.host.motionScaleCeilingPercent = ceiling
         if bottleneck { h.link.bottleneck = InProcLink.Bottleneck(bytesPerSecond: 375_000, bufferBytes: 120_000) }
-        for _ in 0..<(seconds * 25) {
+        return h
+    }
+
+    /// `ticks` whole-screen random changes, 25 a second.
+    static func move(_ h: Harness, _ rng: inout SplitMix64, ticks: Int) {
+        for _ in 0..<ticks {
             h.frame.fillRandom(&rng)
             h.encodeFrame()
             h.run(untilUS: h.now + 40_000)
         }
+    }
+
+    /// A whole-screen random change at 25 captures a second, over a 3 Mbit/s bottleneck, for `seconds`.
+    static func runThin(ladder: Bool, relief: Bool, viewerOffers: Bool, bottleneck: Bool = true,
+                        seconds: Int = 14, ceiling: Int? = nil, log: SizedEncoder.Log = .init()) -> Harness {
+        var rng = SplitMix64(seed: 10_01)
+        let h = makeThin(ladder: ladder, relief: relief, viewerOffers: viewerOffers, bottleneck: bottleneck,
+                         ceiling: ceiling, log: log)
+        move(h, &rng, ticks: seconds * 25)
         return h
+    }
+
+    /// The rescale's encoder starts off the engine's queue (VideoToolbox's answer comes later): the
+    /// old stream serves meanwhile, and when the answer comes after the motion stopped, the new
+    /// generation still gets its sync frame (now, or owed) and the screen settles exact. One that
+    /// answers after the region dissolved is stopped, nothing changed.
+    @Test func anAsyncRescaleAfterTheMotionStoppedStillSettles() {
+        for answerAfterDissolve in [false, true] {
+            let log = SizedEncoder.Log()
+            var rng = SplitMix64(seed: 10_02)
+            let h = Self.makeThin(ladder: true, relief: false, viewerOffers: true, log: log)
+            Self.move(h, &rng, ticks: 25)
+            log.deferStarts = true
+            var ticks = 0
+            while log.pendingStarts.isEmpty && ticks < 25 * 14 {
+                Self.move(h, &rng, ticks: 1)
+                ticks += 1
+            }
+            #expect(log.pendingStarts.count == 1 && h.host.rescalePrep != nil, "setup: a step's encoder is starting")
+            let generation = h.host.regionGeneration
+            // The motion stops; the old stream serves the region meanwhile.
+            h.run(untilUS: h.now + (answerAfterDissolve ? 12_000_000 : 300_000))
+            if answerAfterDissolve { #expect(h.host.activeVideoRegionCount == 0, "setup: dissolved meanwhile") }
+            log.pendingStarts.removeFirst()()
+            if answerAfterDissolve {
+                #expect(h.host.stats.videoMotionRescalesAbandoned == 1 && h.host.stats.videoMotionRescales == 0)
+            } else {
+                #expect(h.host.stats.videoMotionRescales == 1 && h.host.regionGeneration == generation &+ 1)
+                #expect(h.host.regionMotionScalePercent < 100)
+                // The screen is still: no capture comes, yet the new generation's START and sync
+                // frame go once the gate allows (the tick sends what's owed).
+                var waited = 0
+                while !h.host.regionStartSent && h.host.activeVideoRegionCount == 1 && waited < 40 {
+                    h.run(untilUS: h.now + 50_000)
+                    h.host.tick(nowUS: h.now)
+                    waited += 1
+                }
+                #expect(h.host.regionStartSent || h.host.activeVideoRegionCount == 0)
+                #expect(h.host.regionStartSent, "the new generation started on a still screen (\(waited) × 50 ms)")
+            }
+            #expect(h.host.rescalePrep == nil)
+            #expect(h.settle(maxSimMS: 120_000), "answer after dissolve \(answerAfterDissolve)")
+            #expect(h.canvasMatchesFrame())
+        }
+    }
+
+    /// A generation skip's new encoder keeps the motion scale the region runs at.
+    @Test func aGenerationSkipKeepsTheMotionScale() {
+        let log = SizedEncoder.Log()
+        var rng = SplitMix64(seed: 10_03)
+        let h = Self.makeThin(ladder: false, relief: false, viewerOffers: true, bottleneck: false, ceiling: 50, log: log)
+        Self.move(h, &rng, ticks: 10)
+        #expect(h.host.activeVideoRegionCount == 1 && log.scales == [50], "setup: the region at 50 %: \(log.scales)")
+        h.host.beginGenerationSkip(nowUS: h.now)
+        #expect(log.scales == [50, 50], "the skip's encoder starts at 50 % too: \(log.scales)")
+        h.host.genSkipPrep = nil
+    }
+
+    /// A region forming 10 s after the last one ended starts the ladder over at full size.
+    @Test func theLadderStartsOverAfterALongGap() {
+        let log = SizedEncoder.Log()
+        var rng = SplitMix64(seed: 10_04)
+        let h = Self.makeThin(ladder: true, relief: false, viewerOffers: true, log: log)
+        Self.move(h, &rng, ticks: 25 * 14)
+        #expect(h.host.motionScaleLevelPercent < 100, "setup: stepped down")
+        h.run(untilUS: h.now + 14_000_000)
+        #expect(h.host.activeVideoRegionCount == 0, "setup: dissolved, then 10 s without a region")
+        let before = log.scales.count
+        Self.move(h, &rng, ticks: 5)
+        #expect(log.scales.count > before && log.scales[before] == 100, "the next region forms at full size: \(log.scales)")
+    }
+
+    /// With the motion scale stepped down, the relief's looser ceiling is lifted (50 % and QP 38
+    /// together would soften twice); its stamp cap stays.
+    @Test func reliefDoesntSoftenAScaledRegionTwice() {
+        let log = SizedEncoder.Log()
+        let h = Self.runThin(ladder: true, relief: true, viewerOffers: true, seconds: 14, log: log)
+        #expect(h.host.regionMotionScalePercent < 100 && h.host.motionReliefActive, "setup: scaled, relief on")
+        #expect(log.gapCaps.contains(HostEngine.motionReliefPTSGapCapUS), "the relief's stamp cap stays")
+        #expect(!log.qpsByScale.contains { $0.scale < 100 && $0.qp == HostEngine.motionReliefMaxFrameQP },
+                "\(log.qpsByScale)")
+        #expect(h.host.regionMaxFrameQP == nil)
+
+        let full = MotionScaleTests.SizedEncoder.Log()
+        let unscaled = Self.runThin(ladder: false, relief: true, viewerOffers: true, seconds: 6, log: full)
+        #expect(unscaled.host.regionMaxFrameQP == HostEngine.motionReliefMaxFrameQP, "unscaled: the relief's ceiling")
+    }
+
+    /// darko-display's Compressed hold (`regionQuietFloorTicks` 215, Wave 10A): ~5 s of stillness by the
+    /// wall-time rule (2.1 s × 215 / 90). A 2.5 s pause keeps the region; 6 s dissolves it; without
+    /// the floor, 2.5 s dissolves it.
+    @Test func compressedsHoldKeepsARegionThroughAPauseOfAFewSeconds() {
+        func run(floor: Int?, pauseUS: UInt64) -> Int {
+            let log = SizedEncoder.Log()
+            var rng = SplitMix64(seed: 10_05)
+            let h = Self.makeThin(ladder: false, relief: false, viewerOffers: true, bottleneck: false, log: log)
+            h.host.regionQuietFloorTicks = floor
+            Self.move(h, &rng, ticks: 25)
+            #expect(h.host.activeVideoRegionCount == 1, "setup: a region")
+            h.run(untilUS: h.now + pauseUS)
+            Self.move(h, &rng, ticks: 2)
+            return h.host.stats.videoRegionsDissolved
+        }
+        #expect(h0QuietWallUS(215) > 4_900_000 && h0QuietWallUS(215) < 5_100_000)
+        #expect(run(floor: 215, pauseUS: 2_500_000) == 0, "the hold keeps it through 2.5 s")
+        #expect(run(floor: 215, pauseUS: 6_000_000) == 1, "6 s: gone")
+        #expect(run(floor: nil, pauseUS: 2_500_000) == 1, "no hold: 2.1 s")
+    }
+
+    func h0QuietWallUS(_ ticks: Int) -> UInt64 {
+        HostEngine.videoQuietUSLimit &* UInt64(ticks) / UInt64(HostEngine.videoQuietTicksLimit)
+    }
+
+    /// The resolution rung's capacity rules wait while a motion-scale step takes effect; its ACK-delay
+    /// rule (the severe safeguard) doesn't.
+    @Test func theRungWaitsForAMotionScaleStep() {
+        func thinSecond(_ p: inout ScalePressure, _ i: Int, held: Bool, ackDelayUS: UInt64 = 0) -> Bool {
+            p.noteSecond(ackSampleUS: UInt64(i), ackDelayUS: ackDelayUS, severeAckDelayUS: 500_000,
+                         videoLinkMeasurements: i, videoRateBytesPerSecond: 100_000, videoLastDrainBytesPerSecond: 100_000,
+                         linkCapacityBytesPerSecond: 100_000, linkCapacityReadings: i, pixels: 3840 * 2160,
+                         capacityRulesHeld: held)
+        }
+        var p = ScalePressure()
+        var fired = false
+        for i in 1...4 { fired = fired || thinSecond(&p, i, held: false) }
+        fired = fired || thinSecond(&p, 5, held: true)
+        for i in 6...9 { fired = fired || thinSecond(&p, i, held: false) }
+        #expect(!fired, "the held second started the thin streaks over")
+        #expect(thinSecond(&p, 10, held: false), "five thin seconds after the step: the rung")
+
+        var severe = ScalePressure()
+        var slow = false
+        for i in 1...ScalePressure.severeSeconds { slow = slow || thinSecond(&severe, i, held: true, ackDelayUS: 900_000) }
+        #expect(slow && severe.firedBy == .slowAcks, "the ACK-delay rule counts on")
     }
 
     /// An app's ceiling (darko-display's Compressed mode) with the Viewer's bit: every region at it,

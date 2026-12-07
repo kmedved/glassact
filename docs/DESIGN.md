@@ -914,16 +914,28 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   codes `setMotionScale`'s share of the region each way (`codedSize`: even,
   ≥ 64), VT scaling each region-size frame down itself (averaging,
   `PixelTransferProperties`), and the Viewer's `VTRegionDecoder` decodes a
-  stream whose parameter sets are more than 16 px short of its region at
-  the region's size (`scalesToRegion`, as for reduced AV1). The level comes
+  stream whose parameter sets are smaller than its region either way (block
+  padding only ever makes them larger) at the region's size
+  (`scalesToRegion`, as for reduced AV1). The level comes
   from `MotionScaleLadder`: on a link with no room and a measured cap of at
   most 12 Mbit/s, when the encoder's frames at 24 fps want over 1.3 × the
   cap and the gate skips over 30 % of the captures for the network, 100 →
-  67 → 50 % (33 % at ≤ 1.5 Mbit/s), with a 3 s dwell; back up only once
-  the next level's frames would fit under 0.7 × the cap for 5 windows
-  (8 s dwell), or the link has room. A new level is a new encoder in place
-  (`rescaleRegion`, as a codec upgrade: a new generation's START and a sync
-  frame, no STOP, nothing repainted); a region forms at the level in force.
+  67 → 50 % (33 % at ≤ 1.5 Mbit/s), with a 3 s dwell, and only on a window
+  with a fresh observation of the link (a backlogged video window's drain or
+  a receiver-reported queued span; never a queue-delay cut alone); back up
+  only once the frames go out with few skips for 5 windows and (without
+  room) the next level's would fit under 0.7 × the cap (8 s dwell). A new
+  level is a new encoder in place (`rescaleRegion`, as a codec upgrade: a
+  new generation's START and a sync frame, no STOP, nothing repainted),
+  started off the engine's queue (`startAsync`) while the old one serves,
+  and swapped only if the region, generation and wanted scale still match;
+  a sync frame the gate refuses is owed (`generationSkipSyncOwed`) and sent
+  by the next capture, or by `tick` every 250 ms on a still screen. A
+  region forms at the level in force; one forming after 10 s without a
+  region, or on a link with room, starts the ladder over. A generation
+  skip's encoder keeps the scale. For 6 s after a step (or while its
+  encoder starts) the resolution rung's video and link rules start over
+  each second (its ACK-delay rule counts on).
   An app may set a ceiling (`motionScaleCeilingPercent`: darko-display's
   Compressed mode, instead of halving the capture). Lossless tiles,
   pointer and geometry stay at full size.
@@ -931,9 +943,10 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   off by default): once `MotionScaleLadder` judges the live region over
   budget on a link with no room, its encoder gets a 50 ms stamp-gap cap
   (frames after skips no longer get the skipped time's bits) and a frame-QP
-  ceiling of 38 (40 under prefer smooth motion), held while the motion
-  lasts and lifted once the region has been still 1 s, dissolves, or the
-  link has room.
+  ceiling of 38 (40 under prefer smooth motion; not on a region the motion
+  scale has stepped down, which would soften it twice), held while the
+  motion lasts and lifted once the region has been still 1 s, dissolves,
+  or the link has room.
 - Bitrate is set by `VideoRateController` (§4.9). Quality levels 0–3 step it
   by about 0.66× each. The base (before the level and the link cap) is
   ~0.2 bpp at 60 fps, at most 36 Mbit/s (`setBitrateCeiling`: 80 Mbit/s

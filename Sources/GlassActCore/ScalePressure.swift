@@ -109,8 +109,18 @@ struct ScalePressure {
     mutating func noteSecond(ackSampleUS: UInt64, ackDelayUS: UInt64, severeAckDelayUS: UInt64,
                              videoLinkMeasurements: Int, videoRateBytesPerSecond: Int,
                              videoLastDrainBytesPerSecond: Int, linkCapacityBytesPerSecond: Int = 0,
-                             linkCapacityReadings: Int = 0, pixels: Int, measurable: Bool = true) -> Bool {
+                             linkCapacityReadings: Int = 0, pixels: Int, measurable: Bool = true,
+                             capacityRulesHeld: Bool = false) -> Bool {
         guard !constrained else { return false }
+        // The motion scale just stepped (darko-display Wave 10A, `HostEngine.motionScaleSettling`):
+        // the video and link rules start over once it has had its time (this second's readings
+        // are consumed, not counted); the ACK-delay rule, the severe safeguard, counts on.
+        if capacityRulesHeld {
+            thinVideoStreakS = 0
+            thinLinkStreakS = 0
+            prevVideoMeasurements = videoLinkMeasurements
+            prevLinkReadings = linkCapacityReadings
+        }
         var measurable = measurable
         if !measurable {
             if heldSeconds < Self.maxHeldSeconds {

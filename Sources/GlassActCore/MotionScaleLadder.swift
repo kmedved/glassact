@@ -21,8 +21,11 @@
 ///   want over `severeFactor` × the cap), at least `dwellUS` after the last change. The smallest
 ///   level, a third, only on a cap of `thirdMaxCapBps` or less.
 /// - **Step up** one level after `upCleanWindows` clean windows in a row (few skips, and the frames
-///   at the next level's pixel count would still fit under `upHeadroom` × the cap), or once the link
-///   has room, at least `upDwellUS` after the last change.
+///   at the next level's pixel count would still fit under `upHeadroom` × the cap — or, once the
+///   link has room, few skips alone), at least `upDwellUS` after the last change.
+/// - Over budget needs a fresh observation of the link in the window (`evaluate`'s `evidence`: a
+///   backlogged video window's drain, or a receiver-reported queued span), never a queue-delay cut
+///   alone (a Wi-Fi radio's doze).
 ///
 /// Plain value type, engine-queue confined, deterministic for tests. The engine acts on it only
 /// with `HostEngine.motionScaleLadder` (the scale) or `thinLinkMotionRelief` (the stamp-gap cap
@@ -63,6 +66,8 @@ struct MotionScaleLadder: Sendable {
     private var lastChangeUS: UInt64 = 0
     /// The last judged window's mean frame size (bytes).
     private var lastBytesPerFrame = 0
+    /// `evaluate`'s `evidence` at the last window's close.
+    private var lastEvidence = 0
 
     /// A frame went to the encoder.
     mutating func noteSubmitted() { submits += 1 }
@@ -91,46 +96,54 @@ struct MotionScaleLadder: Sendable {
     /// `measured`: the cap is from a measured drain rate, not the startup ramp; `hasRoom`:
     /// `LinkRoomPolicy`; `steps`: the ladder may move (false: only `overBudget` is judged, the
     /// level stays at full size). Returns the new level's percent when it changed.
-    mutating func evaluate(nowUS: UInt64, capBps: Int?, measured: Bool, hasRoom: Bool, steps: Bool = true) -> Int? {
+    mutating func evaluate(nowUS: UInt64, capBps: Int?, measured: Bool, hasRoom: Bool, evidence: Int = 0,
+                           steps: Bool = true) -> Int? {
         if windowStartUS == 0 {
             startWindow(nowUS)
+            lastEvidence = evidence
             return nil
         }
         let elapsed = nowUS &- windowStartUS
         guard elapsed >= Self.windowUS else { return nil }
-        if hasRoom {
-            startWindow(nowUS)
-            overBudget = false
-            overStreak = 0
-            guard steps, level > 0, nowUS &- lastChangeUS >= Self.upDwellUS else { return nil }
-            return step(-1, nowUS: nowUS)
-        }
         // A window the gate starved (frames seconds apart on a thin link) runs on until it has a
         // frame to size, up to `maxWindowUS`.
-        guard frames >= Self.minFrames || elapsed >= Self.maxWindowUS else { return nil }
+        guard frames >= Self.minFrames || elapsed >= Self.maxWindowUS || hasRoom else { return nil }
         defer { startWindow(nowUS) }
+        // A fresh observation of the link in this window: a backlogged video window that measured
+        // the drain, or a receiver-reported queued span (`evidence` moved). A queue-delay cut alone
+        // (a Wi-Fi radio's doze) never steps the scale down.
+        let fresh = evidence != lastEvidence
+        lastEvidence = evidence
         let captures = submits + networkSkips
         guard captures > 0 else { return nil }  // no motion: the streaks hold
         if frames > 0 { lastBytesPerFrame = bytes / frames }
-        guard lastBytesPerFrame > 0 else {
-            cleanStreak = 0
-            return nil
-        }
-        let demand = Double(lastBytesPerFrame) * 8 * Double(Self.targetFPS)
         let skipShare = Double(networkSkips) / Double(captures)
-        let eligible = measured && (capBps ?? 0) > 0 && (capBps ?? .max) <= Self.maxCapBps
-        let cap = Double(capBps ?? .max)
-        overBudget = eligible && demand > Self.overBudgetFactor * cap && skipShare > Self.skipShareMin
-        if overBudget {
-            // Far over (a frame worth seconds of the link): one window is evidence enough.
-            overStreak = demand > Self.severeFactor * cap ? max(overStreak + 1, Self.downWindows) : overStreak + 1
-            cleanStreak = 0
-        } else {
+        let lowSkips = frames >= Self.minFrames && skipShare < Self.cleanSkipShareMax
+        if hasRoom {
+            // Room: never over budget; clean once the frames go out without skips (a room reading
+            // while the gate still skips is a blip, not headroom).
+            overBudget = false
             overStreak = 0
-            let next = level > 0 ? Self.levels[level - 1] : percent
-            let nextDemand = demand * Self.area(next) / Self.area(percent)
-            let clean = frames >= Self.minFrames && skipShare < Self.cleanSkipShareMax && nextDemand < Self.upHeadroom * cap
-            cleanStreak = clean ? cleanStreak + 1 : 0
+            cleanStreak = lowSkips ? cleanStreak + 1 : 0
+        } else {
+            guard lastBytesPerFrame > 0 else {
+                cleanStreak = 0
+                return nil
+            }
+            let demand = Double(lastBytesPerFrame) * 8 * Double(Self.targetFPS)
+            let eligible = measured && fresh && (capBps ?? 0) > 0 && (capBps ?? .max) <= Self.maxCapBps
+            let cap = Double(capBps ?? .max)
+            overBudget = eligible && demand > Self.overBudgetFactor * cap && skipShare > Self.skipShareMin
+            if overBudget {
+                // Far over (a frame worth seconds of the link): one window is evidence enough.
+                overStreak = demand > Self.severeFactor * cap ? max(overStreak + 1, Self.downWindows) : overStreak + 1
+                cleanStreak = 0
+            } else {
+                overStreak = 0
+                let next = level > 0 ? Self.levels[level - 1] : percent
+                let nextDemand = demand * Self.area(next) / Self.area(percent)
+                cleanStreak = lowSkips && nextDemand < Self.upHeadroom * cap ? cleanStreak + 1 : 0
+            }
         }
         guard steps else { return nil }
         if overStreak >= Self.downWindows, level < maxLevel(capBps: capBps),

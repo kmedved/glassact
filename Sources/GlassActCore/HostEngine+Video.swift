@@ -518,6 +518,13 @@ extension HostEngine {
         let quickReform = videoTickCounter - lastDissolveTick <= Self.videoReformWindowTicks
             && lastDissolveUS != 0 && Self.elapsedUS(nowUS, since: lastDissolveUS) <= Self.videoReformWindowUS
         regionQuietLimit = max(quickReform ? Self.videoQuietTicksMax : Self.videoQuietTicksLimit, regionQuietFloor)
+        // The motion scale (Wave 10A): a region after a long while without one, or on a link that
+        // has room now, starts the ladder over at full size (the link it stepped down on may be
+        // long gone).
+        if motionLadder.percent < 100, linkRoom.hasRoom
+            || (lastDissolveUS != 0 && Self.elapsedUS(nowUS, since: lastDissolveUS) >= Self.motionLadderResetUS) {
+            motionLadder.reset(nowUS: nowUS)
+        }
         // Try negotiated codecs in preference order; a codec whose encoder
         // won't start simply yields to the next.
         regionGeneration &+= 1
@@ -532,7 +539,7 @@ extension HostEngine {
             if asked444 { encoder.setChroma444(true) }
             // The motion scale (Wave 10A): a region forms at the ladder's level on a link it has
             // stepped down on (never with 4:4:4, which only a link with headroom gets).
-            if !asked444, effectiveMotionScalePercent < 100, WireCaps.bit(forVideoCodec: codec) == WireCaps.videoHEVC {
+            if !asked444, effectiveMotionScalePercent < 100, codec == VideoCodec.hevc {
                 encoder.setMotionScale(effectiveMotionScalePercent)
             }
             if encoder.start(width: w, height: h, onFrame: { [weak self] data, sync, config in
@@ -802,6 +809,9 @@ extension HostEngine {
         regionChroma = .off  // (an upgrade moves up from HEVC, never to it)
         onVideoCodecChanged?(best)
         traceDrag("region codec upgrade tick=\(videoTickCounter) codec=\(best) bytesOut=\(stats.bytesOut)")
+        // The new generation's sync frame: now, or — the gate refusing it — at the next serviced
+        // capture, changed or not (cleared once a frame goes to the new encoder).
+        generationSkipSyncOwed = true
         submitRegionFrame(forceSync: true)
     }
 
@@ -1442,6 +1452,8 @@ extension HostEngine {
     @discardableResult
     func submitRegionFrame(forceSync: Bool) -> Bool {
         guard let encoder = regionEncoder, let pixels = regionPixels else { return false }
+        submittingRegionFrame = true
+        defer { submittingRegionFrame = false }
         // Time, not bytes: the allowance is ~60 ms at the measured drain
         // rate (VideoRateController). A byte limit (512 KB) would be 1.6 s of
         // lag at the 2.5 Mbps a remote Wi-Fi link carries.
@@ -1456,7 +1468,9 @@ extension HostEngine {
         }
         applyVideoHeadroom()
         evaluateMotionBudget(nowUS: lastEncodeNowUS)
-        guard regionEncoder === encoder else { return true }  // (rescaled: its sync frame went)
+        // (A rescale swapped encoders inline, from inside this submit: its sync frame is owed to
+        // the next serviced capture, `generationSkipSyncOwed`.)
+        guard regionEncoder === encoder else { return false }
         let encoderFull = regionFramesPending >= min(max(1, encoder.maxPendingFrames), Self.videoPendingFramesCap)
         guard videoRate.allowsFrame(backlogBytes: backlog) else {
             stats.videoBacklogSkips += 1
@@ -1651,7 +1665,8 @@ extension HostEngine {
     var regionMaxFrameQP: Int? {
         headroomApplied ? Self.headroomMaxFrameQP
             : sharpCeiling ? Self.sharpMaxFrameQP
-            : motionReliefActive ? (smoothFloor ? Self.motionReliefSmoothMaxFrameQP : Self.motionReliefMaxFrameQP)
+            : motionReliefActive && effectiveMotionScalePercent == 100
+                ? (smoothFloor ? Self.motionReliefSmoothMaxFrameQP : Self.motionReliefMaxFrameQP)
             : smoothFloor ? Self.smoothMaxFrameQP : nil
     }
 
@@ -1667,6 +1682,15 @@ extension HostEngine {
         let ladder = motionScaleLadder ? motionLadder.percent : 100
         return min(ladder, max(VTHEVCRegionEncoder.minMotionScale, motionScaleCeilingPercent ?? 100))
     }
+    /// Whether a motion-scale ceiling (`motionScaleCeilingPercent`) takes effect here: the Viewer's
+    /// bit, and HEVC the codec regions form on now (Glass Act's AV1 and libaom code reduced frames
+    /// their own way and don't take it). darko-display's Compressed mode asks before leaving the
+    /// capture at full size.
+    public var motionScaleUsable: Bool {
+        reducedHEVCNegotiated
+            && allowedVideoCodecs.first == VideoCodec.hevc
+    }
+
     /// The live region's motion scale, percent each way (100: full size, or no region).
     public var regionMotionScalePercent: Int { regionActive ? regionEncoder?.motionScalePercent ?? 100 : 100 }
 
@@ -1677,12 +1701,15 @@ extension HostEngine {
         let steps = motionScaleLadder && reducedHEVCNegotiated
         let before = motionLadder.percent
         let moved = motionLadder.evaluate(nowUS: nowUS, capBps: videoRate.bitrateCap, measured: videoRate.rate > 0,
-                                          hasRoom: linkRoom.hasRoom, steps: steps)
+                                          hasRoom: linkRoom.hasRoom,
+                                          evidence: videoRate.linkMeasurements &+ linkEstimate.queuedSamples,
+                                          steps: steps)
         updateMotionRelief(nowUS: nowUS)
         guard let percent = moved else { return }
         if percent < before { stats.videoMotionScaleDowns += 1 } else { stats.videoMotionScaleUps += 1 }
+        lastMotionStepUS = max(nowUS, 1)
         traceDrag("motion scale \(before) → \(percent) tick=\(videoTickCounter) cap=\(videoRate.bitrateCap ?? 0)")
-        guard regionActive, WireCaps.bit(forVideoCodec: regionCodec) == WireCaps.videoHEVC,
+        guard regionActive, regionCodec == VideoCodec.hevc,
               regionEncoder?.motionScalePercent != effectiveMotionScalePercent else { return }
         rescaleRegion(nowUS: nowUS)
     }
@@ -1712,29 +1739,65 @@ extension HostEngine {
     /// upgrade does (`upgradeRegionCodec`): a new encoder of the region's codec at the new scale, a
     /// new generation's VIDEO_START (the Viewer rebuilds the region's decoder, which scales a
     /// reduced stream up to the region) and a sync frame over the overlay; no STOP, nothing
-    /// repainted. Its first frame claims only what the old stream still shows or owes
-    /// (`collectUpgradeClaims`). An encoder that won't start leaves the region as it was.
+    /// repainted. The new encoder starts without holding the engine's queue
+    /// (`VideoRegionEncoder.startAsync`: VideoToolbox makes its session on its own queue, up to its
+    /// 2 s start timeout, exactly when a thin link is struggling); the old one serves the region
+    /// meanwhile, and `rescalePrepared` swaps them only if the region, its generation and the
+    /// scale wanted are still what they were. At most one at a time (`rescalePrep`).
     func rescaleRegion(nowUS: UInt64) {
-        guard regionActive, let factory = videoEncoderFactory, let encoder = factory(regionCodec) else { return }
+        guard regionActive, rescalePrep == nil, let factory = videoEncoderFactory,
+              let encoder = factory(regionCodec) else { return }
         let percent = effectiveMotionScalePercent
         if percent < 100 { encoder.setMotionScale(percent) }
-        let generation = regionGeneration &+ 1
-        let r = regionPixelRect
-        guard encoder.start(width: r.w, height: r.h, onFrame: { [weak self] data, sync, config in
+        let prep = RescalePrep(encoder: encoder, fromGeneration: regionGeneration, rect: regionPixelRect,
+                               codec: regionCodec, percent: percent)
+        rescalePrep = prep
+        let generation = prep.fromGeneration &+ 1
+        encoder.startAsync(width: prep.rect.w, height: prep.rect.h, onFrame: { [weak self] data, sync, config in
             self?.videoEncoderDelivered(generation: generation, data: data, sync: sync, config: config)
-        }) else { return }
+        }, completion: { [weak self] started in
+            guard let self else {
+                if started { prep.encoder.stop() }
+                return
+            }
+            self.rescalePrepared(prep, started: started)
+        })
+    }
+
+    /// The rescale's encoder answered (engine queue; inline from `rescaleRegion`, or later).
+    /// Superseded, or the region moved on (dissolved, another generation, another scale wanted):
+    /// stopped, nothing changes. Otherwise the swap, and the new generation's sync frame: now, or
+    /// — the gate refusing it, or from inside a submit — at the next serviced capture, changed or
+    /// not (`generationSkipSyncOwed`), so the Viewer is never left on a stream that ended.
+    func rescalePrepared(_ prep: RescalePrep, started: Bool) {
+        guard rescalePrep === prep else {
+            if started { prep.encoder.stop() }
+            return
+        }
+        rescalePrep = nil
+        guard started else { return }
+        let r = regionPixelRect
+        guard regionActive, regionGeneration == prep.fromGeneration, regionCodec == prep.codec,
+              r.x == prep.rect.x, r.y == prep.rect.y, r.w == prep.rect.w, r.h == prep.rect.h,
+              effectiveMotionScalePercent == prep.percent else {
+            prep.encoder.stop()
+            stats.videoMotionRescalesAbandoned += 1
+            return
+        }
+        let encoder = prep.encoder
         regionEncoder?.stop()
         let selective = handoffActive && firstBatchSent && selectiveInitialClaims
             && (regionStartSent || regionSelectiveClaims)
         if selective { collectUpgradeClaims() }
         if regionStartSent { regionShownGeneration = regionGeneration }
-        regionGeneration = generation
-        beginRegionStream(encoder, codec: regionCodec, nowUS: nowUS)
+        regionGeneration = prep.fromGeneration &+ 1
+        beginRegionStream(encoder, codec: regionCodec, nowUS: lastEncodeNowUS)
         if selective { regionSelectiveClaims = true }
         stats.videoMotionRescales += 1
         regionChroma = .off  // (a scaled stream is 4:2:0)
         traceDrag("region rescale tick=\(videoTickCounter) scale=\(encoder.motionScalePercent) bytesOut=\(stats.bytesOut)")
-        submitRegionFrame(forceSync: true)
+        generationSkipSyncOwed = true  // (cleared once a frame goes to the new encoder)
+        if !submittingRegionFrame { submitRegionFrame(forceSync: true) }
     }
 
     /// The LAN headroom unlock's state (`videoRate.headroom`, §4.9) onto the live encoder when

@@ -3072,8 +3072,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 let sent = q.packetsSent - (prev?.packetsSent ?? 0)
                 let lost = q.lostPackets - (prev?.lostPackets ?? 0)
                 let lossPct = sent > 0 ? Double(lost) * 100 / Double(sent) : 0
-                line += String(format: " · qpace %.2f MB/s burst %d KB · qbw %.2f MB/s · cwnd %d KB · inflight %d KB · qloss %d/%d (%.1f%%)",
-                               Double(q.pacingRate) / 1e6, q.pacingBurst / 1024, Double(q.bandwidth) / 1e6,
+                // (The burst to a tenth of a KB: Wave 10A's thin-link burst, `thinLinkPacerBurst`, runs
+                // 2.5–16 KB, so a reader sees whether it engaged.)
+                line += String(format: " · qpace %.2f MB/s burst %.1f KB · qbw %.2f MB/s · cwnd %d KB · inflight %d KB · qloss %d/%d (%.1f%%)",
+                               Double(q.pacingRate) / 1e6, Double(q.pacingBurst) / 1024, Double(q.bandwidth) / 1e6,
                                q.cwnd / 1024, q.bytesInFlight / 1024, lost, sent, lossPct)
                 // Sends the UDP socket refused since the last line (each a
                 // packet the stack will think the path lost).

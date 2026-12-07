@@ -157,6 +157,9 @@ public struct HostStats: Sendable {
     public var videoMotionScaleUps = 0
     public var videoRegionsScaled = 0
     public var videoMotionRescales = 0
+    /// Rescale encoders that started after the region had moved on (dissolved, another
+    /// generation or scale): stopped, nothing changed.
+    public var videoMotionRescalesAbandoned = 0
     /// Thin-link motion relief (`thinLinkMotionRelief`) put in force and ended.
     public var videoMotionReliefOn = 0
     public var videoMotionReliefOff = 0
@@ -532,6 +535,14 @@ public final class HostEngine: @unchecked Sendable {
     public var motionScaleLevelPercent: Int { motionLadder.percent }
     /// When the relief began (0: not in force).
     var motionReliefSinceUS: UInt64 = 0
+    /// When the motion scale last stepped (0: never): the resolution rung waits it out
+    /// (`motionScaleSettleUS`).
+    var lastMotionStepUS: UInt64 = 0
+    /// After a motion-scale step, this long for it to take effect before the resolution rung's
+    /// capacity rules (`ScalePressure`) may count a thin second toward halving the whole capture.
+    static let motionScaleSettleUS: UInt64 = 6_000_000
+    /// A region forming this long after the last one ended starts the motion scale's ladder over.
+    static let motionLadderResetUS: UInt64 = 10_000_000
     /// The Viewer shows HEVC coded smaller than its region (`WireCaps.videoReducedHEVC`).
     public internal(set) var reducedHEVCNegotiated = false
     /// The largest motion scale a region's HEVC may be coded at, percent each way (nil: full size):
@@ -541,7 +552,7 @@ public final class HostEngine: @unchecked Sendable {
     public var motionScaleCeilingPercent: Int? {
         didSet {
             guard motionScaleCeilingPercent != oldValue, regionActive,
-                  WireCaps.bit(forVideoCodec: regionCodec) == WireCaps.videoHEVC,
+                  regionCodec == VideoCodec.hevc,
                   regionEncoder?.motionScalePercent != effectiveMotionScalePercent else { return }
             rescaleRegion(nowUS: lastEncodeNowUS)
         }
@@ -563,6 +574,13 @@ public final class HostEngine: @unchecked Sendable {
     /// A skip's replacement encoder while it starts (`VideoRegionEncoder.startAsync`, off the
     /// engine's queue for VideoToolbox): at most one; nil when none.
     var genSkipPrep: GenerationSkipPrep?
+    /// A motion-scale step's encoder while it starts (`rescaleRegion`): at most one; nil when none.
+    var rescalePrep: RescalePrep?
+    /// Inside `submitRegionFrame` (an inline rescale owes its sync frame instead of nesting a submit).
+    var submittingRegionFrame = false
+    /// When `tick` last tried an owed sync frame on a still screen, and how often it may.
+    var owedSyncRetryAtUS: UInt64 = 0
+    static let owedSyncRetryUS: UInt64 = 250_000
     /// A skip's new generation hasn't had a frame go to its encoder yet: the next serviced
     /// capture sends one, changed or not.
     var generationSkipSyncOwed = false
@@ -1676,6 +1694,17 @@ public final class HostEngine: @unchecked Sendable {
     public func tick(nowUS: UInt64) {
         resolveTimeouts(nowUS: nowUS)
         updateMotionRelief(nowUS: nowUS)  // (ends once the motion stopped; applies the stamp cap)
+        // A new generation's sync frame the gate refused (a rescale's, an upgrade's, a skip's) on a
+        // screen that stopped moving: no capture comes to send it, so the tick does once the gate
+        // allows, and the Viewer isn't left on a stream that ended.
+        // At most every `owedSyncRetryUS`, on the engine's clock moved up to now (the send gate's
+        // budget refills on it; nothing else does while no capture comes).
+        if generationSkipSyncOwed, regionActive, !regionStartSent, state == .running, !contentPaused,
+           Self.elapsedUS(nowUS, since: owedSyncRetryAtUS) >= Self.owedSyncRetryUS {
+            owedSyncRetryAtUS = nowUS
+            lastEncodeNowUS = max(lastEncodeNowUS, nowUS)
+            submitRegionFrame(forceSync: true)
+        }
         applyVideoPTSGapCap()
         // An input nothing followed (it changed nothing on screen).
         if inputPendingSinceUS != 0, nowUS &- inputPendingSinceUS > Self.inputUpdateGiveUpUS { inputPendingSinceUS = 0 }
@@ -1907,6 +1936,12 @@ public final class HostEngine: @unchecked Sendable {
             governorRateBytesPerSecond: governor.rate(rateLimit), barBitsPerSecond: barBitsPerSecond)
     }
 
+    /// The motion scale (Wave 10A) stepped within `motionScaleSettleUS`, or a step's encoder is
+    /// starting: the resolution rung's capacity rules wait for it to take effect.
+    func motionScaleSettling(nowUS: UInt64) -> Bool {
+        rescalePrep != nil || (lastMotionStepUS != 0 && Self.elapsedUS(nowUS, since: lastMotionStepUS) < Self.motionScaleSettleUS)
+    }
+
     private func evaluateScalePressure(nowUS: UInt64) {
         // Paused (the viewer can't be seen): the host sends nothing, and
         // nothing it reads is evidence (#144).
@@ -1922,7 +1957,7 @@ public final class HostEngine: @unchecked Sendable {
                                        videoLastDrainBytesPerSecond: videoRate.lastLinkDrain,
                                        linkCapacityBytesPerSecond: evidence,
                                        linkCapacityReadings: linkEstimate.queuedSamples, pixels: pixels,
-                                       measurable: measurable)
+                                       measurable: measurable, capacityRulesHeld: motionScaleSettling(nowUS: nowUS))
         else { return }
         let bar = Self.mbit(ScalePressure.thinBitsPerSecond(pixels: pixels) / 8)
         switch scalePressure.firedBy {
