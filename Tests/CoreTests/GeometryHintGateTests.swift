@@ -116,6 +116,99 @@ import GlassActWire
         #expect(FastColdConnect.hintWaitUS(smoothedRTTUS: 300_000) == 150_000)
     }
 
+    /// Wave 10B-2: a viewer known to send the hint gets up to 350 ms; below either ceiling the
+    /// wait is the same four round trips, and an unknown viewer keeps 30–150 ms.
+    @Test func aKnownHintPeerWaitsUpTo350ms() {
+        #expect(FastColdConnect.hintWaitUS(smoothedRTTUS: 182_000) == 150_000, "unknown: as before")
+        #expect(FastColdConnect.hintWaitUS(smoothedRTTUS: 182_000, knownHintPeer: true) == 350_000)
+        #expect(FastColdConnect.hintWaitUS(smoothedRTTUS: 80_000, knownHintPeer: true) == 320_000)
+        #expect(FastColdConnect.hintWaitUS(smoothedRTTUS: 20_000, knownHintPeer: true) == 80_000)
+        #expect(FastColdConnect.hintWaitUS(smoothedRTTUS: 2_000, knownHintPeer: true) == 30_000)
+        #expect(FastColdConnect.hintWaitUS(smoothedRTTUS: nil, knownHintPeer: true) == 100_000)
+        #expect(FastColdConnect.hintWaitUS(smoothedRTTUS: 5_000_000, knownHintPeer: true) == 350_000)
+    }
+
+    /// The live case: a 182 ms round trip, a frame already waiting, the hint back ~190 ms after the
+    /// invitation. An unknown viewer's gate has opened by then (the HELLO goes, the hint is late:
+    /// `hellos=2`); a known viewer's still holds and takes it.
+    @Test func aKnownPeersHintAtA182msRoundTripIsInTime() {
+        let rtt: UInt64 = 182_000
+        let hintAtUS: UInt64 = 190_000
+        var unknown = EarlyGeometryGate(enabled: true)
+        unknown.invitationSent(nowUS: 0, waitUS: FastColdConnect.hintWaitUS(smoothedRTTUS: rtt))
+        #expect(unknown.admits(width: 2940, height: 1912, nowUS: hintAtUS), "opened at 150 ms")
+        unknown.engineMade()
+        let unknownTook = unknown.takeHint(nowUS: hintAtUS)
+        #expect(!unknownTook, "late: the HELLO is out")
+
+        var known = EarlyGeometryGate(enabled: true)
+        known.invitationSent(nowUS: 0, waitUS: FastColdConnect.hintWaitUS(smoothedRTTUS: rtt, knownHintPeer: true))
+        #expect(!known.admits(width: 2940, height: 1912, nowUS: hintAtUS), "still holding")
+        let knownTook = known.takeHint(nowUS: hintAtUS)
+        #expect(knownTook, "in time: one final HELLO")
+        #expect(known.admits(width: 2940, height: 1912, nowUS: 350_000) == false, "applying, not timed out")
+    }
+
+    // MARK: - Viewers known to send the hint (Wave 10B-2)
+
+    static let viewerA = String(repeating: "ab", count: 32)
+    static let viewerB = String(repeating: "cd", count: 32)
+
+    @Test func aViewerIsKnownFromItsLatestHandshake() {
+        var peers = EarlyGeometryPeers()
+        #expect(!peers.contains(Self.viewerA))
+        let added = peers.note(Self.viewerA, sentHint: true)
+        #expect(added)
+        #expect(peers.contains(Self.viewerA))
+        #expect(peers.contains(Self.viewerA.uppercased()), "key IDs compare normalized")
+        let colons = stride(from: 0, to: 64, by: 2).map { i -> String in
+            let a = Self.viewerA.index(Self.viewerA.startIndex, offsetBy: i)
+            return String(Self.viewerA[a ... Self.viewerA.index(after: a)])
+        }.joined(separator: ":")
+        #expect(peers.contains(colons))
+        #expect(!peers.contains(Self.viewerB), "another key isn't")
+        let again = peers.note(Self.viewerA, sentHint: true)
+        #expect(!again, "known already: nothing to save")
+        let forgotten = peers.note(Self.viewerA, sentHint: false)
+        #expect(forgotten, "its latest handshake sent none: forgotten")
+        #expect(!peers.contains(Self.viewerA))
+        let forgottenAgain = peers.note(Self.viewerA, sentHint: false)
+        #expect(!forgottenAgain)
+        let empty = peers.note("", sentHint: true)
+        #expect(!empty, "no key, no memory")
+        let junk = peers.note("not-a-key", sentHint: true)
+        #expect(!junk)
+        #expect(peers.fingerprints.isEmpty)
+    }
+
+    @Test func theMemoryIsBoundedOldestFirst() {
+        var peers = EarlyGeometryPeers()
+        let keys = (0 ..< EarlyGeometryPeers.capacity + 3).map { String(format: "%064x", $0 + 1) }
+        for key in keys { peers.note(key, sentHint: true) }
+        #expect(peers.fingerprints.count == EarlyGeometryPeers.capacity)
+        #expect(!peers.contains(keys[0]) && !peers.contains(keys[2]), "the oldest went")
+        #expect(peers.contains(keys[3]) && peers.contains(keys.last!))
+        let reloaded = EarlyGeometryPeers(fingerprints: [keys[0], "junk", keys[0].uppercased()] + keys)
+        #expect(reloaded.fingerprints == Array(keys.suffix(EarlyGeometryPeers.capacity)),
+                "a stored list keeps valid keys, once each, the newest capacity")
+    }
+
+    @Test func theMemoryPersistsInTheDefaults() throws {
+        let suite = "GeometryHintGateTests.earlyGeometryPeers"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        #expect(EarlyGeometryPeers.load(from: defaults).fingerprints.isEmpty)
+        var peers = EarlyGeometryPeers()
+        peers.note(Self.viewerA.uppercased(), sentHint: true)
+        peers.note(Self.viewerB, sentHint: true)
+        peers.save(to: defaults)
+        #expect(defaults.stringArray(forKey: EarlyGeometryPeers.defaultsKey) == [Self.viewerA, Self.viewerB])
+        let loaded = EarlyGeometryPeers.load(from: defaults)
+        #expect(loaded == peers)
+        #expect(loaded.contains(Self.viewerA) && loaded.contains(Self.viewerB))
+    }
+
     @Test func whichHintsStartCapture() {
         func taken(_ mode: UInt8, _ w: Int = 1470, _ h: Int = 956, _ s: Int = 2) -> Bool {
             EarlyGeometryHint(mode: mode, widthPoints: w, heightPoints: h, scale: s).isTaken
@@ -154,6 +247,20 @@ import GlassActWire
         #expect(r12
                 == "connect stages: hellos=2 early_geometry=off viewer_hint=0 ready_ms=- hint_ms=-"
                 + " mode_switch_ms=skipped capture_start_ms=- hello_ms=- running_ms=900")
+    }
+
+    /// Wave 10B-2: an invited hint's wait, and whether the viewer was known to send one.
+    @Test func theStageLineNamesTheHintWait() {
+        var stages = ColdConnectStages(startUS: 0)
+        stages.earlyGeometry = .used
+        stages.hintWaitUS = 350_000
+        stages.knownHintPeer = true
+        let line = stages.line(runningUS: 500_000, hellos: 1, viewerSentHint: true)
+        #expect(line?.hasSuffix(" running_ms=500 hint_wait_ms=350 hint_peer=known") == true)
+        var unknown = ColdConnectStages(startUS: 0)
+        unknown.hintWaitUS = 150_000
+        let unknownLine = unknown.line(runningUS: 500_000, hellos: 2, viewerSentHint: true)
+        #expect(unknownLine?.hasSuffix(" hint_wait_ms=150 hint_peer=new") == true)
     }
 
     // MARK: - Toggle

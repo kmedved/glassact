@@ -1,5 +1,6 @@
 public import Foundation
 public import GlassActWire
+import GlassActTransport
 
 /// Wave 8.3 fast cold connect (darko-display, DESIGN §4.10 "Fast cold connect",
 /// `RuntimeToggle.fastColdConnect`): the Host's half, as pure parts its app drives on the
@@ -12,14 +13,85 @@ public enum FastColdConnect {
     /// How long a Host that invited the hint holds its first engine for it once a frame is
     /// waiting: four round trips (the invitation out and the hint back, with room for a radio
     /// waking from power save), 30–150 ms; 100 ms before the transport has an RTT.
-    public static func hintWaitUS(smoothedRTTUS: UInt64?) -> UInt64 {
+    ///
+    /// `knownHintPeer` (Wave 10B-2): the viewer's verified key is one whose last handshake here
+    /// said it sent EARLY_GEOMETRY (`EarlyGeometryPeers`), so its hint is coming: the ceiling is
+    /// `knownPeerMaxHintWaitUS` instead. At a 182 ms round trip (Tailscale, live) the hint lands
+    /// ~1 RTT after the invitation, past 150 ms: the HELLO went without it and the display's mode
+    /// switch cost a second HELLO (`hellos=2`). An unknown or older viewer, which may never send
+    /// one, keeps 30–150 ms.
+    public static func hintWaitUS(smoothedRTTUS: UInt64?, knownHintPeer: Bool = false) -> UInt64 {
         guard let rtt = smoothedRTTUS, rtt > 0 else { return 100_000 }
-        return min(150_000, max(30_000, rtt &* 4))
+        return min(knownHintPeer ? knownPeerMaxHintWaitUS : maxHintWaitUS, max(30_000, rtt &* 4))
     }
+
+    /// The wait's ceiling for a viewer not known to send the hint.
+    public static let maxHintWaitUS: UInt64 = 150_000
+    /// The wait's ceiling for a viewer known to send it (`EarlyGeometryPeers`).
+    public static let knownPeerMaxHintWaitUS: UInt64 = 350_000
 
     /// The Host's invitation: EARLY_GEOMETRY with nothing in it, which opens the control stream
     /// ahead of HELLO (the host opens that stream; the viewer can't speak first).
     public static let invitation = ControlMessage.earlyGeometry(mode: GeometryMode.none, width: 0, height: 0, scale: 0)
+}
+
+/// Host (Wave 10B-2): the viewers, by verified key (the certificate fingerprint mutual TLS proved,
+/// `QUICTransport.peerCertificate`), whose latest handshake here said they sent EARLY_GEOMETRY
+/// (HELLO_OK's `WireCaps.earlyGeometry`, `HostEngine.viewerSentEarlyGeometry`). A cold connect
+/// from one waits longer for its hint (`FastColdConnect.hintWaitUS`'s `knownHintPeer`); a viewer
+/// whose latest handshake didn't say so (its toggle off, an older build) is forgotten, so it waits
+/// as an unknown one would. Kept in the Host's defaults (`defaultsKey`) as key IDs, oldest first,
+/// at most `capacity`: a hint that is only ever a wait's length, never trust or a wire change.
+public struct EarlyGeometryPeers: Equatable, Sendable {
+    public static let defaultsKey = "glassact.host.earlyGeometryPeers"
+    public static let capacity = 64
+    /// 64 lowercase hex digits each (`QUICIdentity.normalize`), oldest first.
+    public private(set) var fingerprints: [String]
+
+    /// Keeps only valid key IDs, once each, the newest `capacity`.
+    public init(fingerprints: [String] = []) {
+        var seen = Set<String>()
+        var kept: [String] = []
+        for f in fingerprints {
+            guard let key = Self.key(f), seen.insert(key).inserted else { continue }
+            kept.append(key)
+        }
+        self.fingerprints = Array(kept.suffix(Self.capacity))
+    }
+
+    public func contains(_ fingerprint: String) -> Bool {
+        Self.key(fingerprint).map(fingerprints.contains) ?? false
+    }
+
+    /// The latest handshake with this key: `sentHint` keeps it (the oldest goes past
+    /// `capacity`), otherwise it's forgotten. True when the list changed (it needs saving).
+    @discardableResult
+    public mutating func note(_ fingerprint: String, sentHint: Bool) -> Bool {
+        guard let key = Self.key(fingerprint) else { return false }
+        if sentHint {
+            guard !fingerprints.contains(key) else { return false }
+            fingerprints.append(key)
+            if fingerprints.count > Self.capacity { fingerprints.removeFirst(fingerprints.count - Self.capacity) }
+            return true
+        }
+        guard let i = fingerprints.firstIndex(of: key) else { return false }
+        fingerprints.remove(at: i)
+        return true
+    }
+
+    public static func load(from defaults: UserDefaults) -> EarlyGeometryPeers {
+        EarlyGeometryPeers(fingerprints: defaults.stringArray(forKey: defaultsKey) ?? [])
+    }
+
+    public func save(to defaults: UserDefaults) {
+        defaults.set(fingerprints, forKey: Self.defaultsKey)
+    }
+
+    /// A verified key's ID, or nil for anything that isn't one (no key, no memory).
+    private static func key(_ fingerprint: String) -> String? {
+        let key = QUICIdentity.normalize(fingerprint)
+        return key.count == 64 && key.allSatisfy(\.isHexDigit) ? key : nil
+    }
 }
 
 /// The viewer's EARLY_GEOMETRY, as the Host reads it.
@@ -203,6 +275,10 @@ public struct ColdConnectStages: Sendable {
     /// The (re)start of the capture the first final engine was made for.
     public var captureStartUS: UInt64 = 0
     public var firstHelloUS: UInt64 = 0
+    /// How long the invited hint was waited for (`FastColdConnect.hintWaitUS`), and whether the
+    /// viewer's key was known to send one (`EarlyGeometryPeers`); 0: not invited.
+    public var hintWaitUS: UInt64 = 0
+    public var knownHintPeer = false
     /// HELLOs of engines replaced before the handshake completed.
     public var priorHellos = 0
     public private(set) var logged = false
@@ -216,7 +292,8 @@ public struct ColdConnectStages: Sendable {
     }
 
     /// The `connect stages` status line, once (nil after): `hellos=` counts every HELLO the
-    /// session sent before its viewer answered one with HELLO_OK and no geometry request.
+    /// session sent before its viewer answered one with HELLO_OK and no geometry request. An
+    /// invited hint adds `hint_wait_ms=` and `hint_peer=` (`known` or `new`, Wave 10B-2).
     public mutating func line(runningUS: UInt64, hellos currentEngineHellos: Int, viewerSentHint: Bool) -> String? {
         guard !logged else { return nil }
         logged = true
@@ -226,5 +303,6 @@ public struct ColdConnectStages: Sendable {
             + " viewer_hint=\(viewerSentHint ? 1 : 0) ready_ms=\(ms(readyUS)) hint_ms=\(ms(hintUS))"
             + " mode_switch_ms=\(modeSwitch) capture_start_ms=\(ms(captureStartUS)) hello_ms=\(ms(firstHelloUS))"
             + " running_ms=\(ms(runningUS))"
+            + (hintWaitUS == 0 ? "" : " hint_wait_ms=\(hintWaitUS / 1000) hint_peer=\(knownHintPeer ? "known" : "new")")
     }
 }

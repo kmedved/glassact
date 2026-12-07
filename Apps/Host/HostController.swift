@@ -348,6 +348,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var helloAnswersEarlyGeometry = false
     /// Where this session's connect time went (logged with or without the toggle).
     private var coldStages = ColdConnectStages(startUS: 0)
+    /// Wave 10B-2: viewer keys known to send EARLY_GEOMETRY (their invitation waits up to 350 ms,
+    /// `FastColdConnect.hintWaitUS`), loaded at the first invitation; each session's handshake
+    /// updates it from its HELLO_OK.
+    private var earlyGeometryPeers: EarlyGeometryPeers?
     /// Main thread: this session runs the fast cold connect (applyResize skips a switch the
     /// display is already in), and a hint that came before capture started, for `start`.
     private var fastColdConnectSession = false
@@ -3890,6 +3894,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     if let stages = self.coldStages.line(runningUS: arrivedUS, hellos: engine.hellosSent,
                                                          viewerSentHint: engine.viewerSentEarlyGeometry) {
                         self.onStatus(stages)
+                        // Once a session: whether this viewer's key sends the hint (Wave 10B-2).
+                        if let viewer = transport.peerCertificate?.fingerprint {
+                            self.noteEarlyGeometryPeer(viewer, sentHint: engine.viewerSentEarlyGeometry)
+                        }
                     }
                     self.helloAnswersEarlyGeometry = false
                     // a display pick's answer, then the list, once its rebuilt session runs
@@ -4032,7 +4040,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     if self.fastSession, case .awaitingHint(nil) = self.earlyGate.phase,
                        let transport = self.sessionTransport {
                         transport.sendControl(Data(FastColdConnect.invitation.encoded()))
-                        let waitUS = FastColdConnect.hintWaitUS(smoothedRTTUS: transport.transportRTT?.smoothedUS)
+                        // A viewer whose verified key sent the hint before gets a longer wait.
+                        let known = peer.map { self.loadedEarlyGeometryPeers().contains($0.fingerprint) } ?? false
+                        let waitUS = FastColdConnect.hintWaitUS(smoothedRTTUS: transport.transportRTT?.smoothedUS,
+                                                                knownHintPeer: known)
+                        self.coldStages.hintWaitUS = waitUS
+                        self.coldStages.knownHintPeer = known
                         self.earlyGate.invitationSent(nowUS: MonotonicClock.nowUS, waitUS: waitUS)
                     }
                 }
@@ -4117,6 +4130,23 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     }
 
     // MARK: - Fast cold connect (Wave 8.3, DESIGN §4.10)
+
+    /// encodeQueue: the viewer keys known to send EARLY_GEOMETRY, read from the defaults once.
+    private func loadedEarlyGeometryPeers() -> EarlyGeometryPeers {
+        if let peers = earlyGeometryPeers { return peers }
+        let peers = EarlyGeometryPeers.load(from: .standard)
+        earlyGeometryPeers = peers
+        return peers
+    }
+
+    /// encodeQueue: a session's handshake said whether its viewer (by verified key) sent the
+    /// hint; saved when that changes what the Host knows.
+    private func noteEarlyGeometryPeer(_ fingerprint: String, sentHint: Bool) {
+        var peers = loadedEarlyGeometryPeers()
+        guard peers.note(fingerprint, sentHint: sentHint) else { return }
+        earlyGeometryPeers = peers
+        peers.save(to: .standard)
+    }
 
     /// encodeQueue: the session's fast cold connect state goes with it.
     private func endFastColdConnect() {

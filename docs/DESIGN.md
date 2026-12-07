@@ -1719,6 +1719,14 @@ session never redials.
     opens that stream, so the viewer can't speak first) and holds its first
     engine, so its HELLO (`EarlyGeometryGate`): until the hint is in, or, once
     a frame waits, four round trips (30–150 ms, `FastColdConnect.hintWaitUS`).
+    A viewer whose verified key (mutual TLS) said in its latest HELLO_OK here
+    that it sent the hint (bit 28) waits up to 350 ms instead (Wave 10B-2): its
+    hint is coming, and at a 182 ms Tailscale round trip it landed past 150 ms
+    (`hellos=2`). The Host keeps those keys in its defaults
+    (`EarlyGeometryPeers`, `glassact.host.earlyGeometryPeers`, at most 64) and
+    forgets one whose HELLO_OK lacks the bit; an unknown or older viewer keeps
+    30–150 ms. The `connect stages` line adds `hint_wait_ms=` and
+    `hint_peer=known|new` when it invited.
     Control bytes ahead of that engine are kept (64 KiB, `EarlyControlInbox`)
     and read by it first; without the toggle they're dropped, as before.
   - A hint in time that capture can start from (Client Resolution, Scale or
