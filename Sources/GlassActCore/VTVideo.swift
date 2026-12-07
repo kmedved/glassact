@@ -87,11 +87,16 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     public var pinnedFrameQP: Int?
     /// Experiment: kVTCompressionPropertyKey_RealTime (the product: true).
     public var realTime = true
-    /// Experiment: full-resolution chroma. Apple silicon's hardware HEVC
-    /// encoder lists `HEVC_Main444_AutoLevel` among its supported profiles,
-    /// though the SDK declares no constant for it.
+    /// Full-resolution chroma, applied at `start`. Apple silicon's hardware
+    /// HEVC encoder lists `HEVC_Main444_AutoLevel` among its supported
+    /// profiles, though the SDK declares no constant for it (an M5 Max codes
+    /// true Main 4:4:4: profile_idc 4, chroma_format_idc 3). The engine asks
+    /// through `setChroma444` (Wave 7.5, `WireCaps.videoHEVC444`); refused,
+    /// the session runs Main 4:2:0 as before and `chroma444Accepted` says so.
     public var chroma444 = false
     public private(set) var chroma444Accepted = false
+    public func setChroma444(_ wanted: Bool) { chroma444 = wanted }
+    public var chroma444Active: Bool { chroma444Accepted }
     /// Whether VT accepted each knob (VTSessionSetProperty status).
     public private(set) var maxFrameQPAccepted = false
     public private(set) var constantQualityAccepted = false
@@ -151,6 +156,7 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                              value: realTime ? kCFBooleanTrue : kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering,
                              value: kCFBooleanFalse)
+        chroma444Accepted = false
         if chroma444 {
             chroma444Accepted = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,
                                                      value: "HEVC_Main444_AutoLevel" as CFString) == noErr
@@ -484,6 +490,64 @@ public final class VTRegionDecoder: VideoRegionDecoder {
     static let probeAV1C: [UInt8] = [0x81, 0x00, 0x0C, 0x00, 0x0A, 0x09, 0x00, 0x00, 0x00, 0x02, 0xAF, 0xFF,
                                      0x80, 0x34, 0x01]
 
+    /// Hardware HEVC Main 4:4:4 decode that actually works (Wave 7.5, `WireCaps.videoHEVC444`):
+    /// a hardware-only session (`kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder`)
+    /// decodes a real 4:4:4 frame, once, and its four colours come back. Like `canDecodeAV1`, the
+    /// format check alone isn't trusted. Probed on first use (`ViewerVideoDecoders.offerHEVC444`
+    /// asks only when the Viewer's toggle is on), then kept.
+    public static let canDecodeHEVC444: Bool = probeHEVC444()
+
+    /// Decodes `frame` under `config` (our config record, `probeHEVC444Config`'s layout) on a
+    /// hardware-only session at 64×64, and checks each 32×32 quadrant's centre against `colors`
+    /// (within `probeHEVC444Tolerance`, |dR| + |dG| + |dB|).
+    static func probeHEVC444(config: [UInt8] = probeHEVC444Config, frame: [UInt8] = probeHEVC444Frame,
+                             colors: [(b: UInt8, g: UInt8, r: UInt8)] = probeHEVC444Colors) -> Bool {
+        guard VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) else { return false }
+        let probe = VTRegionDecoder(requireHardware: true)
+        defer { probe.stop() }
+        guard probe.start(codec: VideoCodec.hevc, config: config, width: 64, height: 64) else { return false }
+        var matches = false
+        probe.decode(frame, sync: true) { pixels, stride in
+            matches = colors.count == 4 && colors.enumerated().allSatisfy { q, bgr in
+                let o = (16 + 32 * (q / 2)) * stride + (16 + 32 * (q % 2)) * 4
+                let d = abs(Int(pixels[o]) - Int(bgr.b)) + abs(Int(pixels[o + 1]) - Int(bgr.g))
+                    + abs(Int(pixels[o + 2]) - Int(bgr.r))
+                return d <= probeHEVC444Tolerance
+            }
+        }
+        return matches
+    }
+
+    /// The probe frame's quadrants (raster: top-left, top-right, bottom-left, bottom-right).
+    static let probeHEVC444Colors: [(b: UInt8, g: UInt8, r: UInt8)] = [(0, 0, 255), (0, 255, 0), (255, 0, 0),
+                                                                        (255, 255, 255)]
+    static let probeHEVC444Tolerance = 48
+
+    /// A 64×64 HEVC Main 4:4:4 stream (SPS profile_idc 4, chroma_format_idc 3) from an M5 Max's
+    /// hardware encoder (`HEVC_Main444_AutoLevel`): VPS, SPS, PPS in our config record layout,
+    /// then one IDR (its prefix SEI dropped) of `probeHEVC444Colors`' four quadrants.
+    static let probeHEVC444Config: [UInt8] = [
+        0x03, 0x17, 0x00, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0xBE, 0x08, 0x00,
+        0x00, 0x03, 0x00, 0x00, 0x3F, 0x17, 0x02, 0x40, 0x23, 0x00, 0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03,
+        0x00, 0xBE, 0x08, 0x00, 0x00, 0x03, 0x00, 0x00, 0x3F, 0x90, 0x02, 0x84, 0x08, 0x38, 0x18, 0x7C, 0x40, 0xBD,
+        0xC8, 0xB2, 0x29, 0x7F, 0xE5, 0xCF, 0xE2, 0x7F, 0x44, 0x07, 0x00, 0x44, 0x01, 0xC0, 0x72, 0xF4, 0x53, 0x64,
+    ]
+    static let probeHEVC444Frame: [UInt8] = [
+        0x00, 0x00, 0x00, 0xE6, 0x28, 0x01, 0xAF, 0x06, 0xA8, 0xDA, 0x40, 0x95, 0xE6, 0xEE, 0x7F, 0xEF, 0x19, 0x6F,
+        0xFF, 0xFF, 0x8F, 0x87, 0x7D, 0x0F, 0xFB, 0x4B, 0xE1, 0xF7, 0xF1, 0xB7, 0xF1, 0xD2, 0xD1, 0xFF, 0xFF, 0x3C,
+        0xBE, 0xFF, 0xFF, 0xF5, 0x9A, 0xE9, 0x9E, 0xC0, 0x7F, 0x97, 0x43, 0x6F, 0x1F, 0xBE, 0xF4, 0x8F, 0x1F, 0xE1,
+        0x58, 0x1E, 0x7F, 0xFF, 0xFF, 0x3C, 0xB0, 0x45, 0x81, 0xFD, 0x6E, 0x2C, 0x03, 0xFD, 0xB2, 0x1A, 0x04, 0xAE,
+        0x4B, 0x9E, 0xC1, 0x52, 0x09, 0x45, 0xEE, 0x88, 0x7D, 0x75, 0x2C, 0x6F, 0x32, 0x6B, 0xC5, 0xC3, 0xFE, 0x10,
+        0x65, 0x9E, 0xF6, 0x5F, 0xC9, 0x0E, 0x66, 0xE6, 0x63, 0x9F, 0x60, 0x1C, 0xFF, 0xBB, 0x0F, 0xE6, 0x30, 0xF4,
+        0x9B, 0x27, 0x9D, 0x4F, 0x04, 0x13, 0xDA, 0x90, 0xFA, 0x18, 0x24, 0xFE, 0x0D, 0xAE, 0xC4, 0x29, 0xDC, 0x3C,
+        0x30, 0x81, 0x58, 0x57, 0x29, 0x11, 0xAD, 0x1E, 0xC6, 0xB6, 0x7C, 0x5D, 0x49, 0x17, 0xFE, 0x98, 0xFC, 0x9E,
+        0x2F, 0xDE, 0xA0, 0xCA, 0xA5, 0xC5, 0x43, 0x6E, 0xCE, 0x99, 0xAA, 0xAD, 0x7E, 0xF4, 0xD5, 0x2D, 0xDE, 0x74,
+        0x0C, 0x3F, 0x78, 0x62, 0xAA, 0xF3, 0x7B, 0xE4, 0xBD, 0x72, 0x60, 0x25, 0xB4, 0xC0, 0xDC, 0xDD, 0x4A, 0x3B,
+        0x28, 0xA4, 0x93, 0x34, 0xB9, 0x48, 0xA9, 0x16, 0x7A, 0x22, 0x22, 0x18, 0xB6, 0x40, 0x2C, 0x02, 0x1F, 0x70,
+        0x5A, 0x64, 0xD7, 0xBE, 0x90, 0x35, 0xD5, 0xC2, 0xFD, 0xA9, 0xDD, 0x45, 0xBF, 0x3F, 0xA1, 0xEC, 0x6A, 0x41,
+        0xDF, 0xE7, 0xAD, 0x2F, 0xFF, 0xE1, 0xAA, 0x4F, 0xFF, 0xCC, 0xB9, 0x87, 0x6F, 0xCC, 0x7F, 0x7E, 0x4F, 0xF8,
+    ]
+
     /// What this Viewer advertises, in Glass Act codec ids. AV1 only when the
     /// user opted in and this Mac decodes it: the Host prefers AV1 whenever
     /// it's offered (§4.6).
@@ -498,6 +562,8 @@ public final class VTRegionDecoder: VideoRegionDecoder {
     private var awaitingSync = false
     /// AV1: the session outputs at the region's size (see `createSession`).
     private var scalesToRegion = false
+    /// Hardware or nothing (the 4:4:4 probe): no software fallback.
+    private let requireHardware: Bool
 
     /// Written by VT's output handler, which runs synchronously inside
     /// DecodeFrame (no async flag) — before `decode` reads it.
@@ -506,7 +572,9 @@ public final class VTRegionDecoder: VideoRegionDecoder {
         var image: CVImageBuffer?
     }
 
-    public init() {}
+    public init() { requireHardware = false }
+
+    init(requireHardware: Bool) { self.requireHardware = requireHardware }
 
     public func start(codec: UInt8, config: [UInt8], width: Int, height: Int) -> Bool {
         self.width = width
@@ -592,7 +660,10 @@ public final class VTRegionDecoder: VideoRegionDecoder {
         if scalesToRegion { (attrs[kCVPixelBufferWidthKey], attrs[kCVPixelBufferHeightKey]) = (width, height) }
         var s: VTDecompressionSession?
         guard VTDecompressionSessionCreate(
-            allocator: nil, formatDescription: desc, decoderSpecification: nil,
+            allocator: nil, formatDescription: desc,
+            decoderSpecification: requireHardware
+                ? [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: kCFBooleanTrue!] as CFDictionary
+                : nil,
             imageBufferAttributes: attrs as CFDictionary, outputCallback: nil,
             decompressionSessionOut: &s) == noErr, let s else { return false }
         session = s

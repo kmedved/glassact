@@ -3382,8 +3382,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             self.onStatus("first video frame: \(bytes / 1024) KB \(sync ? "keyframe" : "delta"), encode "
                           + "\(encodeUS / 1000) ms, handed \(sinceConnect) ms after connect")
         }
-        engine.onVideoCodecChanged = { [weak self] codec in
-            self?.onStatus(codec.map { "video codec: \(VideoCodec.name($0))" }
+        engine.onVideoCodecChanged = { [weak self, weak engine] codec in
+            // Wave 7.5 (`RuntimeToggle.hostVideoHEVC444`): each HEVC region's chroma, and why not 4:4:4.
+            let chroma = codec == nil ? "" : engine?.regionChroma.logField ?? ""
+            self?.onStatus(codec.map { "video codec: \(VideoCodec.name($0))" + (chroma.isEmpty ? "" : " \(chroma)") }
                            ?? "video off — lossless tiles")
         }
         // Cursor state is SESSION-scoped, but lives on the controller: without

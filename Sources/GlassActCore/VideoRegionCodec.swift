@@ -56,6 +56,14 @@ public protocol VideoRegionEncoder: AnyObject {
     /// a region's video smaller than the region, its frames scaled up by the decoder. Set before
     /// the region's first frame. Default no-op: only Glass Act's AV1 codes them.
     func setReducedFrames(_ allowed: Bool)
+    /// Ask for full-resolution chroma, HEVC Main 4:4:4 (`WireCaps.videoHEVC444`, §4.6, §15): set
+    /// before `start`, at the region's formation, never mid-stream; the engine asks only with the
+    /// Viewer's bit and the link's headroom. Default no-op: only VideoToolbox's HEVC codes it
+    /// (a wrapping encoder forwards it, or its regions stay 4:2:0).
+    func setChroma444(_ wanted: Bool)
+    /// After a successful `start`: whether this stream is 4:4:4 (the encoder took the request).
+    /// Default false.
+    var chroma444Active: Bool { get }
     /// Frames the engine may have waiting in this encoder before it skips new ones (newest
     /// wins): enough to keep the encoder's own pipeline full at the screen's rate, and no more,
     /// since each one waiting is a frame of latency. Default `HostEngine.videoMaxPendingFrames`
@@ -73,6 +81,8 @@ public extension VideoRegionEncoder {
     func setMaxFrameQP(_ qp: Int?) {}
     func setSmoothMotion(_ on: Bool) {}
     func setReducedFrames(_ allowed: Bool) {}
+    func setChroma444(_ wanted: Bool) {}
+    var chroma444Active: Bool { false }
     func setPTSGapCap(_ us: UInt64?) {}
     var maxPendingFrames: Int { HostEngine.videoMaxPendingFrames }
 }

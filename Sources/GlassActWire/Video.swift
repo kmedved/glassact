@@ -64,6 +64,14 @@ public enum WireCaps {
     /// (HOST_DISPLAY), beside its picture's when they differ (Scale Down, a halved capture). Only
     /// the viewer's bit matters: a host sends HOST_DISPLAY to a viewer whose HELLO_OK carries it.
     public static let hostDisplaySize: UInt32 = 1 << 12
+    /// darko-display fork (§15, Wave 7.5): HEVC regions may be Main 4:4:4 (full-resolution
+    /// chroma; codec 1, the same VIDEO_START and frames, its parameter sets say 4:4:4). A Viewer
+    /// advertises it only when opted in and it decodes 4:4:4 in hardware
+    /// (`VTRegionDecoder.canDecodeHEVC444`); a Host, when opted in. With both, the Host codes a
+    /// region 4:4:4 when the link has proven the headroom at its formation (`HEVC444Headroom`),
+    /// else 4:2:0 as before. Bits 24–28 are the fork's (24 is darko-display's own); upstream's
+    /// new bits run up from 13.
+    public static let videoHEVC444: UInt32 = 1 << 26
     /// The host lists its displays (DISPLAY_LIST) and shares the one the viewer picks
     /// (DISPLAY_SELECT), in session (§4.10). Bit 31 and types 0x60–0x62 are Duo Desktop's
     /// (github.com/Stratechery/duo-desktop), taken as they encode them so its app and this Host

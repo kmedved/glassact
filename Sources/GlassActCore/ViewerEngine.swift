@@ -277,6 +277,8 @@ public final class ViewerEngine: @unchecked Sendable {
     /// Video caps for HELLO_OK: one bit per codec this viewer decodes (`ViewerVideoDecoders`),
     /// none without decoders (headless agents run video-less).
     private let videoCaps: UInt32
+    /// The video caps this viewer offers in HELLO_OK (any thread: fixed when the engine is made).
+    public var offeredVideoCaps: UInt32 { videoCaps }
     /// Codec of the (first) active video region, nil when none is live.
     /// Engine-queue confined, like everything else here.
     public var activeVideoCodec: UInt8? {

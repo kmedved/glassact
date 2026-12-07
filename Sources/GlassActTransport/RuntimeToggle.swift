@@ -76,16 +76,26 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// Off by default; the reports and their telemetry run either way when both sides have them.
     public static let hostForwardOWDQueueControl = RuntimeToggle(
         defaultsKey: "glassact.host.forwardOWDQueueControl", environmentVariable: "GLASSACT_HOST_FORWARD_OWD_QUEUE_CONTROL")
+    /// Wave 7.5: the Host offers HEVC 4:4:4 (`WireCaps.videoHEVC444`) and, to a Viewer that offers it
+    /// too, codes a region 4:4:4 when the link has proven the headroom at its formation
+    /// (`HostEngine.videoHEVC444`). Off by default.
+    public static let hostVideoHEVC444 = RuntimeToggle(defaultsKey: "glassact.host.videoHEVC444",
+                                                       environmentVariable: "GLASSACT_HOST_VIDEO_HEVC_444")
+
+    /// Wave 7.5: the Viewer offers HEVC 4:4:4 (`WireCaps.videoHEVC444`) where it decodes it in hardware
+    /// (`ViewerVideoDecoders.offerHEVC444`). Off by default.
+    public static let viewerVideoHEVC444 = RuntimeToggle(defaultsKey: "glassact.viewer.videoHEVC444",
+                                                         environmentVariable: "GLASSACT_VIEWER_VIDEO_HEVC_444")
 
     /// The Host's A/B toggles, in the order its session's `experiments` line logs them.
     public static let hostExperiments: [RuntimeToggle] = [
         hostGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, hostHotTileFastCodec, hostLosslessScrollLease,
-        wifiTightPacerBurst, hostForwardOWDQueueControl,
+        wifiTightPacerBurst, hostForwardOWDQueueControl, hostVideoHEVC444,
     ]
 
     /// The Viewer's A/B toggles, in the order its session's `experiments` line logs them.
     public static let viewerExperiments: [RuntimeToggle] = [
-        viewerGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452,
+        viewerGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, viewerVideoHEVC444,
     ]
 
     /// `key=on|off` for each of `toggles`, space-separated.

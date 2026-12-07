@@ -562,6 +562,10 @@ public final class ViewerController: @unchecked Sendable {
         startTelemetry()
         let keepAwakeOn = RuntimeToggle.viewerGatewayKeepAwake.isOn
         SessionLog.shared.write("experiments", RuntimeToggle.logLine(RuntimeToggle.viewerExperiments))
+        if RuntimeToggle.viewerVideoHEVC444.isOn { // (Wave 7.5: whether this dial offers HEVC 4:4:4, and why not)
+            SessionLog.shared.write("hevc444", "offered=\(engine.offeredVideoCaps & WireCaps.videoHEVC444 != 0 ? 1 : 0)"
+                                    + " hardware_decode=\(VTRegionDecoder.canDecodeHEVC444 ? 1 : 0)")
+        }
         if let point = InputProbe.configured() {
             inputProbe = InputProbe(
                 point: point,

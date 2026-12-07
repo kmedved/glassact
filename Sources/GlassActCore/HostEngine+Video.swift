@@ -499,9 +499,14 @@ extension HostEngine {
         // won't start simply yields to the next.
         regionGeneration &+= 1
         let generation = regionGeneration
+        // HEVC 4:4:4 (Wave 7.5): the link's headroom, read once, here; nil when 4:4:4 isn't in play.
+        let headroom = hevc444Negotiated ? hevc444Headroom(nowUS: nowUS) : nil
         var started: (encoder: any VideoRegionEncoder, codec: UInt8)?
+        var asked444 = false
         for codec in allowedVideoCodecs {
             guard let encoder = factory(codec) else { continue }
+            asked444 = headroom?.proven == true && WireCaps.bit(forVideoCodec: codec) == WireCaps.videoHEVC
+            if asked444 { encoder.setChroma444(true) }
             if encoder.start(width: w, height: h, onFrame: { [weak self] data, sync, config in
                 self?.videoEncoderDelivered(generation: generation, data: data, sync: sync, config: config)
             }) {
@@ -510,6 +515,11 @@ extension HostEngine {
             }
         }
         guard let (encoder, startedCodec) = started else { return }
+        regionChroma = Self.hevc444Choice(toggle: videoHEVC444, negotiated: hevc444Negotiated,
+                                          hevc: WireCaps.bit(forVideoCodec: startedCodec) == WireCaps.videoHEVC,
+                                          headroom: headroom, asked: asked444,
+                                          active: asked444 && encoder.chroma444Active)
+        if regionChroma.isFull { stats.videoRegionsHEVC444 += 1 }
         if startedCodec != negotiatedVideoCodecs.first, !videoAV1FromGlassAct, !linkRoom.hasRoom,
            negotiatedVideoCodecs.first.map(LinkRoomPolicy.governs) == true {
             stats.videoRegionsWithoutAV1 += 1
@@ -550,6 +560,24 @@ extension HostEngine {
             regionSelectiveClaims = true
         }
         submitRegionFrame(forceSync: true)
+    }
+
+    /// What the link reads now, for a 4:4:4 region (`HEVC444Headroom`).
+    func hevc444Headroom(nowUS: UInt64) -> HEVC444Headroom {
+        HEVC444Headroom(deliveredBytesPerSecond: linkEstimate.deliveredBytesPerSecond(nowUS: nowUS),
+                        capacityBytesPerSecond: linkEstimate.capacityBytesPerSecond(nowUS: nowUS),
+                        standingQueueUS: pathStandingQueueUS(nowUS: nowUS))
+    }
+
+    /// The chroma a region formed with (Wave 7.5): `.off` without the toggle or for a codec other
+    /// than HEVC; 4:4:4 only when it was asked for (`headroom` proven) and the encoder took it.
+    static func hevc444Choice(toggle: Bool, negotiated: Bool, hevc: Bool, headroom: HEVC444Headroom?,
+                              asked: Bool, active: Bool) -> HEVC444Choice {
+        guard toggle, hevc else { return .off }
+        guard negotiated, let headroom else { return .notNegotiated }
+        guard headroom.proven else { return .noHeadroom(headroom) }
+        guard asked, active else { return .encoderRefused }
+        return .full
     }
 
     /// The region's tiles its first frame must claim (`formationClaims`,
@@ -740,6 +768,7 @@ extension HostEngine {
             stats.selectiveCodecUpgrades += 1
         }
         stats.videoCodecUpgrades += 1
+        regionChroma = .off  // (an upgrade moves up from HEVC, never to it)
         onVideoCodecChanged?(best)
         traceDrag("region codec upgrade tick=\(videoTickCounter) codec=\(best) bytesOut=\(stats.bytesOut)")
         submitRegionFrame(forceSync: true)

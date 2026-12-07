@@ -60,6 +60,8 @@ public struct HostStats: Sendable {
     /// Regions formed on another codec because the link had no room for the
     /// preferred AV1 (`LinkRoomPolicy`).
     public var videoRegionsWithoutAV1 = 0
+    /// Regions formed HEVC Main 4:4:4 (Wave 7.5, `HostEngine.regionChroma`).
+    public var videoRegionsHEVC444 = 0
     /// Live regions moved to a codec the link came to allow ahead of theirs
     /// (`upgradeRegionCodec`: AV1 once the link has room or its encoder is ready).
     public var videoCodecUpgrades = 0
@@ -573,6 +575,20 @@ public final class HostEngine: @unchecked Sendable {
     public var forwardOWDStandingUS: UInt64? { forwardOWD.standingQueueUS(nowUS: max(lastEncodeNowUS, lastControlNowUS)) }
     public var forwardOWDLatestUS: UInt64? { forwardOWD.samples > 0 ? forwardOWD.latestQueueUS : nil }
     public var forwardOWDSamples: Int { forwardOWD.samples }
+    /// HEVC 4:4:4 (A/B, `RuntimeToggle.hostVideoHEVC444`, off by default; darko-display Wave 7.5,
+    /// §4.6, §15): HELLO offers `WireCaps.videoHEVC444` with HEVC, and when the Viewer's HELLO_OK
+    /// offers it too (`hevc444Negotiated`) an HEVC region asks its encoder for Main 4:4:4 at
+    /// formation if the link has proven the headroom (`HEVC444Headroom`); otherwise, or if the
+    /// encoder refuses, 4:2:0 as before. Set before `start` (read from the toggle when the engine is
+    /// made).
+    public var videoHEVC444 = RuntimeToggle.hostVideoHEVC444.isOn
+    /// `videoHEVC444` and the Viewer's HELLO_OK bit, with HEVC negotiated. Set at the handshake.
+    public internal(set) var hevc444Negotiated = false
+    /// The live (or last) region's chroma and why (`HEVC444Choice.logField`): `.off` unless
+    /// `videoHEVC444`; set when a region forms, `.off` again for a codec upgrade's stream (never
+    /// HEVC: the upgrade only moves up from it). Engine queue, like `onVideoCodecChanged`, which
+    /// fires right after it's set.
+    public internal(set) var regionChroma: HEVC444Choice = .off
     var regionSelectiveClaims = false
     /// The formation's claims (ascending tile indices), and the scratch its
     /// hashes go through: settled tiles to hash, their hashes, and each by
@@ -1207,6 +1223,8 @@ public final class HostEngine: @unchecked Sendable {
                                 && !stalledVideoCodecs.contains($0)
                         }
                     videoNegotiated = !negotiatedVideoCodecs.isEmpty
+                    hevc444Negotiated = Self.negotiatesHEVC444(hostOffers: hevc444Offered, viewerCaps: caps,
+                                                              negotiatedCodecs: negotiatedVideoCodecs)
                     cursorNegotiated = caps & WireCaps.cursor != 0
                     reducedFramesNegotiated = videoAV1FromGlassAct && caps & WireCaps.videoReducedFrames != 0
                     // The handshake round trip seeds SRTT so the first batch
@@ -2724,6 +2742,19 @@ public final class HostEngine: @unchecked Sendable {
         videoEncoderFactory == nil ? 0
             : videoCodecPreference.reduce(0) { $0 | WireCaps.viewerBits(forVideoCodec: $1, glassActAV1: videoAV1FromGlassAct) }
                 | (videoAV1FromGlassAct ? WireCaps.videoReducedFrames : 0)
+                | (hevc444Offered ? WireCaps.videoHEVC444 : 0)
+    }
+    /// HELLO offers `WireCaps.videoHEVC444`: the toggle, and HEVC among the codecs (the rig's mock
+    /// HEVC stand-in included).
+    var hevc444Offered: Bool {
+        videoHEVC444 && videoEncoderFactory != nil
+            && videoCodecPreference.contains { WireCaps.bit(forVideoCodec: $0) == WireCaps.videoHEVC }
+    }
+    /// 4:4:4 regions are in play: this Host offered them, the Viewer's HELLO_OK offers them, and
+    /// HEVC (or the rig's stand-in for it) was negotiated.
+    static func negotiatesHEVC444(hostOffers: Bool, viewerCaps: UInt32, negotiatedCodecs: [UInt8]) -> Bool {
+        hostOffers && viewerCaps & WireCaps.videoHEVC444 != 0
+            && negotiatedCodecs.contains { WireCaps.bit(forVideoCodec: $0) == WireCaps.videoHEVC }
     }
     /// Reduced frames (§4.6): the Viewer shows them and the AV1 is Glass Act's, so its regions may
     /// code video smaller than the region (`VideoRegionEncoder.setReducedFrames`).

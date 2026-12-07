@@ -74,6 +74,27 @@ import GlassActSession
         #expect(rig.lines.contains { $0.1.contains("seq=1 idle_ms=250 latency_ms=32.0") })
     }
 
+    /// A timeout's line says what the point showed: its newest presented pixel and the pre-click
+    /// baseline, as hex (a change under the threshold, or none, reads at a glance).
+    @Test func aTimeoutLogsThePixelAndItsBaseline() {
+        let rig = Rig()
+        rig.present(0x00FF_0000)
+        rig.advance(by: 3_000_000)
+        #expect(rig.sent.count == 3, "setup: the first click")
+        rig.present(0x00FF_0000 + 10) // under the threshold: no answer
+        rig.advance(by: 2_000_000)
+        #expect(rig.probe.results.last?.latencyUS == nil)
+        #expect(rig.lines.last?.0 == "input_probe")
+        #expect(rig.lines.last?.1 == "seq=1 idle_ms=250 timeout=1 pixel=0x00FF000A baseline=0x00FF0000")
+
+        // A session that ends with a click unanswered logs it the same way.
+        rig.advance(by: 250_000)
+        #expect(rig.sent.count == 6, "setup: the second click")
+        rig.probe.stop()
+        #expect(rig.lines.contains { $0.1 == "seq=2 idle_ms=250 timeout=1 pixel=0x00FF000A baseline=0x00FF000A" })
+        #expect(InputProbe.hex(0x10) == "0x00000010" && InputProbe.hex(0xFF20_50A0) == "0xFF2050A0")
+    }
+
     @Test func theSummaryCountsSlowAnswersAsStalls() {
         let r = [UInt64(30_000), 40_000, 260_000, 50_000].enumerated().map {
             InputProbe.Result(seq: $0.offset + 1, idleUS: 250_000, latencyUS: $0.element)

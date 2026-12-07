@@ -372,6 +372,7 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 11 | agentControl | TEXT_INPUT, AGENT_STATE, UI_TREE*, agent-flagged INPUT |
 | 12 | hostDisplaySize | the viewer shows the shared display's size: a host sends it HOST_DISPLAY (§3.5). Only the viewer's bit matters |
 | 25 | videoArrivalReports | darko-display (§15, Wave 7.2): the host asks for VIDEO_ARRIVAL, and the viewer sends it to a host whose HELLO carries the bit (§4.9 forward one-way delay). Both sides advertise it |
+| 26 | videoHEVC444 | darko-display fork (§15, Wave 7.5): HEVC regions may be Main 4:4:4 (codec 1, the same VIDEO_START and frames; the parameter sets say 4:4:4). A Viewer advertises it only when opted in and it decodes 4:4:4 in hardware; a Host, when opted in. With both, a region forms 4:4:4 when the link has proven the headroom (§4.6), else 4:2:0. Bits 24–28 are the fork's (24 darko-display's own) |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
 **Enums:**
@@ -832,6 +833,16 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
 - `MaxAllowedFrameQP = 34` is the quality floor.
 - Bitrate is set by `VideoRateController` (§4.9). Quality levels 0–3 step it
   by about 0.66× each.
+- Main 4:2:0, or Main 4:4:4 (fork, Wave 7.5, §15) when both sides offer
+  `videoHEVC444` (§3.8) and the link has proven the headroom as the region
+  forms (`HEVC444Headroom`: ≥ 60 Mbit/s delivered in the last ~10 s, no
+  queued capacity reading under that in the last ~60 s, and a standing
+  queue under 30 ms). The engine asks the encoder before `start`
+  (`VideoRegionEncoder.setChroma444`), never mid-stream; refused
+  (`chroma444Active` false), the region runs 4:2:0. The cold start's region
+  forms before any reading, so it is 4:2:0. Full-resolution chroma keeps
+  coloured text sharp under video (1-px red/blue columns at QP 18 on an M5
+  Max: 20 against 238 of |dB| + |dR| a pixel, `HEVC444VideoToolboxTests`).
 
 **Submission** (newest-wins): a frame is submitted only while the encoder has
 fewer than its `maxPendingFrames` pending and the rate gate passes. The limit is
@@ -1843,7 +1854,9 @@ clicks the point through the normal input path, on a fixed schedule (20 clicks
 after 250 ms idle, 10 after 0.5 s, 6 after 2 s, 3 after 10 s). The answer is
 the first present whose pixel there differs from the pre-click pixel by
 |dR| + |dG| + |dB| ≥ 40, and no answer within 2 s is a timeout. The session
-log gets `input_probe seq=… idle_ms=… latency_ms=…` per click and an
+log gets `input_probe seq=… idle_ms=… latency_ms=…` per click (a timeout:
+`timeout=1 pixel=0x… baseline=0x…`, the point's newest presented pixel and
+the pre-click one, as `0xAARRGGBB`) and an
 `input_probe_summary` (p50/p95/max, stalls over 250 ms, timeouts) at the end.
 Aim it at something a click visibly toggles (`InputProbe`).
 
@@ -2462,6 +2475,30 @@ windows with less work.
   0xD0 VIDEO_ARRIVAL (Wave 7.2, §4.9). 26 `videoHEVC444` (Wave 7.5). 27
   scroll phases (Wave 8.1, with 0xD2 if it needs a type). 28 the early
   geometry hint (Wave 8.3, 0xD1). 29–30 and 0xD3 are free.
+- Caps bit 26 `videoHEVC444` (Wave 7.5): HEVC Main 4:4:4 regions (§3.8,
+  §4.6). Each side's offer is an A/B toggle, off by default
+  (`RuntimeToggle`: its UserDefaults key or environment variable turns it
+  on, and each side's `experiments` log line names it). The Viewer's
+  (`viewerVideoHEVC444`, `glassact.viewer.videoHEVC444` /
+  `GLASSACT_VIEWER_VIDEO_HEVC_444`) adds
+  the bit in `ViewerVideoDecoders.glassAct(av1:)` and `videoToolbox(av1:)`
+  (`offerHEVC444`, read at each dial) only where
+  `VTRegionDecoder.canDecodeHEVC444`: a hardware-only decode session
+  decodes a canned 64×64 Main 4:4:4 IDR and its four colours come back,
+  probed once, and only with the toggle on. The same `VTRegionDecoder`
+  decodes it. The Host's (`hostVideoHEVC444`, `glassact.host.videoHEVC444` /
+  `GLASSACT_HOST_VIDEO_HEVC_444`) is `HostEngine.videoHEVC444`, read when
+  the engine is made: HELLO carries the bit with HEVC, `hevc444Negotiated`
+  needs the Viewer's, and each HEVC region's choice is
+  `HostEngine.regionChroma` (`HEVC444Choice`: 4:4:4, or 4:2:0 and why), set
+  before `onVideoCodecChanged` fires, which the Host's status line logs as
+  `video codec: HEVC chroma=4:4:4` (or `chroma=4:2:0 (…)`);
+  `HostStats.videoRegionsHEVC444` counts them. With the Host's toggle off
+  nothing is asked or logged. The Viewer's session log gets
+  `hevc444 offered=… hardware_decode=…` with its toggle on.
+  `VideoRegionEncoder.setChroma444` / `chroma444Active` default to no-op /
+  false, so a wrapping encoder (`HostSessionExtension.wrapEncoder`) must
+  forward them, or its regions stay 4:2:0.
 
 **Handshake order.** `ViewerEngine.onHello` fires on every HELLO, with its
 caps, before the engine answers: a DARKO_EXT sent from it reaches the host

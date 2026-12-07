@@ -5,14 +5,16 @@ public extension ViewerVideoDecoders {
     /// AV1 when the user opted in (`av1`), from VideoToolbox where this Mac or iPad decodes AV1 in
     /// hardware (any Host's), else from `OwnAV1RegionDecoder` (the hybrid's streams: an up-to-date
     /// Host's). The Mac and iPad Viewers' choice.
+    /// HEVC 4:4:4 too where the Viewer's toggle is on and it decodes it in hardware
+    /// (`offerHEVC444`, Wave 7.5).
     static func glassAct(av1: Bool) -> ViewerVideoDecoders {
-        glassAct(av1: av1, hardwareAV1: VTRegionDecoder.canDecodeAV1)
+        glassAct(av1: av1, hardwareAV1: VTRegionDecoder.canDecodeAV1, hevc444: offerHEVC444)
     }
 
     /// With the hardware's answer given (tests). Reduced frames with Glass Act's decoder where it
     /// shows them cheaply (`OwnAV1RegionDecoder.showsReducedFramesCheaply`).
-    static func glassAct(av1: Bool, hardwareAV1: Bool) -> ViewerVideoDecoders {
+    static func glassAct(av1: Bool, hardwareAV1: Bool, hevc444: Bool = false) -> ViewerVideoDecoders {
         offer(av1: av1, hardwareAV1: hardwareAV1, hardware: { VTRegionDecoder() }, glassActAV1: { OwnAV1RegionDecoder() },
-              glassActReducedFrames: OwnAV1RegionDecoder.showsReducedFramesCheaply)
+              glassActReducedFrames: OwnAV1RegionDecoder.showsReducedFramesCheaply, hevc444: hevc444)
     }
 }

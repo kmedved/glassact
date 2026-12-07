@@ -10,7 +10,8 @@ public import Foundation
 /// 0.5 s idle, 6 after 2 s, 3 after 10 s (~65 s) — the idle gaps measured from the previous click's answer. Before
 /// each click it keeps the point's last presented pixel; the first present after the click whose pixel differs by
 /// |dR| + |dG| + |dB| ≥ 40 is the answer. Each click logs `input_probe seq=… idle_ms=… latency_ms=…` (or
-/// `timeout=1` after 2 s), and the run ends with `input_probe_summary n=… p50=… p95=… max=… stalls_250ms=…`.
+/// `timeout=1 pixel=0x… baseline=0x…` after 2 s: the point's newest presented pixel and the pre-click one, as
+/// `hex` writes them), and the run ends with `input_probe_summary n=… p50=… p95=… max=… stalls_250ms=…`.
 /// Point it at something a click visibly changes (a button that toggles its colour).
 ///
 /// Main thread only.
@@ -160,7 +161,8 @@ public final class InputProbe {
         let result = Result(seq: seq, idleUS: p.idleUS, latencyUS: latencyUS)
         results.append(result)
         log("input_probe", "seq=\(result.seq) idle_ms=\(p.idleUS / 1000)"
-            + (latencyUS.map { String(format: " latency_ms=%.1f", Double($0) / 1000) } ?? " timeout=1"))
+            + (latencyUS.map { String(format: " latency_ms=%.1f", Double($0) / 1000) }
+                ?? " timeout=1 pixel=\(lastPixel.map(Self.hex) ?? "none") baseline=\(Self.hex(p.baseline))"))
         guard next else { return }
         inStep += 1
         if inStep >= steps[stepIndex].count {
@@ -188,6 +190,9 @@ public final class InputProbe {
         return "n=\(samples.count) p50=\(ms(p50)) p95=\(ms(p95)) max=\(ms(samples.last!)) "
             + "stalls_250ms=\(stalls) timeouts=\(timeouts)"
     }
+
+    /// A pixel as the probe holds it (BGRA bytes read little-endian: `0xAARRGGBB`), `0x` and 8 hex digits.
+    public static func hex(_ pixel: UInt32) -> String { String(format: "0x%08X", pixel) }
 
     /// |dR| + |dG| + |dB| between two BGRA pixels.
     public static func delta(_ a: UInt32, _ b: UInt32) -> Int {
