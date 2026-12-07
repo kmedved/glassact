@@ -2146,7 +2146,9 @@ the bitmap ACK. That covers records that were:
   it, when the window server may still hold it. Without the toggle the
   present path is the two-surface pool above, byte for byte; a presenter of
   an engine that has native frames but only the synchronous `blit` (the
-  iPad's) composites them on the GPU and waits.
+  iPad's) composites them on the GPU and waits. The Mac view logs
+  `first_picture` as the first frame lands for its current presenter, so a
+  failed pass, or one for a presenter a resize replaced, doesn't take it.
 - The surfaces are tagged sRGB (§3.2). Core Animation shows an untagged
   surface's values as the screen's own colours, which oversaturates sRGB
   content on a P3 screen.

@@ -442,40 +442,38 @@ final class CanvasView: NSView {
         if presenter.composesOnGPU {
             // The zero-copy GPU composite (Wave 10C-2): the apply queue starts the present and
             // doesn't wait; the frame lands here when its pass completes (at once, from the apply
-            // queue, when the present had no GPU tiles).
+            // queue, when the present had no GPU tiles). The first picture is the first frame
+            // that lands for the current presenter: a failed or superseded pass doesn't take it.
             controller.queue.async { [weak self] in
+                let first = controller.firstPictureCandidate()
                 let started = presenter.present(from: engine) { frame in
                     DispatchQueue.main.async {
-                        MainActor.assumeIsolated { self?.blitLanded(frame, generation: generation) }
+                        MainActor.assumeIsolated { self?.blitLanded(frame, generation: generation, first: first) }
                     }
                 }
-                let first = started ? controller.takeFirstPicture() : nil
+                guard !started else { return }
                 DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        if !started { self?.blitLanded(nil, generation: generation) }
-                        if let first { controller.logFirstPicture(first, presentedUS: MonotonicClock.nowUS) }
-                    }
+                    MainActor.assumeIsolated { self?.blitLanded(nil, generation: generation, first: nil) }
                 }
             }
             return
         }
         controller.queue.async { [weak self] in
             let frame = presenter.blit(from: engine)
-            let first = frame == nil ? nil : controller.takeFirstPicture()
+            let first = frame == nil ? nil : controller.firstPictureCandidate()
             DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    self?.blitLanded(frame, generation: generation)
-                    if let first { controller.logFirstPicture(first, presentedUS: MonotonicClock.nowUS) }
-                }
+                MainActor.assumeIsolated { self?.blitLanded(frame, generation: generation, first: first) }
             }
         }
     }
 
-    /// Main thread: flip to a finished surface.
-    private func blitLanded(_ frame: SurfacePresenter.Frame?, generation: Int) {
+    /// Main thread: flip to a finished surface. `first`: the session's first-picture milestones,
+    /// if this frame may be it (logged once, as the first such frame reaches the layer).
+    private func blitLanded(_ frame: SurfacePresenter.Frame?, generation: Int, first: SessionMilestones?) {
         blitInFlight = false
         guard generation == presenterGeneration, let frame else { return }
         contentLayer.contents = frame.surface
+        if let first { controller.landFirstPicture(first, presentedUS: MonotonicClock.nowUS) }
         let flippedUS = SurfacePresenter.uptimeUS()
         controller.recordPresent(blitUS: frame.blitUS,
                                  flipDelayUS: flippedUS > frame.completedUptimeUS ? flippedUS - frame.completedUptimeUS : 0,

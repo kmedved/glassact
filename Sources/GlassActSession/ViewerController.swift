@@ -661,17 +661,38 @@ public final class ViewerController: @unchecked Sendable {
 
     /// First-picture timing (see SessionMilestones): session start and
     /// transport-ready times (MonotonicClock µs), and whether the one-time
-    /// `first_picture` line was taken (queue-confined).
+    /// `first_picture` line was taken (non-zero: taken; any thread — the
+    /// present path's queue hop takes it, or a landed frame on main).
     private var sessionStartUS: UInt64 = 0
     private var transportReadyUS: UInt64 = 0 // queue
-    private var firstPictureTaken = false    // queue
+    private let firstPictureTaken = Atomic<Int>(0)
 
     /// Queue only (the present path's blit hop). The engine's milestones the
     /// first time a blit carries content; nil afterwards.
     public func takeFirstPicture() -> SessionMilestones? {
-        guard !firstPictureTaken, engine.milestones.firstContentUS != 0 else { return nil }
-        firstPictureTaken = true
+        guard firstPictureTaken.load(ordering: .relaxed) == 0, engine.milestones.firstContentUS != 0,
+              firstPictureTaken.add(1, ordering: .sequentiallyConsistent).oldValue == 0 else { return nil }
         return engine.milestones
+    }
+
+    /// Queue only, as a present starts: the engine's milestones if its frame would be the first
+    /// picture, not taken — the frame takes them as it lands on glass (`landFirstPicture`), so a
+    /// present whose frame never shows (a failed GPU pass, one for a replaced presenter) doesn't.
+    public func firstPictureCandidate() -> SessionMilestones? {
+        guard firstPictureTaken.load(ordering: .relaxed) == 0, engine.milestones.firstContentUS != 0 else { return nil }
+        return engine.milestones
+    }
+
+    /// Main thread: a frame `firstPictureCandidate` gave `m` to is on glass. Logs `first_picture`
+    /// the first time (later candidates, and frames after `takeFirstPicture`, log nothing).
+    public func landFirstPicture(_ m: SessionMilestones, presentedUS: UInt64) {
+        guard claimFirstPicture() else { return }
+        logFirstPicture(m, presentedUS: presentedUS)
+    }
+
+    /// Takes the one-time `first_picture`: true the first time only. Any thread.
+    func claimFirstPicture() -> Bool {
+        firstPictureTaken.add(1, ordering: .sequentiallyConsistent).oldValue == 0
     }
 
     /// Main thread: that blit is on glass. One line per session, every time

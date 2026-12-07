@@ -135,7 +135,8 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         contentLayer.contents = frame.surface
         let flippedUS = SurfacePresenter.uptimeUS()
         controller.recordPresent(blitUS: frame.blitUS,
-                                 flipDelayUS: flippedUS > frame.completedUptimeUS ? flippedUS - frame.completedUptimeUS : 0)
+                                 flipDelayUS: flippedUS > frame.completedUptimeUS ? flippedUS - frame.completedUptimeUS : 0,
+                                 gpuUS: frame.gpuUS) // (the GPU composite's pass, Wave 10C-2: its blit waits for it)
         if !frame.captureTimestampsUS.isEmpty {
             controller.recordGlassToGlass(captureTimestampsUS: frame.captureTimestampsUS, presentedUS: MonotonicClock.nowUS)
         }
