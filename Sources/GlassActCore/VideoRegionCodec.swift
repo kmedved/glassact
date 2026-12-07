@@ -40,6 +40,10 @@ public protocol VideoRegionEncoder: AnyObject {
     /// nil = none. Applied under the quality level's own target. Runtime.
     /// Default no-op (the mock rig ignores it).
     func setBitrateCap(_ bitsPerSecond: Int?)
+    /// The most the encoder's base bitrate (its rate before the quality level and the link cap)
+    /// may be, bits/s; nil = its own (HEVC: 36 Mbit/s). The LAN headroom unlock raises it
+    /// (`HostEngine.lanHeadroomUnlock`, §4.9). Runtime. Default no-op (only HEVC has one).
+    func setBitrateCeiling(_ bitsPerSecond: Int?)
     /// Ceiling on frame QP: the encoder may not quantize coarser than this
     /// (a quality floor that overrides the bitrate target); nil = the
     /// encoder's own default. Runtime. Default no-op (the mock rig ignores it).
@@ -78,6 +82,7 @@ public extension VideoRegionEncoder {
     }
     func setQualityLevel(_ level: Int) {}
     func setBitrateCap(_ bitsPerSecond: Int?) {}
+    func setBitrateCeiling(_ bitsPerSecond: Int?) {}
     func setMaxFrameQP(_ qp: Int?) {}
     func setSmoothMotion(_ on: Bool) {}
     func setReducedFrames(_ allowed: Bool) {}

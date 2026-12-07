@@ -35,7 +35,9 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
 
     private let callbackQueue: DispatchQueue
     private var session: VTCompressionSession?
-    private var baseBitrate = 36_000_000
+    private(set) var baseBitrate = 36_000_000
+    /// `setBitrateCeiling`'s (nil: the default).
+    private var bitrateCeiling: Int?
     private var qualityLevel = 0
     private var bitrateCap: Int?
     private var appliedBitrate = 0
@@ -167,11 +169,7 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
                              value: 3600 as CFNumber) // IDRs are on-demand, not periodic
-        // ~0.2 bpp at 60 fps (12 bits/pixel/s), clamped: small regions keep
-        // their pixel-scaled rate; 4K/5K regions cap at 36 Mbps so fast Wi-Fi
-        // and LAN scrolling video has headroom above VideoRateController's
-        // 34 Mbps ceiling (thin links stay bounded by `startupCapBps` / `bitrateCap`).
-        baseBitrate = min(36_000_000, max(2_000_000, width * height * 12))
+        baseBitrate = Self.baseBitrate(width: width, height: height, ceiling: bitrateCeiling)
         // Bench-only knob; the key exists from macOS 27.
         if #available(macOS 27, iOS 27, *), let cqf = constantQualityFactor {
             constantQualityAccepted = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ConstantQualityFactor,
@@ -219,6 +217,27 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         bitrateCap = bitsPerSecond
         applyBitrate()
     }
+
+    /// The base bitrate's ceiling (nil: `defaultBitrateCeiling`); the LAN headroom unlock raises
+    /// it to `HostEngine.headroomBitrateCeiling` (§4.9). Applied at once to a running session
+    /// (a cut promptly, a raise under `applyBitrate`'s rules), and at `start` to one not yet made.
+    public func setBitrateCeiling(_ bitsPerSecond: Int?) {
+        guard bitsPerSecond != bitrateCeiling else { return }
+        bitrateCeiling = bitsPerSecond
+        guard session != nil else { return }
+        baseBitrate = Self.baseBitrate(width: width, height: height, ceiling: bitsPerSecond)
+        applyBitrate()
+    }
+
+    /// ~0.2 bpp at 60 fps (12 bits/pixel/s), clamped: small regions keep their pixel-scaled
+    /// rate; 4K/5K regions cap at `ceiling` (36 Mbps by default, so fast Wi-Fi and LAN
+    /// scrolling video has headroom above VideoRateController's 34 Mbps ceiling; thin links
+    /// stay bounded by `startupCapBps` / `bitrateCap`).
+    static func baseBitrate(width: Int, height: Int, ceiling: Int?) -> Int {
+        min(ceiling ?? defaultBitrateCeiling, max(2_000_000, width * height * 12))
+    }
+
+    public static let defaultBitrateCeiling = 36_000_000
 
     /// Runtime cap on the stamp gap VT sees between frames (µs; nil: capture
     /// time, the default). VT spends its average bitrate over presentation

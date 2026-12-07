@@ -882,6 +882,7 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
         inner.setBitrateCap(cap)
     }
     func setMaxFrameQP(_ qp: Int?) { inner.setMaxFrameQP(qp ?? pipeline.defaultMaxFrameQP) }
+    func setBitrateCeiling(_ bitsPerSecond: Int?) { inner.setBitrateCeiling(bitsPerSecond) }
     func setSmoothMotion(_ on: Bool) { inner.setSmoothMotion(on) }
     func setPTSGapCap(_ us: UInt64?) { inner.setPTSGapCap(us) }
 

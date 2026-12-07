@@ -73,6 +73,13 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// one final HELLO, and skips a display-mode switch the display is already in. Off by default.
     public static let fastColdConnect = RuntimeToggle(defaultsKey: "glassact.transport.fastColdConnect",
                                                       environmentVariable: "GLASSACT_FAST_COLD_CONNECT")
+
+    /// Wave 7.4: the LAN headroom unlock (`HostEngine.lanHeadroomUnlock`). On a clean link carrying
+    /// video at its 34 Mbit/s ceiling, the ceiling rises to 80 Mbit/s, HEVC's base bitrate with it,
+    /// and the frame-QP ceiling tightens to 27; all three drop back on the first queue spike or
+    /// pressure. Off by default.
+    public static let hostLANHeadroomUnlock = RuntimeToggle(defaultsKey: "glassact.host.lanHeadroomUnlock",
+                                                            environmentVariable: "GLASSACT_HOST_LAN_HEADROOM_UNLOCK")
     /// The Viewer's gateway keep-awake (`GatewayKeepAwake`, role viewer).
     public static let viewerGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.viewer.gatewayKeepAwake",
                                                              environmentVariable: "GLASSACT_VIEWER_GATEWAY_KEEP_AWAKE")
@@ -102,7 +109,7 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// The Host's A/B toggles, in the order its session's `experiments` line logs them.
     public static let hostExperiments: [RuntimeToggle] = [
         hostGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, hostHotTileFastCodec, hostLosslessScrollLease,
-        wifiTightPacerBurst, hostForwardOWDQueueControl, hostVideoHEVC444,
+        wifiTightPacerBurst, hostForwardOWDQueueControl, hostVideoHEVC444, hostLANHeadroomUnlock,
         fastColdConnect,
     ]
 

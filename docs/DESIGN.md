@@ -839,7 +839,9 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   minutes").
 - `MaxAllowedFrameQP = 34` is the quality floor.
 - Bitrate is set by `VideoRateController` (§4.9). Quality levels 0–3 step it
-  by about 0.66× each.
+  by about 0.66× each. The base (before the level and the link cap) is
+  ~0.2 bpp at 60 fps, at most 36 Mbit/s (`setBitrateCeiling`: 80 Mbit/s
+  while the LAN headroom unlock holds, §4.9).
 - Main 4:2:0, or Main 4:4:4 (fork, Wave 7.5, §15) when both sides offer
   `videoHEVC444` (§3.8) and the link has proven the headroom as the region
   forms (`HEVC444Headroom`: ≥ 60 Mbit/s delivered in the last ~10 s, no
@@ -873,6 +875,8 @@ latency only while the encoder is behind.
     can't carry it settles at 34 instead of flapping.
   - A re-formed region starts under whichever ceiling is in effect, and
     turning the preference off restores 34 and the first wait.
+  - While the LAN headroom unlock holds (§4.9) its ceiling, 27, is in force
+    whatever the preference; when it ends, the preference's again.
 - **Prefer smooth motion** (QUALITY preference 2, to a host advertising
   caps bit 3): while the link has no room (`LinkRoomPolicy`, the judgement
   the AV1 choice uses), the frame-QP ceiling loosens from 34 to
@@ -1292,7 +1296,29 @@ is the lower of this and the stack's share, below):
   Video alone, cuts keep the raw reading: a 300 ms filter on them let a
   3 Mbit/s relay's queue run to 156–475 ms.
 - It starts capped at 3 Mbit/s until the link is measured, then rises ×1.25
-  per clean window. The range is 300 kbit/s–20 Mbit/s.
+  per clean window. The range is 300 kbit/s–34 Mbit/s (`maxRate`; 80 with
+  the headroom unlock, below).
+- **LAN headroom unlock** (darko-display Wave 7.4, an A/B:
+  `HostEngine.lanHeadroomUnlock`, `RuntimeToggle.hostLANHeadroomUnlock`, off
+  by default; off, none of this runs). Live 4K on a clean 6 GHz LAN ran at
+  the 34 Mbit/s ceiling with room to spare. Once video has carried at least
+  half the ceiling, the estimate at it (or the startup ramp past it,
+  uncapped), for 8 clean windows in a row (2 s), the ceiling rises to
+  80 Mbit/s (`VideoRateController.headroom`), HEVC's base bitrate to
+  80 Mbit/s (`setBitrateCeiling`) and the frame-QP ceiling tightens to 27
+  (`headroomMaxFrameQP`). Clean: no backlog, cut, stall or recovery in the
+  window, the standing queue (growth's 300 ms minimum) ≤ 15 ms, and no
+  reading in it that would end the unlock. It ends at once, on the tick
+  that sees it, not at a window's end: a queue reading over 15 ms (the one
+  cuts act on: SRTT − min RTT, under the fresh reading and the tile path's
+  standing queue while current, so a power-save wake the fastest datagram
+  didn't wait for doesn't count; past 150 ms it counts whatever they say),
+  the send gate's backlog at its limit, engine pressure (a gate skip with
+  video backed up or the queue over 45 ms, or a pressured quality window),
+  or a cut or stall. The estimate drops to 34 Mbit/s and the encoder's
+  base and ceiling go back with it. Each end doubles the clean run the next
+  unlock needs, up to 128 windows (32 s), so a link that can't hold it
+  settles at the normal ceiling instead of flapping.
 - **Link ceiling:** the host's drain readings only see bytes leave it; on a
   deep-buffered path they leave 2–3× faster than the link carries them. With
   `deliveryReports`, `LinkEstimate` turns the viewer's RECEIVED reports into

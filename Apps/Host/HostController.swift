@@ -3024,6 +3024,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             if sharpOff > 0 { line += " · sharp off (pressure)" }
             if s.smoothFloorOn > p.smoothFloorOn { line += " · smooth on (thin link)" }
             if s.smoothFloorOff > p.smoothFloorOff { line += " · smooth off (link has room)" }
+            // The LAN headroom unlock (Wave 7.4, §4.9): 80 Mbit/s and QP 27 on, back off on a spike.
+            if s.videoHeadroomOn > p.videoHeadroomOn { line += " · headroom on" }
+            if s.videoHeadroomOff > p.videoHeadroomOff { line += " · headroom off (queue/pressure)" }
             // Still region tiles handed back to exact pixels while video runs
             // (free reveals, lossless records) — soft text with neither
             // showing means the handoff isn't firing.

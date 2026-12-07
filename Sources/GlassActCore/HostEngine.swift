@@ -130,6 +130,10 @@ public struct HostStats: Sendable {
     public var sharpCeilingOff = 0
     public var smoothFloorOn = 0
     public var smoothFloorOff = 0
+    /// The LAN headroom unlock (§4.9, `lanHeadroomUnlock`): times it went on, and times a queue
+    /// spike or pressure took it off again.
+    public var videoHeadroomOn = 0
+    public var videoHeadroomOff = 0
     /// Region encoders handed the stamp-gap cap (`videoPTSGapCapUS`): the
     /// link had room.
     public var videoPTSGapCapOn = 0
@@ -403,6 +407,17 @@ public final class HostEngine: @unchecked Sendable {
     var policyPreferSmoothness = false
     var smoothFloor = false
     static let smoothMaxFrameQP = 38
+    /// The LAN headroom unlock (darko-display Wave 7.4, an A/B: `RuntimeToggle.hostLANHeadroomUnlock`,
+    /// off by default; read when the engine is made): on a clean link carrying video at
+    /// `VideoRateController.maxRate`, the video ceiling rises to 80 Mbit/s
+    /// (`VideoRateController.headroom`), the encoder's base bitrate to `headroomBitrateCeiling`,
+    /// and its frame-QP ceiling tightens to `headroomMaxFrameQP`; all three drop back at once on
+    /// the first queue spike or pressure (§4.9). Off: nothing changes.
+    public var lanHeadroomUnlock = RuntimeToggle.hostLANHeadroomUnlock.isOn
+    /// The unlock as the live encoder has it (`applyVideoHeadroom`).
+    var headroomApplied = false
+    static let headroomMaxFrameQP = 27
+    static let headroomBitrateCeiling = 80_000_000
     static let sharpHealthyWindowsMin = 4
     static let sharpHealthyWindowsMax = 64
     static let maxQualityLevel = 3

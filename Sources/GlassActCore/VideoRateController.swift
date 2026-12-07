@@ -97,6 +97,7 @@ public struct VideoRateController: Sendable {
     public static let minRate = 37_500
     /// The encoder's high-bitrate ceiling (34 Mbps — 4K scrolling video on
     /// fast Wi-Fi/LAN; startup ramp 3 × 1.25^11 = 34.9 Mbps clears it in 2.75 s).
+    /// `headroomMaxRate` while a LAN headroom unlock holds (`headroom`).
     public static let maxRate = 4_250_000
     /// Startup: until the link is measured, the encoder is capped here
     /// instead of running at its 20 Mbps base (on a phone tether, a first
@@ -194,6 +195,78 @@ public struct VideoRateController: Sendable {
     private var pathQueueUS: UInt64 = 0
     private var pathQueueAtUS: UInt64 = 0
 
+    // MARK: LAN headroom unlock (darko-display Wave 7.4, an A/B)
+
+    /// The LAN headroom unlock (`RuntimeToggle.hostLANHeadroomUnlock`, off by default; the
+    /// engine sets this from `HostEngine.lanHeadroomUnlock` before each `observe`). Off,
+    /// none of it runs and `maxRate` is the ceiling, as before. On: once the video stream has
+    /// carried at least half of `maxRate` with the estimate at it for `headroomEnterWindows`
+    /// clean windows in a row (no backlog, cut, stall or recovery; the standing queue — growth's
+    /// 300 ms minimum — at most `headroomQueueUS`; no pressure from the engine), the ceiling
+    /// rises to `headroomMaxRate` (`headroom`), and the engine raises the encoder's base
+    /// bitrate and tightens its frame-QP ceiling with it. It ends at once — on the `observe`
+    /// that sees it, not at the window's end — on a queue reading over `headroomQueueUS` (the
+    /// reading cuts act on: the smoothed one, under the fresh one and the tile path's while
+    /// current; one past `jitterCeilingUS` whatever they say), the send gate's backlog at its
+    /// limit, engine pressure (`noteHeadroomPressure`), or a cut or stall: the rate drops back
+    /// to `maxRate`. Each end doubles the clean run the next unlock needs (up to
+    /// `headroomEnterWindowsMax`), so a link that can't hold it settles at the normal ceiling
+    /// instead of flapping (`HostEngine.updateSharpCeiling`'s rule).
+    public var headroomUnlockEnabled = false
+    /// The ceiling is `headroomMaxRate` now.
+    public private(set) var headroom = false
+    /// 80 Mbit/s.
+    public static let headroomMaxRate = 10_000_000
+    public static let headroomQueueUS: UInt64 = 15_000
+    /// 2 s of clean windows at the ceiling, doubling with each end up to 32 s.
+    public static let headroomEnterWindowsMin = 8
+    public static let headroomEnterWindowsMax = 128
+    public private(set) var headroomEnterWindows = VideoRateController.headroomEnterWindowsMin
+    /// Unlocks, and their ends.
+    public private(set) var headroomEntries = 0
+    public private(set) var headroomExits = 0
+    private var headroomCleanWindows = 0
+    /// Since this window started: the engine saw bandwidth pressure, a reading spiked
+    /// (`headroomSpike`), or an unlock ended. The window isn't clean.
+    private var headroomPressure = false
+
+    /// The most `rate` may reach now.
+    public var ceilingRate: Int { headroom ? Self.headroomMaxRate : Self.maxRate }
+
+    /// The engine saw bandwidth pressure (its send gate backed up, or its queue reading over
+    /// the quality ladder's bar): the window isn't clean, and a headroom unlock ends now.
+    /// True when it ended one (the rate may have dropped: re-apply the encoder's cap).
+    @discardableResult
+    public mutating func noteHeadroomPressure() -> Bool {
+        guard headroomUnlockEnabled else { return false }
+        headroomPressure = true
+        guard headroom else { return false }
+        endHeadroom()
+        return true
+    }
+
+    private mutating func endHeadroom() {
+        headroom = false
+        headroomCleanWindows = 0
+        headroomPressure = true  // (nor is the window it ended in clean)
+        headroomExits += 1
+        headroomEnterWindows = min(headroomEnterWindows * 2, Self.headroomEnterWindowsMax)
+        if rate > Self.maxRate { rate = Self.maxRate }
+    }
+
+    /// A reading that ends a headroom unlock now (`headroomUnlockEnabled`).
+    private func headroomSpike(nowUS: UInt64, backlogBytes: Int, networkQueueUS: UInt64?,
+                               freshQueueUS: UInt64?) -> Bool {
+        if headroomPressure || backlogBytes >= queueLimitBytes { return true }
+        let raw = networkQueueUS ?? 0
+        if raw >= Self.jitterCeilingUS { return true }
+        var queue = freshQueueUS.map { min(raw, $0) } ?? raw
+        if pathQueueAtUS != 0, nowUS <= pathQueueAtUS || nowUS - pathQueueAtUS <= Self.growthQueueFilterUS {
+            queue = min(queue, pathQueueUS)
+        }
+        return queue > Self.headroomQueueUS
+    }
+
     /// The tile path's standing queue, as of its newest sample (taken at
     /// `sampledAtUS`, this controller's clock): it goes stale by that, not
     /// by when it's passed in.
@@ -234,12 +307,20 @@ public struct VideoRateController: Sendable {
             queueRing[queueRingNext] = (max(nowUS, 1), q)
             queueRingNext = (queueRingNext + 1) % queueRing.count
         }
+        let rateBefore = rate
+        if headroomUnlockEnabled, headroomSpike(nowUS: nowUS, backlogBytes: backlogBytes,
+                                                networkQueueUS: networkQueueUS, freshQueueUS: freshQueueUS) {
+            // Ends an unlock now; while counting toward one, the window isn't clean either.
+            if headroom { endHeadroom() } else { headroomPressure = true }
+        } else if headroom && !headroomUnlockEnabled {
+            endHeadroom()
+        }
         if windowStartUS == 0 {
             startWindow(nowUS, backlogBytes)
-            return false
+            return rate != rateBefore
         }
         if backlogBytes == 0 { windowAlwaysBacklogged = false }
-        guard nowUS &- windowStartUS >= Self.windowUS else { return false }
+        guard nowUS &- windowStartUS >= Self.windowUS else { return rate != rateBefore }
         let elapsed = nowUS &- windowStartUS
         let drained = max(0, windowHanded - (backlogBytes - windowStartBacklog))
         let sample = Int(UInt64(drained) &* 1_000_000 / max(elapsed, 1))
@@ -296,10 +377,12 @@ public struct VideoRateController: Sendable {
         offeredRingNext = (offeredRingNext + 1) % offeredRing.count
         let notOurs = rate > 0 && !backlogged && offeredRing.max()! * 2 < rate
         var cleanProbe = false
+        var cut = false
         if cutQueue > queueHigh, rate > 0 || sample > 0, !notOurs {
             guard nowUS &- lastBackoffUS >= Self.backoffHoldUS else {
+                if headroomUnlockEnabled { headroomCleanWindows = 0; headroomPressure = false }
                 startWindow(nowUS, backlogBytes)
-                return false
+                return rate != rateBefore
             }
             lastBackoffUS = nowUS
             // The network is holding what we sent: whatever the drain says,
@@ -322,6 +405,7 @@ public struct VideoRateController: Sendable {
             rate = Int(Double(base) * max(Self.minBackoffFactor, Self.backoffFactor - excess * 2))
             if old == 0 { tokens = 0 }
             backoffs += 1
+            cut = true
         } else if stalled {
             stalledWindows += 1
             cleanProbeWindows = 0
@@ -382,7 +466,26 @@ public struct VideoRateController: Sendable {
                 startupCap = min(startupCap ?? Int.max, Int(Double(linkCapacity * 8) * Self.linkHeadroom))
             }
         }
-        if rate > 0 { rate = min(Self.maxRate, max(Self.minRate, rate)) }
+        if headroomUnlockEnabled {
+            if headroom {
+                if cut || stalled { endHeadroom() }
+            } else {
+                // Clean, with the estimate at the ceiling (or the startup ramp past it, uncapped)
+                // and the stream carrying at least half of it.
+                let atCeiling = rate > 0 ? rate >= Self.maxRate : startupCap == nil
+                let clean = !backlogged && !stalled && !cut && !recovering && !headroomPressure
+                    && growthQueue <= Self.headroomQueueUS && rawQueue < Self.jitterCeilingUS
+                    && backlogBytes < queueLimitBytes
+                headroomCleanWindows = clean && atCeiling && sample * 2 >= Self.maxRate ? headroomCleanWindows + 1 : 0
+                if headroomCleanWindows >= headroomEnterWindows {
+                    headroom = true
+                    headroomCleanWindows = 0
+                    headroomEntries += 1
+                }
+            }
+            headroomPressure = false
+        }
+        if rate > 0 { rate = min(ceilingRate, max(Self.minRate, rate)) }
         // Recovery mode: entered by a cut deep below the pushback rate (a
         // hiccup), left once most of the way back.
         pushbackRate *= Self.pushbackDecayPerWindow
@@ -403,7 +506,7 @@ public struct VideoRateController: Sendable {
             }
         }
         startWindow(nowUS, backlogBytes)
-        return rate != old || (rate == 0 && startupCap != oldStartup)
+        return rate != rateBefore || (rate == 0 && startupCap != oldStartup)
     }
 
     /// The network queue that stands (µs): the minimum reading in the last

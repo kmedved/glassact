@@ -671,6 +671,7 @@ extension HostEngine {
         regionCodec = codec
         if effectiveQualityLevel > 0 { encoder.setQualityLevel(effectiveQualityLevel) } // carry policy+level across form
         encoder.setBitrateCap(videoRate.bitrateCap)
+        if headroomApplied { encoder.setBitrateCeiling(Self.headroomBitrateCeiling) }
         if let qp = regionMaxFrameQP { encoder.setMaxFrameQP(qp) }
         if smoothFloor { encoder.setSmoothMotion(true) }
         encoder.setReducedFrames(reducedFramesNegotiated && codec == VideoCodec.av1)
@@ -1209,11 +1210,13 @@ extension HostEngine {
         let backlog = transport.videoBacklogBytes
         let signals = videoQueueSignals(nowUS: lastEncodeNowUS)
         let forwardQueue = signals.forward ? signals.network : nil
+        videoRate.headroomUnlockEnabled = lanHeadroomUnlock
         if videoRate.observe(nowUS: lastEncodeNowUS, backlogBytes: backlog,
                              networkQueueUS: signals.network, freshQueueUS: signals.fresh,
                              linkCapacity: linkCapacityBytesPerSecond, forwardQueue: signals.forward) {
             regionEncoder?.setBitrateCap(videoRate.bitrateCap)
         }
+        applyVideoHeadroom()
         let encoderFull = regionFramesPending >= min(max(1, encoder.maxPendingFrames), Self.videoPendingFramesCap)
         guard videoRate.allowsFrame(backlogBytes: backlog) else {
             stats.videoBacklogSkips += 1
@@ -1227,6 +1230,7 @@ extension HostEngine {
             let netQueued = forwardQueue.map { $0 > Self.forwardQualityQueueUS }
                 ?? videoNetworkQueueUS.map { $0 > Self.videoQualityQueueUS } ?? (srttUS > Self.videoQualitySrttUS)
             let capBelowLadder = videoRate.bitrateCap.map { $0 < 12_000_000 } ?? false
+            if transportBacked || netQueued { noteVideoHeadroomPressure() }
             notePressure(bandwidth: transportBacked || netQueued || capBelowLadder, cpu: encoderFull)
             evaluateQualityPressure()
             return false
@@ -1235,6 +1239,7 @@ extension HostEngine {
         // pressure. Transports without an RTT view fall back to PING SRTT.
         let queued = forwardQueue.map { $0 > Self.forwardQualityQueueUS }
             ?? videoNetworkQueueUS.map { $0 > Self.videoQualityQueueUS } ?? (srttUS > Self.videoQualitySrttUS)
+        if queued { noteVideoHeadroomPressure() }
         notePressure(bandwidth: queued, cpu: encoderFull)
         evaluateQualityPressure()
         guard !encoderFull else {
@@ -1349,6 +1354,7 @@ extension HostEngine {
         qualityWindowAttempts = 0
         qualityWindowPressure = 0
         let before = effectiveQualityLevel
+        if pressured { noteVideoHeadroomPressure() }
         updateSharpCeiling(pressured: pressured)
         if pressured {
             qualityHealthyStreak = 0
@@ -1385,20 +1391,45 @@ extension HostEngine {
             sharpCeiling = false
             sharpHealthyNeeded = min(sharpHealthyNeeded * 2, Self.sharpHealthyWindowsMax)
             stats.sharpCeilingOff += 1
-            regionEncoder?.setMaxFrameQP(nil)
+            regionEncoder?.setMaxFrameQP(regionMaxFrameQP)  // (nil unless the headroom unlock holds)
         } else {
             sharpHealthyStreak += 1
             guard !sharpCeiling, sharpHealthyStreak >= sharpHealthyNeeded else { return }
             sharpCeiling = true
             stats.sharpCeilingOn += 1
-            regionEncoder?.setMaxFrameQP(Self.sharpMaxFrameQP)
+            regionEncoder?.setMaxFrameQP(regionMaxFrameQP)  // (sharp's, or the headroom unlock's tighter one)
         }
     }
 
-    /// The frame-QP ceiling the viewer's preference puts in force; nil = the
+    /// The frame-QP ceiling the viewer's preference puts in force, or the
+    /// LAN headroom unlock (`headroomApplied`, §4.9) while it holds; nil = the
     /// encoder's default.
     var regionMaxFrameQP: Int? {
-        sharpCeiling ? Self.sharpMaxFrameQP : smoothFloor ? Self.smoothMaxFrameQP : nil
+        headroomApplied ? Self.headroomMaxFrameQP
+            : sharpCeiling ? Self.sharpMaxFrameQP : smoothFloor ? Self.smoothMaxFrameQP : nil
+    }
+
+    /// The LAN headroom unlock's state (`videoRate.headroom`, §4.9) onto the live encoder when
+    /// it changed: the base bitrate's ceiling and the frame-QP ceiling (`regionMaxFrameQP`). A
+    /// region formed later starts under it (`beginRegionStream`). Off (`lanHeadroomUnlock`
+    /// false) the unlock never holds, and this does nothing.
+    func applyVideoHeadroom() {
+        let on = videoRate.headroom
+        guard on != headroomApplied else { return }
+        headroomApplied = on
+        if on { stats.videoHeadroomOn += 1 } else { stats.videoHeadroomOff += 1 }
+        regionEncoder?.setBitrateCeiling(on ? Self.headroomBitrateCeiling : nil)
+        regionEncoder?.setMaxFrameQP(regionMaxFrameQP)
+        traceDrag("video headroom \(on ? "on" : "off") tick=\(videoTickCounter) rate=\(videoRate.rate) "
+                  + "next=\(videoRate.headroomEnterWindows) windows")
+    }
+
+    /// Bandwidth pressure ends a LAN headroom unlock at once (`VideoRateController.noteHeadroomPressure`):
+    /// the lower cap and the encoder's normal ceilings go on now.
+    func noteVideoHeadroomPressure() {
+        guard videoRate.noteHeadroomPressure() else { return }
+        regionEncoder?.setBitrateCap(videoRate.bitrateCap)
+        applyVideoHeadroom()
     }
 
     /// Prefer smooth motion (§4.6): the looser ceiling while the link has no
@@ -1433,7 +1464,7 @@ extension HostEngine {
         policyPreferSharpness = preferSharpness
         if !preferSharpness && sharpCeiling {
             sharpCeiling = false
-            regionEncoder?.setMaxFrameQP(nil)
+            regionEncoder?.setMaxFrameQP(regionMaxFrameQP)  // (nil unless the headroom unlock holds)
         }
         if !preferSharpness { sharpHealthyStreak = 0; sharpHealthyNeeded = Self.sharpHealthyWindowsMin }
         policyPreferSmoothness = preferSmoothness && !preferSharpness
