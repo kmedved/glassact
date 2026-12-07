@@ -169,4 +169,43 @@ import GlassActSync
         usleep(60_000)
         #expect(receiver.drain().isEmpty, "nothing after the session ends")
     }
+
+    /// Wave 10B-2: the battery check covers both roles. Plugged in, a Viewer's (and a Host's)
+    /// keep-awake sends; unplugged at the start it never arms, and unplugged mid-session it stops by
+    /// the next check (`batteryCheckIntervalUS`), so a laptop on battery never spins the 10 ms timer.
+    @Test(arguments: [GatewayKeepAwake.Role.viewer, .host])
+    func itRunsOnlyOnACPowerForEitherRole(role: GatewayKeepAwake.Role) {
+        let receiver = Receiver()
+        let now = Atomic<UInt64>(5_000_000)
+        let battery = Atomic<Bool>(true)
+        let keep = GatewayKeepAwake(role: role, enabled: true, port: receiver.port, monitorsPath: false,
+                                    clock: { now.load(ordering: .relaxed) },
+                                    onBattery: { battery.load(ordering: .relaxed) })
+        keep.injectPath(loopback())
+        keep.setSessionLive(true)
+        keep.noteActivity()
+        usleep(100_000)
+        #expect(receiver.drain().isEmpty, "unplugged: nothing sent")
+        #expect(!keep.currentStats.armed && keep.currentStats.sockets == 0, "no timer, no socket")
+
+        battery.store(false, ordering: .relaxed) // plugged in; the next session starts
+        now.store(now.load(ordering: .relaxed) + GatewayKeepAwake.batteryCheckIntervalUS, ordering: .relaxed)
+        keep.setSessionLive(true)
+        keep.noteActivity()
+        usleep(100_000)
+        #expect(receiver.drain().count >= 3, "on AC it sends")
+        #expect(keep.currentStats.armed)
+
+        battery.store(true, ordering: .relaxed) // unplugged mid-session
+        usleep(30_000)
+        #expect(keep.currentStats.armed, "asked again only once the check interval passed")
+        now.store(now.load(ordering: .relaxed) + GatewayKeepAwake.batteryCheckIntervalUS, ordering: .relaxed)
+        keep.noteActivity()
+        usleep(30_000) // the next tick asks the power source
+        _ = receiver.drain()
+        usleep(100_000)
+        #expect(receiver.drain().isEmpty, "stopped on battery")
+        #expect(!keep.currentStats.armed)
+        keep.stop()
+    }
 }

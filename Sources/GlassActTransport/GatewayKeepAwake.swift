@@ -104,7 +104,7 @@ public struct KeepAwakePolicy: Sendable, Equatable {
     public var paused = false
     /// The Viewer's window is visible (the Host's is always true).
     public var foreground = true
-    /// A laptop Host on battery doesn't spend its radio on this.
+    /// A laptop on battery (Host or Viewer, Wave 10B-2) doesn't spend its radio on this.
     public var onBattery = false
     /// It sleeps after this long without activity (damage, input, stream
     /// traffic) and wakes on the next.
@@ -140,6 +140,8 @@ public final class GatewayKeepAwake: @unchecked Sendable {
     public enum Role: Sendable { case host, viewer }
 
     public static let intervalUS: UInt64 = 10_000
+    /// How often the power source is asked while the keep-awake is evaluated or ticking.
+    public static let batteryCheckIntervalUS: UInt64 = 2_000_000
     public static let discardPort: UInt16 = 9
     /// Consecutive refusals of the kinds a dead route gives before it stops
     /// until the path changes.
@@ -172,6 +174,7 @@ public final class GatewayKeepAwake: @unchecked Sendable {
     private var routeErrors = 0
     private var routeDead = false
     private var lastBatteryCheckUS: UInt64 = 0
+    private let onBatteryPower: @Sendable () -> Bool
     private var stats = Stats()
     private let activityUS = Atomic<UInt64>(0)
     /// Set while it's idle-asleep: the next activity hops to the queue to wake it.
@@ -180,14 +183,21 @@ public final class GatewayKeepAwake: @unchecked Sendable {
 
     /// - `lastTrafficUS`: when this app's own session last sent (its clock);
     ///   a tick within `intervalUS` of it is skipped. Nil: never skipped.
-    /// - `port`, `monitorsPath`, `clock`: tests (a loopback "gateway", an injected path).
+    /// - `onBattery`: whether the device runs on its battery now, asked at most every
+    ///   `batteryCheckIntervalUS` while it's being evaluated, for either role (Wave 10B-2: a Viewer
+    ///   laptop unplugged doesn't run a 10 ms timer either). The Mac's power source by default;
+    ///   never on battery elsewhere, as before.
+    /// - `port`, `monitorsPath`, `clock`, `onBattery`: tests (a loopback "gateway", an injected
+    ///   path, a fake power source).
     public init(role: Role, enabled: Bool, lastTrafficUS: (@Sendable () -> UInt64)? = nil,
                 port: UInt16 = GatewayKeepAwake.discardPort, monitorsPath: Bool = true,
-                clock: @escaping @Sendable () -> UInt64 = { MonotonicClock.nowUS }) {
+                clock: @escaping @Sendable () -> UInt64 = { MonotonicClock.nowUS },
+                onBattery: @escaping @Sendable () -> Bool = GatewayKeepAwake.systemOnBattery) {
         self.role = role
         self.port = port
         self.lastTrafficUS = lastTrafficUS
         self.clock = clock
+        self.onBatteryPower = onBattery
         self.monitors = monitorsPath
         queue = DispatchQueue(label: "glassact.keepawake", qos: .userInteractive)
         policy = KeepAwakePolicy(idleTimeoutUS: role == .host ? KeepAwakePolicy.hostIdleTimeoutUS
@@ -274,12 +284,12 @@ public final class GatewayKeepAwake: @unchecked Sendable {
     private func reevaluate() {
         let now = clock()
         policy.lastActivityUS = activityUS.load(ordering: .relaxed)
-        #if os(macOS)
-        if role == .host && (lastBatteryCheckUS == 0 || KeepAwakePolicy.elapsed(since: lastBatteryCheckUS, nowUS: now) >= 2_000_000) {
+        // Both roles (Wave 10B-2): an AC-powered Viewer may keep its radio awake, an unplugged one doesn't.
+        if lastBatteryCheckUS == 0
+            || KeepAwakePolicy.elapsed(since: lastBatteryCheckUS, nowUS: now) >= Self.batteryCheckIntervalUS {
             lastBatteryCheckUS = max(now, 1)
-            policy.onBattery = Self.onBatteryPower()
+            policy.onBattery = onBatteryPower()
         }
-        #endif
         let armed = policy.armed(nowUS: now, path: path) && !routeDead
         stats.eligible = path.eligible
         stats.gateway = path.gateway?.description ?? ""
@@ -314,7 +324,7 @@ public final class GatewayKeepAwake: @unchecked Sendable {
         // Asleep once activity is older than the idle timeout (none at all: idle).
         let activity = activityUS.load(ordering: .relaxed)
         let idle = activity == 0 || KeepAwakePolicy.elapsed(since: activity, nowUS: now) >= policy.idleTimeoutUS
-        if idle || (role == .host && KeepAwakePolicy.elapsed(since: lastBatteryCheckUS, nowUS: now) >= 2_000_000) {
+        if idle || KeepAwakePolicy.elapsed(since: lastBatteryCheckUS, nowUS: now) >= Self.batteryCheckIntervalUS {
             reevaluate()
             guard timer != nil else { return }
         }
@@ -405,12 +415,15 @@ public final class GatewayKeepAwake: @unchecked Sendable {
         socketPath = .none
     }
 
-    #if os(macOS)
-    /// The Mac is running on its battery (a laptop unplugged).
-    static func onBatteryPower() -> Bool {
+    /// The device is running on its battery: a Mac laptop unplugged. False elsewhere (iOS and
+    /// iPadOS have no IOKit power sources; their keep-awake never checked).
+    public static func systemOnBattery() -> Bool {
+        #if os(macOS)
         guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let type = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String? else { return false }
         return type == kIOPSBatteryPowerValue
+        #else
+        return false
+        #endif
     }
-    #endif
 }
