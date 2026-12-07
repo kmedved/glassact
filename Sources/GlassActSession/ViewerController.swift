@@ -561,8 +561,7 @@ public final class ViewerController: @unchecked Sendable {
             + " cursor=\(cursorMode)")
         startTelemetry()
         let keepAwakeOn = RuntimeToggle.viewerGatewayKeepAwake.isOn
-        SessionLog.shared.write("experiments", "\(RuntimeToggle.viewerGatewayKeepAwake.logField)"
-            + " \(RuntimeToggle.wifiVideoServiceType.logField) \(RuntimeToggle.probedPMTU1452.logField)")
+        SessionLog.shared.write("experiments", RuntimeToggle.logLine(RuntimeToggle.viewerExperiments))
         if let point = InputProbe.configured() {
             inputProbe = InputProbe(
                 point: point,

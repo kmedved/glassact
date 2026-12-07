@@ -77,6 +77,11 @@ public struct RuntimeToggle: Sendable, Equatable {
         wifiTightPacerBurst,
     ]
 
+    /// The Viewer's A/B toggles, in the order its session's `experiments` line logs them.
+    public static let viewerExperiments: [RuntimeToggle] = [
+        viewerGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452,
+    ]
+
     /// `key=on|off` for each of `toggles`, space-separated.
     public static func logLine(_ toggles: [RuntimeToggle]) -> String {
         toggles.map(\.logField).joined(separator: " ")

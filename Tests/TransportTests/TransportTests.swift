@@ -242,6 +242,9 @@ import Testing
         #expect(RuntimeToggle.wifiTightPacerBurst.environmentVariable == "GLASSACT_WIFI_TIGHT_PACER_BURST")
         #expect(!RuntimeToggle.wifiTightPacerBurst.defaultOn)
         #expect(line.split(separator: " ").count == RuntimeToggle.hostExperiments.count)
+        let viewer = RuntimeToggle.logLine(RuntimeToggle.viewerExperiments)
+        #expect(viewer.contains("glassact.viewer.gatewayKeepAwake=off"))
+        #expect(viewer.split(separator: " ").count == RuntimeToggle.viewerExperiments.count)
     }
 
     /// Wave 7.1's timer: under the tight burst a pacing wake a few ms out keeps a 200 µs slide and at
