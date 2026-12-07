@@ -1,3 +1,4 @@
+import CoreVideo
 import GlassActWire // Serial
 
 /// Viewer video regions (§5): a small fixed set of region slots fed by the
@@ -41,6 +42,9 @@ struct VideoRegionTable {
         /// The video stream was replaced under the region (`awaitSyncAll`):
         /// frames until the next sync frame are undecodable.
         var awaitingSync = false
+        /// The GPU composite's entry its native frames go to (`VideoGPUSources`, darko-display
+        /// Wave 10C-2); 0: its decoder delivers BGRA into the overlay.
+        var entry = 0
     }
 
     /// What one video FRAME did.
@@ -87,21 +91,47 @@ struct VideoRegionTable {
     /// dropped — for an out-of-range slot or rect, no decoder factory or none
     /// for the codec, or a codec/config the decoder refuses (the host's
     /// dissolve repaint eventually restores the area losslessly).
+    /// `nativeEntry` (the GPU composite, Wave 10C-2): the region's frames may go to this entry
+    /// of `VideoGPUSources` as decoded — asked of the decoder, which may decline (0: BGRA).
     mutating func start(region: Int, generation: UInt32, x: Int, y: Int, w: Int, h: Int,
-                        codec: UInt8, config: [UInt8], grid: TileGrid) -> Bool {
+                        codec: UInt8, config: [UInt8], grid: TileGrid, nativeEntry: Int = 0) -> Bool {
         guard region < Self.slotCount,
               w >= 1, h >= 1, x + w <= grid.width, y + h <= grid.height,
               let factory = decoderFactory else {
             return false
         }
         slots[region].decoder?.stop()
-        guard let decoder = factory(codec), decoder.start(codec: codec, config: config, width: w, height: h) else {
+        guard let decoder = factory(codec) else {
+            slots[region] = Slot()
+            return false
+        }
+        if nativeEntry != 0 { decoder.requestNativeFrames() }
+        guard decoder.start(codec: codec, config: config, width: w, height: h) else {
             slots[region] = Slot()
             return false
         }
         slots[region] = Slot(active: true, generation: generation,
-                             x: x, y: y, w: w, h: h, codec: codec, decoder: decoder)
+                             x: x, y: y, w: w, h: h, codec: codec, decoder: decoder,
+                             entry: nativeEntry != 0 && decoder.deliversNativeFrames ? nativeEntry : 0)
         return true
+    }
+
+    /// The GPU composite's entry region `region`'s frames go to (0: none, or BGRA).
+    func nativeEntry(region: Int) -> Int {
+        region < Self.slotCount && slots[region].active ? slots[region].entry : 0
+    }
+
+    /// Whether a live region's frames go to GPU entry `e`.
+    func usesEntry(_ e: Int) -> Bool {
+        slots.contains { $0.active && $0.entry == e }
+    }
+
+    /// The engine gave its GPU composite up: every native region's decoder back to BGRA (Wave 10C-2).
+    mutating func endNativeFrames() {
+        for i in 0..<slots.count where slots[i].active && slots[i].entry != 0 {
+            slots[i].decoder?.endNativeFrames()
+            slots[i].entry = 0
+        }
     }
 
     /// FRAME: decodes into the region's rect of the viewer's `overlay`
@@ -116,6 +146,25 @@ struct VideoRegionTable {
                              dirty: inout DirtyTiles,
                              overlaySeq: inout ContiguousArray<UInt32>,
                              overlayOn: inout ContiguousArray<Bool>) -> FrameResult {
+        var noSources = ContiguousArray<UInt8>()
+        return applyFrame(region: region, generation: generation, stamp: stamp, sync: sync, claims: claims,
+                          data: data, nowUS: nowUS, overlay: overlay, grid: grid, tileSeq: tileSeq, dirty: &dirty,
+                          overlaySeq: &overlaySeq, overlayOn: &overlayOn, gpu: nil, tileSource: &noSources)
+    }
+
+    /// `applyFrame`, with the GPU composite's sources (Wave 10C-2): a native frame (a region with
+    /// an entry) goes to `gpu`'s entry, and each tile it wins records that entry in `tileSource`
+    /// instead of taking pixels — the same gate, claims and dirty marks as a BGRA frame's blit,
+    /// whose tiles record 0 (the CPU overlay). `tileSource` is touched only with `gpu`.
+    mutating func applyFrame(region: Int, generation: UInt32, stamp: UInt32,
+                             sync: Bool, claims: VideoClaims = .all, data: [UInt8], nowUS: UInt64,
+                             overlay: UnsafeMutableRawBufferPointer, grid: TileGrid,
+                             tileSeq: ContiguousArray<UInt32>,
+                             dirty: inout DirtyTiles,
+                             overlaySeq: inout ContiguousArray<UInt32>,
+                             overlayOn: inout ContiguousArray<Bool>,
+                             gpu: VideoGPUSources?,
+                             tileSource: inout ContiguousArray<UInt8>) -> FrameResult {
         guard region < Self.slotCount,
               slots[region].active,
               slots[region].generation == generation,
@@ -127,7 +176,9 @@ struct VideoRegionTable {
         // After a stream reset, an inter frame may predict from frames lost
         // with the old stream, and a decoder can't tell (AV1's reference
         // slots, HEVC's DPB): only a sync frame is decodable then.
-        let decoded = !(slot.awaitingSync && !sync) && decoder.decode(data, sync: sync) { pixels, rowBytes in
+        let tracksSources = gpu != nil
+        var nativeLost = false
+        let decoded = !(slot.awaitingSync && !sync) && decoder.decode(data, sync: sync, onPixels: { pixels, rowBytes in
             guard rowBytes >= slot.w * 4, pixels.count >= (slot.h - 1) * rowBytes + slot.w * 4 else { return }
             // Tile-wise blit, LWW-gated by the frame's stamp: a tile that a
             // NEWER record already wrote (dissolve repaint that crossed this
@@ -175,13 +226,50 @@ struct VideoRegionTable {
                         overlaySeq[idx] = stamp
                         overlayOn[idx] = true
                     }
+                    if tracksSources { tileSource[idx] = 0 }
                     dirty.mark(idx)
                 }
             }
             blits += 1
-        }
-        var result = FrameResult(blits: blits, decoded: decoded)
-        if decoded {
+        }, onNativeFrame: { image in
+            // The GPU composite's (Wave 10C-2): the frame kept as decoded in the region's entry,
+            // and the tile walk above without the copy — each tile the stamp gate lets it win
+            // names the entry; claimed ones take the stamp. (A native region is tile-aligned.)
+            // A frame that can't be kept is lost like an undecodable one (so a sync frame is asked for).
+            guard slot.entry != 0, let gpu, gpu.store(image, in: slot.entry) else {
+                nativeLost = true
+                return
+            }
+            let ts = TileGrid.tileSize
+            let boxC0 = slot.x / ts, boxR0 = slot.y / ts
+            let boxCols = (slot.x + slot.w - 1) / ts - boxC0 + 1
+            let entry = UInt8(truncatingIfNeeded: slot.entry)
+            var runIndex = 0
+            for tr in boxR0...((slot.y + slot.h - 1) / ts) {
+                for tc in boxC0...((slot.x + slot.w - 1) / ts) {
+                    let idx = tr * grid.cols + tc
+                    var claimed = true
+                    if case let .runs(runs) = claims {
+                        let rel = UInt32((tr - boxR0) * boxCols + (tc - boxC0))
+                        while runIndex < runs.count,
+                              UInt64(runs[runIndex].start) + UInt64(runs[runIndex].count) <= UInt64(rel) {
+                            runIndex += 1
+                        }
+                        claimed = runIndex < runs.count && runs[runIndex].start <= rel
+                    }
+                    guard Serial.newer(stamp, than: tileSeq[idx]) else { continue }
+                    if claimed {
+                        overlaySeq[idx] = stamp
+                        overlayOn[idx] = true
+                    }
+                    tileSource[idx] = entry
+                    dirty.mark(idx)
+                }
+            }
+            blits += 1
+        })
+        var result = FrameResult(blits: blits, decoded: decoded && !nativeLost)
+        if result.decoded {
             slots[region].awaitingSync = false
             slots[region].failingSinceUS = 0
             slots[region].syncRequestedUS = 0

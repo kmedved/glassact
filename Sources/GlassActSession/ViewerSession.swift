@@ -226,8 +226,10 @@ public final class ViewerSession: @unchecked Sendable {
         viewerFingerprint = identity.flatMap { try? QUICIdentity.fingerprint(of: $0) } ?? ""
         self.target = target
         transport = makeTransport(queue)
+        // (the zero-copy GPU composite, darko-display Wave 10C-2: read as each session's engine is made)
         engine = ViewerEngine(transport: transport, videoDecoders: options.video ? options.videoDecoders : nil,
-                              advertiseCursor: options.cursorMetadata)
+                              advertiseCursor: options.cursorMetadata,
+                              gpuComposite: options.video && RuntimeToggle.viewerZeroCopyGPUComposite.isOn)
         engine.deviceName = options.deviceName
     }
 

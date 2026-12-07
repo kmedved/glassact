@@ -117,6 +117,8 @@ public final class ViewerController: @unchecked Sendable {
     private var telemetryStalls250 = 0
     private var telemetryG2G: [UInt64] = []
     private var telemetryBlits: [UInt64] = []
+    /// The GPU composite's pass times this interval (Wave 10C-2; only with it asked for).
+    private var telemetryGPUComposite: [UInt64] = []
     private var telemetryFlipDelays: [UInt64] = []
     /// The opt-in input → changed pixel probe (`InputProbe`): nil unless the
     /// Viewer was launched with `--input-probe` / `GLASSACT_INPUT_PROBE`. Main thread.
@@ -214,6 +216,10 @@ public final class ViewerController: @unchecked Sendable {
         }
         engine.onHostNotice = { [weak self] code in
             DispatchQueue.main.async { self?.onHostNotice?(code) }
+        }
+        // The zero-copy GPU composite gave up mid-session (once; darko-display Wave 10C-2).
+        engine.onGPUCompositeFallback = { reason in
+            SessionLog.shared.write("gpu_composite", "fallback=\(reason)")
         }
         // (here, not in `start`: what the app maps input with is known however the session was started)
         session.onGridAnnounced = { [weak self] grid, epoch in
@@ -690,6 +696,18 @@ public final class ViewerController: @unchecked Sendable {
         startTelemetry()
         let keepAwakeOn = RuntimeToggle.viewerGatewayKeepAwake.isOn
         SessionLog.shared.write("experiments", RuntimeToggle.logLine(RuntimeToggle.viewerExperiments))
+        if engine.gpuCompositeRequested { // (Wave 10C-2: where the GPU composite stands as the session starts)
+            let engine = self.engine
+            queue.async {
+                let state = switch engine.gpuCompositeState {
+                case .off: "off"
+                case .pending: "pending"
+                case .active: "active"
+                case let .failed(reason): "failed fallback=\(reason)"
+                }
+                SessionLog.shared.write("gpu_composite", "state=\(state)")
+            }
+        }
         if RuntimeToggle.viewerVideoHEVC444.isOn { // (Wave 7.5: whether this dial offers HEVC 4:4:4, and why not)
             SessionLog.shared.write("hevc444", "offered=\(engine.offeredVideoCaps & WireCaps.videoHEVC444 != 0 ? 1 : 0)"
                                     + " hardware_decode=\(VTRegionDecoder.canDecodeHEVC444 ? 1 : 0)")
@@ -1020,9 +1038,11 @@ public final class ViewerController: @unchecked Sendable {
 
     /// Main thread: a landed present — its blit cost and blit→flip delay,
     /// and the gap since the previous present (judder, `present_gap`).
-    public func recordPresent(blitUS: UInt64, flipDelayUS: UInt64) {
+    /// `gpuUS`: the GPU composite's pass, when it had one (Wave 10C-2).
+    public func recordPresent(blitUS: UInt64, flipDelayUS: UInt64, gpuUS: UInt64 = 0) {
         telemetryBlits.append(blitUS)
         telemetryFlipDelays.append(flipDelayUS)
+        if gpuUS > 0 { telemetryGPUComposite.append(gpuUS) }
         keepAwake.noteActivity() // stream traffic
         if let gap = presentGaps.note(nowUS: SurfacePresenter.uptimeUS()) {
             telemetryPresentGaps.append(gap)
@@ -1095,6 +1115,10 @@ public final class ViewerController: @unchecked Sendable {
         let stall = String(format: "main_stall_max_ms=%.1f main_stalls_50ms=%d main_stalls_250ms=%d",
                            Double(telemetryStallMaxUS) / 1000, telemetryStalls50, telemetryStalls250)
         let presents = telemetryBlits.count
+        // (Wave 10C-2: the GPU composite's passes, only in a session that asked for it)
+        let gpuComposite = engine.gpuCompositeRequested
+            ? " " + (LatencySummary(telemetryGPUComposite)?.fields("gpu_composite") ?? "gpu_composite_n=0") : ""
+        telemetryGPUComposite.removeAll(keepingCapacity: true)
         telemetryG2G.removeAll(keepingCapacity: true)
         telemetryBlits.removeAll(keepingCapacity: true)
         telemetryFlipDelays.removeAll(keepingCapacity: true)
@@ -1102,6 +1126,7 @@ public final class ViewerController: @unchecked Sendable {
         telemetryStallMaxUS = 0; telemetryStalls50 = 0; telemetryStalls250 = 0
         let local = "presents=\(presents) \(g2g) \(blit) \(flip) \(gaps) \(stall)"
             + " occluded=\(occluded ? 1 : 0) paused=\(pausedNow ? 1 : 0) presented_scale_pct=\(lastSentScalePct)"
+            + gpuComposite
         let previous = telemetryPrevStats
         queue.async { [weak self] in
             guard let self else { return }

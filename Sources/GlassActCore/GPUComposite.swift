@@ -1,0 +1,303 @@
+import Accelerate
+import CoreVideo
+import Dispatch
+import Foundation
+import GlassActSync
+import Metal
+
+/// The zero-copy GPU composite (§5 "Zero-copy GPU composite"; darko-display Wave 10C-2,
+/// `RuntimeToggle.viewerZeroCopyGPUComposite`, off by default): an 8-bit 4:2:0 HEVC region's frames
+/// stay as VideoToolbox decoded them — '420v' at the stream's coded size, retained here a region at
+/// a time — and at present time one Metal pass samples their planes (bilinear, so a reduced stream
+/// scales up in the sampler), converts to BGRA and writes the tiles that show them straight into
+/// the presenter's surface. No CPU copy of video, no VideoToolbox conversion or upscale. INV-8
+/// holds as before: the canvas never holds video; which tiles show it is decided per tile by the
+/// same `overlayOn && newer(overlaySeq, tileSeq)` at present time.
+///
+/// ## Deviations
+/// - The spec's per-present `showsOverlay` bitmask is a list of the tiles to write, grouped by the
+///   frame they sample (one dispatch a frame, z = its tiles): a bitmask over the grid would launch
+///   a threadgroup for every tile, and 256 bytes covers 4K's 2,040 tiles but not 5K's 3,600.
+/// - No staging buffer for lossless tiles: the presenter copies them from the canvas into the
+///   surface itself, as the CPU composite does (the surface is neither shown nor being written by
+///   the GPU), so a lossless tile costs one copy, not two; full-screen video costs none.
+/// - The kernel is a source string compiled at run time, as `MetalYUVKernel`'s is.
+/// - AV1, '32BGRA', 4:4:4 and anything not tile-aligned keep the CPU composite (BGRA into the
+///   overlay); both kinds of tile mix freely in one present.
+
+/// Steps made to fail (tests): each fallback is the product's code, its trigger forced.
+struct GPUCompositeFaults: OptionSet, Sendable {
+    let rawValue: UInt16
+    /// No Metal device.
+    static let noDevice = GPUCompositeFaults(rawValue: 1 << 0)
+    /// The kernel doesn't compile.
+    static let pipeline = GPUCompositeFaults(rawValue: 1 << 1)
+    /// `CVMetalTextureCacheCreate` fails.
+    static let textureCache = GPUCompositeFaults(rawValue: 1 << 2)
+    /// Wrapping a frame's planes fails.
+    static let texture = GPUCompositeFaults(rawValue: 1 << 3)
+    /// A surface can't be wrapped as a texture.
+    static let surfaceTexture = GPUCompositeFaults(rawValue: 1 << 4)
+    /// A pass reports an error.
+    static let gpu = GPUCompositeFaults(rawValue: 1 << 5)
+}
+
+/// The composite's GPU half, made once a process (device, queue, pipeline: all thread-safe), on a
+/// background queue as a session's engine is made (`prepare`), as `MetalYUVKernel` is.
+final class MetalCompositeKernel: @unchecked Sendable {
+    let device: any MTLDevice
+    let queue: any MTLCommandQueue
+    let pipeline: any MTLComputePipelineState
+    /// A threadgroup's threads across and down: a 64×64 tile in 16×16 groups (or 8×8 where the
+    /// pipeline allows fewer than 256 threads a group).
+    let groupSide: Int
+
+    /// One dispatch's parameters, as `Params` in `source` (scalars only, so both sides lay it out alike).
+    struct Params {
+        /// The region's top-left in the canvas, and 1 / its size (canvas pixels → the frame's 0…1).
+        var originX: Int32, originY: Int32
+        var invWidth: Float, invHeight: Float
+        /// The matrix's chroma terms (R = Y' + crR·Cr' …), as `YUVToBGRACoefficients`' doubles.
+        var crR: Float, cbG: Float, crG: Float, cbB: Float
+        /// This dispatch's first entry in the tile list, the grid's columns, the canvas's size.
+        var offset: UInt32, cols: UInt32
+        var canvasWidth: UInt32, canvasHeight: UInt32
+    }
+
+    static let functionName = "composite_420v"
+
+    /// A thread a pixel of a listed tile: its canvas pixel's centre mapped into the region's frame
+    /// (normalized, so the planes' own sizes don't matter: the coded size of a reduced stream, half
+    /// that for chroma), both planes sampled bilinearly (smooth chroma; at full scale luma lands on
+    /// texel centres, so it reads exact), video range to full, the matrix, clamped, written.
+    static let source = """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct Params {
+            int originX; int originY; float invWidth; float invHeight;
+            float crR; float cbG; float crG; float cbB;
+            uint offset; uint cols; uint canvasWidth; uint canvasHeight;
+        };
+        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+        kernel void composite_420v(texture2d<float, access::sample> luma [[texture(0)]],
+                                   texture2d<float, access::sample> chroma [[texture(1)]],
+                                   texture2d<float, access::write> out [[texture(2)]],
+                                   const device uint *tiles [[buffer(0)]],
+                                   constant Params &p [[buffer(1)]],
+                                   uint3 gid [[thread_position_in_grid]]) {
+            uint t = tiles[p.offset + gid.z];
+            uint2 px = uint2((t % p.cols) * 64 + gid.x, (t / p.cols) * 64 + gid.y);
+            if (px.x >= p.canvasWidth || px.y >= p.canvasHeight) return;
+            float2 uv = float2(float(int(px.x) - p.originX) + 0.5, float(int(px.y) - p.originY) + 0.5)
+                * float2(p.invWidth, p.invHeight);
+            float y = (luma.sample(s, uv).r * 255.0 - 16.0) * (255.0 / 219.0);
+            float2 c = (chroma.sample(s, uv).rg * 255.0 - 128.0) * (255.0 / 224.0);
+            float3 rgb = float3(y + p.crR * c.y, y + p.cbG * c.x + p.crG * c.y, y + p.cbB * c.x);
+            out.write(float4(clamp(rgb * (1.0 / 255.0), 0.0, 1.0), 1.0), px);
+        }
+        """
+
+    /// Nil: no device, one that shares no memory with the CPU, or the kernel didn't compile.
+    init?(faults: GPUCompositeFaults = []) {
+        guard !faults.contains(.noDevice), let device = MTLCreateSystemDefaultDevice(), device.hasUnifiedMemory,
+              let queue = device.makeCommandQueue() else { return nil }
+        let name = faults.contains(.pipeline) ? "missing_" + Self.functionName : Self.functionName
+        guard let library = try? device.makeLibrary(source: Self.source, options: nil),
+              let function = library.makeFunction(name: name),
+              let pipeline = try? device.makeComputePipelineState(function: function) else { return nil }
+        self.device = device
+        self.queue = queue
+        self.pipeline = pipeline
+        groupSide = pipeline.maxTotalThreadsPerThreadgroup >= 256 ? 16 : 8
+        queue.label = "glassact.composite"
+    }
+
+    /// The matrix's terms for a frame: BT.601 when VideoToolbox tagged it so, else BT.709 — the
+    /// matrices `NativeYUVConverter` uses (`YUVToBGRACoefficients`, vImage's).
+    static func matrix(bt601: Bool) -> (crR: Float, cbG: Float, crG: Float, cbB: Float) {
+        bt601 ? (1.402, -0.344136, -0.714136, 1.772) : (1.5748, -0.1873, -0.4681, 1.8556)
+    }
+
+    // MARK: The process's kernel
+
+    private static let shared: MetalCompositeKernel? = MetalCompositeKernel()
+    private static let loaded = Atomic<Bool>(false)
+    private static let prepareCalls = Atomic<Int>(0)
+
+    /// Loads the process's kernel on a background queue, once (later calls do nothing).
+    static func prepare() {
+        guard prepareCalls.load(ordering: .relaxed) == 0,
+              prepareCalls.add(1, ordering: .sequentiallyConsistent).oldValue == 0 else { return }
+        DispatchQueue.global(qos: .userInitiated).async { _ = loadNow() }
+    }
+
+    /// The process's kernel, loading it here if no one has (tests, the bench).
+    static func loadNow() -> MetalCompositeKernel? {
+        let kernel = shared
+        loaded.store(true, ordering: .sequentiallyConsistent)
+        return kernel
+    }
+
+    enum Availability {
+        case ready(MetalCompositeKernel)
+        case pending
+        case unavailable
+    }
+
+    /// Without waiting: the kernel, not loaded yet, or none on this device.
+    static var availability: Availability {
+        guard loaded.load(ordering: .sequentiallyConsistent) else { return .pending }
+        return shared.map { .ready($0) } ?? .unavailable
+    }
+}
+
+/// The engine's retained native frames (engine queue), the GPU composite's sources: a small fixed
+/// table of entries, each a region's latest '420v' frame (the buffer, its planes as textures from a
+/// `CVMetalTextureCache`, made as the frame lands, never at present), the region's rect and the
+/// frame's matrix. A tile that shows such a frame names its entry (`ViewerEngine.tileSource`);
+/// entry 0 is never used (a tile's 0: the canvas or the CPU overlay). A region's new frame
+/// replaces its entry's in place — the tiles it didn't win then show the canvas, by the same
+/// stamp gate, so that is the CPU overlay's picture (§5); a new START takes a fresh entry, since
+/// the last region's tiles may still show its last frame until their repaint lands.
+final class VideoGPUSources {
+    /// Entries, 0 unused: four regions and room for their predecessors' lingering last frames.
+    static let capacity = 8
+
+    struct Entry {
+        var image: CVPixelBuffer?
+        var lumaRef: CVMetalTexture?
+        var chromaRef: CVMetalTexture?
+        var luma: (any MTLTexture)?
+        var chroma: (any MTLTexture)?
+        /// The region's rect in the canvas.
+        var x = 0, y = 0, width = 0, height = 0
+        /// The frame's own size (the stream's coded size) and matrix.
+        var codedWidth = 0, codedHeight = 0
+        var bt601 = false
+        /// Holds a frame the composite can sample.
+        var hasFrame: Bool { luma != nil && chroma != nil }
+    }
+
+    let kernel: MetalCompositeKernel
+    let faults: GPUCompositeFaults
+    private let cache: CVMetalTextureCache
+    private(set) var entries = ContiguousArray<Entry>(repeating: Entry(), count: VideoGPUSources.capacity)
+    /// Frames between texture-cache flushes, as `NativeYUVConverter`'s.
+    static let cacheFlushInterval = 120
+    private var framesSinceFlush = 0
+    /// Frames stored, and refused (planes that didn't wrap) (tests, the bench).
+    private(set) var framesStored = 0
+    private(set) var framesRefused = 0
+
+    init?(kernel: MetalCompositeKernel, faults: GPUCompositeFaults = []) {
+        var cache: CVMetalTextureCache?
+        guard !faults.contains(.textureCache),
+              CVMetalTextureCacheCreate(nil, nil, kernel.device, nil, &cache) == kCVReturnSuccess, let cache else {
+            return nil
+        }
+        self.kernel = kernel
+        self.faults = faults
+        self.cache = cache
+    }
+
+    /// A region's START took entry `e`: its rect, no frame yet.
+    func begin(_ e: Int, x: Int, y: Int, width: Int, height: Int) {
+        entries[e] = Entry(x: x, y: y, width: width, height: height)
+    }
+
+    /// Entry `e`'s region decoded `image`: wrap its planes (each its own size, chroma half the
+    /// luma's) and keep it, the frame it replaces let go. False (the entry unchanged): not a
+    /// two-plane '420v' buffer, or the planes didn't wrap.
+    func store(_ image: CVPixelBuffer, in e: Int) -> Bool {
+        guard e > 0, e < entries.count,
+              CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+              CVPixelBufferGetPlaneCount(image) == 2 else {
+            framesRefused += 1
+            return false
+        }
+        var lumaRef: CVMetalTexture?
+        var chromaRef: CVMetalTexture?
+        guard !faults.contains(.texture),
+              CVMetalTextureCacheCreateTextureFromImage(nil, cache, image, nil, .r8Unorm,
+                                                        CVPixelBufferGetWidthOfPlane(image, 0),
+                                                        CVPixelBufferGetHeightOfPlane(image, 0), 0,
+                                                        &lumaRef) == kCVReturnSuccess,
+              CVMetalTextureCacheCreateTextureFromImage(nil, cache, image, nil, .rg8Unorm,
+                                                        CVPixelBufferGetWidthOfPlane(image, 1),
+                                                        CVPixelBufferGetHeightOfPlane(image, 1), 1,
+                                                        &chromaRef) == kCVReturnSuccess,
+              let lumaRef, let chromaRef,
+              let luma = CVMetalTextureGetTexture(lumaRef), let chroma = CVMetalTextureGetTexture(chromaRef) else {
+            framesRefused += 1
+            return false
+        }
+        entries[e].image = image
+        entries[e].lumaRef = lumaRef
+        entries[e].chromaRef = chromaRef
+        entries[e].luma = luma
+        entries[e].chroma = chroma
+        entries[e].codedWidth = CVPixelBufferGetWidth(image)
+        entries[e].codedHeight = CVPixelBufferGetHeight(image)
+        entries[e].bt601 = NativeYUVConverter.isBT601(image)
+        framesStored += 1
+        framesSinceFlush += 1
+        if framesSinceFlush >= Self.cacheFlushInterval {
+            framesSinceFlush = 0
+            CVMetalTextureCacheFlush(cache, 0)
+        }
+        return true
+    }
+
+    /// Lets entry `e`'s frame go (nothing shows it).
+    func release(_ e: Int) {
+        entries[e] = Entry()
+    }
+
+    func releaseAll() {
+        for e in 0..<entries.count { entries[e] = Entry() }
+    }
+
+    /// Entry `e`'s frame as BGRA at its region's size, on the CPU (vImage: the '420v' converted at
+    /// its coded size, chroma repeated over its 2×2 as `NativeYUVConverter`'s, then scaled to the
+    /// region), for each tile `wants` names copied into `overlay` (canvas-sized, the grid's
+    /// layout). For the rare times the CPU overlay must hold what the GPU composite showed: an
+    /// in-session resize's seed, and the fallback to the CPU composite. Allocates; false when the
+    /// entry has no frame or vImage refused it (the tiles keep what the overlay held).
+    func materialize(_ e: Int, into overlay: UnsafeMutableRawBufferPointer, grid: TileGrid,
+                     wants: (Int) -> Bool) -> Bool {
+        let entry = entries[e]
+        guard let image = entry.image, entry.width > 0, entry.height > 0,
+              let converter = NativeYUVConverter(width: entry.codedWidth, height: entry.codedHeight,
+                                                 conversion: .vImage),
+              converter.convert(image) == .vImage else { return false }
+        let (w, h) = (entry.width, entry.height)
+        var scaled = converter.output
+        var owned: UnsafeMutableRawBufferPointer?
+        defer { owned?.deallocate() }
+        if entry.codedWidth != w || entry.codedHeight != h {
+            let dst = UnsafeMutableRawBufferPointer.allocate(byteCount: w * h * 4, alignment: 64)
+            owned = dst
+            var src = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: converter.output.baseAddress!),
+                                    height: vImagePixelCount(entry.codedHeight),
+                                    width: vImagePixelCount(entry.codedWidth), rowBytes: entry.codedWidth * 4)
+            var out = vImage_Buffer(data: dst.baseAddress!, height: vImagePixelCount(h),
+                                    width: vImagePixelCount(w), rowBytes: w * 4)
+            guard vImageScale_ARGB8888(&src, &out, nil, vImage_Flags(kvImageNoFlags)) == kvImageNoError else {
+                return false
+            }
+            scaled = UnsafeRawBufferPointer(dst)
+        }
+        for t in 0..<grid.count where wants(t) {
+            let (tx, ty, tw, th) = grid.rect(of: t)
+            let x0 = max(tx, entry.x), y0 = max(ty, entry.y)
+            let x1 = min(tx + tw, entry.x + w), y1 = min(ty + th, entry.y + h)
+            guard x1 > x0, y1 > y0 else { continue }
+            for row in y0..<y1 {
+                overlay.baseAddress!.advanced(by: (row * grid.width + x0) * 4)
+                    .copyMemory(from: scaled.baseAddress!.advanced(by: ((row - entry.y) * w + x0 - entry.x) * 4),
+                                byteCount: (x1 - x0) * 4)
+            }
+        }
+        return true
+    }
+}

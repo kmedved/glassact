@@ -2,6 +2,7 @@ public import IOSurface
 import CoreGraphics
 import Dispatch
 import GlassActSync
+import Metal
 
 /// §5 present path, blit half: two IOSurfaces as a flip pool. Each call
 /// blits the union of the last TWO drains' dirty tiles (buffer age: the
@@ -20,6 +21,14 @@ import GlassActSync
 /// caller flips `layer.contents` on main when a blit completes and starts
 /// the next one no sooner than the next display tick, so a surface is never
 /// written while it is the displayed one.
+///
+/// The zero-copy GPU composite (§5, darko-display Wave 10C-2, with an engine
+/// made with `gpuComposite`): three surfaces as a ring (`gpuComposite`), the
+/// union of the last three drains; tiles showing a native frame are written by
+/// one Metal pass (`MetalCompositeKernel`), the rest copied as before, and
+/// `present(from:landed:)` hands the frame over when the pass completes instead
+/// of waiting on the apply queue. One pass at a time; a surface is written
+/// only when it's neither the one shown nor the one before it, nor in a pass.
 public final class SurfacePresenter: @unchecked Sendable {
     /// A finished blit: the surface to flip to, and the capture timestamps
     /// of the records it newly shows (glass-to-glass telemetry).
@@ -27,13 +36,33 @@ public final class SurfacePresenter: @unchecked Sendable {
         public let surface: IOSurface
         public let captureTimestampsUS: [UInt64]
         /// How long the copy took, and when it finished (uptime µs) — the
-        /// session log's blit cost and blit→flip delay.
+        /// session log's blit cost and blit→flip delay. For a GPU composite:
+        /// the apply queue's part (copies and encoding), and the pass's end.
         public let blitUS: UInt64
         public let completedUptimeUS: UInt64
+        /// The GPU composite's own time (its pass's start to end, µs); 0 for a CPU composite.
+        public let gpuUS: UInt64
+
+        init(surface: IOSurface, captureTimestampsUS: [UInt64], blitUS: UInt64, completedUptimeUS: UInt64,
+             gpuUS: UInt64 = 0) {
+            self.surface = surface
+            self.captureTimestampsUS = captureTimestampsUS
+            self.blitUS = blitUS
+            self.completedUptimeUS = completedUptimeUS
+            self.gpuUS = gpuUS
+        }
     }
+
+    /// The composite's per-tile sources (`ViewerEngine.withCompositeSources`): the canvas, the
+    /// CPU overlay, or (1…) a GPU entry.
+    static let fromCanvas = -1
+    static let fromOverlay = 0
 
     @inline(__always)
     public static func uptimeUS() -> UInt64 { DispatchTime.now().uptimeNanoseconds / 1000 }
+
+    /// Loads the GPU composite's kernel now, waiting for it (the bench): whether it runs here.
+    public static func loadGPUComposite() -> Bool { MetalCompositeKernel.loadNow() != nil }
 
     public let grid: TileGrid
     private let surfaces: [IOSurface]
@@ -49,6 +78,63 @@ public final class SurfacePresenter: @unchecked Sendable {
 
     /// Whether this presenter took `PreparedSurfaces` instead of making its own (Wave 8.3).
     public let reusedPreparedSurfaces: Bool
+
+    /// Three surfaces and a GPU composite that doesn't wait (`present(from:landed:)`; Wave 10C-2).
+    public let composesOnGPU: Bool
+    /// The ring (an engine with `gpuCompositeRequested`, or `composesOnGPU`): `surfaces.count`
+    /// surfaces in turn, each with the drain it was last written from — writing one covers this
+    /// drain and the others' (the drains since it was last written: buffer age).
+    private var surfaceDrains: [[Int]]
+    private var drainScratch: [Int] = []
+    private var ringPrimed: [Bool]
+    private var ringNext = 0
+    /// GPU tiles this present (entry << 24 | tile), and how many each entry has.
+    private var gpuTiles = ContiguousArray<UInt32>()
+    private var entryCounts = ContiguousArray<Int>(repeating: 0, count: VideoGPUSources.capacity)
+    private var entryOffsets = ContiguousArray<Int>(repeating: 0, count: VideoGPUSources.capacity)
+    /// The Metal side, made at the first present with GPU tiles.
+    private struct GPUState {
+        let kernel: MetalCompositeKernel
+        /// Each surface as a texture, made once.
+        let targets: [any MTLTexture]
+        /// The tile list, grouped by entry.
+        let tiles: any MTLBuffer
+    }
+    private var gpu: GPUState?
+    /// A pass is running (set on the apply queue at commit, cleared by its completion).
+    private let inFlight = Atomic<Bool>(false)
+    /// A pass reported an error; the next present falls back (once).
+    private let gpuFailed = Atomic<Bool>(false)
+    private var failureHandled = false
+    /// The running pass's frame, handed over by its completion.
+    private struct Pending {
+        var surface: IOSurface?
+        var captureTimestampsUS: [UInt64] = []
+        var blitUS: UInt64 = 0
+        var landed: (@Sendable (Frame?) -> Void)?
+    }
+    private var pending = Pending()
+    /// The frames the last pass sampled, kept until a later present (so VideoToolbox doesn't
+    /// decode into a buffer the GPU still reads).
+    private var passFrames = ContiguousArray<VideoGPUSources.Entry>(repeating: .init(), count: VideoGPUSources.capacity)
+    private var passHoldsFrames = false
+    private var completion: (@Sendable (any MTLCommandBuffer) -> Void)?
+    /// Steps of the GPU composite made to fail (tests).
+    var gpuFaults: GPUCompositeFaults = []
+
+    /// What the ring's presents did (engine queue; tests, the bench).
+    public struct CompositeStats: Sendable, Equatable {
+        public var cpuPresents = 0
+        public var gpuPresents = 0
+        /// Bytes the CPU copied into surfaces, and tiles the GPU wrote: all presents, and the last.
+        public var cpuCopyBytes = 0
+        public var gpuTiles = 0
+        public var lastCPUCopyBytes = 0
+        public var lastGPUTiles = 0
+        /// Times the GPU composite gave up (at most once a session).
+        public var fallbacks = 0
+    }
+    public private(set) var compositeStats = CompositeStats()
 
     /// Wave 8.3 fast cold connect (§5, §4.10): the flip pair made ahead, during the handshake,
     /// for the grid the session expects, so the presenter the session window makes needn't
@@ -81,18 +167,31 @@ public final class SurfacePresenter: @unchecked Sendable {
     /// Main thread or any: construction only. Everything else: engine queue.
     /// `reusing`: surfaces made ahead (Wave 8.3), taken when they're for this grid; otherwise
     /// (nil, or another size) the presenter makes its own, as it always did.
-    public init(grid: TileGrid, reusing prepared: PreparedSurfaces? = nil) {
+    /// `gpuComposite` (Wave 10C-2; `ViewerEngine.gpuCompositeRequested`): three surfaces, and
+    /// `present(from:landed:)` doesn't wait for the GPU.
+    public init(grid: TileGrid, reusing prepared: PreparedSurfaces? = nil, gpuComposite: Bool = false) {
         self.grid = grid
+        let count = gpuComposite ? 3 : 2
         if let prepared, prepared.matches(grid) {
-            surfaces = prepared.surfaces
+            surfaces = prepared.surfaces + (prepared.surfaces.count..<count).map { _ in Self.makeSurface(grid) }
             reusedPreparedSurfaces = true
         } else {
-            surfaces = (0..<2).map { _ in Self.makeSurface(grid) }
+            surfaces = (0..<count).map { _ in Self.makeSurface(grid) }
             reusedPreparedSurfaces = false
         }
+        composesOnGPU = gpuComposite
         unionMark = [Bool](repeating: false, count: grid.count)
         currentDirty.reserveCapacity(grid.count)
         previousDirty.reserveCapacity(grid.count)
+        surfaceDrains = (0..<count).map { _ in
+            var d = [Int]()
+            d.reserveCapacity(grid.count)
+            return d
+        }
+        drainScratch.reserveCapacity(grid.count)
+        ringPrimed = [Bool](repeating: false, count: count)
+        gpuTiles.reserveCapacity(grid.count)
+        completion = { [weak self] commands in self?.passCompleted(commands) }
     }
 
     static func makeSurface(_ grid: TileGrid) -> IOSurface {
@@ -127,8 +226,42 @@ public final class SurfacePresenter: @unchecked Sendable {
     /// Engine queue. Nil when there is nothing new to show — or when the
     /// engine's canvas no longer matches this presenter's grid (§4.10: during
     /// an in-session resize the canvas is reallocated one beat before the
-    /// view adopts a new presenter).
+    /// view adopts a new presenter). A GPU composite is waited for here
+    /// (`present(from:landed:)` doesn't).
     public func blit(from engine: ViewerEngine) -> Frame? {
+        guard usesRing(engine) else { return legacyBlit(from: engine) }
+        if case let .frame(frame) = compose(from: engine, landed: nil) { return frame }
+        return nil
+    }
+
+    /// Engine queue: `blit`, without waiting for a GPU composite (Wave 10C-2). False: nothing to
+    /// present, and `landed` isn't called. True: `landed` gets the frame — here, before this
+    /// returns, for a CPU composite; on Metal's completion thread once a GPU composite's pass
+    /// finishes (nil if the GPU failed it: the next present composites on the CPU, everything
+    /// repainted). Start no other present before `landed` (another returns false meanwhile).
+    public func present(from engine: ViewerEngine, landed: @escaping @Sendable (Frame?) -> Void) -> Bool {
+        guard usesRing(engine) else {
+            guard let frame = legacyBlit(from: engine) else { return false }
+            landed(frame)
+            return true
+        }
+        switch compose(from: engine, landed: landed) {
+        case .nothing: return false
+        case let .frame(frame):
+            landed(frame)
+            return true
+        case .pending: return true
+        }
+    }
+
+    /// The ring's path: a GPU-composite presenter, or any presenter of an engine that may hold
+    /// native frames. Otherwise the two-surface blit, exactly as before Wave 10C-2.
+    private func usesRing(_ engine: ViewerEngine) -> Bool {
+        composesOnGPU || engine.gpuCompositeRequested
+    }
+
+    /// The two-surface blit (no GPU composite anywhere): as it was.
+    private func legacyBlit(from engine: ViewerEngine) -> Frame? {
         guard let eg = engine.grid, eg.width == grid.width, eg.height == grid.height else { return nil }
         engine.drainDirtyTiles(into: &currentDirty)
         engine.drainAppliedCaptureTimestamps(into: &captureTimestamps)
@@ -215,5 +348,288 @@ public final class SurfacePresenter: @unchecked Sendable {
                           blitUS: doneUS - startUS, completedUptimeUS: doneUS)
         captureTimestamps.removeAll(keepingCapacity: true)
         return frame
+    }
+
+    // MARK: - The ring and the GPU composite (Wave 10C-2)
+
+    private enum Outcome {
+        case nothing
+        case frame(Frame)
+        case pending
+    }
+
+    /// One present on the ring: drain, mark the union, copy the canvas and CPU-overlay tiles
+    /// (span-coalesced as `legacyBlit`'s), list the native-frame tiles, and if there are any,
+    /// write them in one Metal pass — waited for here without `landed`, else handed over by
+    /// the pass's completion.
+    private func compose(from engine: ViewerEngine, landed: (@Sendable (Frame?) -> Void)?) -> Outcome {
+        guard let eg = engine.grid, eg.width == grid.width, eg.height == grid.height,
+              !inFlight.load(ordering: .sequentiallyConsistent) else { return .nothing }
+        if passHoldsFrames {
+            for e in 0..<passFrames.count { passFrames[e] = .init() }
+            passHoldsFrames = false
+        }
+        if gpuFailed.load(ordering: .sequentiallyConsistent), !failureHandled {
+            // The last pass failed (its frame wasn't shown): the CPU composite from here on,
+            // every surface repainted in full.
+            failureHandled = true
+            fallBack(engine, reason: "gpu_error")
+        }
+        engine.drainDirtyTiles(into: &drainScratch)
+        engine.drainAppliedCaptureTimestamps(into: &captureTimestamps)
+        let next = ringNext
+        let fullBlit = !ringPrimed[next]
+        var any = fullBlit || !drainScratch.isEmpty
+        if !any {
+            for s in 0..<surfaceDrains.count where s != next && !surfaceDrains[s].isEmpty {
+                any = true
+                break
+            }
+        }
+        guard any else { return .nothing }
+        let startUS = Self.uptimeUS()
+        let surface = surfaces[next]
+        gpuTiles.removeAll(keepingCapacity: true)
+        for e in 0..<entryCounts.count { entryCounts[e] = 0 }
+        var copied = 0
+        surface.lock(options: [], seed: nil)
+        let sources: VideoGPUSources? = engine.withCompositeSources { canvas, overlay, gpuSources, source in
+            copied = copyTiles(into: surface, full: fullBlit, next: next, canvas: canvas, overlay: overlay,
+                               source: source)
+            return gpuSources
+        } ?? nil
+        surface.unlock(options: [], seed: nil)
+        compositeStats.lastCPUCopyBytes = copied
+        compositeStats.cpuCopyBytes += copied
+        compositeStats.lastGPUTiles = gpuTiles.count
+        if gpuTiles.isEmpty || sources == nil {
+            compositeStats.cpuPresents += 1
+            advance(next)
+            let doneUS = Self.uptimeUS()
+            return .frame(Frame(surface: surface, captureTimestampsUS: takeTimestamps(),
+                                blitUS: doneUS - startUS, completedUptimeUS: doneUS))
+        }
+        let gpu = sources.flatMap { gpuState($0.kernel) }
+        guard let sources, let gpu, let commands = gpu.kernel.queue.makeCommandBuffer(),
+              let encoder = commands.makeComputeCommandEncoder() else {
+            // The GPU half can't run: what it would have drawn goes to the CPU overlay, and this
+            // present starts again on the CPU, every surface repainted. (Recursion ends: the
+            // engine has no native frames after this.)
+            fallBack(engine, reason: gpu == nil ? "surface_texture" : "command_buffer")
+            return compose(from: engine, landed: landed)
+        }
+        encode(encoder, gpu: gpu, sources: sources, target: gpu.targets[next])
+        encoder.endEncoding()
+        compositeStats.gpuPresents += 1
+        compositeStats.gpuTiles += gpuTiles.count
+        advance(next)
+        let blitUS = Self.uptimeUS() - startUS
+        guard let landed else {
+            commands.commit()
+            commands.waitUntilCompleted()
+            guard commands.status == .completed, !gpuFaults.contains(.gpu) else {
+                gpuFailed.store(true, ordering: .sequentiallyConsistent)
+                owesBlit.store(true, ordering: .relaxed)
+                return .nothing
+            }
+            return .frame(Frame(surface: surface, captureTimestampsUS: takeTimestamps(), blitUS: blitUS,
+                                completedUptimeUS: Self.uptimeUS(), gpuUS: Self.gpuUS(commands)))
+        }
+        pending = Pending(surface: surface, captureTimestampsUS: takeTimestamps(), blitUS: blitUS, landed: landed)
+        inFlight.store(true, ordering: .sequentiallyConsistent)
+        if let completion { commands.addCompletedHandler(completion) }
+        commands.commit()
+        return .pending
+    }
+
+    /// The canvas and CPU-overlay tiles of this present's union (all of them for a surface never
+    /// filled) copied into `surface` (locked), span by span as `legacyBlit` copies; native-frame
+    /// tiles listed in `gpuTiles` instead. Returns the bytes copied.
+    private func copyTiles(into surface: IOSurface, full: Bool, next: Int, canvas: UnsafeRawBufferPointer,
+                           overlay: UnsafeRawBufferPointer?, source: (Int) -> Int) -> Int {
+        let dstBase = surface.baseAddress
+        let dstBytesPerRow = surface.bytesPerRow
+        let grid = self.grid
+        let canvasBase = canvas.baseAddress!
+        let overlayBase = overlay?.baseAddress
+        let srcBytesPerRow = grid.width * 4
+        var copied = 0
+        // Tiles `first...last` of one tile row, all from source `code`: a GPU entry's go on the
+        // list; the canvas's or the overlay's are copied, one copy a pixel row across them all.
+        func span(_ first: Int, _ last: Int, _ code: Int) {
+            if code > 0 {
+                for t in first...last { gpuTiles.append(UInt32(code) << 24 | UInt32(t)) }
+                entryCounts[code] += last - first + 1
+                return
+            }
+            let src = code == Self.fromOverlay ? overlayBase ?? canvasBase : canvasBase
+            let (x, y, _, th) = grid.rect(of: first)
+            let (lastX, _, lastW, _) = grid.rect(of: last)
+            let bytes = (lastX + lastW - x) * 4
+            var dst = dstBase.advanced(by: y * dstBytesPerRow + x * 4)
+            var from = src.advanced(by: y * srcBytesPerRow + x * 4)
+            copied += bytes * th
+            if bytes == srcBytesPerRow && dstBytesPerRow == srcBytesPerRow {
+                dst.copyMemory(from: from, byteCount: bytes * th)
+                return
+            }
+            for _ in 0..<th {
+                dst.copyMemory(from: from, byteCount: bytes)
+                dst += dstBytesPerRow
+                from += srcBytesPerRow
+            }
+        }
+        if full {
+            for row in 0..<grid.rows {
+                let end = (row + 1) * grid.cols
+                var first = row * grid.cols
+                var code = source(first)
+                for index in (first + 1)..<end {
+                    let c = source(index)
+                    guard c != code else { continue }
+                    span(first, index - 1, code)
+                    first = index
+                    code = c
+                }
+                span(first, end - 1, code)
+            }
+            return copied
+        }
+        for index in drainScratch { unionMark[index] = true }
+        for s in 0..<surfaceDrains.count where s != next {
+            for index in surfaceDrains[s] { unionMark[index] = true }
+        }
+        // The run of marked tiles around `index` on its row from the same source, as one span;
+        // clearing their marks means each tile is visited once, whichever list names it first.
+        func run(at index: Int) {
+            guard unionMark[index] else { return }
+            let code = source(index)
+            let rowStart = index - index % grid.cols, rowEnd = rowStart + grid.cols
+            var first = index, last = index
+            while first > rowStart, unionMark[first - 1], source(first - 1) == code { first -= 1 }
+            while last + 1 < rowEnd, unionMark[last + 1], source(last + 1) == code { last += 1 }
+            for i in first...last { unionMark[i] = false }
+            span(first, last, code)
+        }
+        for index in drainScratch { run(at: index) }
+        for s in 0..<surfaceDrains.count where s != next {
+            for index in surfaceDrains[s] { run(at: index) }
+        }
+        return copied
+    }
+
+    /// The pass: the tile list grouped by entry, then a dispatch an entry (its planes, its rect
+    /// and matrix; a threadgroup grid of 64×64 a tile, z its tiles). The entries' frames are
+    /// kept (`passFrames`) until a later present.
+    private func encode(_ encoder: any MTLComputeCommandEncoder, gpu: GPUState, sources: VideoGPUSources,
+                        target: any MTLTexture) {
+        var offset = 0
+        for e in 0..<entryCounts.count {
+            entryOffsets[e] = offset
+            offset += entryCounts[e]
+        }
+        let list = gpu.tiles.contents().bindMemory(to: UInt32.self, capacity: max(1, grid.count))
+        for packed in gpuTiles {
+            let e = Int(packed >> 24)
+            list[entryOffsets[e]] = packed & 0xFF_FFFF
+            entryOffsets[e] += 1
+        }
+        encoder.setComputePipelineState(gpu.kernel.pipeline)
+        encoder.setTexture(target, index: 2)
+        encoder.setBuffer(gpu.tiles, offset: 0, index: 0)
+        let side = gpu.kernel.groupSide
+        var first = 0
+        for e in 1..<entryCounts.count where entryCounts[e] > 0 {
+            let count = entryCounts[e]
+            defer { first += count }
+            passFrames[e] = sources.entries[e]
+            passHoldsFrames = true
+            let entry = sources.entries[e]
+            guard entry.hasFrame, entry.width > 0, entry.height > 0 else { continue }
+            let m = MetalCompositeKernel.matrix(bt601: entry.bt601)
+            var params = MetalCompositeKernel.Params(
+                originX: Int32(entry.x), originY: Int32(entry.y),
+                invWidth: 1 / Float(entry.width), invHeight: 1 / Float(entry.height),
+                crR: m.crR, cbG: m.cbG, crG: m.crG, cbB: m.cbB,
+                offset: UInt32(first + entryCounts[0]), cols: UInt32(grid.cols),
+                canvasWidth: UInt32(grid.width), canvasHeight: UInt32(grid.height))
+            encoder.setTexture(entry.luma, index: 0)
+            encoder.setTexture(entry.chroma, index: 1)
+            encoder.setBytes(&params, length: MemoryLayout<MetalCompositeKernel.Params>.stride, index: 1)
+            encoder.dispatchThreadgroups(MTLSize(width: TileGrid.tileSize / side, height: TileGrid.tileSize / side,
+                                                 depth: count),
+                                         threadsPerThreadgroup: MTLSize(width: side, height: side, depth: 1))
+        }
+    }
+
+    /// The Metal side for `kernel`, made once (nil: a surface wouldn't wrap as a texture).
+    private func gpuState(_ kernel: MetalCompositeKernel) -> GPUState? {
+        if let gpu, gpu.kernel === kernel { return gpu }
+        guard !gpuFaults.contains(.surfaceTexture) else { return nil }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: grid.width,
+                                                            height: grid.height, mipmapped: false)
+        desc.usage = [.shaderWrite]
+        desc.storageMode = .shared
+        var targets: [any MTLTexture] = []
+        for surface in surfaces {
+            guard let texture = kernel.device.makeTexture(descriptor: desc, iosurface: surface, plane: 0) else { return nil }
+            targets.append(texture)
+        }
+        guard let tiles = kernel.device.makeBuffer(length: max(4, grid.count * 4), options: .storageModeShared) else {
+            return nil
+        }
+        let made = GPUState(kernel: kernel, targets: targets, tiles: tiles)
+        gpu = made
+        return made
+    }
+
+    /// The GPU composite gives up for the session: the engine puts what it showed in the CPU
+    /// overlay; every surface is repainted in full on the CPU.
+    private func fallBack(_ engine: ViewerEngine, reason: String) {
+        engine.endGPUComposite(reason: reason)
+        for s in 0..<ringPrimed.count { ringPrimed[s] = false }
+        compositeStats.fallbacks += 1
+        owesBlit.store(true, ordering: .relaxed)
+    }
+
+    /// Surface `next` was written: it keeps this drain, the ring moves on, and whether the next
+    /// surface still owes a present (never filled, or drains it hasn't seen).
+    private func advance(_ next: Int) {
+        ringPrimed[next] = true
+        swap(&surfaceDrains[next], &drainScratch)
+        ringNext = (next + 1) % surfaces.count
+        var owes = !ringPrimed[ringNext]
+        for s in 0..<surfaceDrains.count where !owes && s != ringNext && !surfaceDrains[s].isEmpty { owes = true }
+        owesBlit.store(owes, ordering: .relaxed)
+    }
+
+    /// This present's capture timestamps for its frame (an empty one shares nothing, so the
+    /// presenter's array stays its own).
+    private func takeTimestamps() -> [UInt64] {
+        guard !captureTimestamps.isEmpty else { return [] }
+        let taken = captureTimestamps
+        captureTimestamps.removeAll(keepingCapacity: true)
+        return taken
+    }
+
+    private static func gpuUS(_ commands: any MTLCommandBuffer) -> UInt64 {
+        UInt64(max(0, commands.gpuEndTime - commands.gpuStartTime) * 1_000_000)
+    }
+
+    /// Metal's completion thread: the frame to its caller (nil when the pass failed; the next
+    /// present falls back), the presenter free for the next.
+    private func passCompleted(_ commands: any MTLCommandBuffer) {
+        let ok = commands.status == .completed && !gpuFaults.contains(.gpu)
+        let done = pending
+        var frame: Frame?
+        if ok, let surface = done.surface {
+            frame = Frame(surface: surface, captureTimestampsUS: done.captureTimestampsUS, blitUS: done.blitUS,
+                          completedUptimeUS: Self.uptimeUS(), gpuUS: Self.gpuUS(commands))
+        } else {
+            gpuFailed.store(true, ordering: .sequentiallyConsistent)
+            owesBlit.store(true, ordering: .relaxed)
+        }
+        inFlight.store(false, ordering: .sequentiallyConsistent)
+        done.landed?(frame)
     }
 }

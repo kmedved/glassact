@@ -279,6 +279,32 @@ public final class ViewerEngine: @unchecked Sendable {
     private var overlay: UnsafeMutableRawBufferPointer?
     private var overlaySeq = ContiguousArray<UInt32>()
     private var overlayOn = ContiguousArray<Bool>()
+    // The zero-copy GPU composite (§5 "Zero-copy GPU composite", darko-display Wave 10C-2): a
+    // native region's frames stay in `gpuSources` as decoded, and a tile that shows one names its
+    // entry here instead of holding pixels in `overlay` (0: the overlay's pixels, as ever). Empty
+    // unless `gpuCompositeRequested`.
+    private var tileSource = ContiguousArray<UInt8>()
+    private var gpuSources: VideoGPUSources?
+    /// Asked for when the engine was made (`RuntimeToggle.viewerZeroCopyGPUComposite`): a
+    /// presenter for this engine composites its native frames on the GPU (any thread).
+    public let gpuCompositeRequested: Bool
+    /// Where the GPU composite stands (engine queue).
+    public enum GPUCompositeState: Sendable, Equatable {
+        /// Not asked for.
+        case off
+        /// Asked for, its kernel not loaded yet: regions start as BGRA meanwhile.
+        case pending
+        /// Native regions' frames composite on the GPU.
+        case active
+        /// Given up for the session (the reason: `no_device`, `kernel`, `texture_cache`,
+        /// `texture`, `surface_texture`, `gpu_error`): the CPU composite from then on.
+        case failed(String)
+    }
+    public private(set) var gpuCompositeState: GPUCompositeState = .off
+    /// Engine queue: the GPU composite gave up mid-session (once; its reason, as `failed`'s).
+    public var onGPUCompositeFallback: ((String) -> Void)?
+    /// Steps of the GPU composite made to fail (tests), from the next START.
+    var gpuFaults: GPUCompositeFaults = []
     private var decodeScratch: UnsafeMutableRawBufferPointer
     private var scrollWrites: ContiguousArray<Bool> = [] // SCROLL op: per-tile "this op writes it"
     private var scrollSkipped = ContiguousArray<UInt16>() // SCROLL_ACK report, capacity = tile count
@@ -412,23 +438,36 @@ public final class ViewerEngine: @unchecked Sendable {
     public convenience init(transport: any GlassActTransport,
                             videoDecoderFactory: (() -> any VideoRegionDecoder)? = nil,
                             supportedVideoCodecs: [UInt8] = [VideoCodec.hevc],
-                            advertiseCursor: Bool = true, extraVideoCaps: UInt32 = 0) {
+                            advertiseCursor: Bool = true, extraVideoCaps: UInt32 = 0, gpuComposite: Bool = false) {
         let caps = supportedVideoCodecs.reduce(extraVideoCaps) { $0 | WireCaps.bit(forVideoCodec: $1) }
         self.init(transport: transport, videoCaps: videoDecoderFactory == nil ? 0 : caps,
-                  decoders: videoDecoderFactory.map { f in { _ in f() } }, advertiseCursor: advertiseCursor)
+                  decoders: videoDecoderFactory.map { f in { _ in f() } }, advertiseCursor: advertiseCursor,
+                  gpuComposite: gpuComposite)
     }
 
-    /// A decoder a codec, and the caps `videoDecoders` offers (nil: no video).
+    /// A decoder a codec, and the caps `videoDecoders` offers (nil: no video). `gpuComposite`: the
+    /// zero-copy GPU composite (Wave 10C-2, `RuntimeToggle.viewerZeroCopyGPUComposite`).
     public convenience init(transport: any GlassActTransport, videoDecoders: ViewerVideoDecoders?,
-                            advertiseCursor: Bool = true) {
+                            advertiseCursor: Bool = true, gpuComposite: Bool = false) {
         self.init(transport: transport, videoCaps: videoDecoders?.caps ?? 0,
-                  decoders: videoDecoders.map { d in { d.decoder(forCodec: $0) } }, advertiseCursor: advertiseCursor)
+                  decoders: videoDecoders.map { d in { d.decoder(forCodec: $0) } }, advertiseCursor: advertiseCursor,
+                  gpuComposite: gpuComposite)
     }
 
     private init(transport: any GlassActTransport, videoCaps: UInt32,
-                 decoders: ((UInt8) -> (any VideoRegionDecoder)?)?, advertiseCursor: Bool) {
+                 decoders: ((UInt8) -> (any VideoRegionDecoder)?)?, advertiseCursor: Bool, gpuComposite: Bool) {
         self.transport = transport
         self.advertiseCursor = advertiseCursor
+        gpuCompositeRequested = gpuComposite
+        if gpuComposite {
+            // The kernel compiles off the engine's queue; until it's loaded, regions start as BGRA.
+            if MetalYUVKernel.hasUnifiedMemoryDevice {
+                gpuCompositeState = .pending
+                MetalCompositeKernel.prepare()
+            } else {
+                gpuCompositeState = .failed("no_device")
+            }
+        }
         self.video = VideoRegionTable(decoders: decoders)
         self.videoCaps = decoders == nil ? 0 : videoCaps
         let tiles = DirtyTiles()
@@ -753,14 +792,128 @@ public final class ViewerEngine: @unchecked Sendable {
         // decoder (hardware AV1, say) the person never opted into. AV1 under
         // either AV1 bit (§3.8): the decoders pick VideoToolbox's or Glass
         // Act's by what they offered.
-        guard let grid, videoCaps & WireCaps.viewerBits(forVideoCodec: codec, glassActAV1: true) != 0,
-              video.start(region: region, generation: generation, x: x, y: y, w: w, h: h,
-                          codec: codec, config: config, grid: grid) else {
+        guard let grid, videoCaps & WireCaps.viewerBits(forVideoCodec: codec, glassActAV1: true) != 0 else {
+            stats.videoDropped += 1
+            return
+        }
+        let entry = gpuEntryForStart(x: x, y: y, w: w, h: h, codec: codec, grid: grid)
+        guard video.start(region: region, generation: generation, x: x, y: y, w: w, h: h,
+                          codec: codec, config: config, grid: grid, nativeEntry: entry) else {
             stats.videoDropped += 1
             return
         }
         stats.videoStarts += 1
         onVideoCodecChanged?(codec)
+    }
+
+    // MARK: - Zero-copy GPU composite (§5, darko-display Wave 10C-2)
+
+    /// The sources, made at the first START that finds the kernel loaded (nil: not asked for,
+    /// still loading, or given up).
+    private func gpuSourcesForStart() -> VideoGPUSources? {
+        switch gpuCompositeState {
+        case .active: return gpuSources
+        case .off, .failed: return nil
+        case .pending: break
+        }
+        let kernel: MetalCompositeKernel
+        if !gpuFaults.isDisjoint(with: [.noDevice, .pipeline]) {
+            // The process's kernel is made once; a test's broken one is its own.
+            guard let broken = MetalCompositeKernel(faults: gpuFaults) else {
+                gpuCompositeState = .failed(gpuFaults.contains(.noDevice) ? "no_device" : "kernel")
+                return nil
+            }
+            kernel = broken
+        } else {
+            switch MetalCompositeKernel.availability {
+            case .pending: return nil
+            case .unavailable:
+                gpuCompositeState = .failed("kernel")
+                return nil
+            case let .ready(k): kernel = k
+            }
+        }
+        guard let sources = VideoGPUSources(kernel: kernel, faults: gpuFaults) else {
+            gpuCompositeState = .failed("texture_cache")
+            return nil
+        }
+        gpuSources = sources
+        gpuCompositeState = .active
+        return sources
+    }
+
+    /// The entry a region's native frames take, or 0 (BGRA): an HEVC region, tile-aligned (each
+    /// tile wholly in it or out of it, so a tile shows one frame), while the composite is active,
+    /// given a free entry — one no live region uses and no tile shows. Its old frame goes.
+    private func gpuEntryForStart(x: Int, y: Int, w: Int, h: Int, codec: UInt8, grid: TileGrid) -> Int {
+        guard gpuCompositeRequested, codec == VideoCodec.hevc, Self.isTileAligned(x: x, y: y, w: w, h: h, grid: grid),
+              let sources = gpuSourcesForStart() else { return 0 }
+        var shown: UInt32 = 0
+        for t in 0..<tileSource.count where tileSource[t] != 0 && overlayShows(t) { shown |= 1 << UInt32(tileSource[t]) }
+        for e in 1..<VideoGPUSources.capacity where shown & (1 << UInt32(e)) == 0 && !video.usesEntry(e) {
+            sources.begin(e, x: x, y: y, width: w, height: h)
+            return e
+        }
+        return 0
+    }
+
+    /// Each tile of the grid wholly inside the rect or wholly outside it.
+    static func isTileAligned(x: Int, y: Int, w: Int, h: Int, grid: TileGrid) -> Bool {
+        let ts = TileGrid.tileSize
+        return x % ts == 0 && y % ts == 0 && ((x + w) % ts == 0 || x + w == grid.width)
+            && ((y + h) % ts == 0 || y + h == grid.height)
+    }
+
+    /// Copies what the GPU composite shows into the CPU overlay (vImage, `VideoGPUSources.materialize`)
+    /// for each tile showing a native frame: the overlay then holds the picture, as the CPU
+    /// composite's. Rare (an in-session resize, the fallback); allocates.
+    private func materializeGPUTiles() {
+        guard let sources = gpuSources, let grid, let canvas else { return }
+        if overlay == nil {
+            let o = UnsafeMutableRawBufferPointer.allocate(byteCount: canvas.count, alignment: 16_384)
+            o.baseAddress!.initializeMemory(as: UInt8.self, repeating: 0, count: canvas.count)
+            overlay = o
+        }
+        for e in 1..<VideoGPUSources.capacity where sources.entries[e].hasFrame {
+            _ = sources.materialize(e, into: overlay!, grid: grid) { t in
+                Int(tileSource[t]) == e && overlayShows(t)
+            }
+        }
+    }
+
+    /// Engine queue: the GPU composite gives up for the session (the presenter's pass failed,
+    /// a surface or a frame wouldn't wrap). What it showed goes into the CPU overlay; native
+    /// regions' decoders go back to BGRA (their next frames undecodable until a sync frame);
+    /// those tiles are dirty, so the next present repaints them on the CPU. Once.
+    func endGPUComposite(reason: String) {
+        guard gpuCompositeRequested else { return }
+        if case .failed = gpuCompositeState { return }
+        materializeGPUTiles()
+        for t in 0..<tileSource.count where tileSource[t] != 0 {
+            tileSource[t] = 0
+            dirty.mark(t)
+        }
+        video.endNativeFrames()
+        gpuSources?.releaseAll()
+        gpuSources = nil
+        gpuCompositeState = .failed(reason)
+        onGPUCompositeFallback?(reason)
+    }
+
+    /// The GPU composite's view of a present (engine queue): the canvas, the CPU overlay, the
+    /// retained frames, and per tile where its pixels come from — `SurfacePresenter.fromCanvas`,
+    /// `.fromOverlay`, or the entry (1…) of the native frame it shows. The tile decision is the
+    /// CPU composite's (`overlayOn && newer(overlaySeq, tileSeq)`, INV-8).
+    func withCompositeSources<R>(_ body: (_ canvas: UnsafeRawBufferPointer, _ overlay: UnsafeRawBufferPointer?,
+                                          _ gpu: VideoGPUSources?, _ source: (Int) -> Int) -> R) -> R? {
+        guard let canvas else { return nil }
+        let overlay = self.overlay.map { UnsafeRawBufferPointer($0) }
+        let gpu = gpuSources
+        return body(UnsafeRawBufferPointer(canvas), overlay, gpu) { t in
+            guard overlayShows(t) else { return SurfacePresenter.fromCanvas }
+            if gpu != nil, tileSource[t] != 0 { return Int(tileSource[t]) }
+            return overlay != nil ? SurfacePresenter.fromOverlay : SurfacePresenter.fromCanvas
+        }
     }
 
     private func applyVideoFrame(region: Int, generation: UInt32, stamp: UInt32,
@@ -777,10 +930,16 @@ public final class ViewerEngine: @unchecked Sendable {
             o.baseAddress!.initializeMemory(as: UInt8.self, repeating: 0, count: canvas.count)
             overlay = o
         }
+        let refused = gpuSources?.framesRefused ?? 0
         let result = video.applyFrame(region: region, generation: generation, stamp: stamp,
                                       sync: sync, claims: claims, data: data, nowUS: nowUS,
                                       overlay: overlay!, grid: grid, tileSeq: tileSeq, dirty: &dirty,
-                                      overlaySeq: &overlaySeq, overlayOn: &overlayOn)
+                                      overlaySeq: &overlaySeq, overlayOn: &overlayOn,
+                                      gpu: gpuSources, tileSource: &tileSource)
+        if let gpuSources, gpuSources.framesRefused != refused {
+            // A native frame whose planes didn't wrap: the CPU composite from here on.
+            endGPUComposite(reason: "texture")
+        }
         guard !result.dropped else {
             stats.videoDropped += 1
             return
@@ -854,6 +1013,7 @@ public final class ViewerEngine: @unchecked Sendable {
         tileSeq = ContiguousArray(repeating: 0, count: g.count)
         overlaySeq = ContiguousArray(repeating: 0, count: g.count)
         overlayOn = ContiguousArray(repeating: false, count: g.count)
+        if gpuCompositeRequested { tileSource = ContiguousArray(repeating: 0, count: g.count) }
         dirty.reset(tileCount: g.count)
         reassembler.reset(tileCount: g.count)
         scrollWrites = ContiguousArray(repeating: false, count: g.count)
@@ -875,6 +1035,8 @@ public final class ViewerEngine: @unchecked Sendable {
         // Free everything configure() reallocates (else the pointers leak);
         // the old canvas first seeds the new one.
         let old = canvas, oldGrid = grid
+        materializeGPUTiles() // (the GPU composite's tiles: into the overlay, for the seed)
+        gpuSources?.releaseAll()
         if let old, let oldGrid, let overlay {
             // Seed from what was on screen: video, where it showed. A session
             // that just connected shows mostly the pinned region's video, and

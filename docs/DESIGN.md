@@ -1873,7 +1873,8 @@ the bitmap ACK. That covers records that were:
 - expired in reassembly (250 ms).
 
 **Video** (always an overlay; the canvas never holds video, INV-8):
-- Frames decode into the overlay buffer.
+- Frames decode into the overlay buffer (with the GPU composite, below, a
+  native frame stays as decoded and its tiles name it instead).
 - Claimed tiles set `overlayOn` and `overlaySeq`.
 - A tile shows the overlay iff `overlayOn && newer(overlaySeq, tileSeq)`.
 - STOP and REVEAL bitmaps clear `overlayOn` for tiles whose canvas copy is
@@ -1919,6 +1920,68 @@ the bitmap ACK. That covers records that were:
   - The session log's stats line says which ran (`yuv_path=metal`,
     `vimage`, `bgra` or `mixed`, with each path's frames) and the GPU's
     waits (`yuv_gpu_wait_p50_ms` …).
+- **Zero-copy GPU composite** (darko-display Wave 10C-2; A/B,
+  `RuntimeToggle.viewerZeroCopyGPUComposite`, off by default; read as each
+  session's engine is made, `ViewerEngine(gpuComposite:)`): an HEVC region
+  whose rect is tile-aligned (each tile wholly in it or out of it; the
+  Host's always are) asks its decoder for *native frames*.
+  `VTRegionDecoder` then has VideoToolbox output its own '420v' at the
+  stream's picture size (the format description's clean aperture: no width
+  or height asked, so a reduced stream, Wave 10A, isn't scaled up) and hands
+  each buffer over unconverted. The table keeps the region's latest frame in
+  an entry of `VideoGPUSources` (its planes wrapped as `.r8Unorm` /
+  `.rg8Unorm` textures by a `CVMetalTextureCache` as the frame lands, at
+  each plane's own size) and, for each tile the frame wins by the same stamp
+  gate, records the entry in `tileSource` instead of copying pixels into the
+  overlay; claims, `overlaySeq` and `overlayOn` as for a BGRA frame. Which
+  tiles show video doesn't change (INV-8): `overlayOn && newer(overlaySeq,
+  tileSeq)` at present time; only where their pixels come from does. A
+  region's next frame replaces its entry in place (a tile it lost to a newer
+  record shows the canvas anyway); a new START takes a fresh entry (eight in
+  all), since a stopped or replaced region's tiles keep showing its last
+  frame until their repaint lands, as with the overlay.
+  - **The pass.** The presenter (below) copies canvas and overlay tiles as
+    before and lists the tiles showing native frames, grouped by entry; one
+    compute pass writes them into the surface (an `MTLTexture` over its
+    IOSurface, made once): a thread a pixel, its centre mapped into the
+    region's frame in normalized coordinates, both planes sampled with
+    `filter::linear` and `address::clamp_to_edge` (a reduced stream scales
+    up in the sampler; chroma is interpolated, not repeated over its 2×2),
+    video range, BT.709 or BT.601 as the buffer is tagged (the matrices of
+    `NativeYUVConverter`), clamped. It's committed with a completion
+    handler, which hands the surface to the caller
+    (`SurfacePresenter.present(from:landed:)`): the apply queue doesn't
+    wait, and full-screen video costs no CPU copy and no VideoToolbox
+    conversion or upscale. The previous pass's frames are held until a
+    later present, so VideoToolbox never decodes into a buffer the GPU still
+    reads. Against the CPU composite: within 2 per channel at full scale (Q11
+    against float, chroma interpolated), and within 2 of a reference
+    bilinear upscale for reduced streams (`GPUCompositeTests`).
+  - **What stays on the CPU.** AV1, 4:4:4, 10-bit, '32BGRA', a region not
+    tile-aligned, and a region that started while the kernel was still
+    compiling (it compiles once a process, on a background queue as the
+    engine is made): BGRA into the overlay, as before. Both kinds of tile mix
+    in one present.
+  - **Fallbacks.** No unified-memory Metal device, a kernel that doesn't
+    compile, or a texture cache that can't be made: regions decode as
+    without (the session log's `gpu_composite state=failed fallback=…`).
+    Mid-session — a pass that reports an error (its frame isn't shown), a
+    surface or a frame's planes that won't wrap — the engine gives the GPU
+    composite up for the session, once (`gpu_composite fallback=…`): what it
+    showed goes into the overlay (vImage), the native decoders go back to
+    BGRA (VideoToolbox's rebuilt session waits for a sync frame, so a
+    SYNC_REQUEST), and every surface is repainted on the CPU. A frame whose
+    planes didn't wrap is lost like an undecodable one. An in-session resize
+    seeds the new canvas the same way (the shown frames into the overlay
+    first).
+  - **Where it departs from the plan it was built to:** a tile list per
+    entry rather than a 256-byte `showsOverlay` bitmask (5K has 3,600
+    tiles, and the list launches threads for video tiles only); no staging
+    buffer for lossless tiles (the CPU copies them straight into the surface,
+    which nothing else is using then: one copy, not two).
+  - The stats line adds `gpu_composite_n` / `_p50_ms` … (the passes' own GPU
+    time) and `yuv_native=` (frames handed over unconverted) in a session
+    that asked for it; the others' lines are unchanged.
 - **Last resort:** a region still undecodable 2 s after its first failed
   frame fails the session, and the app reconnects. That leaves room for the
   first answer (a round trip plus a sync frame, which on a thin link can
@@ -1940,6 +2003,16 @@ the bitmap ACK. That covers records that were:
   presenter's own debt: a surface never filled, or the other surface's
   catch-up); false means the blit would find nothing, so an idle picture
   costs no hop to the apply queue and back.
+- **With the GPU composite** (§5 "Video", Wave 10C-2): three surfaces as a
+  ring (`SurfacePresenter(gpuComposite:)`; Wave 8.3's prepared pair and a
+  third), each written from the union of this drain and the drains the
+  other two were last written from (buffer age three). One pass at a time
+  (a present while one runs finds nothing), so a surface is never written
+  while it's shown, while it's in a pass, or right after the flip away from
+  it, when the window server may still hold it. Without the toggle the
+  present path is the two-surface pool above, byte for byte; a presenter of
+  an engine that has native frames but only the synchronous `blit` (the
+  iPad's) composites them on the GPU and waits.
 - The surfaces are tagged sRGB (§3.2). Core Animation shows an untagged
   surface's values as the screen's own colours, which oversaturates sRGB
   content on a P3 screen.

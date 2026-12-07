@@ -88,7 +88,8 @@ final class CanvasView: NSView {
         self.controller = controller
         self.grid = grid
         self.panMode = panMode
-        presenter = SurfacePresenter(grid: grid, reusing: controller.takePreparedSurfaces(for: grid)) // Wave 8.3
+        presenter = SurfacePresenter(grid: grid, reusing: controller.takePreparedSurfaces(for: grid), // Wave 8.3
+                                     gpuComposite: controller.engine.gpuCompositeRequested) // Wave 10C-2
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = true // clip the panned content to the window
@@ -260,7 +261,8 @@ final class CanvasView: NSView {
     /// blit still running for the old presenter is dropped when it lands.
     func reconfigure(grid newGrid: TileGrid) {
         grid = newGrid
-        presenter = SurfacePresenter(grid: newGrid, reusing: controller.takePreparedSurfaces(for: newGrid))
+        presenter = SurfacePresenter(grid: newGrid, reusing: controller.takePreparedSurfaces(for: newGrid),
+                                     gpuComposite: controller.engine.gpuCompositeRequested)
         presenterGeneration += 1
         panX = 0
         panY = 0
@@ -437,6 +439,26 @@ final class CanvasView: NSView {
         blitInFlight = true
         let generation = presenterGeneration
         let controller = self.controller
+        if presenter.composesOnGPU {
+            // The zero-copy GPU composite (Wave 10C-2): the apply queue starts the present and
+            // doesn't wait; the frame lands here when its pass completes (at once, from the apply
+            // queue, when the present had no GPU tiles).
+            controller.queue.async { [weak self] in
+                let started = presenter.present(from: engine) { frame in
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated { self?.blitLanded(frame, generation: generation) }
+                    }
+                }
+                let first = started ? controller.takeFirstPicture() : nil
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        if !started { self?.blitLanded(nil, generation: generation) }
+                        if let first { controller.logFirstPicture(first, presentedUS: MonotonicClock.nowUS) }
+                    }
+                }
+            }
+            return
+        }
         controller.queue.async { [weak self] in
             let frame = presenter.blit(from: engine)
             let first = frame == nil ? nil : controller.takeFirstPicture()
@@ -456,7 +478,8 @@ final class CanvasView: NSView {
         contentLayer.contents = frame.surface
         let flippedUS = SurfacePresenter.uptimeUS()
         controller.recordPresent(blitUS: frame.blitUS,
-                                 flipDelayUS: flippedUS > frame.completedUptimeUS ? flippedUS - frame.completedUptimeUS : 0)
+                                 flipDelayUS: flippedUS > frame.completedUptimeUS ? flippedUS - frame.completedUptimeUS : 0,
+                                 gpuUS: frame.gpuUS)
         if controller.inputProbeActive { controller.probePresented(surface: frame.surface) } // opt-in diagnostic
         layoutContent()
         updateCursorLayer()
