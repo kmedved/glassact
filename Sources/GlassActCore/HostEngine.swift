@@ -183,6 +183,15 @@ public struct HostStats: Sendable {
     /// Thin-link motion relief (`thinLinkMotionRelief`) put in force and ended.
     public var videoMotionReliefOn = 0
     public var videoMotionReliefOff = 0
+    /// Two ticks of churn (Wave 10B, `twoTickVideoForm`): ticks whose churn would have formed a
+    /// region, put off to the next tick (their tiles went as records).
+    public var videoFormsDeferred = 0
+    /// Small changes to an idle region (Wave 10B, `idleRegionLossless`): captures that sent theirs by
+    /// records, the region tiles those carried, and the frames that saved (no other change, no
+    /// forced sync).
+    public var idleRegionLosslessTicks = 0
+    public var idleRegionLosslessTiles = 0
+    public var idleRegionFramesSaved = 0
     /// Session reuse (Wave 10B, `videoSessionReuse`): encoders a quiet dissolve parked, regions
     /// that restarted one, reused streams whose first frame failed and got a new encoder at once,
     /// and parked encoders stopped unused (another region formed, or `videoSessionParkUS` passed).
@@ -979,6 +988,32 @@ public final class HostEngine: @unchecked Sendable {
     var videoTickCounter = 0
     var lastDissolveTick = Int.min / 2
     var lastDissolveUS: UInt64 = 0
+    /// darko-display Wave 10B, two ticks of churn (an A/B: `RuntimeToggle.hostTwoTickVideoForm`, off
+    /// by default; read when the engine is made; §4.6 Formation): a region forms only on the
+    /// second consecutive video tick (`videoTickCounter`) whose fresh candidates churn on
+    /// ≥ `pinnedFormMinTiles` tiles (a normal tick's rule or a saturated tick's look), the first
+    /// one's tiles going out as lossless records meanwhile; large fresh churn
+    /// (> `webpTileLimit`) and the cold start still form at once. Off: the first such tick forms.
+    public var twoTickVideoForm = RuntimeToggle.hostTwoTickVideoForm.isOn
+    /// The last video tick that churned enough to form without forming (`twoTickVideoForm`).
+    var formChurnTick = Int.min / 2
+    /// darko-display Wave 10B (an A/B: `RuntimeToggle.hostIdleRegionLossless`, off by default; read
+    /// when the engine is made; §4.6 "Small changes to an idle region"): a capture whose dirty
+    /// rects touch fewer than `pinnedFormMinTiles` tiles of a live region no frame went to for
+    /// `idleRegionLosslessUS` sends them as lossless records in its own batch
+    /// (`tickRoutesRegionChange`), not as a frame from an idle encoder; their tiles go unclaimed,
+    /// and a frame is submitted only for what else changed (or a forced sync). Off: a frame.
+    public var idleRegionLossless = RuntimeToggle.hostIdleRegionLossless.isOn
+    static let idleRegionLosslessUS: UInt64 = 200_000
+    /// When the live region's encoder last got a frame (`submitRegionFrame`, engine time).
+    var lastRegionSubmitUS: UInt64 = 0
+    /// This tick's small change to an idle region goes by records (`idleRegionLossless`): its
+    /// region tiles join the tick's candidates, and those of them it sends (`routedRegionSeq`)
+    /// the region's diff leaves unclaimed.
+    var tickRoutesRegionChange = false
+    var routedRegionSeq: UInt32 = 0
+    /// Of this serviced capture's changed region tiles, those it sent as records.
+    var routedRegionTiles = 0
     /// Wall-time quiet limit at `videoQuietTicksLimit`, scaled with the
     /// adaptive limit (captures may stop entirely on a static screen).
     static let videoQuietUSLimit: UInt64 = 2_100_000
@@ -2144,6 +2179,7 @@ public final class HostEngine: @unchecked Sendable {
             return
         }
         currentCaptureUS = captureTimestampUS
+        tickRoutesRegionChange = false  // (`collectCandidates` decides it for a tick that collects)
         // INV-4: newest wins, never queue. Changed pixels still differ from the
         // ACKed map and re-qualify on the next allowed tick.
         //
@@ -2659,6 +2695,7 @@ public final class HostEngine: @unchecked Sendable {
             stats.tilesSent += 1
         }
         if thinRate != nil { settleThinBudget(bytes: thinBytes, tiles: thinTiles) }
+        if tickRoutesRegionChange { routedRegionSeq = qualified > 0 ? frameSeq : 0 }
 
         // Video (§4.6): formation, region service
         // (extract/diff/submit) and dissolve. Runs regardless of
@@ -3233,6 +3270,7 @@ public final class HostEngine: @unchecked Sendable {
 
     private func collectCandidates(dirtyRects: [DirtyRect]?) {
         worklist.removeAll(keepingCapacity: true)
+        tickRoutesRegionChange = false
         candidateEpoch &+= 1
         if candidateEpoch == 0 {
             candidateEpoch = 1
@@ -3263,6 +3301,8 @@ public final class HostEngine: @unchecked Sendable {
             Int(r.x) <= 0 && Int(r.y) <= 0 && Int(r.x) + Int(r.width) >= grid.width && Int(r.y) + Int(r.height) >= grid.height
         }
         let ts = TileGrid.tileSize
+        // (Wave 10B, `idleRegionLossless`: a small change to an idle region goes by records)
+        let route = idleRegionLossless && !tickMissedDamage && routesRegionChange(rects)
         for r in rects {
             guard r.width > 0 && r.height > 0 else { continue }
             let c0 = max(0, r.x) / ts
@@ -3273,12 +3313,17 @@ public final class HostEngine: @unchecked Sendable {
             for row in r0...r1 {
                 for col in c0...c1 {
                     let idx = row * grid.cols + col
-                    if candidateMark[idx] != candidateEpoch && !videoHolds(idx) {
+                    if candidateMark[idx] != candidateEpoch
+                        && (!videoHolds(idx) || route && scrollUnconfirmed[idx] == 0) {
                         candidateMark[idx] = candidateEpoch
                         worklist.append(Int32(idx))
                     }
                 }
             }
+        }
+        if route {
+            tickRoutesRegionChange = true
+            stats.idleRegionLosslessTicks += 1
         }
         for t in missedDirtyTiles {
             let idx = Int(t)
@@ -3338,6 +3383,53 @@ public final class HostEngine: @unchecked Sendable {
                 worklist.append(Int32(i))
             }
         }
+    }
+
+    /// A small change to an idle region (Wave 10B, `idleRegionLossless`): the live region's
+    /// START went, no frame went to its encoder for `idleRegionLosslessUS` and none is still in
+    /// it (so no claim can land after this tick's records, newer than them), no sync frame is
+    /// owed or asked for, and `rects` touch at least one and fewer than `pinnedFormMinTiles` of
+    /// its tiles. Its tiles then go as this tick's records over the overlay, newer than any claim.
+    func routesRegionChange(_ rects: [DirtyRect]) -> Bool {
+        guard regionActive, regionStartSent, handoffActive, firstBatchSent, regionFramesPending == 0,
+              !generationSkipSyncOwed, !syncRequestPending,
+              Self.elapsedUS(lastEncodeNowUS, since: lastRegionSubmitUS) >= Self.idleRegionLosslessUS
+        else { return false }
+        let ts = TileGrid.tileSize
+        let (bc0, br0, bc1, br1) = regionTileBox
+        var count = 0
+        candidateEpoch &+= 1  // (a scratch pass over `candidateMark`; the caller's epoch is this one)
+        if candidateEpoch == 0 {
+            candidateEpoch = 1
+            for i in 0..<candidateMark.count { candidateMark[i] = 0 }
+        }
+        defer {
+            candidateEpoch &+= 1
+            if candidateEpoch == 0 {
+                candidateEpoch = 1
+                for i in 0..<candidateMark.count { candidateMark[i] = 0 }
+            }
+        }
+        for r in rects {
+            guard r.width > 0 && r.height > 0 else { continue }
+            let c0 = max(max(0, r.x) / ts, bc0)
+            let c1 = min(min(grid.width - 1, r.x + r.width - 1) / ts, bc1)
+            let r0 = max(max(0, r.y) / ts, br0)
+            let r1 = min(min(grid.height - 1, r.y + r.height - 1) / ts, br1)
+            guard c0 <= c1 && r0 <= r1 else { continue }
+            if (c1 - c0 + 1) * (r1 - r0 + 1) >= Self.pinnedFormMinTiles { return false }
+            for row in r0...r1 {
+                for col in c0...c1 {
+                    let idx = row * grid.cols + col
+                    if candidateMark[idx] != candidateEpoch {
+                        candidateMark[idx] = candidateEpoch
+                        count += 1
+                        if count >= Self.pinnedFormMinTiles { return false }
+                    }
+                }
+            }
+        }
+        return count > 0
     }
 
     /// The region's video owns this tile: the lossless path keeps out of it,

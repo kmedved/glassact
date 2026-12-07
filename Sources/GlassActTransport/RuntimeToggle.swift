@@ -180,6 +180,21 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let hostVideoSessionReuse = RuntimeToggle(defaultsKey: "glassact.host.videoSessionReuse",
                                                             environmentVariable: "GLASSACT_HOST_VIDEO_SESSION_REUSE")
 
+    /// Wave 10B: a full-screen region forms only after two consecutive ticks of ≥ 32 churning
+    /// fresh tiles (`HostEngine.twoTickVideoForm`), on a normal tick and a saturated one alike; the
+    /// first tick's tiles go out as lossless records meanwhile. A change over `webpTileLimit` fresh
+    /// tiles still forms at once. A click that opens a menu or a dialog (one capture of 32–320
+    /// tiles) stays lossless instead of paying a whole-screen sync frame. Off by default.
+    public static let hostTwoTickVideoForm = RuntimeToggle(defaultsKey: "glassact.host.twoTickVideoForm",
+                                                           environmentVariable: "GLASSACT_HOST_TWO_TICK_VIDEO_FORM")
+
+    /// Wave 10B: a small change (under 32 tiles, by its dirty rects) to an idle live region — no
+    /// frame went to its encoder for `HostEngine.idleRegionLosslessUS` — goes out at once as
+    /// lossless records over the overlay, from that tick's batch, not as a frame from a cold
+    /// encoder (`HostEngine.idleRegionLossless`). Off by default.
+    public static let hostIdleRegionLossless = RuntimeToggle(defaultsKey: "glassact.host.idleRegionLossless",
+                                                             environmentVariable: "GLASSACT_HOST_IDLE_REGION_LOSSLESS")
+
     /// The Viewer's gateway keep-awake (`GatewayKeepAwake`, role viewer). Off by default.
     public static let viewerGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.viewer.gatewayKeepAwake",
                                                              environmentVariable: "GLASSACT_VIEWER_GATEWAY_KEEP_AWAKE")
@@ -245,7 +260,7 @@ public struct RuntimeToggle: Sendable, Equatable {
         wifiTightPacerBurst, thinLinkPacerBurst, hostForwardOWDQueueControl, hostForwardOWDTelemetry, hostVideoHEVC444,
         hostLANHeadroomUnlock, hostVideoGenerationSkip, hostFastFocusSettle, fastColdConnect, hostMotionScaleLadder,
         hostThinLinkMotionRelief, hostThinLinkSettleBudget,
-        hostVideoBurstBound, hostVideoSessionReuse,
+        hostVideoBurstBound, hostVideoSessionReuse, hostTwoTickVideoForm, hostIdleRegionLossless,
     ]
 
     /// The Viewer's A/B toggles, in the order its session's `experiments` line logs them.

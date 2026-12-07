@@ -354,7 +354,8 @@ import Testing
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases, .thinLinkPacerBurst,
                                     .hostThinLinkSettleBudget, .viewerZeroCopyGPUComposite,
                                     .hostVideoBurstBound,
-                                    .hostVideoSessionReuse]
+                                    .hostVideoSessionReuse,
+                                    .hostTwoTickVideoForm, .hostIdleRegionLossless]
         #elseif os(macOS)
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec]
@@ -365,7 +366,8 @@ import Testing
                                     .viewerNativeYUVDecode, .thinLinkPacerBurst, .hostThinLinkSettleBudget,
                                     .viewerZeroCopyGPUComposite,
                                     .hostVideoBurstBound,
-                                    .hostVideoSessionReuse]
+                                    .hostVideoSessionReuse,
+                                    .hostTwoTickVideoForm, .hostIdleRegionLossless]
         #else
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .hostHotTileFastCodec]
@@ -376,7 +378,8 @@ import Testing
                                     .fastColdConnect, .viewerNativeYUVDecode, .thinLinkPacerBurst, .hostThinLinkSettleBudget,
                                     .viewerZeroCopyGPUComposite,
                                     .hostVideoBurstBound,
-                                    .hostVideoSessionReuse]
+                                    .hostVideoSessionReuse,
+                                    .hostTwoTickVideoForm, .hostIdleRegionLossless]
         #endif
         for toggle in on { #expect(toggle.defaultOn, "\(toggle.defaultsKey)") }
         for toggle in off { #expect(!toggle.defaultOn, "\(toggle.defaultsKey)") }

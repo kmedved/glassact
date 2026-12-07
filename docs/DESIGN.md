@@ -633,6 +633,19 @@ side.
   repaint is owed. Tiles never observed (after the cold start's region) stay
   unknown.
 - Paused ticks never form a region (§4.10).
+- Two ticks of churn (fork, Wave 10B; `twoTickVideoForm`,
+  `RuntimeToggle.hostTwoTickVideoForm`, an A/B, off by default): a region
+  forms only on the second video tick in a row (`videoTickCounter`, normal
+  and saturated ticks alike) whose churn would form one, on either rule
+  above (`secondChurnTick`); the first tick's tiles go out in its own batch
+  as lossless records, never held back for the decision (a saturated
+  tick's wait for a slot, as every saturated tick's, INV-4). A tick short
+  of it in between starts the run over. A click that opens a menu or a
+  dialog (one capture of 32–320 tiles) then costs its records, not a
+  whole-screen sync frame and the handoff after it; motion keeps capturing
+  and forms a tick later. Large fresh churn (over `webpTileLimit`, the
+  page swap or scroll start above) and the cold start still form at once.
+  `videoFormsDeferred` counts the first ticks.
 - Region edges are trimmed to even dimensions, because HEVC 4:2:0 needs them.
 
 **Codecs:** the encoder factory is keyed by codec id. The host's preference
@@ -1109,6 +1122,30 @@ latency only while the encoder is behind.
   period's record waits out the backoff only up to the region's quiet limit
   (2.1 s, or 6.3 s; held, the one the hold replaced): the dissolve would
   have repainted the tile by then.
+
+**Small changes to an idle region** (fork, Wave 10B; `idleRegionLossless`,
+`RuntimeToggle.hostIdleRegionLossless`, an A/B, off by default). A capture
+whose dirty rects touch at least one and fewer than 32 tiles of a live
+region whose START went, no frame went to its encoder for 200 ms
+(`idleRegionLosslessUS`) and none is still in it, with no sync frame owed or
+asked for and no damage carried from skipped ticks (`routesRegionChange`),
+sends those tiles as this tick's records instead of waiting for a frame from
+an idle encoder (live: ~40 ms to encode, then the handoff). They join the
+tick's candidates past `videoHolds` (a tile an unacknowledged SCROLL wrote
+excepted) and qualify, encode and pack as any fresh tile. The region's diff
+(`diffRegionTiles`) leaves the tiles this tick's batch carries
+(`routedRegionSeq`) unclaimed, and the frame is skipped when they were all
+the change and nothing forces one (`idleRegionFramesSaved`); the change map
+carries them to the encoder with its next frame, which doesn't claim them.
+- INV-3: no claim can land after the records with older content: no frame
+  is in the encoder, and a later frame encodes the region as it is now. A
+  record's seq is at least every earlier claim's stamp, so it wins the tie
+  at the Viewer (§1 INV-2) and shows exactly (INV-8); its confirmation
+  hands the tile back as a handoff record's does (`noteExactCopyConfirmed`),
+  a loss times out into the usual cold repaint, and a dissolve keeps it in
+  flight (`keepBits`). A tile the next frames change again is video's again.
+- Counted as quiet like any small frame, so typing still dissolves the
+  region (`regionQuietLimit`, or at once once exact).
 
 **Settling a still region** (`settleStillRegion`): once the region has had
 no change of ≥ 32 tiles for 1 s, a pass runs from `tick` while no capture

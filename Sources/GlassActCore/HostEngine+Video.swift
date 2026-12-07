@@ -408,7 +408,11 @@ extension HostEngine {
             if seen != 0 && h != seen && h != ledger[idx].ackedHash { churning += 1 }
         }
         // (the thin-link hold reads the rects' demand: the sample's, scaled to all of them)
-        if demand >= Self.pinnedFormMinTiles && churning >= Self.pinnedFormMinTiles
+        let churned = demand >= Self.pinnedFormMinTiles && churning >= Self.pinnedFormMinTiles
+        // (Wave 10B, `twoTickVideoForm`: only the second churning tick in a row forms)
+        let second = !churned || !twoTickVideoForm || secondChurnTick()
+        if churned && !second { stats.videoFormsDeferred += 1 }
+        if churned && second
             && !thinLinkHoldsReform(nowUS: nowUS, demand: demand * total / worklist.count, tick: videoTickCounter) {
             formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
             if regionActive {
@@ -439,7 +443,11 @@ extension HostEngine {
             && demandCount >= Self.pinnedFormMinTiles
             && videoTickCounter - lastDissolveTick >= Self.videoReformGuardTicks
             && churningCandidateCount(atLeast: Self.pinnedFormMinTiles) {
-            if scrollLeaseHolds(nowUS: nowUS) {
+            if twoTickVideoForm && !secondChurnTick() {
+                // The first tick of churn (Wave 10B): its tiles went out above, as records; a
+                // second in a row forms the region.
+                stats.videoFormsDeferred += 1
+            } else if scrollLeaseHolds(nowUS: nowUS) {
                 // A verified scroll's residual fits the tile budget: the
                 // scrolled content stays exact (the lossless scroll lease).
                 stats.scrollLeaseFormationsHeld += 1
@@ -455,6 +463,14 @@ extension HostEngine {
                 dissolveRegion(nowUS: nowUS)
             }
         }
+    }
+
+    /// This video tick churned enough to form a region (`twoTickVideoForm`): whether the tick
+    /// before it did too (the second in a row forms); this one is recorded either way.
+    func secondChurnTick() -> Bool {
+        let second = formChurnTick == videoTickCounter - 1
+        formChurnTick = videoTickCounter
+        return second
     }
 
     /// Ticks after a dissolve before a region may form again, on either path:
@@ -863,6 +879,7 @@ extension HostEngine {
             }
         }
         var changedTiles = 0
+        routedRegionTiles = 0
         if mayTouch, let scratch = regionScratch, let current = regionPixels {
             // Extraction doubles as the change probe: comparing against the
             // last region frame keeps quiescence detection independent of
@@ -925,7 +942,11 @@ extension HostEngine {
                 regionQuietTicks = 0
                 regionLastChangeUS = nowUS
             }
-            if submitRegionFrame(forceSync: forced) && refresh { stats.videoRefreshes += 1 }
+            if tickRoutesRegionChange && routedRegionTiles == changedTiles && !forced {
+                // (Wave 10B, `idleRegionLossless`: every change went as this tick's records, which
+                // the next frame's change map carries to the encoder; no frame now)
+                stats.idleRegionFramesSaved += 1
+            } else if submitRegionFrame(forceSync: forced) && refresh { stats.videoRefreshes += 1 }
         } else {
             regionQuietTicks += 1
             if forced && submitRegionFrame(forceSync: true) && refresh {
@@ -1418,6 +1439,14 @@ extension HostEngine {
                 regionTileChangedUS[idx] = nowUS
                 stillHash[idx] = 0
                 handoffDue[idx] = false
+                // A small change to an idle region (Wave 10B, `idleRegionLossless`) this tick's batch
+                // carries as a record: no claim, so no frame shows video over it (the record's seq
+                // beats any older claim there, `noteExactCopyConfirmed`).
+                if tickRoutesRegionChange && routedRegionSeq != 0 && ledger[idx].inflightSeq == routedRegionSeq {
+                    routedRegionTiles += 1
+                    stats.idleRegionLosslessTiles += 1
+                    continue
+                }
                 if !claimPending[idx] {
                     claimPending[idx] = true
                     claimPendingTiles.append(Int32(idx))
@@ -1541,6 +1570,7 @@ extension HostEngine {
             return false
         }
         let slot = (regionSubmitHead + regionFramesPending) % Self.videoPendingFramesCap
+        lastRegionSubmitUS = max(lastEncodeNowUS, 1)
         regionSubmitUS[slot] = clock?() ?? 0
         regionCaptureUS[slot] = currentCaptureUS
         if regionFramesPending == 0 { regionPendingSinceUS = max(lastEncodeNowUS, 1) }
