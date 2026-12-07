@@ -288,7 +288,9 @@ public final class MockVideoEncoder: VideoRegionEncoder {
     public var failsNextEncodes = 0
     public private(set) var encodeErrors = 0
     public private(set) var parks = 0, restarts = 0
-    public var canReuseSession: Bool { reusesSession && width > 0 && encodeErrors == 0 }
+    /// Stopped, its session gone (as VideoToolbox's `stop` invalidates it): never restarted.
+    public private(set) var stopped = false
+    public var canReuseSession: Bool { reusesSession && width > 0 && encodeErrors == 0 && !stopped }
     public func parkStream() {
         onFrame = nil
         parks += 1
@@ -303,6 +305,7 @@ public final class MockVideoEncoder: VideoRegionEncoder {
 
     public func stop() {
         onFrame = nil
+        stopped = true
     }
 }
 

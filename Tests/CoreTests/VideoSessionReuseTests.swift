@@ -65,11 +65,14 @@ import GlassActTransport
     @Test func theNextRegionRestartsTheParkedSession() {
         let rig = Rig(reuse: true, seed: 10_302)
         let first = rig.h.host.regionGeneration
+        let firstEncoder = rig.h.host.regionEncoder as? MockVideoEncoder
         rig.dissolveQuietly()
         #expect(rig.h.host.stats.videoSessionsParked == 1)
         #expect(rig.h.host.parkedEncoder != nil)
+        #expect(firstEncoder?.parks == 1 && firstEncoder?.stopped == false, "parked, not stopped")
         rig.formAgain()
         #expect(rig.h.host.stats.videoSessionsReused == 1)
+        #expect(rig.h.host.regionEncoder === firstEncoder && firstEncoder?.restarts == 1, "the same encoder, restarted")
         #expect(rig.h.host.parkedEncoder == nil)
         #expect(rig.h.host.regionGeneration != first, "a new generation")
         #expect(rig.h.viewer.stats.videoStarts == 2, "its VIDEO_START reached the Viewer, config and all")
