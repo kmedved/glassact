@@ -127,6 +127,9 @@ import GlassActTestSupport
         private(set) var native = false
         private(set) var width = 0, height = 0
         private(set) var ended = 0
+        /// The next native frame is one the composite can't read: back to BGRA, that frame lost
+        /// (what `VTRegionDecoder` does when VideoToolbox hands over another size or format).
+        var leavesNativeFrames = false
 
         init(frames: FrameBank, bgra: BGRA = .product) {
             self.frames = frames
@@ -156,6 +159,10 @@ import GlassActTestSupport
                     onPixels: (_ pixels: UnsafeRawBufferPointer, _ bytesPerRow: Int) -> Void,
                     onNativeFrame: (_ frame: CVPixelBuffer) -> Void) -> Bool {
             guard let id = data.first, let frame = frames.buffers[id] else { return false }
+            if native, leavesNativeFrames {
+                (native, asked, leavesNativeFrames) = (false, false, false)
+                return false
+            }
             if native {
                 onNativeFrame(frame)
                 return true
@@ -445,6 +452,226 @@ import GlassActTestSupport
         #expect(p.gpu.gpuFramesHeld == 1)
     }
 
+    // MARK: - What a session without the GPU's own frames does
+
+    /// A session whose video is all native frames never makes the CPU overlay (33–59 MB at 4K–5K);
+    /// a region whose decoder goes back to BGRA mid-stream (VideoToolbox handed over a frame the
+    /// composite can't read) loses that frame, frees its entry, and goes on in the overlay, made then.
+    @Test(.enabled(if: GPUCompositeTests.gpuComposites, "needs a Metal GPU that shares memory (not a VM's)"))
+    func aRegionWhoseDecoderLeavesNativeFramesGoesOnInTheOverlay() throws {
+        let p = Pair(width: 256, height: 192)
+        for id: UInt8 in 1...3 { p.frames.buffers[id] = Self.yuvFrame(width: 256, height: 192, seed: UInt64(id), chroma: .smooth) }
+        p.lossless(seq: 1, tiles: Array(0..<p.grid.count))
+        p.video(.start(region: 0, generation: 1, x: 0, y: 0, width: 256, height: 192, codec: VideoCodec.hevc, config: []))
+        p.frame(stamp: 10, id: 1)
+        p.check("native")
+        #expect(!p.gpu.hasCPUOverlay, "all video native: no CPU overlay")
+        let entry = p.gpu.nativeEntryForTesting(region: 0)
+        #expect(entry != 0)
+        // VideoToolbox's next frame isn't one the composite reads: the decoder goes back to BGRA.
+        p.gpuDecoders.value[0].leavesNativeFrames = true
+        p.gpu.handleVideo(Data(VideoMessage.frame(region: 0, generation: 1, seq: 11, sync: true, captureUS: 0,
+                                                  claims: .all, data: [2]).encoded()), nowUS: 1_000)
+        #expect(p.gpu.stats.videoDecodeFailures == 1 && p.gpu.stats.videoSyncRequests == 1, "lost; a sync frame asked for")
+        #expect(p.gpu.nativeEntryForTesting(region: 0) == 0, "its entry freed")
+        #expect(p.gpu.gpuCompositeState == .active, "the composite goes on for other regions")
+        #expect(!p.gpu.hasCPUOverlay)
+        // The sync frame: BGRA into the overlay, made now.
+        p.frame(stamp: 12, id: 3)
+        #expect(p.gpu.hasCPUOverlay)
+        #expect(p.gpu.gpuFramesHeld == 1, "frame 1 held until a START lets it go")
+        p.check("BGRA after native")
+        #expect(p.gpuPresenter.compositeStats.lastGPUTiles == 0)
+        #expect(p.fallbacks.isEmpty)
+    }
+
+    /// A tile naming an entry with no frame the pass can sample (none should) shows its exact
+    /// canvas copy, rather than being skipped and keeping whatever its surface held.
+    @Test(.enabled(if: GPUCompositeTests.gpuComposites, "needs a Metal GPU that shares memory (not a VM's)"))
+    func aTileWhoseEntryHasNoFrameShowsItsCanvas() throws {
+        let p = Pair(width: 256, height: 192)
+        p.frames.buffers[1] = Self.yuvFrame(width: 256, height: 192, seed: 1, chroma: .smooth)
+        p.lossless(seq: 1, tiles: Array(0..<p.grid.count))
+        p.video(.start(region: 0, generation: 1, x: 0, y: 0, width: 256, height: 192, codec: VideoCodec.hevc, config: []))
+        p.frame(stamp: 10, id: 1)
+        p.check("native")
+        let sources = try #require(p.gpu.gpuSourcesForTesting)
+        let entry = p.gpu.nativeEntryForTesting(region: 0)
+        #expect(sources.isSampleable(entry))
+        sources.release(entry)
+        #expect(!sources.isSampleable(entry))
+        #expect((0..<p.grid.count).allSatisfy { p.gpu.tileShowsVideo($0) }, "setup: every tile still shows video")
+        let presenter = SurfacePresenter(grid: p.grid, gpuComposite: true)
+        let frame = try #require(presenter.blit(from: p.gpu))
+        #expect(presenter.compositeStats.lastGPUTiles == 0, "no tile handed to the pass")
+        let s = frame.surface
+        s.lock(options: .readOnly, seed: nil)
+        defer { s.unlock(options: .readOnly, seed: nil) }
+        let canvas = try #require(p.gpu.withCanvas { Array($0) })
+        var mismatched = -1
+        for t in 0..<p.grid.count where mismatched < 0 {
+            let (x, y, tw, th) = p.grid.rect(of: t)
+            for r in y..<(y + th) where memcmp(s.baseAddress.advanced(by: r * s.bytesPerRow + x * 4),
+                                               canvas.withUnsafeBytes { $0.baseAddress! + (r * p.width + x) * 4 }, tw * 4) != 0 {
+                mismatched = t
+                break
+            }
+        }
+        #expect(mismatched < 0, "tile \(mismatched) isn't its canvas copy")
+    }
+
+    /// A screenshot (`compositeScreen`, `ScreenFrame.capture`) shows what the GPU composite shows:
+    /// native frames' tiles converted on the CPU, not the overlay's stale pixels or the canvas
+    /// under them; with no GPU composite, byte for byte what the overlay-on-canvas capture was.
+    @Test(.enabled(if: GPUCompositeTests.gpuComposites, "needs a Metal GPU that shares memory (not a VM's)"))
+    func aScreenshotShowsTheNativeFrames() throws {
+        // Mixed: a native HEVC region (partial claims) and a BGRA AV1 one.
+        let p = Pair(width: 456, height: 298)
+        p.frames.buffers[1] = Self.yuvFrame(width: 320, height: 192, seed: 1, chroma: .smooth)
+        p.frames.buffers[9] = Self.yuvFrame(width: 136, height: 106, seed: 9, chroma: .smooth)
+        p.lossless(seq: 1, tiles: Array(0..<p.grid.count))
+        p.video(.start(region: 0, generation: 1, x: 64, y: 0, width: 320, height: 192, codec: VideoCodec.hevc, config: []))
+        p.video(.start(region: 1, generation: 1, x: 0, y: 192, width: 136, height: 106, codec: VideoCodec.av1, config: []))
+        p.frame(stamp: 50, claims: .runs([VideoClaims.TileRun(start: 0, count: 9)]), id: 1)
+        p.frame(region: 1, stamp: 50, id: 9)
+        p.check("mixed")
+        expectScreenshots(p, step: "mixed")
+        // All native, no overlay.
+        let q = Pair(width: 256, height: 192)
+        q.frames.buffers[1] = Self.yuvFrame(width: 256, height: 192, seed: 3, chroma: .smooth)
+        q.lossless(seq: 1, tiles: Array(0..<q.grid.count))
+        q.video(.start(region: 0, generation: 1, x: 0, y: 0, width: 256, height: 192, codec: VideoCodec.hevc, config: []))
+        q.frame(stamp: 10, id: 1)
+        #expect(!q.gpu.hasCPUOverlay)
+        expectScreenshots(q, step: "all native")
+        #expect(!q.gpu.hasCPUOverlay, "a screenshot doesn't make the overlay")
+    }
+
+    /// The GPU viewer's screenshot against the CPU viewer's (exact on canvas tiles, within
+    /// `tolerance` on video tiles), and the CPU viewer's against the capture as it was.
+    func expectScreenshots(_ p: Pair, step: String) {
+        let count = p.width * p.height * 4
+        var gpu = [UInt8](repeating: 0, count: count), cpu = gpu
+        #expect(gpu.withUnsafeMutableBytes { p.gpu.compositeScreen(into: $0) })
+        #expect(cpu.withUnsafeMutableBytes { p.cpu.compositeScreen(into: $0) })
+        // The capture before the GPU composite: canvas, then each overlay tile that shows.
+        let before: [UInt8] = p.cpu.withPresentSources { canvas, overlay, shows in
+            var out = Array(canvas)
+            guard let overlay else { return out }
+            for t in 0..<p.grid.count where shows(t) {
+                let (x, y, tw, th) = p.grid.rect(of: t)
+                for r in y..<(y + th) {
+                    let o = (r * p.width + x) * 4
+                    out.replaceSubrange(o..<(o + tw * 4), with: overlay[o..<(o + tw * 4)])
+                }
+            }
+            return out
+        } ?? []
+        #expect(cpu == before, "\(step): no GPU composite, the capture as it was")
+        var worst = 0, mismatchedExact = -1, videoTiles = 0
+        for t in 0..<p.grid.count {
+            let (x, y, tw, th) = p.grid.rect(of: t)
+            let video = p.cpu.tileShowsVideo(t)
+            if video { videoTiles += 1 }
+            for r in y..<(y + th) {
+                for i in ((r * p.width + x) * 4)..<((r * p.width + x + tw) * 4) where gpu[i] != cpu[i] {
+                    if !video, mismatchedExact < 0 { mismatchedExact = t }
+                    worst = max(worst, abs(Int(gpu[i]) - Int(cpu[i])))
+                }
+            }
+        }
+        #expect(videoTiles > 0, "\(step): setup: video shows")
+        #expect(mismatchedExact < 0, "\(step): tile \(mismatchedExact) isn't its canvas copy")
+        #expect(worst <= Self.tolerance, "\(step): a video tile off by \(worst)")
+    }
+
+    /// A BGRA frame of a region that isn't tile-aligned, over tiles still showing a native frame
+    /// (a stopped region's lingering last frame): the edge tiles it only partly covers keep that
+    /// frame around its new pixels, as on the CPU composite, not the overlay's black.
+    @Test(.enabled(if: GPUCompositeTests.gpuComposites, "needs a Metal GPU that shares memory (not a VM's)"))
+    func anUnalignedFrameOverANativeTileKeepsTheRestOfIt() throws {
+        let p = Pair(width: 256, height: 192) // 4 × 3 tiles
+        p.frames.buffers[1] = Self.yuvFrame(width: 256, height: 192, seed: 1, chroma: .smooth)
+        p.frames.buffers[2] = Self.yuvFrame(width: 100, height: 70, seed: 2, chroma: .smooth)
+        p.lossless(seq: 1, tiles: Array(0..<p.grid.count))
+        p.video(.start(region: 0, generation: 1, x: 0, y: 0, width: 256, height: 192, codec: VideoCodec.hevc, config: []))
+        p.frame(stamp: 10, id: 1)
+        p.check("native")
+        #expect(!p.gpu.hasCPUOverlay)
+        // STOP with nothing revealed: every tile keeps frame 1. Then an unaligned region over
+        // part of tiles 0–2 and 4–6.
+        p.video(.stop(region: 0, generation: 1, reveal: [0, 0]))
+        p.video(.start(region: 0, generation: 2, x: 32, y: 32, width: 100, height: 70, codec: VideoCodec.hevc, config: []))
+        p.frame(generation: 2, stamp: 20, id: 2)
+        #expect(p.gpuDecoders.value.last.map { !$0.native } == true, "setup: the unaligned region is BGRA")
+        p.check("unaligned over native")
+    }
+
+    // MARK: - A pass outlives its presenter
+
+    /// Lives as long as the buffer it's attached to (a CVBuffer releases its attachments as it goes).
+    final class Sentinel {}
+
+    /// A presenter dropped while its pass runs (the Mac view's `reconfigure`, an in-session resize):
+    /// it lives until the pass completes, so the frame still lands (the view's `blitInFlight`
+    /// clears), and the frame the pass samples stays held until then though nothing else holds it
+    /// (VideoToolbox would otherwise decode into it under the GPU). After the landing it goes.
+    @Test(.enabled(if: GPUCompositeTests.gpuComposites, "needs a Metal GPU that shares memory (not a VM's)"))
+    func aPresenterOutlivesItsPass() throws {
+        let (width, height) = (256, 192)
+        let frames = FrameBank()
+        frames.buffers[1] = Self.yuvFrame(width: width, height: height, seed: 1, chroma: .smooth)
+        frames.buffers[2] = Self.yuvFrame(width: width, height: height, seed: 2, chroma: .smooth)
+        weak var sentinel: Sentinel?
+        do {
+            let s = Sentinel()
+            sentinel = s
+            CVBufferSetAttachment(frames.buffers[1]!, "glassact.test.sentinel" as CFString, s, .shouldNotPropagate)
+        }
+        let engine = ViewerEngine(transport: CaptureTransport(), videoDecoderFactory: { SyntheticDecoder(frames: frames) },
+                                  gpuComposite: true)
+        let hello = ControlMessage.hello(ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
+                                         tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: 0)
+        engine.handleControl(Data(hello.encoded()), nowUS: 0)
+        engine.handleVideo(Data(VideoMessage.start(region: 0, generation: 1, x: 0, y: 0, width: UInt16(width),
+                                                   height: UInt16(height), codec: VideoCodec.hevc, config: []).encoded()),
+                           nowUS: 0)
+        func frame(_ stamp: UInt32, id: UInt8) {
+            engine.handleVideo(Data(VideoMessage.frame(region: 0, generation: 1, seq: stamp, sync: true, captureUS: 0,
+                                                       data: [id]).encoded()), nowUS: 0)
+        }
+        frame(10, id: 1)
+        #expect(engine.gpuCompositeState == .active)
+        let kernel = try #require(MetalCompositeKernel.loadNow())
+        let gate = try #require(kernel.device.makeSharedEvent())
+        var presenter: SurfacePresenter? = SurfacePresenter(grid: TileGrid(width: width, height: height), gpuComposite: true)
+        weak let held = presenter
+        presenter!.passGate = (gate, 1)
+        let landing = DispatchSemaphore(value: 0)
+        let landed = Mutex<(count: Int, frame: SurfacePresenter.Frame?)>((0, nil))
+        let started = presenter!.present(from: engine) { frame in
+            landed.withLock { $0 = ($0.count + 1, frame) }
+            landing.signal()
+        }
+        #expect(started)
+        // Frame 2 replaces frame 1 in the engine's entry, the test lets go of it, and the view of
+        // the presenter: only the pass holds frame 1 now.
+        frame(11, id: 2)
+        frames.buffers[1] = nil
+        presenter = nil
+        #expect(held != nil, "the presenter lives while its pass runs")
+        #expect(sentinel != nil, "the frame the pass samples is held until it completes")
+        #expect(landing.wait(timeout: .now() + 0.2) == .timedOut, "setup: the gated pass hasn't run")
+        gate.signaledValue = 1
+        #expect(landing.wait(timeout: .now() + 5) == .success, "the frame landed")
+        #expect(landed.withLock { $0.count } == 1)
+        #expect(landed.withLock { $0.frame } != nil, "a completed pass's frame")
+        // Then the presenter goes (its one hold let go: no leak).
+        let deadline = Date().addingTimeInterval(2)
+        while held != nil, Date() < deadline { Thread.sleep(forTimeInterval: 0.005) }
+        #expect(held == nil, "the presenter goes once its pass has landed")
+    }
+
     // MARK: - Fallback
 
     /// A GPU pass that fails: its frame isn't shown (nil), and the next present composites on the
@@ -459,6 +686,7 @@ import GlassActTestSupport
         p.video(.start(region: 0, generation: 1, x: 0, y: 0, width: 456, height: 298, codec: VideoCodec.hevc, config: []))
         p.frame(stamp: 10, id: 1)
         p.check("before")
+        #expect(!p.gpu.hasCPUOverlay, "all video native: no CPU overlay")
         p.gpuPresenter.gpuFaults = [.gpu]
         p.frame(stamp: 11, id: 2)
         let failed = async ? p.presentAsync() : p.gpuPresenter.blit(from: p.gpu)
@@ -466,6 +694,7 @@ import GlassActTestSupport
         #expect(p.gpu.wantsBlitAfterFailure(p.gpuPresenter))
         p.gpuPresenter.gpuFaults = []
         #expect(p.check("fallback", async: async) == 3, "every surface repainted")
+        #expect(p.gpu.hasCPUOverlay, "made by the fallback, for what the GPU showed")
         #expect(p.gpu.gpuCompositeState == .failed("gpu_error"))
         #expect(p.fallbacks == ["gpu_error"], "logged once")
         #expect(p.gpuDecoders.value.map(\.ended) == [1], "the native decoder back to BGRA")
@@ -508,6 +737,50 @@ import GlassActTestSupport
     }
 
     // MARK: - Real VideoToolbox frames
+
+    /// A native frame VideoToolbox hands over that the composite can't read (another size or
+    /// format) ends native frames for the region, once: that frame is lost, the rebuilt session
+    /// waits for a sync frame and decodes BGRA at the region's size, and stays BGRA — not a native
+    /// session rebuilt each frame until the region fails at 2 s.
+    @Test(.enabled(if: VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC), "needs hardware HEVC"))
+    func aNativeFrameTheCompositeCantReadEndsNativeFramesOnce() throws {
+        let (width, height, count) = (256, 192, 4)
+        let encoder = VTHEVCRegionEncoder(callbackQueue: DispatchQueue(label: "test.gpu.composite.mismatch"))
+        let delivered = Mutex<[([UInt8], Bool, [UInt8]?)]>([])
+        let all = DispatchSemaphore(value: 0)
+        #expect(encoder.start(width: width, height: height) { data, sync, config in
+            if delivered.withLock({ $0.append((data, sync, config)); return $0.count }) == count { all.signal() }
+        })
+        for (i, frame) in VTVideoTests.makeFrames(width: width, height: height, count: count).enumerated() {
+            frame.withUnsafeBytes { encoder.encode(bgra: $0, forceSync: i == 0 || i == 2, timeUS: UInt64(i) * 16_667) }
+        }
+        try #require(all.wait(timeout: .now() + 15) == .success)
+        encoder.stop()
+        let stream = delivered.withLock { $0 }
+        let config = try #require(stream.first?.2)
+        try #require(stream[0].1 && !stream[1].1 && stream[2].1, "setup: sync frames at 0 and 2")
+
+        let decoder = VTRegionDecoder(nativeYUV: false)
+        decoder.requestNativeFrames()
+        #expect(decoder.start(codec: VideoCodec.hevc, config: config, width: width, height: height))
+        #expect(decoder.deliversNativeFrames)
+        decoder.nativeFrameMismatch = true
+        var pixels = 0, natives = 0
+        func decode(_ i: Int) -> Bool {
+            decoder.decode(stream[i].0, sync: stream[i].1, onPixels: { buffer, rowBytes in
+                pixels += 1
+                #expect(rowBytes >= width * 4 && buffer.count >= (height - 1) * rowBytes + width * 4, "BGRA at the region's size")
+            }, onNativeFrame: { _ in natives += 1 })
+        }
+        #expect(!decode(0), "the frame the composite can't read is lost")
+        #expect(!decoder.deliversNativeFrames, "native frames end at once")
+        #expect(!decode(1), "the rebuilt session waits for a sync frame")
+        #expect(decode(2), "the next sync frame decodes")
+        #expect(decode(3))
+        #expect(pixels == 2 && natives == 0, "as BGRA")
+        #expect(!decoder.deliversNativeFrames, "and stays BGRA")
+        decoder.stop()
+    }
 
     /// VideoToolbox in native-frame mode delivers '420v' at the stream's picture size — a reduced
     /// stream not scaled up, a block-padded one cropped — and the GPU composite of those frames

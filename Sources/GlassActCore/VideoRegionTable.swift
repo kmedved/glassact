@@ -148,17 +148,18 @@ struct VideoRegionTable {
                              overlayOn: inout ContiguousArray<Bool>) -> FrameResult {
         var noSources = ContiguousArray<UInt8>()
         return applyFrame(region: region, generation: generation, stamp: stamp, sync: sync, claims: claims,
-                          data: data, nowUS: nowUS, overlay: overlay, grid: grid, tileSeq: tileSeq, dirty: &dirty,
+                          data: data, nowUS: nowUS, overlay: { overlay }, grid: grid, tileSeq: tileSeq, dirty: &dirty,
                           overlaySeq: &overlaySeq, overlayOn: &overlayOn, gpu: nil, tileSource: &noSources)
     }
 
     /// `applyFrame`, with the GPU composite's sources (Wave 10C-2): a native frame (a region with
     /// an entry) goes to `gpu`'s entry, and each tile it wins records that entry in `tileSource`
     /// instead of taking pixels — the same gate, claims and dirty marks as a BGRA frame's blit,
-    /// whose tiles record 0 (the CPU overlay). `tileSource` is touched only with `gpu`.
+    /// whose tiles record 0 (the CPU overlay). `tileSource` is touched only with `gpu`. `overlay`
+    /// is asked for only by a BGRA frame, so a session whose video is all native never makes one.
     mutating func applyFrame(region: Int, generation: UInt32, stamp: UInt32,
                              sync: Bool, claims: VideoClaims = .all, data: [UInt8], nowUS: UInt64,
-                             overlay: UnsafeMutableRawBufferPointer, grid: TileGrid,
+                             overlay: () -> UnsafeMutableRawBufferPointer, grid: TileGrid,
                              tileSeq: ContiguousArray<UInt32>,
                              dirty: inout DirtyTiles,
                              overlaySeq: inout ContiguousArray<UInt32>,
@@ -180,6 +181,11 @@ struct VideoRegionTable {
         var nativeLost = false
         let decoded = !(slot.awaitingSync && !sync) && decoder.decode(data, sync: sync, onPixels: { pixels, rowBytes in
             guard rowBytes >= slot.w * 4, pixels.count >= (slot.h - 1) * rowBytes + slot.w * 4 else { return }
+            let out = overlay()
+            if tracksSources, let gpu {
+                Self.materializeUncovered(slot: slot, stamp: stamp, overlay: out, grid: grid, tileSeq: tileSeq,
+                                          gpu: gpu, tileSource: tileSource)
+            }
             // Tile-wise blit, LWW-gated by the frame's stamp: a tile that a
             // NEWER record already wrote (dissolve repaint that crossed this
             // frame on the datagram path) is left alone; the video write does
@@ -211,7 +217,7 @@ struct VideoRegionTable {
                     let copyH = min(ty + ts, slot.y + slot.h) - copyY
                     guard copyW > 0, copyH > 0 else { continue }
                     for row in 0..<copyH {
-                        overlay.baseAddress!
+                        out.baseAddress!
                             .advanced(by: ((copyY + row) * grid.width + copyX) * 4)
                             .copyMemory(from: pixels.baseAddress!
                                 .advanced(by: (copyY - slot.y + row) * rowBytes + (copyX - slot.x) * 4),
@@ -268,6 +274,11 @@ struct VideoRegionTable {
             }
             blits += 1
         })
+        if slot.entry != 0, !decoder.deliversNativeFrames {
+            // Its decoder went back to BGRA (VideoToolbox handed over a frame the composite
+            // can't read): the entry is free once nothing shows it.
+            slots[region].entry = 0
+        }
         var result = FrameResult(blits: blits, decoded: decoded && !nativeLost)
         if result.decoded {
             slots[region].awaitingSync = false
@@ -287,6 +298,42 @@ struct VideoRegionTable {
             result.requestSync = true
         }
         return result
+    }
+
+    /// A BGRA frame of a region that isn't tile-aligned writes part of an edge tile; where that
+    /// tile showed a native frame (a lingering one, say), the rest of it is in no buffer the CPU
+    /// composite reads. That frame's pixels go into the overlay for those tiles first (each
+    /// entry's once, vImage: rare, and it allocates), so the tile shows what it did around the
+    /// new pixels, as on the CPU composite. Nothing for a tile-aligned region.
+    private static func materializeUncovered(slot: Slot, stamp: UInt32, overlay: UnsafeMutableRawBufferPointer,
+                                             grid: TileGrid, tileSeq: ContiguousArray<UInt32>,
+                                             gpu: VideoGPUSources, tileSource: ContiguousArray<UInt8>) {
+        let ts = TileGrid.tileSize
+        let c0 = slot.x / ts, r0 = slot.y / ts
+        let c1 = (slot.x + slot.w - 1) / ts, r1 = (slot.y + slot.h - 1) / ts
+        // An edge tile of the box this frame wins and only partly covers, showing entry `e`'s frame.
+        func uncovered(_ t: Int, _ e: UInt8) -> Bool {
+            let (tr, tc) = (t / grid.cols, t % grid.cols)
+            guard tr >= r0, tr <= r1, tc >= c0, tc <= c1, tileSource[t] == e, e != 0,
+                  Serial.newer(stamp, than: tileSeq[t]) else { return false }
+            let (tx, ty, tw, th) = grid.rect(of: t)
+            return slot.x > tx || slot.y > ty || slot.x + slot.w < tx + tw || slot.y + slot.h < ty + th
+        }
+        var entries: UInt32 = 0
+        for tr in r0...r1 {
+            // Only the box's first and last rows and columns can be partly covered.
+            let edgeRow = tr == r0 || tr == r1
+            var tc = c0
+            while tc <= c1 {
+                let t = tr * grid.cols + tc
+                if uncovered(t, tileSource[t]) { entries |= 1 << UInt32(tileSource[t]) }
+                tc = edgeRow || tc == c1 ? tc + 1 : c1
+            }
+        }
+        guard entries != 0 else { return }
+        for e in 1..<VideoGPUSources.capacity where entries & (1 << UInt32(e)) != 0 {
+            _ = gpu.materialize(e, into: overlay, grid: grid) { uncovered($0, UInt8(e)) }
+        }
     }
 
     /// STOP: tears the region down. False (ignored) unless (region,

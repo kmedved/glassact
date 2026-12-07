@@ -1079,26 +1079,37 @@ public final class VTRegionDecoder: VideoRegionDecoder {
             }
             return submit != noErr ? submit : result.status
         }
-        // (a native frame is the stream's coded size; anything else the region's)
-        let (outWidth, outHeight) = nativeFrames ? (codedWidth, codedHeight) : (width, height)
-        guard status == noErr, let imageBuffer = result.image,
-              CVPixelBufferGetWidth(imageBuffer) == outWidth,
-              CVPixelBufferGetHeight(imageBuffer) == outHeight else {
+        func rebuild() {
             VTDecompressionSessionInvalidate(session)
             self.session = nil
             awaitingSync = true
             _ = createSession(with: formatDescription) // retried lazily if this fails
+        }
+        guard status == noErr, let imageBuffer = result.image else {
+            rebuild()
             return false
         }
-        awaitingSync = false
         if nativeFrames {
-            // The GPU composite's: handed over as decoded (it retains what it keeps).
-            guard CVPixelBufferGetPixelFormatType(imageBuffer) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                  CVPixelBufferGetPlaneCount(imageBuffer) == 2 else { return false }
+            // The GPU composite's: handed over as decoded (it retains what it keeps). One that
+            // isn't what the composite reads — not the stream's picture size, not two-plane
+            // '420v' — would be every frame's (a rebuilt native session decodes alike, and the
+            // region fails at 2 s): native frames end for the region instead, once, and its
+            // session is rebuilt for BGRA at the region's size. This frame is lost like any a
+            // rebuilt session can't decode (so the engine asks for a sync frame).
+            guard Self.isNativeFrame(imageBuffer, width: codedWidth, height: codedHeight), !nativeFrameMismatch else {
+                endNativeFrames()
+                return false
+            }
+            awaitingSync = false
             conversionTelemetry.record(.native, gpuWaitUS: 0)
             onNativeFrame(imageBuffer)
             return true
         }
+        guard CVPixelBufferGetWidth(imageBuffer) == width, CVPixelBufferGetHeight(imageBuffer) == height else {
+            rebuild()
+            return false
+        }
+        awaitingSync = false
         if CVPixelBufferGetPixelFormatType(imageBuffer) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
             // Native 4:2:0: converted into the converter's packed BGRA (it locks the buffer only
             // for vImage; the GPU reads the planes in place).
@@ -1160,6 +1171,16 @@ public final class VTRegionDecoder: VideoRegionDecoder {
     public func requestNativeFrames() { wantsNativeFrames = true }
 
     public var deliversNativeFrames: Bool { nativeFrames }
+
+    /// Every native frame fails its check (tests: VideoToolbox handing over another size or format).
+    var nativeFrameMismatch = false
+
+    /// What the GPU composite reads: two-plane '420v' at the stream's picture size.
+    static func isNativeFrame(_ image: CVPixelBuffer, width: Int, height: Int) -> Bool {
+        CVPixelBufferGetWidth(image) == width && CVPixelBufferGetHeight(image) == height
+            && CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            && CVPixelBufferGetPlaneCount(image) == 2
+    }
 
     /// The GPU's own time on the last frame native 4:2:0 converted on the GPU, µs (0: none; the bench).
     public var lastConversionGPUTimeUS: UInt64 { yuvConverter?.lastGPUTimeUS ?? 0 }

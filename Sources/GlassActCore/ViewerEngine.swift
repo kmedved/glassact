@@ -885,18 +885,36 @@ public final class ViewerEngine: @unchecked Sendable {
     /// for each tile showing a native frame: the overlay then holds the picture, as the CPU
     /// composite's. Rare (an in-session resize, the fallback); allocates.
     private func materializeGPUTiles() {
-        guard let sources = gpuSources, let grid, let canvas else { return }
-        if overlay == nil {
-            let o = UnsafeMutableRawBufferPointer.allocate(byteCount: canvas.count, alignment: 16_384)
-            o.baseAddress!.initializeMemory(as: UInt8.self, repeating: 0, count: canvas.count)
-            overlay = o
-        }
-        for e in 1..<VideoGPUSources.capacity where sources.entries[e].hasFrame {
-            _ = sources.materialize(e, into: overlay!, grid: grid) { t in
+        guard let sources = gpuSources, let grid, canvas != nil else { return }
+        var shown: UInt32 = 0
+        for t in 0..<tileSource.count where tileSource[t] != 0 && overlayShows(t) { shown |= 1 << UInt32(tileSource[t]) }
+        guard shown != 0 else { return }
+        let overlay = cpuOverlay()
+        for e in 1..<VideoGPUSources.capacity where shown & (1 << UInt32(e)) != 0 && sources.isSampleable(e) {
+            _ = sources.materialize(e, into: overlay, grid: grid) { t in
                 Int(tileSource[t]) == e && overlayShows(t)
             }
         }
     }
+
+    /// The CPU overlay (canvas-sized, the canvas's layout), made zeroed the first time something
+    /// writes it: a BGRA frame, or the GPU composite's pictures materialized. A session whose
+    /// video is all native frames never makes it (33–59 MB at 4K–5K). Engine queue; needs a canvas.
+    private func cpuOverlay() -> UnsafeMutableRawBufferPointer {
+        if let overlay { return overlay }
+        let count = canvas!.count
+        let o = UnsafeMutableRawBufferPointer.allocate(byteCount: count, alignment: 16_384)
+        o.baseAddress!.initializeMemory(as: UInt8.self, repeating: 0, count: count)
+        overlay = o
+        return o
+    }
+
+    /// Whether the CPU overlay was made (tests).
+    var hasCPUOverlay: Bool { overlay != nil }
+
+    /// The GPU composite's sources, and the entry a region's native frames go to (tests).
+    var gpuSourcesForTesting: VideoGPUSources? { gpuSources }
+    func nativeEntryForTesting(region: Int) -> Int { video.nativeEntry(region: region) }
 
     /// Engine queue: the GPU composite gives up for the session (the presenter's pass failed,
     /// a surface or a frame wouldn't wrap). What it showed goes into the CPU overlay; native
@@ -921,16 +939,56 @@ public final class ViewerEngine: @unchecked Sendable {
     /// retained frames, and per tile where its pixels come from — `SurfacePresenter.fromCanvas`,
     /// `.fromOverlay`, or the entry (1…) of the native frame it shows. The tile decision is the
     /// CPU composite's (`overlayOn && newer(overlaySeq, tileSeq)`, INV-8).
+    /// An entry is handed out only while it holds a frame the pass can sample (`isSampleable`): a
+    /// tile naming one that doesn't (none should) shows its exact canvas copy, never a skipped
+    /// tile's stale surface.
     func withCompositeSources<R>(_ body: (_ canvas: UnsafeRawBufferPointer, _ overlay: UnsafeRawBufferPointer?,
                                           _ gpu: VideoGPUSources?, _ source: (Int) -> Int) -> R) -> R? {
         guard let canvas else { return nil }
         let overlay = self.overlay.map { UnsafeRawBufferPointer($0) }
         let gpu = gpuSources
+        let sampleable = gpu?.sampleable ?? 0
         return body(UnsafeRawBufferPointer(canvas), overlay, gpu) { t in
             guard overlayShows(t) else { return SurfacePresenter.fromCanvas }
-            if gpu != nil, tileSource[t] != 0 { return Int(tileSource[t]) }
+            if gpu != nil, tileSource[t] != 0 {
+                let e = Int(tileSource[t])
+                return sampleable & (1 << UInt32(e)) != 0 ? e : SurfacePresenter.fromCanvas
+            }
             return overlay != nil ? SurfacePresenter.fromOverlay : SurfacePresenter.fromCanvas
         }
+    }
+
+    /// What the person sees, composited on the CPU into `out` (canvas-sized, the canvas's layout):
+    /// each tile's exact canvas copy, or the video it shows — the overlay's, or a native frame's,
+    /// converted here with vImage as the fallback materializes it (the GPU composite's tiles are
+    /// in no CPU buffer). Screenshots and the agent (`ScreenFrame.capture`); allocates. False before
+    /// a canvas. Engine queue.
+    public func compositeScreen(into out: UnsafeMutableRawBufferPointer) -> Bool {
+        guard let canvas, let grid, out.count >= canvas.count else { return false }
+        out.baseAddress!.copyMemory(from: canvas.baseAddress!, byteCount: canvas.count)
+        let sampleable = gpuSources?.sampleable ?? 0
+        var native: UInt32 = 0
+        for t in 0..<grid.count where overlayShows(t) {
+            let e = gpuSources != nil ? Int(tileSource[t]) : 0
+            if e != 0 {
+                if sampleable & (1 << UInt32(e)) != 0 { native |= 1 << UInt32(e) }
+                continue
+            }
+            guard let overlay else { continue }
+            let (x, y, tw, th) = grid.rect(of: t)
+            for row in y..<(y + th) {
+                let o = (row * grid.width + x) * 4
+                out.baseAddress!.advanced(by: o).copyMemory(from: overlay.baseAddress!.advanced(by: o), byteCount: tw * 4)
+            }
+        }
+        if let gpuSources, native != 0 {
+            for e in 1..<VideoGPUSources.capacity where native & (1 << UInt32(e)) != 0 {
+                _ = gpuSources.materialize(e, into: out, grid: grid) { t in
+                    Int(tileSource[t]) == e && overlayShows(t)
+                }
+            }
+        }
+        return true
     }
 
     private func applyVideoFrame(region: Int, generation: UInt32, stamp: UInt32,
@@ -938,19 +996,15 @@ public final class ViewerEngine: @unchecked Sendable {
                                  data: [UInt8], nowUS: UInt64, firstByteUS: UInt64) {
         // (arrived, shown or not; its first byte's time to a host that reads it so, Wave 9.1)
         if captureUS != 0 { pendingArrival = (captureUS, arrivalFirstByteCaps != 0 ? firstByteUS : nowUS) }
-        guard let canvas, let grid else {
+        guard canvas != nil, let grid else {
             stats.videoDropped += 1
             return
         }
-        if overlay == nil {
-            let o = UnsafeMutableRawBufferPointer.allocate(byteCount: canvas.count, alignment: 16_384)
-            o.baseAddress!.initializeMemory(as: UInt8.self, repeating: 0, count: canvas.count)
-            overlay = o
-        }
         let refused = gpuSources?.framesRefused ?? 0
+        // (the CPU overlay made only when a BGRA frame writes it: a native frame doesn't)
         let result = video.applyFrame(region: region, generation: generation, stamp: stamp,
                                       sync: sync, claims: claims, data: data, nowUS: nowUS,
-                                      overlay: overlay!, grid: grid, tileSeq: tileSeq, dirty: &dirty,
+                                      overlay: { self.cpuOverlay() }, grid: grid, tileSeq: tileSeq, dirty: &dirty,
                                       overlaySeq: &overlaySeq, overlayOn: &overlayOn,
                                       gpu: gpuSources, tileSource: &tileSource)
         if let gpuSources, gpuSources.framesRefused != refused {

@@ -182,6 +182,9 @@ final class VideoGPUSources {
     let faults: GPUCompositeFaults
     private let cache: CVMetalTextureCache
     private(set) var entries = ContiguousArray<Entry>(repeating: Entry(), count: VideoGPUSources.capacity)
+    /// Bit `e`: entry `e` holds a frame the pass can sample (its planes, a rect), kept with
+    /// `entries` so a present reads one word, not the entries.
+    private(set) var sampleable: UInt32 = 0
     /// Frames between texture-cache flushes, as `NativeYUVConverter`'s.
     static let cacheFlushInterval = 120
     private var framesSinceFlush = 0
@@ -200,9 +203,22 @@ final class VideoGPUSources {
         self.cache = cache
     }
 
+    /// Whether entry `e` holds a frame the pass can sample.
+    func isSampleable(_ e: Int) -> Bool { e > 0 && e < entries.count && sampleable & (1 << UInt32(e)) != 0 }
+
+    private func noteSampleable(_ e: Int) {
+        let entry = entries[e]
+        if entry.hasFrame && entry.width > 0 && entry.height > 0 {
+            sampleable |= 1 << UInt32(e)
+        } else {
+            sampleable &= ~(1 << UInt32(e))
+        }
+    }
+
     /// A region's START took entry `e`: its rect, no frame yet.
     func begin(_ e: Int, x: Int, y: Int, width: Int, height: Int) {
         entries[e] = Entry(x: x, y: y, width: width, height: height)
+        noteSampleable(e)
     }
 
     /// Entry `e`'s region decoded `image`: wrap its planes (each its own size, chroma half the
@@ -239,6 +255,7 @@ final class VideoGPUSources {
         entries[e].codedWidth = CVPixelBufferGetWidth(image)
         entries[e].codedHeight = CVPixelBufferGetHeight(image)
         entries[e].bt601 = NativeYUVConverter.isBT601(image)
+        noteSampleable(e)
         framesStored += 1
         framesSinceFlush += 1
         if framesSinceFlush >= Self.cacheFlushInterval {
@@ -251,10 +268,12 @@ final class VideoGPUSources {
     /// Lets entry `e`'s frame go (nothing shows it).
     func release(_ e: Int) {
         entries[e] = Entry()
+        noteSampleable(e)
     }
 
     func releaseAll() {
         for e in 0..<entries.count { entries[e] = Entry() }
+        sampleable = 0
     }
 
     /// Entry `e`'s frame as BGRA at its region's size, on the CPU (vImage: the '420v' converted at

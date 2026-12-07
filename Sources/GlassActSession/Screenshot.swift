@@ -5,8 +5,9 @@ public import GlassActCore
 import UniformTypeIdentifiers
 
 /// What the person at a viewer sees, as pixels: the exact canvas with any
-/// live video overlay tiles laid over it (the same per-tile choice the
-/// present path makes). BGRA, tightly packed.
+/// live video laid over it (the same per-tile choice the present path makes;
+/// with the zero-copy GPU composite, its native frames converted on the CPU,
+/// `ViewerEngine.compositeScreen`). BGRA, tightly packed.
 public struct ScreenFrame: Sendable {
     public let width: Int
     public let height: Int
@@ -15,26 +16,10 @@ public struct ScreenFrame: Sendable {
     /// `engine`'s queue only. Nil before the first HELLO configured a canvas.
     public static func capture(_ engine: ViewerEngine) -> ScreenFrame? {
         guard let grid = engine.grid else { return nil }
-        let w = grid.width, h = grid.height, tile = TileGrid.tileSize
-        let cols = (w + tile - 1) / tile
-        return engine.withPresentSources { canvas, overlay, showsOverlay in
-            var out = [UInt8](repeating: 0, count: w * h * 4)
-            out.withUnsafeMutableBytes { dst in
-                dst.baseAddress!.copyMemory(from: canvas.baseAddress!, byteCount: w * h * 4)
-                guard let overlay else { return }
-                let rows = (h + tile - 1) / tile
-                for t in 0..<(cols * rows) where showsOverlay(t) {
-                    let x0 = (t % cols) * tile, y0 = (t / cols) * tile
-                    let tw = min(tile, w - x0), th = min(tile, h - y0)
-                    for y in y0..<(y0 + th) {
-                        let off = (y * w + x0) * 4
-                        dst.baseAddress!.advanced(by: off)
-                            .copyMemory(from: overlay.baseAddress!.advanced(by: off), byteCount: tw * 4)
-                    }
-                }
-            }
-            return ScreenFrame(width: w, height: h, bgra: out)
-        }
+        let w = grid.width, h = grid.height
+        var out = [UInt8](repeating: 0, count: w * h * 4)
+        guard out.withUnsafeMutableBytes({ engine.compositeScreen(into: $0) }) else { return nil }
+        return ScreenFrame(width: w, height: h, bgra: out)
     }
 
     /// The frame as a CGImage (opaque sRGB).

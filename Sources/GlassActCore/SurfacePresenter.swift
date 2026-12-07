@@ -118,9 +118,15 @@ public final class SurfacePresenter: @unchecked Sendable {
     /// decode into a buffer the GPU still reads).
     private var passFrames = ContiguousArray<VideoGPUSources.Entry>(repeating: .init(), count: VideoGPUSources.capacity)
     private var passHoldsFrames = false
+    /// The pass's completion handler, made once. A pass with it attached holds the presenter (one
+    /// retain at commit, released by `passCompleted`): a view that replaces its presenter while a
+    /// pass runs (an in-session resize) still gets the frame's landing, and the frames the pass
+    /// samples aren't let go of until it's done.
     private var completion: (@Sendable (any MTLCommandBuffer) -> Void)?
     /// Steps of the GPU composite made to fail (tests).
     var gpuFaults: GPUCompositeFaults = []
+    /// Each pass waits for this event to reach this value before it runs (tests: a slow pass).
+    var passGate: (event: any MTLSharedEvent, value: UInt64)?
 
     /// What the ring's presents did (engine queue; tests, the bench).
     public struct CompositeStats: Sendable, Equatable {
@@ -410,14 +416,14 @@ public final class SurfacePresenter: @unchecked Sendable {
                                 blitUS: doneUS - startUS, completedUptimeUS: doneUS))
         }
         let gpu = sources.flatMap { gpuState($0.kernel) }
-        guard let sources, let gpu, let commands = gpu.kernel.queue.makeCommandBuffer(),
-              let encoder = commands.makeComputeCommandEncoder() else {
+        guard let sources, let gpu, let pass = makePass(gpu) else {
             // The GPU half can't run: what it would have drawn goes to the CPU overlay, and this
             // present starts again on the CPU, every surface repainted. (Recursion ends: the
             // engine has no native frames after this.)
             fallBack(engine, reason: gpu == nil ? "surface_texture" : "command_buffer")
             return compose(from: engine, landed: landed)
         }
+        let commands = pass.commands, encoder = pass.encoder
         encode(encoder, gpu: gpu, sources: sources, target: gpu.targets[next])
         encoder.endEncoding()
         compositeStats.gpuPresents += 1
@@ -437,9 +443,23 @@ public final class SurfacePresenter: @unchecked Sendable {
         }
         pending = Pending(surface: surface, captureTimestampsUS: takeTimestamps(), blitUS: blitUS, landed: landed)
         inFlight.store(true, ordering: .sequentiallyConsistent)
-        if let completion { commands.addCompletedHandler(completion) }
+        if let completion {
+            // Held until the pass completes, whatever lets go of the presenter meanwhile: Metal
+            // calls the handler exactly once, failed pass or not, and `passCompleted` releases
+            // this (a retain, not an allocation: INV-7).
+            _ = Unmanaged.passRetained(self)
+            commands.addCompletedHandler(completion)
+        }
         commands.commit()
         return .pending
+    }
+
+    /// The pass's command buffer and encoder (nil: Metal made neither), after a test's gate.
+    private func makePass(_ gpu: GPUState) -> (commands: any MTLCommandBuffer, encoder: any MTLComputeCommandEncoder)? {
+        guard let commands = gpu.kernel.queue.makeCommandBuffer() else { return nil }
+        if let passGate { commands.encodeWaitForEvent(passGate.event, value: passGate.value) }
+        guard let encoder = commands.makeComputeCommandEncoder() else { return nil }
+        return (commands, encoder)
     }
 
     /// The canvas and CPU-overlay tiles of this present's union (all of them for a surface never
@@ -545,6 +565,7 @@ public final class SurfacePresenter: @unchecked Sendable {
             passFrames[e] = sources.entries[e]
             passHoldsFrames = true
             let entry = sources.entries[e]
+            // (never skipped: `withCompositeSources` names only entries the pass can sample)
             guard entry.hasFrame, entry.width > 0, entry.height > 0 else { continue }
             let m = MetalCompositeKernel.matrix(bt601: entry.bt601)
             var params = MetalCompositeKernel.Params(
@@ -617,8 +638,10 @@ public final class SurfacePresenter: @unchecked Sendable {
     }
 
     /// Metal's completion thread: the frame to its caller (nil when the pass failed; the next
-    /// present falls back), the presenter free for the next.
+    /// present falls back), the presenter free for the next, and the pass's hold on it let go
+    /// (the last reference, if the view replaced it: it goes once this returns, its frames with it).
     private func passCompleted(_ commands: any MTLCommandBuffer) {
+        defer { Unmanaged.passUnretained(self).release() }
         let ok = commands.status == .completed && !gpuFaults.contains(.gpu)
         let done = pending
         var frame: Frame?

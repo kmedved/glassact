@@ -2053,7 +2053,10 @@ the bitmap ACK. That covers records that were:
   region's next frame replaces its entry in place (a tile it lost to a newer
   record shows the canvas anyway); a new START takes a fresh entry (eight in
   all), since a stopped or replaced region's tiles keep showing its last
-  frame until their repaint lands, as with the overlay.
+  frame until their repaint lands, as with the overlay. The overlay itself
+  is made only when something writes it (a BGRA frame, or native frames'
+  pictures materialized, below): a session whose video is all native never
+  allocates it (33–59 MB at 4K–5K).
   - **The pass.** The presenter (below) copies canvas and overlay tiles as
     before and lists the tiles showing native frames, grouped by entry; one
     compute pass writes them into the surface (an `MTLTexture` over its
@@ -2068,14 +2071,23 @@ the bitmap ACK. That covers records that were:
     wait, and full-screen video costs no CPU copy and no VideoToolbox
     conversion or upscale. The previous pass's frames are held until a
     later present, so VideoToolbox never decodes into a buffer the GPU still
-    reads. Against the CPU composite: within 2 per channel at full scale (Q11
+    reads; and the pass holds its presenter until it completes (a retain at
+    commit, released by the handler: no allocation), so a view that replaces
+    the presenter meanwhile (an in-session resize) still gets the landing,
+    which frees its one-present-at-a-time gate, and the frames stay held. A
+    tile naming an entry with no frame the pass can sample (none should)
+    shows its canvas copy. Against the CPU composite: within 2 per channel at full scale (Q11
     against float, chroma interpolated), and within 2 of a reference
     bilinear upscale for reduced streams (`GPUCompositeTests`).
   - **What stays on the CPU.** AV1, 4:4:4, 10-bit, '32BGRA', a region not
     tile-aligned, and a region that started while the kernel was still
     compiling (it compiles once a process, on a background queue as the
     engine is made): BGRA into the overlay, as before. Both kinds of tile mix
-    in one present.
+    in one present. A BGRA frame of a region that isn't tile-aligned that
+    partly covers a tile still showing a native frame (a stopped region's,
+    say) first puts that frame's pixels into the overlay for those tiles
+    (vImage, an entry once), so the tile shows it around the new pixels, as
+    the CPU composite does.
   - **Fallbacks.** No unified-memory Metal device, a kernel that doesn't
     compile, or a texture cache that can't be made: regions decode as
     without (the session log's `gpu_composite state=failed fallback=…`).
@@ -2087,7 +2099,15 @@ the bitmap ACK. That covers records that were:
     SYNC_REQUEST), and every surface is repainted on the CPU. A frame whose
     planes didn't wrap is lost like an undecodable one. An in-session resize
     seeds the new canvas the same way (the shown frames into the overlay
-    first).
+    first). A native frame VideoToolbox hands over that the composite can't
+    read (not the picture size, not two-plane '420v') ends native frames for
+    that region only, once: its session is rebuilt for BGRA at the region's
+    size (that frame lost, so a SYNC_REQUEST), its entry freed; the GPU
+    composite goes on for the others.
+  - **Screenshots** (`ScreenFrame.capture`, the agent's) composite on the
+    CPU (`ViewerEngine.compositeScreen`): the canvas, the overlay's video,
+    and native frames' tiles converted with vImage as the fallback
+    materializes them. Without the toggle, byte for byte as before.
   - **Where it departs from the plan it was built to:** a tile list per
     entry rather than a 256-byte `showsOverlay` bitmask (5K has 3,600
     tiles, and the list launches threads for video tiles only); no staging
