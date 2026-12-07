@@ -1,6 +1,7 @@
 public import CoreGraphics
 public import Foundation
 public import GlassActCore
+import GlassActSync
 public import GlassActTransport
 public import GlassActWire
 public import IOSurface
@@ -331,6 +332,57 @@ public final class ViewerController: @unchecked Sendable {
     public func setRequestedGeometry(mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int) {
         session.setRequestedGeometry(mode: mode, widthPoints: widthPoints, heightPoints: heightPoints, scale: scale)
         noteGeometryRequest(mode)
+        // Wave 8.3: the picture this geometry asks for, if the host makes it exactly (a virtual
+        // display does; a mode or a fit may come out smaller, and the HELLO's grid replaces it).
+        if RuntimeToggle.fastColdConnect.isOn, widthPoints > 0, heightPoints > 0, scale > 0 {
+            let m = TileGrid.maxDimension
+            prepareSurfaces(for: TileGrid(width: min(m, widthPoints * scale), height: min(m, heightPoints * scale)))
+        }
+    }
+
+    // MARK: - Present surfaces made during the handshake (Wave 8.3)
+
+    private struct PreparedSurfaces: Sendable {
+        var generation = 0
+        var grid: TileGrid?
+        var made: SurfacePresenter.Prepared?
+    }
+    /// Any thread: the flip pair being made (or made) ahead of the session window.
+    private let preparedSurfaces = Mutex(PreparedSurfaces())
+    /// Main thread: what the session window's presenter got (`first_picture`'s `surfaces=`).
+    private var presenterSurfaces = "-"
+
+    /// Main thread (`RuntimeToggle.fastColdConnect`): make `SurfacePresenter`'s flip pair for
+    /// `grid` off main, in the handshake's shadow, replacing a pair made (or being made) for
+    /// another grid. Nothing waits on it: a window that comes first makes its own.
+    public func prepareSurfaces(for grid: TileGrid) {
+        let generation: Int? = preparedSurfaces.withLock { state in
+            guard state.grid != grid else { return nil }
+            state.generation += 1
+            state.grid = grid
+            state.made = nil
+            return state.generation
+        }
+        guard let generation else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let made = SurfacePresenter.Prepared(grid: grid)
+            self?.preparedSurfaces.withLock { state in
+                if state.generation == generation { state.made = made }
+            }
+        }
+    }
+
+    /// Main thread: the pair made ahead for `grid`, once, or nil (none, not made yet, or for
+    /// another size: the presenter then makes its own, as it always did).
+    public func takePreparedSurfaces(for grid: TileGrid) -> SurfacePresenter.Prepared? {
+        let made: SurfacePresenter.Prepared? = preparedSurfaces.withLock { state in
+            guard let made = state.made, made.matches(grid) else { return nil }
+            state.made = nil
+            state.grid = nil
+            return made
+        }
+        presenterSurfaces = made != nil ? "prepared" : RuntimeToggle.fastColdConnect.isOn ? "allocated" : "-"
+        return made
     }
 
     /// RESIZE request (main thread → engine queue).
@@ -554,7 +606,8 @@ public final class ViewerController: @unchecked Sendable {
             "presented_ms=\(ms(presentedUS)) ready_ms=\(ms(transportReadyUS)) hello_ms=\(ms(m.firstHelloUS))"
             + " hellos=\(m.hellos) configured_ms=\(ms(m.runningUS)) video_start_ms=\(ms(m.videoStartUS))"
             + " video_rx_ms=\(ms(m.firstVideoRxUS)) video_bytes=\(m.firstVideoBytes) video_sync=\(m.firstVideoSync ? 1 : 0)"
-            + " video_decoded_ms=\(ms(m.firstVideoAppliedUS)) tile_ms=\(ms(m.firstTileUS)) keyframe_ms=\(ms(m.firstKeyframeUS))")
+            + " video_decoded_ms=\(ms(m.firstVideoAppliedUS)) tile_ms=\(ms(m.firstTileUS)) keyframe_ms=\(ms(m.firstKeyframeUS))"
+            + " early_geo=\(m.earlyGeometryField) surfaces=\(presenterSurfaces)")
     }
 
     public func start() {
@@ -672,7 +725,12 @@ public final class ViewerController: @unchecked Sendable {
         session.onHostEndedSession = { [weak self] reason in self?.onHostEndedSession?(reason) }
         session.onIncompatibleHost = { [weak self] version in self?.onIncompatibleHost?(version) }
         session.onGeometryChanged = { [weak self] w, h in self?.onGeometryChanged?(w, h) }
-        session.onConfigured = { [weak self] grid in self?.onConfigured?(grid) }
+        session.onConfigured = { [weak self] grid in
+            // Wave 8.3: the grid is known now; the first picture is still a round trip and a
+            // keyframe away, so its surfaces are made meanwhile (kept if the guess was right).
+            if RuntimeToggle.fastColdConnect.isOn { self?.prepareSurfaces(for: grid) }
+            self?.onConfigured?(grid)
+        }
         session.onPictureReady = { [weak self] grid in self?.onPictureReady?(grid) }
         session.onConnectionFailed = { [weak self] in self?.onConnectionFailed?() }
         session.onHostKeyChanged = { [weak self] expected, presented in self?.onHostKeyChanged?(expected, presented) }

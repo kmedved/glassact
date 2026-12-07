@@ -457,6 +457,18 @@ public enum ControlMessage: Equatable, Sendable {
     /// the handshake and whenever it changes, to a viewer whose HELLO_OK carries the bit; never in
     /// single-window mode. Display only.
     case hostDisplay(width: UInt16, height: UInt16)
+    /// Wave 8.3 fast cold connect (darko-display, DESIGN §4.10, §15), type 0xD1, either
+    /// direction, the RESIZE body's layout: `mode u8, w u16, h u16, scale u8`.
+    /// - Viewer → host: its handshake geometry (what its HELLO_OK would request: a
+    ///   `GeometryMode`, its points and backing scale), sent once, ahead of the first HELLO,
+    ///   so a host waiting on capture can start it at that geometry and answer with one
+    ///   final HELLO (`WireCaps.earlyGeometry`).
+    /// - Host → viewer: an invitation (mode 0, the rest 0), the control stream's first
+    ///   message from a host that takes the hint: it opens the stream (the host opens it)
+    ///   before capture has a frame for HELLO, so the viewer's hint can leave at once.
+    /// Released peers skip the type by its length. Any field values parse; receivers ignore
+    /// modes they don't take.
+    case earlyGeometry(mode: UInt8, width: UInt16, height: UInt16, scale: UInt8)
 
     public static let maxViewerLogChunk = 64 << 10
     public static let maxTextInputBytes = 4096
@@ -511,6 +523,7 @@ public enum ControlMessage: Equatable, Sendable {
         case .displayList: 0x60
         case .displaySelect: 0x61
         case .displaySelected: 0x62
+        case .earlyGeometry: 0xD1
         case .darkoExtension: 0xDA
         case .videoArrival: 0xD0
         }
@@ -736,6 +749,11 @@ public enum ControlMessage: Equatable, Sendable {
             body.writeU8(r.pointerPlaced ? 1 : 0)
             body.writeU32(UInt32(bitPattern: r.pointerX))
             body.writeU32(UInt32(bitPattern: r.pointerY))
+        case let .earlyGeometry(mode, width, height, scale):
+            body.writeU8(mode)
+            body.writeU16(width)
+            body.writeU16(height)
+            body.writeU8(scale)
         case let .darkoExtension(sub, payload):
             body.writeU8(sub)
             body.writeBytes(payload)
@@ -965,6 +983,12 @@ public enum ControlMessage: Equatable, Sendable {
                 requestedID: req, status: status, displayID: id, x: Int32(bitPattern: x), y: Int32(bitPattern: y),
                 width: w, height: h, pictureWidth: pw, pictureHeight: ph, pointerPlaced: placed == 1,
                 pointerX: Int32(bitPattern: px), pointerY: Int32(bitPattern: py)))
+        case 0xD1:
+            // Wave 8.3: structure only (6 bytes); values are the receiver's to judge, so a
+            // newer peer's mode can't latch this stream.
+            guard let mode = r.readU8(), let w = r.readU16(), let h = r.readU16(),
+                  let scale = r.readU8() else { return nil }
+            return .earlyGeometry(mode: mode, width: w, height: h, scale: scale)
         case 0xDA:
             guard let sub = r.readU8() else { return nil }
             let payload = unsafe r.readBytes(r.remaining).map { unsafe [UInt8]($0) } ?? []
@@ -983,6 +1007,7 @@ public enum ControlMessage: Equatable, Sendable {
         (0x01...0x1E).contains(t) || (0x60...0x62).contains(t) // 0x60–0x62: display choice (§4.10)
             || t == 0xDA // darko-display extension (§15)
             || t == 0xD0 // darko-display VIDEO_ARRIVAL (§15, Wave 7.2)
+            || t == 0xD1 // Wave 8.3 EARLY_GEOMETRY (§3.5, §15)
     }
 }
 

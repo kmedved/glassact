@@ -332,6 +332,26 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var viewerConnectedUS: UInt64 = 0 // encodeQueue-confined: this connection's start
     private var frameWidth = 0 // encodeQueue: size of the latest captured frame
     private var frameHeight = 0
+    // Wave 8.3 fast cold connect (`RuntimeToggle.fastColdConnect`, read as each session's
+    // transport is adopted; DESIGN §4.10). encodeQueue unless noted. A cold session invites the
+    // viewer's EARLY_GEOMETRY, holds its first engine (its HELLO) for it (`earlyGate`), keeps
+    // the control bytes that come ahead of that engine (`earlyInbox`), and starts capture at the
+    // hinted geometry, so its one HELLO is final.
+    private var fastSession = false
+    private var earlyInbox: EarlyControlInbox?
+    private var earlyGate = EarlyGeometryGate(enabled: false)
+    /// The latest frame the gate held back, and when it came: it makes the engine once the gate
+    /// opens on a still screen (no frame after it).
+    private var heldFrame: CMSampleBuffer?
+    private var heldFrameUS: UInt64 = 0
+    /// The next HELLO answers the viewer's hint (`WireCaps.earlyGeometry`), until the session runs.
+    private var helloAnswersEarlyGeometry = false
+    /// Where this session's connect time went (logged with or without the toggle).
+    private var coldStages = ColdConnectStages(startUS: 0)
+    /// Main thread: this session runs the fast cold connect (applyResize skips a switch the
+    /// display is already in), and a hint that came before capture started, for `start`.
+    private var fastColdConnectSession = false
+    private var pendingEarlyGeometry: EarlyGeometryHint?
 
     // MARK: - Identity (self-signed, made on first run; §13)
 
@@ -1051,16 +1071,29 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         guard !isRunning, identity != nil else { return }
         isRunning = true
         let scale = CGFloat(filter.pointPixelScale)
-        let size = CaptureGeometry.clamp(Int(filter.contentRect.width * scale),
+        var size = CaptureGeometry.clamp(Int(filter.contentRect.width * scale),
                                          Int(filter.contentRect.height * scale))
         pixelScale = scale * size.factor
+        let shared = displayID ?? Self.display(containing: filter.contentRect)
+        // Wave 8.3: the viewer's geometry came before capture did: switch the display first if
+        // it asks that, and start capture once, at that geometry (the first engine waits for it).
+        if let hint = pendingEarlyGeometry {
+            pendingEarlyGeometry = nil
+            if let planned = earlyCaptureSize(for: hint, display: shared != 0 ? shared : CGMainDisplayID()) {
+                size = CaptureGeometry.clamp(planned.w, planned.h)
+                pixelScale = planned.pointScale * size.factor
+            }
+            let (w, h) = (size.w, size.h)
+            encodeQueue.async { [weak self] in self?.earlyGate.applied(width: w, height: h, nowUS: MonotonicClock.nowUS) }
+        }
         captureWidth = size.w
         captureHeight = size.h
         encodeQueue.async { [weak self] in self?.acceptsFrames = true } // ahead of its frames' drains
-        let shared = displayID ?? Self.display(containing: filter.contentRect)
         sharedDisplayID = shared
         contentOrigin = shared != 0 ? CGDisplayBounds(shared).origin : filter.contentRect.origin
         lastFilter = filter
+        let startedUS = MonotonicClock.nowUS
+        encodeQueue.async { [weak self] in self?.coldStages.note(\.captureStartUS, atUS: startedUS) }
         capture.start(filter: filter, settings: CaptureSettings(width: size.w, height: size.h))
     }
 
@@ -1183,6 +1216,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         unlockRecheckWork = nil
         pendingDisplayRestore?.cancel() // a queued restore would restart capture
         pendingDisplayRestore = nil
+        pendingEarlyGeometry = nil
+        fastColdConnectSession = false
         lastFilter = nil
         captureModified = false
         lastScaleRequest = nil
@@ -1216,6 +1251,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             sessionTransport = nil
             engineAwaitsFrame = nil
             engineStartPending = false
+            endFastColdConnect()
             acceptsFrames = false
             lastFrame = nil
             frameWidth = 0
@@ -1264,6 +1300,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             self.acceptsFrames = false
             self.autoScaleRecovery = nil
             self.lastFrame = nil
+            self.heldFrame = nil // a stopped stream's frame makes no engine (Wave 8.3)
             self.frameWidth = 0
             self.frameHeight = 0
         }
@@ -1657,30 +1694,24 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let display = physicalDisplay
         if mode == 1 {
             // "Client Resolution": switch the host display to the viewer's
-            // logical size (prefer a HiDPI mode at its backing factor).
-            guard let modes = CGDisplayCopyAllDisplayModes(
-                display, [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary)
-                as? [CGDisplayMode] else {
-                onStatus("resize: no display modes")
-                reofferGeometryFinal()
-                return
-            }
-            // The viewer's panel geometry (e.g. a MacBook's 3:2-ish 1470×956)
+            // logical size (prefer a HiDPI mode at its backing factor). The
+            // viewer's panel geometry (e.g. a MacBook's 3:2-ish 1470×956)
             // rarely exists in a monitor's mode list — pick the LARGEST host
             // mode fitting WITHIN the viewer's logical size (the viewer then
             // shows it near-1:1, letterboxed by the aspect difference),
             // preferring HiDPI at the viewer's backing factor.
-            let fitting = modes.filter { $0.width <= widthPoints && $0.height <= heightPoints
-                && $0.isUsableForDesktopGUI() }
-            let pick = fitting.max { a, b in
-                let areaA = a.width * a.height, areaB = b.width * b.height
-                if areaA != areaB { return areaA < areaB }
-                return a.pixelWidth < b.pixelWidth // prefer HiDPI at equal size
-            }
-            guard let target = pick else {
+            let target: CGDisplayMode
+            switch pickClientResolutionMode(on: display, widthPoints: widthPoints, heightPoints: heightPoints) {
+            case .noModes:
+                onStatus("resize: no display modes")
+                reofferGeometryFinal()
+                return
+            case .noneFits:
                 onStatus("resize: no mode fits \(widthPoints)×\(heightPoints) — staying native")
                 reofferGeometryFinal()
                 return
+            case let .mode(mode):
+                target = mode
             }
             // Requested mode is what we're already capturing (the loopback /
             // same-geometry case): no display switch, no capture rebuild —
@@ -1692,34 +1723,38 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             // viewer would get the whole host desktop scaled down, not
             // Client Resolution.
             let current = CGDisplayCopyDisplayMode(display)
-            if target.pixelWidth == captureWidth && target.pixelHeight == captureHeight
-                && current?.width == target.width && current?.height == target.height {
+            // Wave 8.3 (`fastColdConnect`): the same check, points and pixels both, and a display
+            // already in the mode skips the WindowServer switch even when capture must rebuild.
+            let plan = fastColdConnectSession
+                ? ClientResolutionFit.plan(target: Self.modeSize(target), current: current.map(Self.modeSize),
+                                           captureWidth: captureWidth, captureHeight: captureHeight)
+                : nil
+            let alreadyThere = plan.map { !$0.switchDisplay && !$0.rebuildCapture }
+                ?? (target.pixelWidth == captureWidth && target.pixelHeight == captureHeight
+                    && current?.width == target.width && current?.height == target.height)
+            if alreadyThere {
                 // Still switched if this is a kept Client Resolution (a
                 // reconnect behind the lock): restore must stay armed.
                 captureModified = originalDisplayMode != nil
                 onStatus("resize: already at \(target.width)×\(target.height) — re-offering final")
+                encodeQueue.async { [weak self] in self?.coldStages.modeSwitchSkipped = true }
                 reofferGeometryFinal()
                 return
             }
-            onStatus("resize: best fit \(target.width)×\(target.height) (\(target.pixelWidth)×\(target.pixelHeight) px)")
-            if originalDisplayMode == nil {
-                originalDisplayMode = CGDisplayCopyDisplayMode(display)
-            }
-            let switched = setDisplayMode(target, on: display)
-            appliedDisplaySize = switched ? (target.width, target.height) : nil
-            appliedDisplayMode = switched ? target : nil
             let pw = target.pixelWidth
             let ph = target.pixelHeight
-            // Report what the display IS, not what was asked: macOS refuses
-            // a mode change at the lock screen. (Input mapping measures the
-            // live display either way — see mappingScale.)
-            let now = CGDisplayBounds(display)
-            if switched && Int(now.width) == target.width {
-                onStatus("resize: host display → \(target.width)×\(target.height) (\(pw)×\(ph) px)")
-            } else {
-                onStatus("resize: display switch to \(target.width)×\(target.height) refused — display stays "
-                         + "\(Int(now.width))×\(Int(now.height)), capture scaled to \(pw)×\(ph) px")
+            if let plan, !plan.switchDisplay {
+                captureModified = originalDisplayMode != nil
+                onStatus("resize: display already \(target.width)×\(target.height) — capture → \(pw)×\(ph) px, "
+                         + "no mode switch")
+                encodeQueue.async { [weak self] in self?.coldStages.modeSwitchSkipped = true }
+                let bounds = CGDisplayBounds(display)
+                restartCapture(pixelWidth: pw, pixelHeight: ph, pointScale: CGFloat(pw) / max(1, bounds.width),
+                               inSession: true)
+                return
             }
+            onStatus("resize: best fit \(target.width)×\(target.height) (\(target.pixelWidth)×\(target.pixelHeight) px)")
+            let now = switchDisplayForViewer(display, to: target)
             restartCapture(pixelWidth: pw, pixelHeight: ph,
                            pointScale: CGFloat(pw) / max(1, now.width),
                            inSession: true)
@@ -1832,7 +1867,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// viewer proceeds at the current dims with no reconnect blink.
     private func reofferGeometryFinal() {
         encodeQueue.async { [weak self] in
-            self?.engine?.reofferHelloFinal(nowUS: MonotonicClock.nowUS)
+            guard let self else { return }
+            if let engine = self.engine {
+                engine.reofferHelloFinal(nowUS: MonotonicClock.nowUS)
+            } else if self.fastSession, self.earlyGate.isHolding {
+                // Wave 8.3: the viewer's hint left capture as it was: no HELLO is out yet, so the
+                // first engine's own HELLO is the final one, from the frames capture has.
+                self.releaseEarlyGate(nowUS: MonotonicClock.nowUS)
+            }
         }
     }
 
@@ -2726,15 +2768,16 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
 
         frameWidth = width
         frameHeight = height
-        if let waiting = engineAwaitsFrame, engine == nil {
+        if engineAwaitsFrame != nil, engine == nil {
             // The session's first frame (capture started as its viewer connected): the
-            // engine at the size capture delivers, its HELLO now if the transport is up.
-            engineAwaitsFrame = nil
-            let made = makeEngine(on: waiting, width: width, height: height, startFrameSeq: 1)
-            engine = made
-            if engineStartPending {
-                engineStartPending = false
-                made.start(nowUS: MonotonicClock.nowUS)
+            // engine at the size capture delivers, its HELLO now if the transport is up —
+            // unless a fast cold connect holds it for the viewer's geometry (Wave 8.3), which
+            // keeps the frame in case the screen then goes still.
+            if earlyGate.admits(width: width, height: height, nowUS: nowUS) {
+                makeAwaitedEngine(width: width, height: height)
+            } else {
+                heldFrame = sampleBuffer
+                heldFrameUS = nowUS
             }
         }
         record(frame: frame, bytesPerRow: bytesPerRow, width: width, height: height,
@@ -3374,6 +3417,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
         }
         engine.extraHelloCaps = (geometrySettled ? WireCaps.geometryFinal : 0)
+            | (helloAnswersEarlyGeometry ? WireCaps.earlyGeometry : 0) // Wave 8.3
             | (locked ? 0 : WireCaps.windowList)
             | WireCaps.logUpload
             | WireCaps.agentControl | WireCaps.displayList
@@ -3692,13 +3736,24 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         guard let transport = sessionTransport else { return }
         let seed = engine?.currentFrameSeq ?? 1
         let newEngine = makeEngine(on: transport, width: width, height: height, startFrameSeq: seed)
-        if let engine { newEngine.continueSession(from: engine) }
+        if let engine {
+            newEngine.continueSession(from: engine)
+            coldStages.priorHellos += engine.hellosSent
+        } else if fastSession, engineAwaitsFrame != nil {
+            // Wave 8.3: the viewer's hint restarted capture before any HELLO: this is the
+            // session's first engine, and its HELLO (below) the only one.
+            engineAwaitsFrame = nil
+            engineStartPending = false
+            coldStages.captureStartUS = max(MonotonicClock.nowUS, 1)
+            firstEngineMade(newEngine)
+        }
         engine = newEngine
         DispatchQueue.main.async { [weak self] in
             self?.captureWidth = width
             self?.captureHeight = height
         }
         newEngine.start(nowUS: MonotonicClock.nowUS) // HELLO at the new dims
+        coldStages.note(\.firstHelloUS, atUS: MonotonicClock.nowUS)
         onStatus("in-session geometry → \(width)×\(height) (seq \(seed))")
     }
 
@@ -3731,6 +3786,16 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             keepAwake.setSessionLive(true)
             keepAwake.noteActivity()
         }
+        // Wave 8.3: read once a session; its stages are timed from here (ahead of a capture
+        // that starts at once, which notes its start).
+        let fast = RuntimeToggle.fastColdConnect.isOn
+        fastColdConnectSession = fast
+        pendingEarlyGeometry = nil
+        let adoptedUS = MonotonicClock.nowUS
+        encodeQueue.async { [weak self] in
+            self?.coldStages = ColdConnectStages(startUS: adoptedUS)
+            self?.coldStages.earlyGeometry = fast ? .none : .off
+        }
         // Capture starts with the session (it's idle while nobody watches); a viewer back
         // within the grace finds it still running.
         pendingCaptureStop?.cancel()
@@ -3739,15 +3804,25 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         encodeQueue.async { [weak self] in
             guard let self else { return }
             self.sessionTransport = transport
+            self.heldFrame = nil
+            self.helloAnswersEarlyGeometry = false
             if self.frameWidth > 0 {
                 // The engine must match the frames actually arriving.
                 self.engine = self.makeEngine(on: transport, width: self.frameWidth, height: self.frameHeight,
                                               startFrameSeq: 1)
+                // (warm: the HELLO goes at `.ready`, uninvited; a hint reaches the engine late)
+                self.fastSession = false
+                self.earlyInbox = nil
+                self.earlyGate = EarlyGeometryGate(enabled: false)
+                if fast { self.coldStages.earlyGeometry = .warm }
             } else {
                 // Capture is starting: the engine is made at its first frame (drain).
                 self.engineAwaitsFrame = transport
                 self.engineStartPending = false
                 self.engineAwaitedSinceUS = MonotonicClock.nowUS
+                self.fastSession = fast
+                self.earlyInbox = fast ? EarlyControlInbox() : nil
+                self.earlyGate = EarlyGeometryGate(enabled: fast)
             }
         }
         // Clipboard sync is session-scoped (one timer), not per engine rebuild.
@@ -3775,11 +3850,22 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             // auto-scale read as a congested path.
             let arrivedUS = MonotonicClock.nowUS
             self.encodeQueue.async {
-                guard self.sessionTransport === transport, let engine = self.engine else { return }
+                guard self.sessionTransport === transport else { return }
+                guard let engine = self.engine else {
+                    // Ahead of the first engine: a fast session reads the viewer's hint out of
+                    // these and keeps them for the engine; otherwise they're dropped, as before.
+                    self.earlyControl(data, nowUS: arrivedUS, transport: transport)
+                    return
+                }
                 let wasRunning = engine.state == .running
                 engine.handleControl(data, nowUS: arrivedUS)
                 if !wasRunning && engine.state == .running {
                     self.onStatus("handshake complete — streaming to viewer")
+                    if let stages = self.coldStages.line(runningUS: arrivedUS, hellos: engine.hellosSent,
+                                                         viewerSentHint: engine.viewerSentEarlyGeometry) {
+                        self.onStatus(stages)
+                    }
+                    self.helloAnswersEarlyGeometry = false
                     // a display pick's answer, then the list, once its rebuilt session runs
                     if let answer = self.pendingDisplaySelected {
                         self.pendingDisplaySelected = nil
@@ -3817,6 +3903,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         var watchdog = HostSessionWatchdog()
         timer.setEventHandler { [weak self, weak transport] in
             guard let self, let transport, self.sessionTransport === transport else { return }
+            // Wave 8.3: the gate's wait ran out on a still screen: the frame it held makes the engine.
+            if self.engine == nil, self.fastSession { self.ingestHeldFrameIfAdmitted(nowUS: MonotonicClock.nowUS) }
             guard let engine = self.engine else {
                 // Capture hasn't delivered a frame for this session (the display won't
                 // wake, capture failed): end it under the viewer's own handshake deadline.
@@ -3896,6 +3984,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             encodeQueue.async { [weak self] in
                 guard let self else { return }
                 self.viewerConnectedUS = connectedUS
+                self.coldStages.note(\.readyUS, atUS: connectedUS)
                 self.extensionsConfigureEngines = true
                 if let engine = self.engine, let transport = self.sessionTransport {
                     self.configureExtensions(engine, transport: transport)
@@ -3909,8 +3998,17 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                         engine.extraHelloCaps |= WireCaps.windowList
                     }
                     engine.start(nowUS: MonotonicClock.nowUS)
+                    self.coldStages.note(\.firstHelloUS, atUS: MonotonicClock.nowUS)
                 } else if self.engineAwaitsFrame != nil {
                     self.engineStartPending = true // HELLO as the first frame makes the engine
+                    // Wave 8.3: open the control stream now, ahead of the HELLO capture's frame
+                    // will make, so the viewer's hint can come; the first engine waits on it.
+                    if self.fastSession, case .awaitingHint(nil) = self.earlyGate.phase,
+                       let transport = self.sessionTransport {
+                        transport.sendControl(Data(FastColdConnect.invitation.encoded()))
+                        let waitUS = FastColdConnect.hintWaitUS(smoothedRTTUS: transport.transportRTT?.smoothedUS)
+                        self.earlyGate.invitationSent(nowUS: MonotonicClock.nowUS, waitUS: waitUS)
+                    }
                 }
             }
             viewerConnectedAt = Date()
@@ -3977,6 +4075,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         transport = nil
         ending?.cancel() // no-op if it already ended
         noteSessionEnded()
+        fastColdConnectSession = false
+        pendingEarlyGeometry = nil
         encodeQueue.async { [weak self] in
             self?.extensionsConfigureEngines = false
             self?.releaseHeldInput()
@@ -3986,7 +4086,240 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             self?.engineStartPending = false
             self?.pendingDisplaySelected = nil
             self?.pendingDisplayListAfterSwitch = false
+            self?.endFastColdConnect()
         }
+    }
+
+    // MARK: - Fast cold connect (Wave 8.3, DESIGN §4.10)
+
+    /// encodeQueue: the session's fast cold connect state goes with it.
+    private func endFastColdConnect() {
+        fastSession = false
+        earlyInbox = nil
+        earlyGate = EarlyGeometryGate(enabled: false)
+        heldFrame = nil
+        helloAnswersEarlyGeometry = false
+    }
+
+    /// encodeQueue: control bytes ahead of the session's first engine. A fast session keeps them
+    /// for that engine and reads the viewer's EARLY_GEOMETRY out of them: in time (no HELLO out
+    /// yet) and one the Host starts capture from, it's applied on main; otherwise the gate opens.
+    private func earlyControl(_ data: Data, nowUS: UInt64, transport: QUICTransport) {
+        guard var inbox = earlyInbox else { return }
+        let hint = inbox.receive(data)
+        earlyInbox = inbox
+        guard let hint else { return }
+        coldStages.note(\.hintUS, atUS: nowUS)
+        guard earlyGate.takeHint(nowUS: nowUS) else {
+            coldStages.earlyGeometry = .late
+            return
+        }
+        guard hint.isTaken else {
+            coldStages.earlyGeometry = .notTaken
+            onStatus("early geometry: mode \(hint.mode) — not one capture starts from; HELLO_OK decides")
+            releaseEarlyGate(nowUS: nowUS)
+            return
+        }
+        onMain(forSessionOn: transport) { [weak self] in self?.applyEarlyGeometry(hint) }
+    }
+
+    /// encodeQueue: nothing more to wait for; a frame the gate held makes the engine now.
+    private func releaseEarlyGate(nowUS: UInt64) {
+        earlyGate.release()
+        ingestHeldFrameIfAdmitted(nowUS: nowUS)
+    }
+
+    /// encodeQueue: the session's first engine from the frame the gate held, once the gate admits
+    /// it, encoded as `drain` would have (before HELLO_OK that only resolves timeouts) and kept as
+    /// the still screen's frame.
+    private func ingestHeldFrameIfAdmitted(nowUS: UInt64) {
+        guard engine == nil, engineAwaitsFrame != nil, let held = heldFrame,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(held) else { return }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        guard earlyGate.admits(width: width, height: height, nowUS: nowUS) else { return }
+        heldFrame = nil
+        makeAwaitedEngine(width: width, height: height)
+        guard let engine, engine.grid.width == width, engine.grid.height == height else { return }
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let frame = UnsafeRawBufferPointer(start: base, count: bytesPerRow * height)
+        engine.encodeTick(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: nil,
+                          captureTimestampUS: heldFrameUS, nowUS: nowUS)
+        lastFrame = held
+        lastCaptureUS = heldFrameUS
+    }
+
+    /// encodeQueue: the session's first engine, at the size capture delivers, its HELLO now if
+    /// the transport is up (`drain`'s first frame, or one the Wave 8.3 gate held).
+    private func makeAwaitedEngine(width: Int, height: Int) {
+        guard let waiting = engineAwaitsFrame, engine == nil else { return }
+        engineAwaitsFrame = nil
+        let made = makeEngine(on: waiting, width: width, height: height, startFrameSeq: 1)
+        engine = made
+        firstEngineMade(made)
+        if engineStartPending {
+            engineStartPending = false
+            made.start(nowUS: MonotonicClock.nowUS)
+            coldStages.note(\.firstHelloUS, atUS: MonotonicClock.nowUS)
+        }
+    }
+
+    /// encodeQueue: a fast session's first engine reads, in order, what came ahead of it.
+    private func firstEngineMade(_ made: HostEngine) {
+        heldFrame = nil
+        guard fastSession else { return }
+        earlyGate.engineMade()
+        guard var inbox = earlyInbox else { return }
+        earlyInbox = nil
+        let early = inbox.takeBuffered()
+        if !early.isEmpty { made.handleControl(Data(early), nowUS: MonotonicClock.nowUS) }
+    }
+
+    /// Main thread: the viewer's geometry, before any HELLO went. Capture not started yet: it
+    /// starts at this geometry (`start`). Started at the display's own size: applied as a
+    /// HELLO_OK request is (`applyResize`), and the restart makes the first engine at the new
+    /// size, its one HELLO final.
+    private func applyEarlyGeometry(_ received: EarlyGeometryHint) {
+        var hint = received
+        // As for a HELLO_OK request (`onResizeRequested`): switching this Mac's display isn't for
+        // a View Only key, nor an agent whose control is off.
+        if hint.mode == GeometryMode.clientResolution, let denial = agentAccess.admitShare() {
+            onStatus("early geometry: Client Resolution refused (\(denial.reason)) — native instead")
+            hint.mode = GeometryMode.native
+        }
+        // Only from a plain physical display (a cold start's): anything else is HELLO_OK's.
+        guard virtualDisplay == nil, singleWindowID == 0 else {
+            onStatus("early geometry: capture isn't the plain display — HELLO_OK decides")
+            encodeQueue.async { [weak self] in
+                self?.coldStages.earlyGeometry = .notTaken
+                self?.releaseEarlyGate(nowUS: MonotonicClock.nowUS)
+            }
+            return
+        }
+        onStatus("early geometry: mode \(hint.mode) \(hint.widthPoints)×\(hint.heightPoints) @\(hint.scale)x"
+                 + (isRunning ? " — capture runs, applying" : " — capture starts at it"))
+        encodeQueue.async { [weak self] in
+            self?.helloAnswersEarlyGeometry = true
+            self?.coldStages.earlyGeometry = .used
+        }
+        guard isRunning, lastFilter != nil else {
+            pendingEarlyGeometry = hint
+            return
+        }
+        if hint.mode == GeometryMode.native && !captureModified {
+            geometrySettled = true
+            onStatus("early geometry: already native — proceeding")
+            encodeQueue.async { [weak self] in self?.releaseEarlyGate(nowUS: MonotonicClock.nowUS) }
+            return
+        }
+        applyResize(mode: Int(hint.mode), widthPoints: hint.widthPoints, heightPoints: hint.heightPoints,
+                    scale: hint.scale)
+    }
+
+    /// Main thread: a hint that came before capture started, applied as capture starts on
+    /// `display` (`start`): what `applyResize` does for the mode, ahead of the stream, so capture
+    /// starts once, at the viewer's geometry. The size (pixels) and points→pixels scale to
+    /// capture at; nil: the display's own size.
+    private func earlyCaptureSize(for hint: EarlyGeometryHint,
+                                  display: CGDirectDisplayID) -> (w: Int, h: Int, pointScale: CGFloat)? {
+        geometrySettled = true // as for a HELLO_OK request: the next HELLO is final
+        switch hint.mode {
+        case GeometryMode.clientResolution:
+            lastScaleRequest = nil
+            switch pickClientResolutionMode(on: display, widthPoints: hint.widthPoints, heightPoints: hint.heightPoints) {
+            case .noModes:
+                onStatus("early geometry: no display modes — native")
+                return nil
+            case .noneFits:
+                onStatus("early geometry: no mode fits \(hint.widthPoints)×\(hint.heightPoints) — staying native")
+                return nil
+            case let .mode(target):
+                let plan = ClientResolutionFit.plan(target: Self.modeSize(target),
+                                                    current: CGDisplayCopyDisplayMode(display).map(Self.modeSize),
+                                                    captureWidth: 0, captureHeight: 0)
+                let bounds: CGRect
+                if plan.switchDisplay {
+                    captureModified = true
+                    onStatus("early geometry: best fit \(target.width)×\(target.height) (\(target.pixelWidth)×\(target.pixelHeight) px)")
+                    bounds = switchDisplayForViewer(display, to: target)
+                } else {
+                    // Already in the mode (a reconnect behind the restore, or the person's own
+                    // choice): no WindowServer switch, restore armed only if the Host made it.
+                    captureModified = originalDisplayMode != nil
+                    bounds = CGDisplayBounds(display)
+                    onStatus("early geometry: display already \(target.width)×\(target.height) — no mode switch")
+                    encodeQueue.async { [weak self] in self?.coldStages.modeSwitchSkipped = true }
+                }
+                return (target.pixelWidth, target.pixelHeight, CGFloat(target.pixelWidth) / max(1, bounds.width))
+            }
+        case GeometryMode.scale:
+            let bounds = CGDisplayBounds(display)
+            lastScaleRequest = (hint.widthPoints, hint.heightPoints, hint.scale)
+            let (pw, ph) = CaptureGeometry.scaledSize(of: bounds.size,
+                                                      toFit: (hint.widthPoints, hint.heightPoints, hint.scale),
+                                                      maxPixelsPerPoint: Self.pixelsPerPoint(display))
+            captureModified = CGDisplayCopyDisplayMode(display).map { $0.pixelWidth != pw } ?? true
+            onStatus("early geometry: capture scaled → \(pw)×\(ph) px (display native)")
+            return (pw, ph, CGFloat(pw) / max(1, bounds.width))
+        default:
+            lastScaleRequest = nil
+            if originalDisplayMode == nil { captureModified = false }
+            return nil
+        }
+    }
+
+    private enum ClientResolutionPick {
+        case noModes, noneFits
+        case mode(CGDisplayMode)
+    }
+
+    /// Main thread: Client Resolution's mode for the viewer's points (`ClientResolutionFit.bestFit`).
+    private func pickClientResolutionMode(on display: CGDirectDisplayID, widthPoints: Int,
+                                          heightPoints: Int) -> ClientResolutionPick {
+        guard let modes = CGDisplayCopyAllDisplayModes(
+            display, [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary) as? [CGDisplayMode] else {
+            return .noModes
+        }
+        guard let index = ClientResolutionFit.bestFit(modes.map(Self.modeSize), widthPoints: widthPoints,
+                                                      heightPoints: heightPoints) else { return .noneFits }
+        return .mode(modes[index])
+    }
+
+    private static func modeSize(_ mode: CGDisplayMode) -> DisplayModeSize {
+        DisplayModeSize(width: mode.width, height: mode.height, pixelWidth: mode.pixelWidth,
+                        pixelHeight: mode.pixelHeight, usableForDesktopGUI: mode.isUsableForDesktopGUI())
+    }
+
+    /// Main thread: Client Resolution's switch of `display` to `target`, keeping what puts it
+    /// back; the display's bounds after (macOS refuses a switch at the lock screen). Timed for
+    /// the session's connect stages.
+    private func switchDisplayForViewer(_ display: CGDirectDisplayID, to target: CGDisplayMode) -> CGRect {
+        if originalDisplayMode == nil {
+            originalDisplayMode = CGDisplayCopyDisplayMode(display)
+        }
+        let startUS = MonotonicClock.nowUS
+        let switched = setDisplayMode(target, on: display)
+        let tookUS = MonotonicClock.nowUS &- startUS
+        encodeQueue.async { [weak self] in
+            guard let self, self.coldStages.modeSwitchUS == nil else { return }
+            self.coldStages.modeSwitchUS = tookUS
+        }
+        appliedDisplaySize = switched ? (target.width, target.height) : nil
+        appliedDisplayMode = switched ? target : nil
+        // Report what the display IS, not what was asked: macOS refuses
+        // a mode change at the lock screen. (Input mapping measures the
+        // live display either way — see mappingScale.)
+        let now = CGDisplayBounds(display)
+        if switched && Int(now.width) == target.width {
+            onStatus("resize: host display → \(target.width)×\(target.height) (\(target.pixelWidth)×\(target.pixelHeight) px)")
+        } else {
+            onStatus("resize: display switch to \(target.width)×\(target.height) refused — display stays "
+                     + "\(Int(now.width))×\(Int(now.height)), capture scaled to \(target.pixelWidth)×\(target.pixelHeight) px")
+        }
+        return now
     }
 
     // MARK: - §7 recorder (host-side flag)

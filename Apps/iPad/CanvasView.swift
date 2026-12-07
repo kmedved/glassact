@@ -56,7 +56,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     init(controller: ViewerController, grid: TileGrid) {
         self.controller = controller
         self.grid = grid
-        presenter = SurfacePresenter(grid: grid)
+        presenter = SurfacePresenter(grid: grid, reusing: controller.takePreparedSurfaces(for: grid)) // Wave 8.3
         super.init(frame: .zero)
         backgroundColor = .black
         clipsToBounds = true
@@ -90,7 +90,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
 
     func reconfigure(grid newGrid: TileGrid) {
         grid = newGrid
-        presenter = SurfacePresenter(grid: newGrid)
+        presenter = SurfacePresenter(grid: newGrid, reusing: controller.takePreparedSurfaces(for: newGrid))
         presenterGeneration += 1
         layoutContent()
         updateCursorLayer()

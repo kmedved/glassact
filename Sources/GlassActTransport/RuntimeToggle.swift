@@ -67,6 +67,12 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// (`RustQUICConnection.tightPacerBurst`). Off by default.
     public static let wifiTightPacerBurst = RuntimeToggle(defaultsKey: "glassact.transport.wifiTightPacerBurst",
                                                           environmentVariable: "GLASSACT_WIFI_TIGHT_PACER_BURST")
+    /// Wave 8.3 fast cold connect (DESIGN §4.10), read by each side for itself. The Viewer sends its
+    /// handshake geometry early (EARLY_GEOMETRY, 0xD1) and prepares its present surfaces during the
+    /// handshake; the Host invites that hint, starts capture at the hinted geometry and answers with
+    /// one final HELLO, and skips a display-mode switch the display is already in. Off by default.
+    public static let fastColdConnect = RuntimeToggle(defaultsKey: "glassact.transport.fastColdConnect",
+                                                      environmentVariable: "GLASSACT_FAST_COLD_CONNECT")
     /// The Viewer's gateway keep-awake (`GatewayKeepAwake`, role viewer).
     public static let viewerGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.viewer.gatewayKeepAwake",
                                                              environmentVariable: "GLASSACT_VIEWER_GATEWAY_KEEP_AWAKE")
@@ -97,11 +103,13 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let hostExperiments: [RuntimeToggle] = [
         hostGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, hostHotTileFastCodec, hostLosslessScrollLease,
         wifiTightPacerBurst, hostForwardOWDQueueControl, hostVideoHEVC444,
+        fastColdConnect,
     ]
 
     /// The Viewer's A/B toggles, in the order its session's `experiments` line logs them.
     public static let viewerExperiments: [RuntimeToggle] = [
         viewerGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, viewerVideoHEVC444, viewerScrollPhases,
+        fastColdConnect,
     ]
 
     /// `key=on|off` for each of `toggles`, space-separated.

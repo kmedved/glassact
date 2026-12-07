@@ -1169,6 +1169,7 @@ public final class HostEngine: @unchecked Sendable {
         guard state == .idle else { return }
         state = .helloSent
         helloSentUS = sendStampUS(nowUS)
+        hellosSent += 1
         sendControl(.hello(ver: WireVersion.current,
                            width: UInt16(grid.width), height: UInt16(grid.height),
                            tileSize: UInt8(TileGrid.tileSize),
@@ -1227,6 +1228,7 @@ public final class HostEngine: @unchecked Sendable {
                                                               negotiatedCodecs: negotiatedVideoCodecs)
                     cursorNegotiated = caps & WireCaps.cursor != 0
                     reducedFramesNegotiated = videoAV1FromGlassAct && caps & WireCaps.videoReducedFrames != 0
+                    viewerSentEarlyGeometry = caps & WireCaps.earlyGeometry != 0
                     // The handshake round trip seeds SRTT so the first batch
                     // timeout and tile-governor start are already RTT-aware.
                     // (An arrival stamp can predate a re-offered HELLO's
@@ -1354,6 +1356,10 @@ public final class HostEngine: @unchecked Sendable {
                 } else {
                     onDarkoExtension?(sub, body)
                 }
+            case .earlyGeometry:
+                // Wave 8.3: the hint is the app's, read before this engine exists (§4.10); one
+                // that reaches an engine came after its HELLO and changes nothing.
+                break
             case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice, .hostDisplay, .displayList, .displaySelected:
                 break // host-originated / not addressed to the host
             }
@@ -2716,6 +2722,11 @@ public final class HostEngine: @unchecked Sendable {
     /// Extra caps bits for the outgoing HELLO (the app sets geometryFinal
     /// after applying a handshake geometry request).
     public var extraHelloCaps: UInt32 = 0
+    /// Wave 8.3: the viewer's HELLO_OK said it sent EARLY_GEOMETRY (`WireCaps.earlyGeometry`).
+    /// Informational, for the app's connect log.
+    public private(set) var viewerSentEarlyGeometry = false
+    /// HELLOs this engine sent (`start`, `reofferHelloFinal`): the app's connect log sums them.
+    public private(set) var hellosSent = 0
 
     /// Handshake fast path: the viewer requested a geometry the host already
     /// satisfies (e.g. native when already native). Re-send HELLO with
@@ -2729,6 +2740,7 @@ public final class HostEngine: @unchecked Sendable {
         // switch takes seconds): SRTT, and 3 × SRTT batch timeouts, would run
         // seconds long until PINGs decayed it (~20 s at α = 1/8, 1 Hz).
         helloSentUS = sendStampUS(nowUS)
+        hellosSent += 1
         sendControl(.hello(ver: WireVersion.current,
                            width: UInt16(grid.width), height: UInt16(grid.height),
                            tileSize: UInt8(TileGrid.tileSize),

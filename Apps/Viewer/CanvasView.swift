@@ -88,7 +88,7 @@ final class CanvasView: NSView {
         self.controller = controller
         self.grid = grid
         self.panMode = panMode
-        presenter = SurfacePresenter(grid: grid)
+        presenter = SurfacePresenter(grid: grid, reusing: controller.takePreparedSurfaces(for: grid)) // Wave 8.3
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = true // clip the panned content to the window
@@ -185,7 +185,7 @@ final class CanvasView: NSView {
     /// blit still running for the old presenter is dropped when it lands.
     func reconfigure(grid newGrid: TileGrid) {
         grid = newGrid
-        presenter = SurfacePresenter(grid: newGrid)
+        presenter = SurfacePresenter(grid: newGrid, reusing: controller.takePreparedSurfaces(for: newGrid))
         presenterGeneration += 1
         panX = 0
         panY = 0

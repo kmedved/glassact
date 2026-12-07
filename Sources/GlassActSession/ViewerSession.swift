@@ -295,6 +295,12 @@ public final class ViewerSession: @unchecked Sendable {
         transport.onPathChange = { [weak self] info in
             DispatchQueue.main.async { self?.onPathChange?(info) }
         }
+        // Wave 8.3 (`RuntimeToggle.fastColdConnect`): the handshake geometry goes out as
+        // EARLY_GEOMETRY as soon as it's set (before `start`, or after it as the iPad sets it),
+        // held by the transport until the host opens the control stream.
+        if RuntimeToggle.fastColdConnect.isOn {
+            queue.async { [weak engine] in engine?.sendsEarlyGeometry = true }
+        }
         // All transport callbacks fire on `queue`.
         transport.onState = { [weak self] state in
             guard let self else { return }

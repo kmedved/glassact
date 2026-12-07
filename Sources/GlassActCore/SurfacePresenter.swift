@@ -47,22 +47,63 @@ public final class SurfacePresenter: @unchecked Sendable {
     /// filled, or the other surface's catch-up of the last drain. Any thread.
     private let owesBlit = Atomic<Bool>(true)
 
+    /// Whether this presenter took `Prepared` surfaces instead of making its own (Wave 8.3).
+    public let reusedPreparedSurfaces: Bool
+
+    /// Wave 8.3 fast cold connect (§5, §4.10): the flip pair made ahead, during the handshake,
+    /// for the grid the session expects, so the presenter the session window makes needn't
+    /// allocate (and fault in) two full-canvas surfaces on main as the first picture waits.
+    /// Immutable once made; any thread.
+    public final class Prepared: @unchecked Sendable {
+        public let grid: TileGrid
+        let surfaces: [IOSurface]
+
+        /// Any thread (off main: it touches every page). Two surfaces for `grid`, tagged sRGB,
+        /// written black so their pages are in before the first full blit; what a fresh
+        /// presenter's surfaces hold (IOSurface memory starts zeroed).
+        public init(grid: TileGrid) {
+            self.grid = grid
+            surfaces = (0..<2).map { _ in
+                let surface = SurfacePresenter.makeSurface(grid)
+                surface.lock(options: [], seed: nil)
+                surface.baseAddress.initializeMemory(as: UInt8.self, repeating: 0, count: surface.allocationSize)
+                surface.unlock(options: [], seed: nil)
+                return surface
+            }
+        }
+
+        /// Whether a presenter for `grid` can take these.
+        public func matches(_ grid: TileGrid) -> Bool {
+            self.grid.width == grid.width && self.grid.height == grid.height
+        }
+    }
+
     /// Main thread or any: construction only. Everything else: engine queue.
-    public init(grid: TileGrid) {
+    /// `reusing`: surfaces made ahead (Wave 8.3), taken when they're for this grid; otherwise
+    /// (nil, or another size) the presenter makes its own, as it always did.
+    public init(grid: TileGrid, reusing prepared: Prepared? = nil) {
         self.grid = grid
-        surfaces = (0..<2).map { _ in
-            let surface = IOSurface(properties: [
-                .width: grid.width,
-                .height: grid.height,
-                .bytesPerElement: 4,
-                .pixelFormat: UInt32(0x4247_5241), // 'BGRA'
-            ])!
-            Self.tagSRGB(surface)
-            return surface
+        if let prepared, prepared.matches(grid) {
+            surfaces = prepared.surfaces
+            reusedPreparedSurfaces = true
+        } else {
+            surfaces = (0..<2).map { _ in Self.makeSurface(grid) }
+            reusedPreparedSurfaces = false
         }
         unionMark = [Bool](repeating: false, count: grid.count)
         currentDirty.reserveCapacity(grid.count)
         previousDirty.reserveCapacity(grid.count)
+    }
+
+    static func makeSurface(_ grid: TileGrid) -> IOSurface {
+        let surface = IOSurface(properties: [
+            .width: grid.width,
+            .height: grid.height,
+            .bytesPerElement: 4,
+            .pixelFormat: UInt32(0x4247_5241), // 'BGRA'
+        ])!
+        tagSRGB(surface)
+        return surface
     }
 
     /// The canvas is sRGB (§3.2), and the surface has to say so: Core

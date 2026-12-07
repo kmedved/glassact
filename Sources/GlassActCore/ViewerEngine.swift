@@ -23,6 +23,18 @@ public struct SessionMilestones: Sendable {
     public var firstVideoAppliedUS: UInt64 = 0
     public var firstTileUS: UInt64 = 0
     public var firstKeyframeUS: UInt64 = 0
+    /// Wave 8.3: when this viewer sent EARLY_GEOMETRY (0: it didn't), and what became of it:
+    /// the HELLO the canvas was configured from answered it (`earlyGeometryUsed`), or answered
+    /// it after the viewer had come to want another geometry, which it then asked for in
+    /// HELLO_OK as before (`earlyGeometryStale`).
+    public var earlyGeometrySentUS: UInt64 = 0
+    public var earlyGeometryUsed = false
+    public var earlyGeometryStale = false
+    /// `early_geo=` for the `first_picture` line: off (not sent), sent (no HELLO answered it:
+    /// an older host, or one that had its HELLO out already), used, or stale.
+    public var earlyGeometryField: String {
+        earlyGeometrySentUS == 0 ? "off" : earlyGeometryUsed ? "used" : earlyGeometryStale ? "stale" : "sent"
+    }
     /// Earliest visible content of any kind (0 = none yet).
     public var firstContentUS: UInt64 {
         [firstVideoAppliedUS, firstTileUS, firstKeyframeUS].filter { $0 != 0 }.min() ?? 0
@@ -326,7 +338,52 @@ public final class ViewerEngine: @unchecked Sendable {
     /// Included in HELLO_OK when the host's HELLO geometry differs and the
     /// host hasn't marked it final — the host then HOLDS pixel data, applies,
     /// and re-offers. Nil = Native (accept whatever the host has).
-    public var requestedGeometry: (mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int)?
+    public var requestedGeometry: (mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int)? {
+        didSet { sendEarlyGeometryIfDue(nowUS: 0) }
+    }
+
+    /// Wave 8.3 fast cold connect (`RuntimeToggle.fastColdConnect`, set by the session before the
+    /// HELLO lands): send `requestedGeometry` as EARLY_GEOMETRY (0xD1) as soon as it's known, ahead
+    /// of the first HELLO. Off, nothing is sent and the handshake is byte for byte as before.
+    public var sendsEarlyGeometry = false {
+        didSet { sendEarlyGeometryIfDue(nowUS: 0) }
+    }
+    /// The EARLY_GEOMETRY this connection sent (at most one), as requested then.
+    public private(set) var sentEarlyGeometry: (mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int)?
+
+    /// Wave 8.3: send the hint once, before the first HELLO, when it's on and a geometry is
+    /// set. The transport holds it until the host opens the control stream (its invitation,
+    /// or an older host's HELLO), so it leaves as early as the stream allows. `invited`: the
+    /// host's invitation is here and nothing went yet; with no geometry (single-window mode)
+    /// the answer is mode 0, so the host needn't wait out its timer for one.
+    public func sendEarlyGeometryIfDue(nowUS: UInt64, invited: Bool = false) {
+        guard sendsEarlyGeometry, sentEarlyGeometry == nil, state == .awaitingHello, milestones.hellos == 0 else { return }
+        let none: (mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int) = (GeometryMode.none, 0, 0, 0)
+        guard let want = requestedGeometry ?? (invited ? none : nil) else { return }
+        sentEarlyGeometry = want
+        milestones.earlyGeometrySentUS = max(nowUS, 1)
+        sendControl(.earlyGeometry(mode: want.mode, width: UInt16(clamping: want.widthPoints),
+                                   height: UInt16(clamping: want.heightPoints), scale: UInt8(clamping: want.scale)))
+    }
+
+    /// What a first HELLO's HELLO_OK asks for (nil: take the HELLO's geometry). A HELLO with
+    /// `geometryFinal` is taken as is, as before — unless it answers this viewer's
+    /// EARLY_GEOMETRY (`WireCaps.earlyGeometry`) and the viewer has come to want another
+    /// geometry since it hinted, which it then asks for as if the HELLO weren't final (Wave 8.3).
+    /// A virtual display goes only to a host that offers one; Client Resolution otherwise.
+    public static func handshakeGeometryRequest(
+        want: (mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int)?, hostCaps: UInt32,
+        sentHint: (mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int)?
+    ) -> (mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int)? {
+        guard let want else { return nil }
+        if hostCaps & WireCaps.geometryFinal != 0 {
+            guard hostCaps & WireCaps.earlyGeometry != 0, let hint = sentHint,
+                  hint != want else { return nil }
+        }
+        let mode = want.mode == GeometryMode.virtualDisplay && hostCaps & WireCaps.virtualDisplay == 0
+            ? GeometryMode.clientResolution : want.mode
+        return (mode, want.widthPoints, want.heightPoints, want.scale)
+    }
 
     /// Cursor as metadata: whether to advertise WireCaps.cursor. Client
     /// policy — metadata mode wins on pointer latency but can mis-report
@@ -471,20 +528,23 @@ public final class ViewerEngine: @unchecked Sendable {
                 // re-offers with geometryFinal — no reliance on inherited
                 // host state. Sent whenever a preference is set and the host
                 // hasn't already finalized this handshake.
-                var geo: (mode: UInt8, w: Int, h: Int, s: Int)?
-                if let want = requestedGeometry, hostCaps & WireCaps.geometryFinal == 0 {
-                    // A virtual display only from a host that offers one (a
-                    // host without the virtual-display SPI can't make one);
-                    // otherwise the closest thing, Client Resolution.
-                    let mode = want.mode == GeometryMode.virtualDisplay && hostCaps & WireCaps.virtualDisplay == 0
-                        ? GeometryMode.clientResolution : want.mode
-                    geo = (mode, want.widthPoints, want.heightPoints, want.scale)
+                // A virtual display only from a host that offers one (a host
+                // without the virtual-display SPI can't make one); otherwise
+                // the closest thing, Client Resolution. A final HELLO that
+                // answers our EARLY_GEOMETRY stands only while we still want
+                // what we hinted (Wave 8.3).
+                let geo = Self.handshakeGeometryRequest(want: requestedGeometry, hostCaps: hostCaps,
+                                                        sentHint: sentEarlyGeometry)
+                    .map { (mode: $0.mode, w: $0.widthPoints, h: $0.heightPoints, s: $0.scale) }
+                if sentEarlyGeometry != nil, hostCaps & WireCaps.earlyGeometry != 0 {
+                    if geo == nil { milestones.earlyGeometryUsed = true } else { milestones.earlyGeometryStale = true }
                 }
                 // Reply first so the host learns our version even on mismatch;
                 // both sides then fail symmetrically.
                 sendControl(.helloOK(ver: WireVersion.current,
                                      caps: (advertiseCursor ? WireCaps.cursor : 0) | videoCaps | WireCaps.hostDisplaySize
-                                             | WireCaps.videoArrivalReports,
+                                             | WireCaps.videoArrivalReports
+                                             | (sentEarlyGeometry != nil ? WireCaps.earlyGeometry : 0),
                                      geoMode: geo?.mode ?? GeometryMode.none,
                                      geoWidth: UInt16(clamping: geo?.w ?? 0),
                                      geoHeight: UInt16(clamping: geo?.h ?? 0),
@@ -559,6 +619,10 @@ public final class ViewerEngine: @unchecked Sendable {
                 onHostDisplay?(Int(width), Int(height))
             case let .darkoExtension(sub, body):
                 onDarkoExtension?(sub, body)
+            case .earlyGeometry:
+                // Wave 8.3: a host's invitation, which opened the control stream. A hint
+                // queued already went as the transport took the stream; else answer now.
+                sendEarlyGeometryIfDue(nowUS: nowUS, invited: true)
             case .helloOK, .ack, .pong, .scrollAck, .pauseHint, .keyframeAck, .deltaNack,
                  .resize, .input, .quality, .windowSelect, .viewerLog, .textInput, .agentState, .uiTreeRequest,
                  .viewerInfo, .syncRequest, .received, .viewerBye, .displaySelect, .videoArrival:

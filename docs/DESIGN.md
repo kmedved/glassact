@@ -298,6 +298,7 @@ TileLedger / batches ◄────── QUIC control ─── ACK, NACKs, SC
 | 0x60 | DISPLAY_LIST | H→V | count u8, then each display: id u32, name (varint length + UTF-8), x i32, y i32 (global points), width u16, height u16 (points), pixelsPerPoint×100 u16, rotation u16 (degrees), flags u8 (1 main, 2 shown now), thumbFormat u8 (as WINDOW_LIST's, ≤ 2), thumbWidth u16, thumbHeight u16, thumb (varint length + bytes). Sent on DISPLAY_SELECT 0 and again when displays change, to a viewer that asked (§4.10 display choice) |
 | 0x61 | DISPLAY_SELECT | V→H | displayID u32 (0 = send DISPLAY_LIST), placePointer u8 (0/1), pointerX i32, pointerY i32 (global points). Share that display, in session; with placePointer, put the pointer there, clamped inside it. Only to a host whose HELLO carries `displayList` (§3.8) |
 | 0x62 | DISPLAY_SELECTED | H→V | requestedID u32, status u8 (0 ok, 1 not offered, 2 not now, 3 failed; 255 is the viewer's own "connection lost", never sent), displayID u32 (now shared; on a refusal the one still shared), x i32, y i32, width u16, height u16 (its place, points), pictureWidth u16, pictureHeight u16 (the picture sent, pixels), pointerPlaced u8, pointerX i32, pointerY i32. The answer to each DISPLAY_SELECT but 0, once the new session runs |
+| 0xD1 | EARLY_GEOMETRY | both | mode u8, w u16, h u16, scale u8 (RESIZE's layout). darko-display Wave 8.3 (§4.10 fast cold connect, §15). V→H: the viewer's handshake geometry, once, ahead of any HELLO. H→V: the host's invitation (all 0), the control stream's first message from a host that holds its HELLO for the hint. Any values parse (structure only); receivers ignore modes they don't take. Released peers skip it |
 
 **Cadence:**
 - **ACKs:**
@@ -374,6 +375,7 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 25 | videoArrivalReports | darko-display (§15, Wave 7.2): the host asks for VIDEO_ARRIVAL, and the viewer sends it to a host whose HELLO carries the bit (§4.9 forward one-way delay). Both sides advertise it |
 | 26 | videoHEVC444 | darko-display fork (§15, Wave 7.5): HEVC regions may be Main 4:4:4 (codec 1, the same VIDEO_START and frames; the parameter sets say 4:4:4). A Viewer advertises it only when opted in and it decodes 4:4:4 in hardware; a Host, when opted in. With both, a region forms 4:4:4 when the link has proven the headroom (§4.6), else 4:2:0. Bits 24–28 are the fork's (24 darko-display's own) |
 | 27 | scrollPhases | fork bit (§15): the host posts INPUT kind 8, a trackpad scroll with its gesture's phases. Only the host's bit matters: a viewer sends kind 8 only when the host's HELLO carries it, kind 7 otherwise |
+| 28 | earlyGeometry | darko-display Wave 8.3 (§4.10). Host's HELLO: its geometry was set from the viewer's EARLY_GEOMETRY, so with `geometryFinal` it's final only while the viewer still wants what it hinted (else HELLO_OK asks, as before). Viewer's HELLO_OK: it sent EARLY_GEOMETRY (informational). The fork's bit, outside upstream's sequential space |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
 **Enums:**
@@ -1444,6 +1446,50 @@ session never redials.
     reverts it (at most 3 times a minute).
   - The Host's own switches rebuild capture as they make them, so they
     already match by then and the check does nothing.
+- **Fast cold connect** (darko-display Wave 8.3; `RuntimeToggle.fastColdConnect`,
+  off by default, each side reading its own). A cold connect captured the
+  display at its own size, HELLOed that, took the viewer's geometry from
+  HELLO_OK, switched the display's mode (~350 ms), rebuilt capture and HELLOed
+  again (`hellos=2`, ~1 s to a picture). With it:
+  - The viewer sends its handshake geometry as EARLY_GEOMETRY (0xD1) once, as
+    soon as it's set and before any HELLO; its transport holds it until the
+    host opens the control stream. Invited with no geometry set
+    (single-window mode), it answers mode 0.
+  - A host whose capture has no frame yet when the transport is ready opens
+    the control stream with an invitation (EARLY_GEOMETRY, all 0: the host
+    opens that stream, so the viewer can't speak first) and holds its first
+    engine, so its HELLO (`EarlyGeometryGate`): until the hint is in, or, once
+    a frame waits, four round trips (30–150 ms, `FastColdConnect.hintWaitUS`).
+    Control bytes ahead of that engine are kept (64 KiB, `EarlyControlInbox`)
+    and read by it first; without the toggle they're dropped, as before.
+  - A hint in time that capture can start from (Client Resolution, Scale or
+    Native with sane sizes; a virtual display or mode 0 is HELLO_OK's): before
+    capture starts, the host switches the display's mode (not when it's in
+    that mode already, points and pixels) and starts capture once, at the
+    hinted geometry, its first frame of that size making the engine; if
+    capture already runs at the display's own size, the hint is applied as a
+    HELLO_OK request is and the restart makes the first engine. Either way
+    the one HELLO carries `geometryFinal` and `earlyGeometry` (bit 28).
+  - The viewer takes that HELLO unless it has come to want another geometry
+    since it hinted; then it asks in HELLO_OK as if the HELLO weren't final,
+    and the host applies it as always. A final HELLO without bit 28 (a
+    geometry settled by an earlier session) is taken as it always was.
+  - A hint after the HELLO (a warm reconnect, whose engine HELLOs at once, or
+    a lost race) reaches the engine, which ignores it: today's flow.
+  - Client Resolution in session (`applyResize`), under the toggle, compares
+    the display's mode by points and pixels and skips the WindowServer switch
+    when the display is in it already, rebuilding only a capture that isn't
+    at its pixels.
+  - The Viewer makes its present surfaces off main meanwhile
+    (`SurfacePresenter.Prepared`, §5): at the requested size as the geometry
+    is set, again at the HELLO's grid, and the session window's presenter
+    takes them on a match, else makes its own.
+  - Logs: the Host's `connect stages:` line as the handshake completes
+    (`hellos=`, `early_geometry=`, `mode_switch_ms=`, `capture_start_ms=`,
+    `hello_ms=`, `running_ms=`), with or without the toggle; the Viewer's
+    `first_picture` adds `early_geo=` and `surfaces=`.
+  - With only the Host on, an older viewer waits the hint wait once, at
+    connect, when capture's first frame beats it.
 
 **Single window:**
 - WINDOW_LIST and WINDOW_SELECT rebuild the SCK filter around one window.
@@ -2531,6 +2577,11 @@ windows with less work.
   darko-display's input lease (`onPrepareInput`, below) sees kind 8 as a
   scroll, not a release: a paused lease may drop a gesture's end, which the
   next gesture or the session's end then closes.
+- Wave allocations, outside upstream's sequential space (caps bits 13 up,
+  types 0x20 up): caps bit 28 `earlyGeometry` and type `0xD1`
+  EARLY_GEOMETRY, Wave 8.3's fast cold connect (§3.5, §3.8, §4.10), behind
+  `RuntimeToggle.fastColdConnect` on each side. A released peer skips the
+  type and ignores the bit.
 
 **Handshake order.** `ViewerEngine.onHello` fires on every HELLO, with its
 caps, before the engine answers: a DARKO_EXT sent from it reaches the host

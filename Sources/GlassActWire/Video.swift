@@ -72,6 +72,13 @@ public enum WireCaps {
     /// else 4:2:0 as before. Bits 24–28 are the fork's (24 is darko-display's own); upstream's
     /// new bits run up from 13.
     public static let videoHEVC444: UInt32 = 1 << 26
+    /// Wave 8.3 fast cold connect (darko-display, §4.10, §15; the fork's bit, never upstream's
+    /// sequential space). Host → viewer in HELLO: this HELLO's geometry was set from the
+    /// viewer's EARLY_GEOMETRY (0xD1), so with `geometryFinal` it is final only while the
+    /// viewer still wants what it hinted; otherwise the viewer asks in HELLO_OK as before.
+    /// Viewer → host in HELLO_OK: this viewer sent EARLY_GEOMETRY on the connection
+    /// (informational: the host logs it).
+    public static let earlyGeometry: UInt32 = 1 << 28
     /// The host lists its displays (DISPLAY_LIST) and shares the one the viewer picks
     /// (DISPLAY_SELECT), in session (§4.10). Bit 31 and types 0x60–0x62 are Duo Desktop's
     /// (github.com/Stratechery/duo-desktop), taken as they encode them so its app and this Host
