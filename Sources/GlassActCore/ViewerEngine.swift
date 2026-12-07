@@ -844,17 +844,31 @@ public final class ViewerEngine: @unchecked Sendable {
 
     /// The entry a region's native frames take, or 0 (BGRA): an HEVC region, tile-aligned (each
     /// tile wholly in it or out of it, so a tile shows one frame), while the composite is active,
-    /// given a free entry — one no live region uses and no tile shows. Its old frame goes.
+    /// given a free entry — one no live region uses and no tile shows. Every free entry's frame
+    /// goes (a stopped region's last frame, once its tiles are repainted, needn't hold a buffer).
     private func gpuEntryForStart(x: Int, y: Int, w: Int, h: Int, codec: UInt8, grid: TileGrid) -> Int {
         guard gpuCompositeRequested, codec == VideoCodec.hevc, Self.isTileAligned(x: x, y: y, w: w, h: h, grid: grid),
               let sources = gpuSourcesForStart() else { return 0 }
         var shown: UInt32 = 0
         for t in 0..<tileSource.count where tileSource[t] != 0 && overlayShows(t) { shown |= 1 << UInt32(tileSource[t]) }
+        var chosen = 0
         for e in 1..<VideoGPUSources.capacity where shown & (1 << UInt32(e)) == 0 && !video.usesEntry(e) {
-            sources.begin(e, x: x, y: y, width: w, height: h)
-            return e
+            if chosen == 0 {
+                chosen = e
+                sources.begin(e, x: x, y: y, width: w, height: h)
+            } else if sources.entries[e].image != nil {
+                sources.release(e)
+            }
         }
-        return 0
+        return chosen
+    }
+
+    /// Native frames the GPU composite holds (tests).
+    var gpuFramesHeld: Int {
+        guard let gpuSources else { return 0 }
+        var n = 0
+        for e in 0..<gpuSources.entries.count where gpuSources.entries[e].image != nil { n += 1 }
+        return n
     }
 
     /// Each tile of the grid wholly inside the rect or wholly outside it.

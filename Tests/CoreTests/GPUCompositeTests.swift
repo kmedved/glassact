@@ -419,6 +419,32 @@ import GlassActTestSupport
         #expect(!ViewerEngine.isTileAligned(x: 0, y: 64, w: 448, h: 100, grid: TileGrid(width: 456, height: 298)))
     }
 
+    /// A START lets go of every frame nothing shows any more (a stopped region's, once revealed
+    /// or repainted), and keeps the one a lingering tile still shows.
+    @Test(.enabled(if: GPUCompositeTests.gpuComposites, "needs a Metal GPU that shares memory (not a VM's)"))
+    func aStartLetsGoOfFramesNothingShows() throws {
+        let p = Pair(width: 256, height: 192) // 4 × 3 tiles
+        for id: UInt8 in 1...3 { p.frames.buffers[id] = Self.yuvFrame(width: 256, height: 192, seed: UInt64(id), chroma: .smooth) }
+        p.lossless(seq: 1, tiles: Array(0..<p.grid.count))
+        p.video(.start(region: 0, generation: 1, x: 0, y: 0, width: 256, height: 192, codec: VideoCodec.hevc, config: []))
+        p.frame(stamp: 10, id: 1)
+        #expect(p.gpu.gpuFramesHeld == 1)
+        // STOP revealing all but tile 0: generation 1's frame still shows there.
+        p.video(.stop(region: 0, generation: 1, reveal: [0b1111_1110, 0b1111]))
+        p.video(.start(region: 0, generation: 2, x: 0, y: 0, width: 256, height: 192, codec: VideoCodec.hevc, config: []))
+        #expect(p.gpu.gpuFramesHeld == 1, "tile 0 still shows generation 1's frame")
+        p.frame(generation: 2, stamp: 20, id: 2)
+        p.check("generation 2")
+        #expect(p.gpu.gpuFramesHeld == 2, "generation 2's frame took tile 0 too; generation 1's holds on until a START")
+        // Every tile revealed: a new START keeps nothing but its own (empty) entry.
+        p.video(.stop(region: 0, generation: 2, reveal: [0xFF, 0x0F]))
+        p.video(.start(region: 0, generation: 3, x: 0, y: 0, width: 256, height: 192, codec: VideoCodec.hevc, config: []))
+        #expect(p.gpu.gpuFramesHeld == 0, "nothing shows a native frame: none held")
+        p.frame(generation: 3, stamp: 30, id: 3)
+        p.check("generation 3")
+        #expect(p.gpu.gpuFramesHeld == 1)
+    }
+
     // MARK: - Fallback
 
     /// A GPU pass that fails: its frame isn't shown (nil), and the next present composites on the

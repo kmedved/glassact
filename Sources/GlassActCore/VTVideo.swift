@@ -644,9 +644,10 @@ public final class VTRegionDecoder: VideoRegionDecoder {
     /// darko-display Wave 10C-2, the zero-copy GPU composite (`requestNativeFrames`): asked for
     /// before `start`, and kept until `endNativeFrames`.
     private var wantsNativeFrames = false
-    /// The session delivers native frames: '420v' at the stream's coded size (`codedWidth` ×
-    /// `codedHeight`), no width or height asked of VideoToolbox, so a reduced stream isn't scaled
-    /// up and nothing converts it; the engine's GPU composite reads its planes in place.
+    /// The session delivers native frames: '420v' at the stream's own picture size (`codedWidth` ×
+    /// `codedHeight`, not the region's), no width or height asked of VideoToolbox, so a reduced
+    /// stream isn't scaled up and nothing converts it; the engine's GPU composite reads its planes
+    /// in place.
     private(set) var nativeFrames = false
     /// The stream's picture size (HEVC): its format description's, cropped to its clean aperture
     /// (the coded size less the encoder's block padding: 3840×2160, not the 3840×2176 coded).
