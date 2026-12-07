@@ -195,6 +195,12 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let hostIdleRegionLossless = RuntimeToggle(defaultsKey: "glassact.host.idleRegionLossless",
                                                              environmentVariable: "GLASSACT_HOST_IDLE_REGION_LOSSLESS")
 
+    /// Wave 10B: an express batch for a few fresh tiles while both regular batches are open
+    /// (`HostEngine.expressTileSlot`; an INV-4 extension): nothing in flight on them, strictly newer
+    /// seq, size-capped, charged to the governor, never read by the pace controller. Off by default.
+    public static let hostExpressTileSlot = RuntimeToggle(defaultsKey: "glassact.host.expressTileSlot",
+                                                          environmentVariable: "GLASSACT_HOST_EXPRESS_TILE_SLOT")
+
     /// The Viewer's gateway keep-awake (`GatewayKeepAwake`, role viewer). Off by default.
     public static let viewerGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.viewer.gatewayKeepAwake",
                                                              environmentVariable: "GLASSACT_VIEWER_GATEWAY_KEEP_AWAKE")
@@ -260,7 +266,7 @@ public struct RuntimeToggle: Sendable, Equatable {
         wifiTightPacerBurst, thinLinkPacerBurst, hostForwardOWDQueueControl, hostForwardOWDTelemetry, hostVideoHEVC444,
         hostLANHeadroomUnlock, hostVideoGenerationSkip, hostFastFocusSettle, fastColdConnect, hostMotionScaleLadder,
         hostThinLinkMotionRelief, hostThinLinkSettleBudget,
-        hostVideoBurstBound, hostVideoSessionReuse, hostTwoTickVideoForm, hostIdleRegionLossless,
+        hostVideoBurstBound, hostVideoSessionReuse, hostTwoTickVideoForm, hostIdleRegionLossless, hostExpressTileSlot,
     ]
 
     /// The Viewer's A/B toggles, in the order its session's `experiments` line logs them.

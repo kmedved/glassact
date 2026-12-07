@@ -183,6 +183,11 @@ public struct HostStats: Sendable {
     /// Thin-link motion relief (`thinLinkMotionRelief`) put in force and ended.
     public var videoMotionReliefOn = 0
     public var videoMotionReliefOff = 0
+    /// The express slot (Wave 10B, `expressTileSlot`): express batches sent, their tiles, and their
+    /// timeouts (each tile then repainted cold, as any batch's).
+    public var expressBatches = 0
+    public var expressTiles = 0
+    public var expressTimeouts = 0
     /// Two ticks of churn (Wave 10B, `twoTickVideoForm`): ticks whose churn would have formed a
     /// region, put off to the next tick (their tiles went as records).
     public var videoFormsDeferred = 0
@@ -382,7 +387,8 @@ public final class HostEngine: @unchecked Sendable {
     let transport: any GlassActTransport
     /// §4.2 per-tile bookkeeping + owed-send queues (TileLedger).
     var ledger: TileLedger
-    var batches = [OpenBatch(), OpenBatch()]
+    /// The two regular batch slots (INV-4), and the express slot (`expressSlot`, Wave 10B).
+    var batches = [OpenBatch(), OpenBatch(), OpenBatch()]
     var nextFrameSeq: UInt32 = 1
     private var deframer = ControlDeframer()
     let tileScratch: UnsafeMutableRawBufferPointer
@@ -992,6 +998,20 @@ public final class HostEngine: @unchecked Sendable {
     var videoTickCounter = 0
     var lastDissolveTick = Int.min / 2
     var lastDissolveUS: UInt64 = 0
+    /// darko-display Wave 10B, the express slot (an A/B: `RuntimeToggle.hostExpressTileSlot`, off by
+    /// default; read when the engine is made; §1 INV-4's extension, §4.3 step 1): on a tick INV-4
+    /// skips because both regular batches are open (the pacer not holding back), a few fresh tiles
+    /// — at most `expressMaxTiles`, every one under this capture's own dirty rects, nothing in
+    /// flight on them (INV-9), at most `expressMaxBytes` coded — go at once as one express batch
+    /// in a slot of their own (`expressSlot`, at most one open), strictly newer than every batch,
+    /// charged to the governor. The pace controller never reads it (no pace stamped), nor do the
+    /// governor's path-delay samples and loss events; a loss times out into the usual cold
+    /// repaint (INV-5). A keystroke then lands while a power-saving radio holds both batches'
+    /// ACKs. Off: the tick waits, as before.
+    public var expressTileSlot = RuntimeToggle.hostExpressTileSlot.isOn
+    static let expressSlot = 2
+    static let expressMaxTiles = 8
+    static let expressMaxBytes = 24 * 1024
     /// darko-display Wave 10B, two ticks of churn (an A/B: `RuntimeToggle.hostTwoTickVideoForm`, off
     /// by default; read when the engine is made; §4.6 Formation): a region forms only on the
     /// second consecutive video tick (`videoTickCounter`) whose fresh candidates churn on
@@ -1355,6 +1375,10 @@ public final class HostEngine: @unchecked Sendable {
     private let cachePrefix = UnsafeMutableRawBufferPointer.allocate(byteCount: 16, alignment: 8)
 
     public var openBatchCount: Int {
+        regularOpenBatchCount + (batches[Self.expressSlot].active ? 1 : 0)
+    }
+    /// The regular slots open: INV-4's gate (an express batch isn't one of them).
+    var regularOpenBatchCount: Int {
         (batches[0].active ? 1 : 0) + (batches[1].active ? 1 : 0)
     }
 
@@ -1446,6 +1470,7 @@ public final class HostEngine: @unchecked Sendable {
         retention = [
             .allocate(byteCount: grid.count * Self.tileBytes, alignment: 64),
             .allocate(byteCount: grid.count * Self.tileBytes, alignment: 64),
+            .allocate(byteCount: Self.expressMaxTiles * Self.tileBytes, alignment: 64), // (the express slot's)
         ]
         scrollSatisfied = ContiguousArray(repeating: false, count: grid.count)
         scrollQualified = ContiguousArray(repeating: false, count: grid.count)
@@ -2199,7 +2224,7 @@ public final class HostEngine: @unchecked Sendable {
         applyPace(nowUS: nowUS) // the stack's rate moves per ACK
         let pacerBacklogged = transport.pacesDatagrams
             && transport.queuedDatagramBytes > Self.pacerBacklogLimitBytes(pace: transportPace)
-        guard openBatchCount < 2 && !pacerBacklogged else {
+        guard regularOpenBatchCount < 2 && !pacerBacklogged else {
             stats.batchesDropped += 1
             if pacerBacklogged {
                 stats.pacerBacklogSkips += 1
@@ -2216,6 +2241,12 @@ public final class HostEngine: @unchecked Sendable {
             // Both batches open or the pacer backed up: residual work piles
             // up under a lossless scroll — let video form.
             releaseScrollLease(.residual)
+            // The express slot (Wave 10B, `expressTileSlot`): both slots open, the pacer not
+            // holding back, a few fresh tiles may go at once (INV-4's extension).
+            if expressTileSlot && !pacerBacklogged, let rects = dirtyRects {
+                sendExpressBatch(frame: frame, bytesPerRow: bytesPerRow, rects: rects,
+                                 captureTimestampUS: captureTimestampUS, nowUS: nowUS)
+            }
             if videoNegotiated {
                 videoSaturatedTick(frame: frame, bytesPerRow: bytesPerRow,
                                    dirtyRects: dirtyRects, nowUS: nowUS)
@@ -3478,5 +3509,170 @@ public final class HostEngine: @unchecked Sendable {
         let (x, y, tw, th) = grid.rect(of: idx)
         return XXH64.hashRows(frame: UnsafeRawBufferPointer(shadow),
                               bytesPerRow: grid.width * 4, x: x, y: y, tw: tw, th: th)
+    }
+}
+
+// MARK: - The express slot (darko-display Wave 10B)
+
+extension HostEngine {
+    /// The express batch (`expressTileSlot`, INV-4's extension): on a tick INV-4 skips because both
+    /// regular slots are open while the pacer holds nothing back, the fresh tiles under this
+    /// capture's own dirty rects (no missed damage, no owed tiles) — at most `expressMaxTiles` of
+    /// them outside any region, every one changed from its ACKed copy with nothing in flight
+    /// (INV-9: one in-flight slot each, so this send is a tile's only one), at most
+    /// `expressMaxBytes` coded, all admitted by the governor's tokens — go as one batch in the
+    /// express slot, its seq strictly newer than every batch's (INV-2), absolute payloads only (no
+    /// DELTA, no cache). Anything short of that and nothing goes: the tick waits as before, its
+    /// damage carried (`missedDirty`). The capture's damage is carried either way; the tiles sent
+    /// are in flight with this content and don't qualify again unless they change. No pace is
+    /// stamped (the pace controller never reads it), its ACKs give the governor no path-delay
+    /// sample and its timeout no loss event; it times out into the usual cold repaint (INV-5).
+    func sendExpressBatch(frame: UnsafeRawBufferPointer, bytesPerRow: Int, rects: [DirtyRect],
+                          captureTimestampUS: UInt64, nowUS: UInt64) {
+        let slot = Self.expressSlot
+        guard firstBatchSent, !batches[slot].active, !rects.isEmpty else { return }
+        // This capture's own tiles, at most one over the cap (that many and nothing goes).
+        worklist.removeAll(keepingCapacity: true)
+        candidateEpoch &+= 1
+        if candidateEpoch == 0 {
+            candidateEpoch = 1
+            for i in 0..<candidateMark.count { candidateMark[i] = 0 }
+        }
+        let ts = TileGrid.tileSize
+        for r in rects {
+            guard r.width > 0 && r.height > 0 else { continue }
+            let c0 = max(0, r.x) / ts, c1 = min(grid.width - 1, r.x + r.width - 1) / ts
+            let r0 = max(0, r.y) / ts, r1 = min(grid.height - 1, r.y + r.height - 1) / ts
+            guard c0 <= c1 && r0 <= r1 && c0 < grid.cols && r0 < grid.rows else { continue }
+            for row in r0...r1 {
+                for col in c0...c1 {
+                    let idx = row * grid.cols + col
+                    guard candidateMark[idx] != candidateEpoch else { continue }
+                    candidateMark[idx] = candidateEpoch
+                    if videoHolds(idx) { continue }
+                    worklist.append(Int32(idx))
+                    if worklist.count > Self.expressMaxTiles { return }
+                }
+            }
+        }
+        worklistFresh = worklist.count
+        guard !worklist.isEmpty else { return }
+        hashCandidates(frame: frame, bytesPerRow: bytesPerRow)
+        qualTiles.removeAll(keepingCapacity: true)
+        qualHashes.removeAll(keepingCapacity: true)
+        for i in 0..<worklist.count {
+            let idx = Int(worklist[i])
+            let h = hashResults[i]
+            // (one in flight: a regular send decides it; it goes with the carried damage)
+            guard ledger.qualifies(idx, hash: h), ledger[idx].inflightSeq == 0 else { continue }
+            qualTiles.append(worklist[i])
+            qualHashes.append(h)
+        }
+        let count = qualTiles.count
+        guard count > 0 else { return }
+        governor.refill(nowUS: nowUS, limit: rateLimit)
+        let estimate = governor.admissionEstimate
+        guard governor.tokens >= estimate * count else { return }
+        for q in 0..<count {
+            deltaBases[q] = 0
+            webpTryFlags[q] = Self.webpTryProbe
+        }
+        qualTiles.withUnsafeBufferPointer { tilesBuf in
+            encodeMeta.withUnsafeMutableBufferPointer { metaBuf in
+                webpTryFlags.withUnsafeBufferPointer { flagsBuf in
+                    deltaBases.withUnsafeBufferPointer { basesBuf in
+                        PayloadEncodeJob(frame: frame, bytesPerRow: bytesPerRow, grid: grid, tiles: tilesBuf,
+                                         retentionBase: retention[slot].baseAddress!, outBase: encodeOut.baseAddress!,
+                                         meta: metaBuf, count: count, workers: encodeWorkers, webpTry: flagsBuf,
+                                         deltaBases: basesBuf, shadow: UnsafeRawBufferPointer(shadow),
+                                         canvasWidth: grid.width, vp8lEffort: tileEffort(qualifiedTiles: count))
+                            .runSerially()
+                    }
+                }
+            }
+        }
+        var coded = 0
+        for q in 0..<count { coded += Int(encodeMeta[q].length) }
+        guard coded <= Self.expressMaxBytes else { return }
+
+        let frameSeq = nextFrameSeq
+        let maxFragPayload = budget - DatagramHeader.byteSize - 8
+        packer.reset()
+        batches[slot].tiles.removeAll(keepingCapacity: true)
+        for q in 0..<count {
+            let idx = Int(qualTiles[q])
+            let meta = encodeMeta[q]
+            let body = UnsafeRawBufferPointer(
+                start: meta.opcode == Opcode.raw
+                    ? retention[slot].baseAddress!.advanced(by: q * Self.tileBytes)
+                    : encodeOut.baseAddress!.advanced(by: q * Self.tileBytes),
+                count: Int(meta.length))
+            let fragCnt = max(1, (body.count + maxFragPayload - 1) / maxFragPayload)
+            var firstDgram = Int32(-1), lastDgram = Int32(-1), offset = 0
+            for frag in 0..<fragCnt {
+                let fragLen = min(maxFragPayload, body.count - offset)
+                let d = packer.append(opcode: meta.opcode, tileIdx: UInt16(idx), fragIdx: UInt8(frag), fragCnt: UInt8(fragCnt),
+                                      prefix: UnsafeRawBufferPointer(start: nil, count: 0),
+                                      body: body, logicalOffset: offset, length: fragLen, budget: budget)
+                if firstDgram < 0 { firstDgram = d }
+                lastDgram = d
+                offset += fragLen
+            }
+            batches[slot].tiles.append(BatchTile(tileIdx: UInt16(idx), hash: qualHashes[q],
+                                                 firstDgram: firstDgram, lastDgram: lastDgram, remaining: 0))
+            ledger.markInflight(idx, hash: qualHashes[q], seq: frameSeq)
+            traceTile(idx, "host send express seq=\(frameSeq) hash=\(String(qualHashes[q], radix: 16)) op=\(meta.opcode)")
+            stats.tilesSent += 1
+        }
+        let dgramCnt = packer.finish(frameSeq: frameSeq, captureTimestampUS: captureTimestampUS)
+        for i in 0..<batches[slot].tiles.count {
+            batches[slot].tiles[i].remaining = batches[slot].tiles[i].lastDgram - batches[slot].tiles[i].firstDgram + 1
+        }
+        var batchBytes = 0
+        outgoingDatagrams.removeAll(keepingCapacity: true)
+        for i in 0..<dgramCnt {
+            let datagram = packer.datagram(i)
+            outgoingDatagrams.append(Data(datagram))
+            stats.datagramsSent += 1
+            if i == 0 { noteUpdateSent(nowUS: lastEncodeNowUS, path: .lossless) }
+            stats.bytesOut += datagram.count
+            stats.tileBytesOut += datagram.count
+            batchBytes += datagram.count
+        }
+        let queuedAhead = transport.queuedDatagramBytes
+        let firstDatagramIndex = datagramsHanded
+        datagramsHanded &+= UInt64(outgoingDatagrams.count)
+        transport.sendDatagrams(outgoingDatagrams)
+        outgoingDatagrams.removeAll(keepingCapacity: true)
+        governor.settle(batchBytes: batchBytes, tilesSent: count)
+
+        let serializationRate = transport.pacesDatagrams ? transportPace : DatagramPacing.bytesPerSecond
+        batches[slot].active = true
+        batches[slot].frameSeq = frameSeq
+        batches[slot].sendTimeUS = sendStampUS(nowUS)
+        batches[slot].aheadUS = UInt64(queuedAhead) &* 1_000_000 / UInt64(serializationRate)
+        batches[slot].ownUS = UInt64(batchBytes) &* 1_000_000 / UInt64(serializationRate)
+        batches[slot].serializationUS = batches[slot].aheadUS &+ batches[slot].ownUS
+        batches[slot].burstCreditUS = 0
+        batches[slot].paceRate = 0  // (never read by the pace controller)
+        batches[slot].paceGeneration = pace.generation
+        batches[slot].stackLostAtSend = transport.stackLostPackets ?? -1
+        batches[slot].firstDatagramIndex = firstDatagramIndex
+        noteStretch(firstIndex: firstDatagramIndex, sendUS: batches[slot].sendTimeUS, nothingInFlight: false)
+        batches[slot].byteSize = batchBytes
+        batches[slot].dgramCnt = dgramCnt
+        batches[slot].confirmed.removeAll(keepingCapacity: true)
+        batches[slot].confirmed.append(contentsOf: repeatElement(false, count: dgramCnt))
+        batches[slot].confirmedCnt = 0
+        batches[slot].dgramFirstTile.removeAll(keepingCapacity: true)
+        batches[slot].dgramFirstTile.append(contentsOf: repeatElement(-1, count: dgramCnt))
+        for t in stride(from: batches[slot].tiles.count - 1, through: 0, by: -1) {
+            let tile = batches[slot].tiles[t]
+            for d in Int(tile.firstDgram)...Int(tile.lastDgram) { batches[slot].dgramFirstTile[d] = Int32(t) }
+        }
+        stats.expressBatches += 1
+        stats.expressTiles += count
+        nextFrameSeq &+= 1
+        if nextFrameSeq == 0 { nextFrameSeq = 1 }
     }
 }

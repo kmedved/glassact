@@ -51,7 +51,8 @@ extension HostEngine {
             guard received && !batches[batchIdx].confirmed[d] else { continue }
             if !confirmedNew {
                 confirmedNew = true
-                samplePathDelay(batchIndex: batchIdx, datagram: d)
+                // (not an express batch's: it left behind two open batches, its wait unmodelled)
+                if batchIdx != Self.expressSlot { samplePathDelay(batchIndex: batchIdx, datagram: d) }
             }
             batches[batchIdx].confirmed[d] = true
             batches[batchIdx].confirmedCnt += 1
@@ -134,7 +135,7 @@ extension HostEngine {
         var newlyConfirmed = 0, maxNewlyConfirmed = 0
         for d in 0..<batches[batchIdx].dgramCnt {
             guard (bitmap[d >> 3] >> UInt8(d & 7)) & 1 == 1, !batches[batchIdx].confirmed[d] else { continue }
-            if newlyConfirmed == 0 { samplePathDelay(batchIndex: batchIdx, datagram: d) }
+            if newlyConfirmed == 0 && batchIdx != Self.expressSlot { samplePathDelay(batchIndex: batchIdx, datagram: d) }
             batches[batchIdx].confirmed[d] = true
             batches[batchIdx].confirmedCnt += 1
             newlyConfirmed += 1
@@ -170,10 +171,15 @@ extension HostEngine {
             let stackLost = stackLostSinceSend(batchIndex: i)
             observePace(batchIndex: i, lost: unconfirmed, stackLost: stackLost)
             // The governor's loss event too: a stall's batches are late, not
-            // lost (§4.9), and halving on each took a LAN to its floor.
-            governor.noteTimeout(datagrams: batches[i].dgramCnt,
-                                 lost: PaceController.corroboratedLoss(unconfirmed: unconfirmed, stackLost: stackLost),
-                                 sentUS: batches[i].sendTimeUS, nowUS: nowUS)
+            // lost (§4.9), and halving on each took a LAN to its floor. (Not an express
+            // batch's: a few tiles sent behind two open batches; Wave 10B.)
+            if i != Self.expressSlot {
+                governor.noteTimeout(datagrams: batches[i].dgramCnt,
+                                     lost: PaceController.corroboratedLoss(unconfirmed: unconfirmed, stackLost: stackLost),
+                                     sentUS: batches[i].sendTimeUS, nowUS: nowUS)
+            } else {
+                stats.expressTimeouts += 1
+            }
             // INV-5: lost pixels are never retransmitted; affected tiles are
             // re-encoded from the current capture.
             //

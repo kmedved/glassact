@@ -65,6 +65,14 @@ a test checks is the rule in this document.
   - The same rule appears elsewhere: video frames are submitted newest-wins,
     and a deferred tile is never queued; it re-qualifies against the current
     frame.
+  - The express slot (fork, Wave 10B; opt-in, `expressTileSlot`, off by
+    default): with both batches open and the pacer holding nothing back, a
+    capture whose fresh tiles are a few (≤ 8, all under its own dirty rects,
+    nothing in flight on any, ≤ 24 KB coded, the governor's tokens enough)
+    sends them as one express batch, at most one open, its seq newer than
+    every batch's. The capture is still skipped for the regular path and its
+    damage still carries forward. Nothing is sent behind a pacer backlog,
+    and no third regular batch ever opens.
 - **INV-5 Reliability is for state, not pixels.** Tile records ride datagrams
   and are never retransmitted. Reliable streams carry control (including
   SCROLL) and the video stream (HEVC, keyframes, lossy first paints), whose
@@ -112,7 +120,8 @@ a test checks is the rule in this document.
 - `INV_1_absolutePayloads`, `INV_1_absolutePayloads_parallelHashPath`
 - `INV_2_perTileLWW`
 - `INV_3_ackGatedReferences`
-- `INV_4_newestWinsNeverQueue`, `INV_4_droppedCaptureDamageStillRequalifies`
+- `INV_4_newestWinsNeverQueue`, `INV_4_droppedCaptureDamageStillRequalifies`,
+  plus `INV_4_expressSlotNeverQueues` in `ExpressTileSlotTests.swift`
 - `INV_5_reliabilityForStateNotPixels`
 - `INV_6_parserSafetyEngineLevel`, plus `INV_6_mutatedRealPayloadsNeverCrashTheViewer`
   in `EngineFuzzTests.swift`, the `INV_6_mutated*` decoder fuzz in
@@ -521,6 +530,21 @@ verification, DELTA bases and the cache all read it.
 
 A skipped tick still has work to do:
 - it stashes its dirty rects in `missedDirty`;
+- with the express slot on (fork, Wave 10B; `expressTileSlot`,
+  `RuntimeToggle.hostExpressTileSlot`, an A/B, off by default), a tick
+  skipped for two open batches alone (not the pacer) sends a few fresh
+  tiles as an express batch (`sendExpressBatch`, INV-4's extension): this
+  capture's own dirty-rect tiles outside any region, at most 8 of them (a
+  ninth and none go), each changed from its ACKed copy with nothing in
+  flight (INV-9), absolute payloads (RAW/LZ4/LZBITMAP/VP8L; no DELTA, no
+  cache) at most 24 KB in all, admitted by the governor's tokens and charged
+  to it, in a slot of their own (`expressSlot`; one express batch open at a
+  time; `openBatchCount` counts it, INV-4's gate doesn't). It stamps no
+  pace, so the pace controller never reads it; its ACKs give the governor
+  no path-delay sample (it left behind two batches, its wait unmodelled) and
+  its timeout no loss event; a loss times out into the usual cold repaint
+  (INV-5). A keystroke on Wi-Fi then lands while a dozing radio holds both
+  batches' ACKs;
 - an INV-4 skip with video negotiated still runs `videoSaturatedTick`, so
   regions keep streaming, and motion under the capture's own dirty rects can
   form one (§4.6); no batch goes out either way (a paused tick does neither).

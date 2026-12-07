@@ -355,7 +355,8 @@ import Testing
                                     .hostThinLinkSettleBudget, .viewerZeroCopyGPUComposite,
                                     .hostVideoBurstBound,
                                     .hostVideoSessionReuse,
-                                    .hostTwoTickVideoForm, .hostIdleRegionLossless]
+                                    .hostTwoTickVideoForm, .hostIdleRegionLossless,
+                                    .hostExpressTileSlot]
         #elseif os(macOS)
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec]
@@ -367,7 +368,8 @@ import Testing
                                     .viewerZeroCopyGPUComposite,
                                     .hostVideoBurstBound,
                                     .hostVideoSessionReuse,
-                                    .hostTwoTickVideoForm, .hostIdleRegionLossless]
+                                    .hostTwoTickVideoForm, .hostIdleRegionLossless,
+                                    .hostExpressTileSlot]
         #else
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .hostHotTileFastCodec]
@@ -379,7 +381,8 @@ import Testing
                                     .viewerZeroCopyGPUComposite,
                                     .hostVideoBurstBound,
                                     .hostVideoSessionReuse,
-                                    .hostTwoTickVideoForm, .hostIdleRegionLossless]
+                                    .hostTwoTickVideoForm, .hostIdleRegionLossless,
+                                    .hostExpressTileSlot]
         #endif
         for toggle in on { #expect(toggle.defaultOn, "\(toggle.defaultsKey)") }
         for toggle in off { #expect(!toggle.defaultOn, "\(toggle.defaultsKey)") }
