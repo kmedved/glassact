@@ -125,7 +125,21 @@ import GlassActWire
         #expect(FastColdConnect.hintWaitUS(smoothedRTTUS: 20_000, knownHintPeer: true) == 80_000)
         #expect(FastColdConnect.hintWaitUS(smoothedRTTUS: 2_000, knownHintPeer: true) == 30_000)
         #expect(FastColdConnect.hintWaitUS(smoothedRTTUS: nil, knownHintPeer: true) == 100_000)
-        #expect(FastColdConnect.hintWaitUS(smoothedRTTUS: 5_000_000, knownHintPeer: true) == 350_000)
+        #expect(FastColdConnect.hintWaitUS(smoothedRTTUS: 349_000, knownHintPeer: true) == 350_000)
+    }
+
+    /// Review fix: a known viewer whose smoothed round trip is at or past the 350 ms ceiling
+    /// can't have its hint in by then (it lands ~1 RTT after the invitation), so it waits as an
+    /// unknown one would; just under the ceiling it still gets the longer wait.
+    @Test func aKnownPeerPastTheLongerCeilingWaitsAsAnUnknownOne() {
+        let ceiling = FastColdConnect.knownPeerMaxHintWaitUS
+        #expect(FastColdConnect.hintWaitUS(smoothedRTTUS: ceiling - 1, knownHintPeer: true) == ceiling)
+        #expect(FastColdConnect.hintWaitUS(smoothedRTTUS: ceiling, knownHintPeer: true)
+                == FastColdConnect.maxHintWaitUS)
+        #expect(FastColdConnect.hintWaitUS(smoothedRTTUS: 500_000, knownHintPeer: true)
+                == FastColdConnect.maxHintWaitUS)
+        #expect(FastColdConnect.hintWaitUS(smoothedRTTUS: 5_000_000, knownHintPeer: true)
+                == FastColdConnect.hintWaitUS(smoothedRTTUS: 5_000_000))
     }
 
     /// The live case: a 182 ms round trip, a frame already waiting, the hint back ~190 ms after the
@@ -157,7 +171,7 @@ import GlassActWire
     @Test func aViewerIsKnownFromItsLatestHandshake() {
         var peers = EarlyGeometryPeers()
         #expect(!peers.contains(Self.viewerA))
-        let added = peers.note(Self.viewerA, sentHint: true)
+        let added = peers.note(Self.viewerA, sentHint: true, invited: true)
         #expect(added)
         #expect(peers.contains(Self.viewerA))
         #expect(peers.contains(Self.viewerA.uppercased()), "key IDs compare normalized")
@@ -167,24 +181,40 @@ import GlassActWire
         }.joined(separator: ":")
         #expect(peers.contains(colons))
         #expect(!peers.contains(Self.viewerB), "another key isn't")
-        let again = peers.note(Self.viewerA, sentHint: true)
+        let again = peers.note(Self.viewerA, sentHint: true, invited: true)
         #expect(!again, "known already: nothing to save")
-        let forgotten = peers.note(Self.viewerA, sentHint: false)
+        let forgotten = peers.note(Self.viewerA, sentHint: false, invited: true)
         #expect(forgotten, "its latest handshake sent none: forgotten")
         #expect(!peers.contains(Self.viewerA))
-        let forgottenAgain = peers.note(Self.viewerA, sentHint: false)
+        let forgottenAgain = peers.note(Self.viewerA, sentHint: false, invited: true)
         #expect(!forgottenAgain)
-        let empty = peers.note("", sentHint: true)
+        let empty = peers.note("", sentHint: true, invited: true)
         #expect(!empty, "no key, no memory")
-        let junk = peers.note("not-a-key", sentHint: true)
+        let junk = peers.note("not-a-key", sentHint: true, invited: true)
         #expect(!junk)
         #expect(peers.fingerprints.isEmpty)
+    }
+
+    /// Review fix: a session the Host didn't invite to send the hint (a warm single-window
+    /// reconnect: its engine HELLOed at once, and a single-window viewer answers only an
+    /// invitation) says nothing about the viewer, so a known one isn't forgotten; invited and
+    /// silent, it is. A hint sent uninvited still makes it known.
+    @Test func anUninvitedSessionLeavesTheMemoryAsItIs() {
+        var peers = EarlyGeometryPeers()
+        peers.note(Self.viewerA, sentHint: true, invited: true)
+        let uninvitedSilence = peers.note(Self.viewerA, sentHint: false, invited: false)
+        #expect(!uninvitedSilence, "nothing to save")
+        #expect(peers.contains(Self.viewerA), "still known: its next cold connect waits up to 350 ms")
+        let uninvitedHint = peers.note(Self.viewerB, sentHint: true, invited: false)
+        #expect(uninvitedHint && peers.contains(Self.viewerB), "a hint is evidence, invited or not")
+        let invitedSilence = peers.note(Self.viewerA, sentHint: false, invited: true)
+        #expect(invitedSilence && !peers.contains(Self.viewerA), "invited and silent: forgotten")
     }
 
     @Test func theMemoryIsBoundedOldestFirst() {
         var peers = EarlyGeometryPeers()
         let keys = (0 ..< EarlyGeometryPeers.capacity + 3).map { String(format: "%064x", $0 + 1) }
-        for key in keys { peers.note(key, sentHint: true) }
+        for key in keys { peers.note(key, sentHint: true, invited: true) }
         #expect(peers.fingerprints.count == EarlyGeometryPeers.capacity)
         #expect(!peers.contains(keys[0]) && !peers.contains(keys[2]), "the oldest went")
         #expect(peers.contains(keys[3]) && peers.contains(keys.last!))
@@ -200,8 +230,8 @@ import GlassActWire
         defer { defaults.removePersistentDomain(forName: suite) }
         #expect(EarlyGeometryPeers.load(from: defaults).fingerprints.isEmpty)
         var peers = EarlyGeometryPeers()
-        peers.note(Self.viewerA.uppercased(), sentHint: true)
-        peers.note(Self.viewerB, sentHint: true)
+        peers.note(Self.viewerA.uppercased(), sentHint: true, invited: true)
+        peers.note(Self.viewerB, sentHint: true, invited: false)
         peers.save(to: defaults)
         #expect(defaults.stringArray(forKey: EarlyGeometryPeers.defaultsKey) == [Self.viewerA, Self.viewerB])
         let loaded = EarlyGeometryPeers.load(from: defaults)
@@ -255,8 +285,10 @@ import GlassActWire
         stages.earlyGeometry = .used
         stages.hintWaitUS = 350_000
         stages.knownHintPeer = true
+        #expect(stages.invitedHint)
         let line = stages.line(runningUS: 500_000, hellos: 1, viewerSentHint: true)
         #expect(line?.hasSuffix(" running_ms=500 hint_wait_ms=350 hint_peer=known") == true)
+        #expect(!ColdConnectStages(startUS: 0).invitedHint, "no wait: not invited")
         var unknown = ColdConnectStages(startUS: 0)
         unknown.hintWaitUS = 150_000
         let unknownLine = unknown.line(runningUS: 500_000, hellos: 2, viewerSentHint: true)

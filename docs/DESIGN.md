@@ -1724,9 +1724,14 @@ session never redials.
     hint is coming, and at a 182 ms Tailscale round trip it landed past 150 ms
     (`hellos=2`). The Host keeps those keys in its defaults
     (`EarlyGeometryPeers`, `glassact.host.earlyGeometryPeers`, at most 64) and
-    forgets one whose HELLO_OK lacks the bit; an unknown or older viewer keeps
-    30–150 ms. The `connect stages` line adds `hint_wait_ms=` and
-    `hint_peer=known|new` when it invited.
+    forgets one it invited whose HELLO_OK lacks the bit (a session it didn't
+    invite, like a warm single-window reconnect, leaves what it knows as it
+    is); an unknown or older viewer keeps 30–150 ms, and so does a known one
+    whose smoothed RTT is already 350 ms or more (its hint can't be in by
+    then). The transport publishes the handshake's RTT before it announces
+    ready, so the wait is sized from it rather than the 100 ms default. The
+    `connect stages` line adds `hint_wait_ms=` and `hint_peer=known|new` when
+    it invited.
     Control bytes ahead of that engine are kept (64 KiB, `EarlyControlInbox`)
     and read by it first; without the toggle they're dropped, as before.
   - A hint in time that capture can start from (Client Resolution, Scale or

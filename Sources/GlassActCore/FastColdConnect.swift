@@ -19,10 +19,13 @@ public enum FastColdConnect {
     /// `knownPeerMaxHintWaitUS` instead. At a 182 ms round trip (Tailscale, live) the hint lands
     /// ~1 RTT after the invitation, past 150 ms: the HELLO went without it and the display's mode
     /// switch cost a second HELLO (`hellos=2`). An unknown or older viewer, which may never send
-    /// one, keeps 30–150 ms.
+    /// one, keeps 30–150 ms. So does a known one whose smoothed round trip is already at or past
+    /// that ceiling (review fix): its hint, ~1 RTT out, can't be in by then, so the longer hold
+    /// would only delay the HELLO.
     public static func hintWaitUS(smoothedRTTUS: UInt64?, knownHintPeer: Bool = false) -> UInt64 {
         guard let rtt = smoothedRTTUS, rtt > 0 else { return 100_000 }
-        return min(knownHintPeer ? knownPeerMaxHintWaitUS : maxHintWaitUS, max(30_000, rtt &* 4))
+        let ceiling = knownHintPeer && rtt < knownPeerMaxHintWaitUS ? knownPeerMaxHintWaitUS : maxHintWaitUS
+        return min(ceiling, max(30_000, rtt &* 4))
     }
 
     /// The wait's ceiling for a viewer not known to send the hint.
@@ -39,9 +42,12 @@ public enum FastColdConnect {
 /// `QUICTransport.peerCertificate`), whose latest handshake here said they sent EARLY_GEOMETRY
 /// (HELLO_OK's `WireCaps.earlyGeometry`, `HostEngine.viewerSentEarlyGeometry`). A cold connect
 /// from one waits longer for its hint (`FastColdConnect.hintWaitUS`'s `knownHintPeer`); a viewer
-/// whose latest handshake didn't say so (its toggle off, an older build) is forgotten, so it waits
-/// as an unknown one would. Kept in the Host's defaults (`defaultsKey`) as key IDs, oldest first,
-/// at most `capacity`: a hint that is only ever a wait's length, never trust or a wire change.
+/// that was invited and didn't send one (its toggle off, an older build) is forgotten, so it waits
+/// as an unknown one would. A session without an invitation says nothing either way (a warm
+/// reconnect's engine HELLOs at once, and a single-window viewer sends the hint only when
+/// invited): the memory stays as it was. Kept in the Host's defaults (`defaultsKey`) as key IDs,
+/// oldest first, at most `capacity`: a hint that is only ever a wait's length, never trust or a
+/// wire change.
 public struct EarlyGeometryPeers: Equatable, Sendable {
     public static let defaultsKey = "glassact.host.earlyGeometryPeers"
     public static let capacity = 64
@@ -64,9 +70,12 @@ public struct EarlyGeometryPeers: Equatable, Sendable {
     }
 
     /// The latest handshake with this key: `sentHint` keeps it (the oldest goes past
-    /// `capacity`), otherwise it's forgotten. True when the list changed (it needs saving).
+    /// `capacity`). No hint forgets it only when this Host had `invited` one this session
+    /// (`ColdConnectStages.invitedHint`): uninvited, a hint-capable viewer may rightly send none
+    /// (single-window, a warm reconnect), so that silence is no evidence. True when the list
+    /// changed (it needs saving).
     @discardableResult
-    public mutating func note(_ fingerprint: String, sentHint: Bool) -> Bool {
+    public mutating func note(_ fingerprint: String, sentHint: Bool, invited: Bool) -> Bool {
         guard let key = Self.key(fingerprint) else { return false }
         if sentHint {
             guard !fingerprints.contains(key) else { return false }
@@ -74,7 +83,7 @@ public struct EarlyGeometryPeers: Equatable, Sendable {
             if fingerprints.count > Self.capacity { fingerprints.removeFirst(fingerprints.count - Self.capacity) }
             return true
         }
-        guard let i = fingerprints.firstIndex(of: key) else { return false }
+        guard invited, let i = fingerprints.firstIndex(of: key) else { return false }
         fingerprints.remove(at: i)
         return true
     }
@@ -279,6 +288,9 @@ public struct ColdConnectStages: Sendable {
     /// viewer's key was known to send one (`EarlyGeometryPeers`); 0: not invited.
     public var hintWaitUS: UInt64 = 0
     public var knownHintPeer = false
+    /// This session's Host invited the hint (`hintWaitUS` set): the viewer's HELLO_OK then says
+    /// whether it sends one (`EarlyGeometryPeers.note`'s `invited`).
+    public var invitedHint: Bool { hintWaitUS != 0 }
     /// HELLOs of engines replaced before the handshake completed.
     public var priorHellos = 0
     public private(set) var logged = false

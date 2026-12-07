@@ -1327,8 +1327,9 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         return options
     }
 
-    private func refreshAfterStep() {
-        guard !finished, let conn = controlConn else { return }
+    /// The control connection's RTT, as of now, into what `transportRTT` and
+    /// `transportLatestRTTUS` read (after every step, and once more at ready).
+    private func publishRTT(_ conn: RustQUICConnection) {
         if let rtt = conn.rtt {
             rttSmoothedUS.store(rtt.smoothedUS, ordering: .relaxed)
             rttMinUS.store(rtt.minUS, ordering: .relaxed)
@@ -1336,6 +1337,11 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         if let latest = conn.latestRTTUS {
             rttLatestUS.store(latest, ordering: .relaxed)
         }
+    }
+
+    private func refreshAfterStep() {
+        guard !finished, let conn = controlConn else { return }
+        publishRTT(conn)
         if let p = conn.pathStats {
             if p.packets_sent != packetsSentSeen {
                 packetsSentSeen = p.packets_sent
@@ -1385,6 +1391,10 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             guard controlConnConfirmed else { return }
         }
         announcedReady = true
+        // The handshake's RTT, before anyone reads it at ready (Wave 10B-2 review): the step that
+        // completed the handshake publishes it only after this, and the Host sizes its
+        // EARLY_GEOMETRY wait from it at ready (`FastColdConnect.hintWaitUS`; without it, 100 ms).
+        if let conn = controlConn { publishRTT(conn) }
         onState(.ready)
     }
 

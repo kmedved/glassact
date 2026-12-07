@@ -3894,9 +3894,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     if let stages = self.coldStages.line(runningUS: arrivedUS, hellos: engine.hellosSent,
                                                          viewerSentHint: engine.viewerSentEarlyGeometry) {
                         self.onStatus(stages)
-                        // Once a session: whether this viewer's key sends the hint (Wave 10B-2).
+                        // Once a session: whether this viewer's key sends the hint (Wave 10B-2);
+                        // a session not invited to send one leaves what's known as it is.
                         if let viewer = transport.peerCertificate?.fingerprint {
-                            self.noteEarlyGeometryPeer(viewer, sentHint: engine.viewerSentEarlyGeometry)
+                            self.noteEarlyGeometryPeer(viewer, sentHint: engine.viewerSentEarlyGeometry,
+                                                       invited: self.coldStages.invitedHint)
                         }
                     }
                     self.helloAnswersEarlyGeometry = false
@@ -4140,10 +4142,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     }
 
     /// encodeQueue: a session's handshake said whether its viewer (by verified key) sent the
-    /// hint; saved when that changes what the Host knows.
-    private func noteEarlyGeometryPeer(_ fingerprint: String, sentHint: Bool) {
+    /// hint, and whether it was invited to; saved when that changes what the Host knows.
+    private func noteEarlyGeometryPeer(_ fingerprint: String, sentHint: Bool, invited: Bool) {
         var peers = loadedEarlyGeometryPeers()
-        guard peers.note(fingerprint, sentHint: sentHint) else { return }
+        guard peers.note(fingerprint, sentHint: sentHint, invited: invited) else { return }
         earlyGeometryPeers = peers
         peers.save(to: .standard)
     }

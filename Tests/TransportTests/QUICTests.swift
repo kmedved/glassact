@@ -282,4 +282,44 @@ import GlassActTestSupport
         }
         #expect(matched, "viewer canvas did not converge over real QUIC within 15 s")
     }
+
+    /// Wave 10B-2 review: the host has the handshake's round trip the moment it's ready, which is
+    /// when its app sizes the EARLY_GEOMETRY wait from it (`FastColdConnect.hintWaitUS`).
+    /// Published only after the step that completed the handshake, it wasn't there yet, and the
+    /// wait fell back to its 100 ms default (a known viewer on cellular lost its longer wait).
+    @Test func theHostKnowsTheHandshakeRTTAtReady() throws {
+        final class AtReady: @unchecked Sendable {
+            private let lock = NSLock()
+            private var seen = false
+            private var rtt: (smoothedUS: UInt64, minUS: UInt64)?
+            func set(_ value: (smoothedUS: UInt64, minUS: UInt64)?) {
+                lock.lock(); seen = true; rtt = value; lock.unlock()
+            }
+            var value: (seen: Bool, rtt: (smoothedUS: UInt64, minUS: UInt64)?) {
+                lock.lock(); defer { lock.unlock() }; return (seen, rtt)
+            }
+        }
+        let (identity, fingerprint) = try Self.makeTestIdentity()
+        let atReady = AtReady()
+        guard let session = try Self.makeSession(
+            fingerprint: fingerprint, identity: identity,
+            configureHost: { host in
+                host.onState = { [weak host] state in
+                    if state == .ready { atReady.set(host?.transportRTT) }
+                }
+            },
+            configureClient: { _ in }
+        ) else {
+            Issue.record("QUIC loopback session failed to become ready")
+            return
+        }
+        defer {
+            session.client.cancel()
+            session.host.cancel()
+            session.server.cancel()
+        }
+        let (seen, rtt) = atReady.value
+        #expect(seen, "the host announced ready")
+        #expect(rtt.map { $0.smoothedUS > 0 } == true, "the handshake's RTT, at ready: \(String(describing: rtt))")
+    }
 }
