@@ -43,6 +43,8 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     private var qualityLevel = 0
     private var bitrateCap: Int?
     private var appliedBitrate = 0
+    /// Whether `appliedBitrate` went with a link cap (its DataRateLimits window, `dataRateLimits`).
+    private var appliedCapped = false
     private var pool: CVPixelBufferPool?
     private var width = 0
     private var height = 0
@@ -124,6 +126,22 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         }
         return (scaled(width), scaled(height))
     }
+    /// darko-display Wave 10B (`RuntimeToggle.hostVideoBurstBound`, off by default; read when the
+    /// encoder is made): with no link cap (`setBitrateCap(nil)`: the startup ramp past the ceiling,
+    /// a link never measured as limiting) VT's bursts are still bounded, to 1.5 × the target over
+    /// each 100 ms (`dataRateLimits`). Without it only an average binds there, and a detailed frame
+    /// may take a large share of a second's bits at once: live on 6 GHz Wi-Fi, typing over a
+    /// playing video spiked the radio's queue.
+    public var boundsUncappedBursts = RuntimeToggle.hostVideoBurstBound.isOn
+    /// `kVTCompressionPropertyKey_DataRateLimits` for an average `rate` (bits/s): with a link cap,
+    /// 1.5 × the rate over 1 s (as before); without one, 1.5 × over 100 ms when
+    /// `boundsUncapped`, else none.
+    static func dataRateLimits(rate: Int, capped: Bool, boundsUncapped: Bool) -> (bytes: Double, seconds: Double)? {
+        if capped { return (Double(rate) * 1.5 / 8, 1.0) }
+        guard boundsUncapped else { return nil }
+        return (Double(rate) * 1.5 / 8 / 10, 0.1)
+    }
+
     /// Whether VT accepted each knob (VTSessionSetProperty status).
     public private(set) var maxFrameQPAccepted = false
     public private(set) var constantQualityAccepted = false
@@ -336,7 +354,10 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         // Re-setting VT's rate costs a rate-control reset: apply cuts (> 5%)
         // promptly, but require >= 15% on upward ramps (unless lifting to
         // uncapped) so probing does not reset VT's RC four times a second.
-        if appliedBitrate != 0 {
+        // (With uncapped bursts bounded, a cap coming or going changes the window, 1 s or 100 ms:
+        // applied even at the same target.)
+        let windowMoved = boundsUncappedBursts && appliedCapped != (bitrateCap != nil)
+        if appliedBitrate != 0 && !windowMoved {
             if target < appliedBitrate {
                 guard (appliedBitrate - target) * 20 > appliedBitrate else { return }
             } else if bitrateCap != nil {
@@ -346,7 +367,9 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
             }
         }
         appliedBitrate = target
-        let vbv = capWithVBV, limits = bitrateCap != nil, rate = target
+        appliedCapped = bitrateCap != nil
+        let vbv = capWithVBV, rate = target
+        let limits = Self.dataRateLimits(rate: target, capped: bitrateCap != nil, boundsUncapped: boundsUncappedBursts)
         nonisolated(unsafe) let s = session
         vtQueue.async {
             // Bench-only knob; the VBV keys exist from macOS 26.
@@ -356,9 +379,9 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                 return
             }
             VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: rate as CFNumber)
-            if limits {
+            if let limits {
                 VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits,
-                                     value: [Double(rate) * 1.5 / 8, 1.0] as CFArray)
+                                     value: [limits.bytes, limits.seconds] as CFArray)
             }
         }
     }

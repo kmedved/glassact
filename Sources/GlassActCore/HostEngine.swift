@@ -165,6 +165,9 @@ public struct HostStats: Sendable {
     /// spike or pressure took it off again.
     public var videoHeadroomOn = 0
     public var videoHeadroomOff = 0
+    /// Wave 10B (`videoBurstBound`): stretches in which the unlock held but the region's motion was
+    /// too small for its encoder side (counted once each).
+    public var videoHeadroomWithheld = 0
     /// Region encoders handed the stamp-gap cap (`videoPTSGapCapUS`): the
     /// link had room.
     public var videoPTSGapCapOn = 0
@@ -480,6 +483,26 @@ public final class HostEngine: @unchecked Sendable {
     public var lanHeadroomUnlock = RuntimeToggle.hostLANHeadroomUnlock.isOn
     /// The unlock as the live encoder has it (`applyVideoHeadroom`).
     var headroomApplied = false
+    /// darko-display Wave 10B, Wi-Fi typing over video (an A/B: `RuntimeToggle.hostVideoBurstBound`,
+    /// off by default; read when the engine is made): the LAN headroom unlock's encoder side (its
+    /// 80 Mbit/s base ceiling and frame-QP 27) goes only to a region with large sustained motion
+    /// (`largeMotion`: at least half its tiles changing, smoothed over half a second), so a
+    /// video playing in a window under typing keeps the normal ceilings while a full-screen scroll
+    /// still gets the unlock; and HEVC bounds its bursts with no link cap too
+    /// (`VTHEVCRegionEncoder.boundsUncappedBursts`, read from the same toggle). Off: nothing changes.
+    public var videoBurstBound = RuntimeToggle.hostVideoBurstBound.isOn
+    /// The share of the region's tiles a serviced capture changed, over the captures that changed
+    /// it, time-weighted over `largeMotionWindowUS` (`noteRegionMotion`); and large motion, on at
+    /// `largeMotionOnShare`, off under `largeMotionOffShare`. Kept across regions: a scroll
+    /// resumed after a pause, or a re-formed region, keeps it.
+    var regionMotionShare = 0.0
+    var regionMotionShareAtUS: UInt64 = 0
+    var largeMotion = false
+    /// The unlock held while small motion kept its encoder side off (counted once a stretch).
+    var headroomWithheld = false
+    static let largeMotionWindowUS: UInt64 = 500_000
+    static let largeMotionOnShare = 0.5
+    static let largeMotionOffShare = 0.35
     static let headroomMaxFrameQP = 27
     static let headroomBitrateCeiling = 80_000_000
     static let sharpHealthyWindowsMin = 4

@@ -951,6 +951,16 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   by about 0.66× each. The base (before the level and the link cap) is
   ~0.2 bpp at 60 fps, at most 36 Mbit/s (`setBitrateCeiling`: 80 Mbit/s
   while the LAN headroom unlock holds, §4.9).
+- Bursts: under a link cap, `DataRateLimits` of 1.5 × the target over 1 s
+  (an average alone lets VT spend seconds of link time on one detailed
+  frame). With no cap (`vcap none`: the startup ramp ran past the ceiling,
+  video never backed up) only the average binds, unless the burst bound is
+  on (fork, Wave 10B; `videoBurstBound`, `RuntimeToggle.hostVideoBurstBound`,
+  an A/B, off by default; `boundsUncappedBursts`): then 1.5 × the target
+  over each 100 ms (`dataRateLimits`), so a detailed frame can't take a
+  large share of a second's bits at once into a Wi-Fi radio's queue
+  (live, 6 GHz: typing over a playing video). A cap coming or going sets the
+  window again at the same target.
 - Main 4:2:0, or Main 4:4:4 (fork, Wave 7.5, §15) when both sides offer
   `videoHEVC444` (§3.8) and the link has proven the headroom as the region
   forms (`HEVC444Headroom`: ≥ 60 Mbit/s delivered in the last ~10 s, no
@@ -1528,6 +1538,17 @@ is the lower of this and the stack's share, below):
   base and ceiling go back with it. Each end doubles the clean run the next
   unlock needs, up to 128 windows (32 s), so a link that can't hold it
   settles at the normal ceiling instead of flapping.
+  - Large motion only (fork, Wave 10B; `videoBurstBound`, an A/B, off by
+    default): the unlock's encoder side (the 80 Mbit/s base, frame-QP 27)
+    goes only to a region with large sustained motion (`largeMotion`): the
+    share of the region's tiles a serviced capture changed, over the
+    captures that changed it, time-weighted over 500 ms
+    (`noteRegionMotion`; a capture after a longer pause decides alone), on
+    at a half, off under 35 %. A full-screen scroll keeps it; a video
+    playing in a window under typing (P4) keeps the normal ceilings, which
+    spiked the Wi-Fi radio's queue live. The rate controller's own unlock
+    (its 80 Mbit/s estimate ceiling) is unchanged; `videoHeadroomWithheld`
+    counts the stretches small motion held the encoder's side back.
 - **Link ceiling:** the host's drain readings only see bytes leave it; on a
   deep-buffered path they leave 2–3× faster than the link carries them. With
   `deliveryReports`, `LinkEstimate` turns the viewer's RECEIVED reports into

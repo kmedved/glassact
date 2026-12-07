@@ -849,6 +849,7 @@ extension HostEngine {
         }
         let changed = changedTiles > 0
         if changed { regionDemandUS = max(nowUS, 1) }
+        if changed && videoBurstBound { noteRegionMotion(changedTiles: changedTiles, nowUS: nowUS) }
         // Re-sharpen bookkeeping: how much of the region this update touched
         // (dirty rects; unknown counts as all of it).
         let regionArea = regionPixelRect.w * regionPixelRect.h
@@ -1830,7 +1831,13 @@ extension HostEngine {
     /// region formed later starts under it (`beginRegionStream`). Off (`lanHeadroomUnlock`
     /// false) the unlock never holds, and this does nothing.
     func applyVideoHeadroom() {
-        let on = videoRate.headroom
+        // (Wave 10B, `videoBurstBound`: only for large sustained motion)
+        let on = videoRate.headroom && (!videoBurstBound || largeMotion)
+        if videoBurstBound {
+            let withheld = videoRate.headroom && !largeMotion
+            if withheld && !headroomWithheld { stats.videoHeadroomWithheld += 1 }
+            headroomWithheld = withheld
+        }
         guard on != headroomApplied else { return }
         headroomApplied = on
         if on { stats.videoHeadroomOn += 1 } else { stats.videoHeadroomOff += 1 }
@@ -1838,6 +1845,22 @@ extension HostEngine {
         regionEncoder?.setMaxFrameQP(regionMaxFrameQP)
         traceDrag("video headroom \(on ? "on" : "off") tick=\(videoTickCounter) rate=\(videoRate.rate) "
                   + "next=\(videoRate.headroomEnterWindows) windows")
+    }
+
+    /// A serviced capture changed `changedTiles` of the region's tiles (Wave 10B, `videoBurstBound`):
+    /// the motion share, time-weighted (a capture after a long pause counts at most a whole
+    /// window, so it alone decides), and large motion with its hysteresis. The next submit applies
+    /// it (`applyVideoHeadroom`).
+    func noteRegionMotion(changedTiles: Int, nowUS: UInt64) {
+        let (c0, r0, c1, r1) = regionTileBox
+        let tiles = max(1, (c1 - c0 + 1) * (r1 - r0 + 1))
+        let sample = Double(min(changedTiles, tiles)) / Double(tiles)
+        let dt = regionMotionShareAtUS == 0 ? Self.largeMotionWindowUS : Self.elapsedUS(nowUS, since: regionMotionShareAtUS)
+        let alpha = min(1.0, Double(dt) / Double(Self.largeMotionWindowUS))
+        regionMotionShare += alpha * (sample - regionMotionShare)
+        regionMotionShareAtUS = max(nowUS, 1)
+        largeMotion = largeMotion ? regionMotionShare >= Self.largeMotionOffShare
+            : regionMotionShare >= Self.largeMotionOnShare
     }
 
     /// Bandwidth pressure ends a LAN headroom unlock at once (`VideoRateController.noteHeadroomPressure`):

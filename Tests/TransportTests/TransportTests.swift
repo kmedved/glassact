@@ -352,7 +352,8 @@ import Testing
                                     .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
                                     .hostMotionScaleLadder, .hostThinLinkMotionRelief,
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases, .thinLinkPacerBurst,
-                                    .hostThinLinkSettleBudget, .viewerZeroCopyGPUComposite]
+                                    .hostThinLinkSettleBudget, .viewerZeroCopyGPUComposite,
+                                    .hostVideoBurstBound]
         #elseif os(macOS)
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec]
@@ -361,7 +362,8 @@ import Testing
                                     .hostMotionScaleLadder, .hostThinLinkMotionRelief,
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases,
                                     .viewerNativeYUVDecode, .thinLinkPacerBurst, .hostThinLinkSettleBudget,
-                                    .viewerZeroCopyGPUComposite]
+                                    .viewerZeroCopyGPUComposite,
+                                    .hostVideoBurstBound]
         #else
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .hostHotTileFastCodec]
@@ -370,7 +372,8 @@ import Testing
                                     .hostMotionScaleLadder, .hostThinLinkMotionRelief,
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases,
                                     .fastColdConnect, .viewerNativeYUVDecode, .thinLinkPacerBurst, .hostThinLinkSettleBudget,
-                                    .viewerZeroCopyGPUComposite]
+                                    .viewerZeroCopyGPUComposite,
+                                    .hostVideoBurstBound]
         #endif
         for toggle in on { #expect(toggle.defaultOn, "\(toggle.defaultsKey)") }
         for toggle in off { #expect(!toggle.defaultOn, "\(toggle.defaultsKey)") }
