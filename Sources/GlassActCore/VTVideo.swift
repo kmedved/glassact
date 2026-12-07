@@ -45,6 +45,11 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     private var appliedBitrate = 0
     /// Whether `appliedBitrate` went with a link cap (its DataRateLimits window, `dataRateLimits`).
     private var appliedCapped = false
+    /// The session has DataRateLimits set (a restarted stream with none lifts them: Wave 10B).
+    private(set) var dataRateLimitsSet = false
+    /// DataRateLimits that never bind (bytes over 1 s): what a restarted stream with no limit of its
+    /// own sets in place of the last stream's (VideoToolbox has no way to clear the property).
+    static let unboundedDataRateBytes = 1e12
     private var pool: CVPixelBufferPool?
     private var width = 0
     private var height = 0
@@ -390,6 +395,7 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         appliedCapped = bitrateCap != nil
         let vbv = capWithVBV, rate = target
         let limits = Self.dataRateLimits(rate: target, capped: bitrateCap != nil, boundsUncapped: boundsUncappedBursts)
+        if limits != nil && !vbv { dataRateLimitsSet = true }
         nonisolated(unsafe) let s = session
         vtQueue.async {
             // Bench-only knob; the VBV keys exist from macOS 26.
@@ -591,6 +597,15 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         bitrateCeiling = nil
         baseBitrate = Self.baseBitrate(width: codedWidth, height: codedHeight, ceiling: nil)
         ptsClock.restart(gapUS: Self.restartStampGapUS)
+        if dataRateLimitsSet {
+            // (the last stream's burst limit, lifted: a new session has none until a cap comes)
+            dataRateLimitsSet = false
+            nonisolated(unsafe) let s = session
+            vtQueue.async {
+                VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits,
+                                     value: [Self.unboundedDataRateBytes, 1.0] as CFArray)
+            }
+        }
         if maxFrameQP != maxFrameQPAtStart {
             maxFrameQP = maxFrameQPAtStart
             let qp = maxFrameQPAtStart ?? Self.maxHEVCQP

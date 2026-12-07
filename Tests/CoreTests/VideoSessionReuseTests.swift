@@ -181,10 +181,13 @@ import GlassActTransport
         queue.sync { pixels.withUnsafeBytes { encoder.encode(bgra: $0, forceSync: true, timeUS: 1_000_000) } }
         queue.sync { encoder.parkStream() } // before its delivery: dropped
         #expect(queue.sync { encoder.canReuseSession })
+        queue.sync { encoder.setBitrateCap(1_000_000) } // (the parked stream's limit: a cap under the base)
+        #expect(queue.sync { encoder.dataRateLimitsSet })
         let restarted = queue.sync { encoder.restartStream { _, sync, config in
             got.lock.withLock { got.second.append((sync, config != nil)) }
         } }
         #expect(restarted)
+        #expect(!queue.sync { encoder.dataRateLimitsSet }, "the last stream's burst limit lifted")
         queue.sync { pixels.withUnsafeBytes { encoder.encode(bgra: $0, forceSync: true, timeUS: 5_000_000) } }
         let deadline = Date().addingTimeInterval(5)
         while got.lock.withLock({ got.second.isEmpty }) && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
