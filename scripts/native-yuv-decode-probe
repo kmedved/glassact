@@ -1,0 +1,163 @@
+#!/usr/bin/env -S xcrun swift -O
+// VideoToolbox HEVC decode to '32BGRA' (VideoToolbox converts) against decode to '420v' plus
+// vImage's 4:2:0 → BGRA conversion, each end to end into an overlay-sized packed BGRA buffer
+// (BENCHMARKS "Native 4:2:0 decode", 2026-12-06; RuntimeToggle.viewerNativeYUVDecode).
+// A synthetic screen (gradients, dense text-like strokes, a moving noise box, or with SMOOTH=1
+// gradients only) is encoded once with the hardware encoder at the Host's bitrate, then every
+// frame is decoded both ways, alternating which goes first. Prints medians, and each path's
+// PSNR against the source (outside the noise box) and their mean difference.
+//
+//   scripts/native-yuv-decode-probe [width 2880] [height 1864] [frames 120]
+import Accelerate
+import CoreMedia
+import CoreVideo
+import Foundation
+import VideoToolbox
+
+let a = CommandLine.arguments.dropFirst().compactMap { Int($0) }
+let width = a.count > 0 ? a[0] : 2880, height = a.count > 1 ? a[1] : 1864, frameCount = a.count > 2 ? a[2] : 120
+let smooth = ProcessInfo.processInfo.environment["SMOOTH"] != nil
+let noiseRows = 200..<min(height, 680)
+func nowNS() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+var rng: UInt64 = 0x9E37_79B9_7F4A_7C15
+func rnd() -> UInt64 {
+    rng &+= 0x9E37_79B9_7F4A_7C15
+    var z = rng
+    z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+    return z ^ (z >> 31)
+}
+
+// Encode.
+var frame = [UInt8](repeating: 255, count: width * height * 4)
+for y in 0..<height {
+    for x in 0..<width {
+        let o = (y * width + x) * 4
+        let text = !smooth && y % 24 < 14 && (x / 7 + y / 24) % 5 != 0 && (x * 31 + y * 17) % 11 < 5
+        frame[o] = text ? 30 : UInt8(x * 255 / width)
+        frame[o + 1] = text ? 30 : UInt8(y * 255 / height)
+        frame[o + 2] = text ? 30 : UInt8((x + y) * 255 / (width + height))
+    }
+}
+var session: VTCompressionSession?
+VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height), codecType: kCMVideoCodecType_HEVC,
+                           encoderSpecification: nil, imageBufferAttributes: nil, compressedDataAllocator: nil,
+                           outputCallback: nil, refcon: nil, compressionSessionOut: &session)
+let encoder = session!
+VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AverageBitRate,
+                     value: min(36_000_000, max(2_000_000, width * height * 12)) as CFNumber) // as VTHEVCRegionEncoder
+var samples: [CMSampleBuffer] = []
+var sources: [Int: [UInt8]] = [:]
+for f in 0..<frameCount {
+    let bx = f * 24 % max(1, width - 640)
+    for y in noiseRows {
+        for x in bx..<min(width, bx + 640) {
+            let o = (y * width + x) * 4, r = rnd()
+            (frame[o], frame[o + 1], frame[o + 2]) = (UInt8(truncatingIfNeeded: r), UInt8(truncatingIfNeeded: r >> 8),
+                                                      UInt8(truncatingIfNeeded: r >> 16))
+        }
+    }
+    if f >= frameCount - 8 { sources[f] = frame }
+    var pb: CVPixelBuffer?
+    CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA,
+                        [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary, &pb)
+    CVPixelBufferLockBaseAddress(pb!, [])
+    let dst = CVPixelBufferGetBaseAddress(pb!)!, stride = CVPixelBufferGetBytesPerRow(pb!)
+    frame.withUnsafeBytes { src in
+        for y in 0..<height { dst.advanced(by: y * stride).copyMemory(from: src.baseAddress! + y * width * 4, byteCount: width * 4) }
+    }
+    CVPixelBufferUnlockBaseAddress(pb!, [])
+    let done = DispatchSemaphore(value: 0)
+    VTCompressionSessionEncodeFrame(encoder, imageBuffer: pb!, presentationTimeStamp: CMTime(value: Int64(f), timescale: 60),
+                                    duration: .invalid,
+                                    frameProperties: f == 0 ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil,
+                                    infoFlagsOut: nil) { status, _, sample in
+        if status == noErr, let sample { samples.append(sample) }
+        done.signal()
+    }
+    done.wait()
+}
+guard samples.count == frameCount, let desc = CMSampleBufferGetFormatDescription(samples[0]) else { fatalError("encode failed") }
+
+// Decode both ways.
+func decoder(_ format: OSType) -> VTDecompressionSession {
+    var s: VTDecompressionSession?
+    VTDecompressionSessionCreate(allocator: nil, formatDescription: desc, decoderSpecification: nil,
+                                 imageBufferAttributes: [kCVPixelBufferPixelFormatTypeKey: format] as CFDictionary,
+                                 outputCallback: nil, decompressionSessionOut: &s)
+    return s!
+}
+final class Box: @unchecked Sendable { var image: CVImageBuffer? }
+func decode(_ s: VTDecompressionSession, _ sample: CMSampleBuffer) -> CVImageBuffer {
+    let box = Box()
+    VTDecompressionSessionDecodeFrame(s, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { _, _, image, _, _ in box.image = image }
+    return box.image!
+}
+let bgraSession = decoder(kCVPixelFormatType_32BGRA), yuvSession = decoder(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+let viaVT = UnsafeMutableRawBufferPointer.allocate(byteCount: width * height * 4, alignment: 16_384)
+let viaVImage = UnsafeMutableRawBufferPointer.allocate(byteCount: width * height * 4, alignment: 16_384)
+var range = vImage_YpCbCrPixelRange(Yp_bias: 16, CbCr_bias: 128, YpRangeMax: 235, CbCrRangeMax: 240,
+                                    YpMax: 235, YpMin: 16, CbCrMax: 240, CbCrMin: 16)
+var bt709 = vImage_YpCbCrToARGBMatrix(Yp: 1, Cr_R: 1.5748, Cr_G: -0.4681, Cb_G: -0.1873, Cb_B: 1.8556)
+var conversion = vImage_YpCbCrToARGB()
+vImageConvert_YpCbCrToARGB_GenerateConversion(&bt709, &range, &conversion, kvImage420Yp8_CbCr8, kvImageARGB8888, 0)
+var permute: [UInt8] = [3, 2, 1, 0]
+
+var t: [String: [Double]] = [:]
+func add(_ k: String, _ ns: UInt64) { t[k, default: []].append(Double(ns) / 1e6) }
+var psnrVT: [Double] = [], psnrVImage: [Double] = [], diffs: [Double] = []
+for (i, sample) in samples.enumerated() {
+    func viaVideoToolbox() {
+        let t0 = nowNS()
+        let image = decode(bgraSession, sample)
+        let t1 = nowNS()
+        CVPixelBufferLockBaseAddress(image, .readOnly)
+        let src = CVPixelBufferGetBaseAddress(image)!, stride = CVPixelBufferGetBytesPerRow(image)
+        for y in 0..<height { viaVT.baseAddress!.advanced(by: y * width * 4).copyMemory(from: src + y * stride, byteCount: width * 4) }
+        CVPixelBufferUnlockBaseAddress(image, .readOnly)
+        let t2 = nowNS()
+        add("32BGRA decode", t1 - t0); add("32BGRA copy into the overlay", t2 - t1); add("32BGRA total", t2 - t0)
+    }
+    func viaNative() {
+        let t0 = nowNS()
+        let image = decode(yuvSession, sample)
+        let t1 = nowNS()
+        CVPixelBufferLockBaseAddress(image, .readOnly)
+        var yp = vImage_Buffer(data: CVPixelBufferGetBaseAddressOfPlane(image, 0), height: vImagePixelCount(height),
+                               width: vImagePixelCount(width), rowBytes: CVPixelBufferGetBytesPerRowOfPlane(image, 0))
+        var cbcr = vImage_Buffer(data: CVPixelBufferGetBaseAddressOfPlane(image, 1), height: vImagePixelCount(height / 2),
+                                 width: vImagePixelCount(width / 2), rowBytes: CVPixelBufferGetBytesPerRowOfPlane(image, 1))
+        var out = vImage_Buffer(data: viaVImage.baseAddress, height: vImagePixelCount(height), width: vImagePixelCount(width),
+                                rowBytes: width * 4)
+        vImageConvert_420Yp8_CbCr8ToARGB8888(&yp, &cbcr, &out, &conversion, &permute, 255, 0)
+        CVPixelBufferUnlockBaseAddress(image, .readOnly)
+        let t2 = nowNS()
+        add("420v decode", t1 - t0); add("420v vImage into the overlay", t2 - t1); add("420v total", t2 - t0)
+    }
+    if i % 2 == 0 { viaVideoToolbox(); viaNative() } else { viaNative(); viaVideoToolbox() }
+    guard let src = sources[i] else { continue }
+    var eVT = 0.0, eVI = 0.0, d = 0, n = 0
+    for y in 0..<height where !(noiseRows.lowerBound - 4..<noiseRows.upperBound + 4).contains(y) {
+        for x in 0..<width {
+            let o = (y * width + x) * 4
+            for c in 0..<3 {
+                let s = Int(src[o + c]), v = Int(viaVT[o + c]), w = Int(viaVImage[o + c])
+                eVT += Double((v - s) * (v - s)); eVI += Double((w - s) * (w - s)); d += abs(v - w); n += 1
+            }
+        }
+    }
+    psnrVT.append(10 * log10(65025 / (eVT / Double(n)))); psnrVImage.append(10 * log10(65025 / (eVI / Double(n))))
+    diffs.append(Double(d) / Double(n))
+}
+print("\(width)x\(height), \(frameCount) frames\(smooth ? ", smooth content" : ""):")
+for k in ["32BGRA decode", "32BGRA copy into the overlay", "32BGRA total", "420v decode", "420v vImage into the overlay", "420v total"] {
+    let s = t[k]!.dropFirst(2).sorted()
+    print("  " + k.padding(toLength: 30, withPad: " ", startingAt: 0)
+          + String(format: "median %.2f ms  p10 %.2f  p90 %.2f", s[s.count / 2], s[s.count / 10], s[s.count * 9 / 10]))
+}
+func mean(_ v: [Double]) -> Double { v.reduce(0, +) / Double(v.count) }
+print(String(format: "  PSNR against the source: 32BGRA %.2f dB, 420v + vImage %.2f dB; mean |Δ| between them %.2f",
+             mean(psnrVT), mean(psnrVImage), mean(diffs)))

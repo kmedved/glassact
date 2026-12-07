@@ -197,6 +197,7 @@ the numbers and the reasoning.
 | SVC layering (K-SVC) | not built | a purely droppable enhancement layer costs 135× | [entry](#svc-exploration--k-svc-feasibility-measured-2026-08-07) |
 | Partial-screen (hot-map) regions | removed 2026-10-13, superseded by pinned full-screen | photos loop 571 → 63 Mbit after tuning; 17.1 Mbit once regions snapped full-screen | [P6d](#p6d--region-formation-for-paging--verified-scroll-promotion-2026-08-07), [P6e](#p6e--global-send-governor--full-screen-region-snap-2026-08-07) |
 | Codec demote/promote ladder (AV1 ⇄ HEVC on CPU pressure) | removed 2026-10-13, with AV1 | quality barely moves AV1 encode speed (57–64 fps across cq) | [P6b](#p6b--av1-regions-shipped-adaptive-hevc-fallback-2026-08-05), [cq lever](#quality-vs-speed-vs-bandwidth-at-5k--the-cq-lever-is-bandwidth-not-framerate-2026-08-07) |
+| The Viewer's VideoToolbox decode to '420v' with vImage's conversion to BGRA, not '32BGRA' (`glassact.viewer.nativeYUVDecode`) | A/B, off by default (darko-display fork) | decode + conversion + overlay copy 3.67 → 2.61 ms at 2880×1864, 7.62 → 4.97 at 5K (M5 Max); about 1 dB lower PSNR on text-like content (vImage repeats chroma), higher on gradients | [entry](#native-420-decode-videotoolbox-to-420v-vimage-to-bgra-darko-display-fork-wave-82-2026-12-06) |
 | Pinned full-screen video (P8) | kept, the only mode | first live run (AV1 then): 0.3–15 Mbit moving, 5–35 KB/s calm | [entry](#p8-pinned-mode--first-live-session-2026-08-07) |
 | Per-tile handoff inside a live region | kept | cursor-drag video coverage 90.1 → 41.5 % for +0.5 % bytes | [entry](#per-tile-handoff-inside-a-live-video-region-2026-10-10) |
 | Ungated record handoffs | rejected | photos 38 → 95 MB, host encode p95 5 → 20 ms | [entry](#per-tile-handoff-inside-a-live-video-region-2026-10-10) |
@@ -416,6 +417,49 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Native 4:2:0 decode: VideoToolbox to '420v', vImage to BGRA (darko-display fork, Wave 8.2) (2026-12-06)
+
+`VTRegionDecoder` asked VideoToolbox for '32BGRA', so the media engine's 4:2:0
+output went through VideoToolbox's own conversion before the copy into the
+overlay. Probe A on the M4 Air (the darko-display Viewer) timed the decode
+itself at 6.81 ms to '32BGRA' against 1.81 ms to '420v'. Asked to decode to
+'420v' and convert with vImage only if that clearly wins end to end, measured
+here on an M5 Max (`scripts/native-yuv-decode-probe`: a synthetic screen of
+gradients and dense text-like strokes plus a moving noise box, hardware HEVC
+at the Host's bitrate, each frame decoded both ways in alternating order,
+each path ending in a packed overlay-sized BGRA buffer; medians):
+
+| canvas | load | 32BGRA: decode + copy | 420v: decode + vImage | change |
+|---|---|---|---|---|
+| 2880×1864 | 50 | 2.91 + 0.36 = 3.31 ms | 1.49 + 0.22 = 1.71 ms | −48 % |
+| 2880×1864 | 4 | 3.24 + 0.51 = 3.79 ms | 1.68 + 0.39 = 2.12 ms | −44 % |
+| 5120×2880 | 50 | 6.26 + 1.49 = 7.78 ms | 3.17 + 1.39 = 4.62 ms | −41 % |
+
+vImage's conversion runs on several cores (0.85 ms on one at 2880×1864, 4.3
+at 5K). Wired, through `VTRegionDecoder.decode` with the overlay copy
+(converted into the decoder's scratch, then copied as before; load 5): 2880×1864
+**3.67 → 2.61 ms** (−29 %), 5K **7.62 → 4.97 ms** (−35 %) a frame on the
+apply queue. Probe A's gap suggests more on the Air.
+
+Quality is not the same: vImage's 4:2:0 conversion repeats each chroma
+sample where VideoToolbox's filters it. Against the source picture (outside
+the noise box), the text-like screen: 22.37 → 21.07 dB at 2880×1864, 22.02 →
+21.06 dB at 5K (about 1 dB down, mean |Δ| 3.8–4.1 between the two outputs);
+smooth gradients only: 44.82 → 48.72 dB (up; the matrix is the same, BT.709
+video range, which VideoToolbox assumes for these untagged streams; BT.601
+put the gradients 6.5 apart). So: wired, off by default, as an A/B
+(`glassact.viewer.nativeYUVDecode` / `GLASSACT_VIEWER_NATIVE_YUV_DECODE`), for
+8-bit 4:2:0 streams of even size only (a 4:4:4 stream would lose chroma; the
+`hvcC` / `av1C` record decides), the matrix taken from each decoded buffer's
+tag. Live A/B on the Air to come: the apply-queue time per video frame
+against a softer chroma edge in motion (the lossless settle replaces it).
+The env var also reaches `glassact-bench replay --video vt`, which builds
+the same decoder. Tests: `nativeYUVDecodeMatchesVideoToolboxBGRA` (hardware
+HEVC; mean |Δ| < 2 against VideoToolbox's BGRA on `VTVideoTests` frames,
+PSNR within 1.5 dB) and `nativeYUVIsOnlyForEightBit420Streams`; mutations
+caught: the channel order, BT.601 by default, 4:2:2/4:4:4 accepted, never
+native.
 
 ### Pre-tick prep: the Viewer's next surface prepared as frames land, and a motion playout pacer (darko-display fork, Wave 8.2) (2026-12-06)
 

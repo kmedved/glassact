@@ -254,6 +254,7 @@ import Testing
         let toggles: [(RuntimeToggle, String, String)] = [
             (.viewerPreTickPrep, "glassact.viewer.preTickPrep", "GLASSACT_VIEWER_PRE_TICK_PREP"),
             (.viewerMotionPlayoutDelay, "glassact.viewer.motionPlayoutDelay", "GLASSACT_VIEWER_MOTION_PLAYOUT_DELAY"),
+            (.viewerNativeYUVDecode, "glassact.viewer.nativeYUVDecode", "GLASSACT_VIEWER_NATIVE_YUV_DECODE"),
         ]
         for (toggle, key, variable) in toggles {
             #expect(toggle.defaultsKey == key && toggle.environmentVariable == variable && !toggle.defaultOn)

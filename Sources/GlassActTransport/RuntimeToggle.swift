@@ -132,6 +132,12 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let viewerMotionPlayoutDelay = RuntimeToggle(defaultsKey: "glassact.viewer.motionPlayoutDelay",
                                                                environmentVariable: "GLASSACT_VIEWER_MOTION_PLAYOUT_DELAY")
 
+    /// Wave 8.2: the Viewer's VideoToolbox decoder outputs its own 4:2:0 ('420v') and vImage
+    /// converts it to BGRA, instead of VideoToolbox converting to '32BGRA' (`VTRegionDecoder`;
+    /// 8-bit 4:2:0 streams only). Off by default.
+    public static let viewerNativeYUVDecode = RuntimeToggle(defaultsKey: "glassact.viewer.nativeYUVDecode",
+                                                            environmentVariable: "GLASSACT_VIEWER_NATIVE_YUV_DECODE")
+
     /// The Host's A/B toggles, in the order its session's `experiments` line logs them.
     public static let hostExperiments: [RuntimeToggle] = [
         hostGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, hostHotTileFastCodec, hostLosslessScrollLease,
@@ -142,7 +148,7 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// The Viewer's A/B toggles, in the order its session's `experiments` line logs them.
     public static let viewerExperiments: [RuntimeToggle] = [
         viewerGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, viewerVideoHEVC444, viewerScrollPhases,
-        viewerPreTickPrep, viewerMotionPlayoutDelay, fastColdConnect,
+        viewerPreTickPrep, viewerMotionPlayoutDelay, viewerNativeYUVDecode, fastColdConnect,
     ]
 
     /// `key=on|off` for each of `toggles`, space-separated.

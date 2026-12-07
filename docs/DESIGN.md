@@ -1727,6 +1727,13 @@ the bitmap ACK. That covers records that were:
   and may predict from them (HEVC's DPB, AV1's reference slots), which no
   decoder can tell. The rest are undecodable, which asks for a sync frame; a
   Host that saw the loss dissolves the region anyway.
+- **Native 4:2:0 decode** (A/B, `RuntimeToggle.viewerNativeYUVDecode`, off
+  by default): `VTRegionDecoder` asks VideoToolbox for '420v' instead of
+  '32BGRA' and converts with vImage (the matrix each buffer is tagged with)
+  into a region-sized BGRA scratch, which the table copies as before. Only
+  for 8-bit 4:2:0 streams of even size, as their `hvcC` / `av1C` record says.
+  Faster on Apple silicon; vImage repeats chroma where VideoToolbox filters
+  it (BENCHMARKS "Native 4:2:0 decode").
 - **Last resort:** a region still undecodable 2 s after its first failed
   frame fails the session, and the app reconnects. That leaves room for the
   first answer (a round trip plus a sync frame, which on a thin link can
