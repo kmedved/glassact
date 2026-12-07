@@ -122,6 +122,23 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let hostVideoGenerationSkip = RuntimeToggle(defaultsKey: "glassact.host.videoGenerationSkip",
                                                               environmentVariable: "GLASSACT_HOST_VIDEO_GENERATION_SKIP")
 
+    /// Wave 10A: the motion scale (`HostEngine.motionScaleLadder`, `MotionScaleLadder`). On a link
+    /// with no room whose measured cap a moving region's HEVC overshoots at its size (skipping
+    /// over 30 % of the captures for the network), the region's video is coded at 67 %, then 50 %
+    /// (33 % at ≤ 1.5 Mbit/s) of its size each way, the Viewer scaling it back up
+    /// (`WireCaps.videoReducedHEVC`); back up as the link allows. Lossless tiles stay at full size.
+    /// Off by default.
+    public static let hostMotionScaleLadder = RuntimeToggle(defaultsKey: "glassact.host.motionScaleLadder",
+                                                            environmentVariable: "GLASSACT_HOST_MOTION_SCALE_LADDER")
+
+    /// Wave 10A: thin-link motion relief (`HostEngine.thinLinkMotionRelief`). While a moving region
+    /// is over the link's budget (as `MotionScaleLadder` judges it) on a link with no room, its
+    /// encoder gets a 50 ms stamp-gap cap (frames after skips no longer get the skipped time's
+    /// bits) and a looser frame-QP ceiling (38, 40 under prefer smooth motion) until the motion
+    /// stops or the link has room. Off by default.
+    public static let hostThinLinkMotionRelief = RuntimeToggle(defaultsKey: "glassact.host.thinLinkMotionRelief",
+                                                               environmentVariable: "GLASSACT_HOST_THIN_LINK_MOTION_RELIEF")
+
     /// Wave 7.3: on a path with proven clean headroom, a still region's lossless handoff starts
     /// ~250 ms after its motion stops, nearest the viewer's pointer first (`HostEngine.fastFocusSettle`).
     /// On by default since Wave 9 (Build 8/9 observations: dissolve repaints 2040 → 0–6 tiles on
@@ -184,7 +201,7 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let hostExperiments: [RuntimeToggle] = [
         hostGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, hostHotTileFastCodec, hostLosslessScrollLease,
         wifiTightPacerBurst, hostForwardOWDQueueControl, hostForwardOWDTelemetry, hostVideoHEVC444, hostLANHeadroomUnlock,
-        hostVideoGenerationSkip, hostFastFocusSettle, fastColdConnect,
+        hostVideoGenerationSkip, hostFastFocusSettle, fastColdConnect, hostMotionScaleLadder, hostThinLinkMotionRelief,
     ]
 
     /// The Viewer's A/B toggles, in the order its session's `experiments` line logs them.

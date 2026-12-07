@@ -14,9 +14,13 @@ public extension ViewerVideoDecoders {
     }
 
     /// With the hardware's answer given (tests). Reduced frames with Glass Act's decoder where it
-    /// shows them cheaply (`OwnAV1RegionDecoder.showsReducedFramesCheaply`).
-    static func glassAct(av1: Bool, hardwareAV1: Bool, hevc444: Bool = false) -> ViewerVideoDecoders {
+    /// shows them cheaply (`OwnAV1RegionDecoder.showsReducedFramesCheaply`). HEVC coded smaller
+    /// than its region (`WireCaps.videoReducedHEVC`, darko-display Wave 10A) with `reducedHEVC`:
+    /// VideoToolbox scales it up (`VTRegionDecoder`).
+    static func glassAct(av1: Bool, hardwareAV1: Bool, hevc444: Bool = false,
+                         reducedHEVC: Bool = true) -> ViewerVideoDecoders {
         offer(av1: av1, hardwareAV1: hardwareAV1, hardware: { VTRegionDecoder() }, glassActAV1: { OwnAV1RegionDecoder() },
-              glassActReducedFrames: OwnAV1RegionDecoder.showsReducedFramesCheaply, hevc444: hevc444)
+              glassActReducedFrames: OwnAV1RegionDecoder.showsReducedFramesCheaply, hevc444: hevc444,
+              reducedHEVC: reducedHEVC)
     }
 }

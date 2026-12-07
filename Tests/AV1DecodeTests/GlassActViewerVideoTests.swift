@@ -9,7 +9,8 @@ import GlassActWire
 @Suite struct GlassActViewerVideoTests {
     @Test func withAV1HardwareVideoToolboxDecodesEverything() {
         let d = ViewerVideoDecoders.glassAct(av1: true, hardwareAV1: true)
-        #expect(d.caps == WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct | WireCaps.videoReducedFrames)
+        #expect(d.caps == WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct | WireCaps.videoReducedFrames
+                    | WireCaps.videoReducedHEVC)
         #expect(d.decoder(forCodec: VideoCodec.av1) is VTRegionDecoder)
         #expect(d.decoder(forCodec: VideoCodec.hevc) is VTRegionDecoder)
     }
@@ -18,7 +19,7 @@ import GlassActWire
     @Test func withoutItGlassActsDecoderTakesAV1UnderItsOwnBit() {
         let d = ViewerVideoDecoders.glassAct(av1: true, hardwareAV1: false)
         let reduced = OwnAV1RegionDecoder.showsReducedFramesCheaply ? WireCaps.videoReducedFrames : 0
-        #expect(d.caps == WireCaps.videoHEVC | WireCaps.videoAV1GlassAct | reduced)
+        #expect(d.caps == WireCaps.videoHEVC | WireCaps.videoAV1GlassAct | reduced | WireCaps.videoReducedHEVC)
         #expect(d.decoder(forCodec: VideoCodec.av1) is OwnAV1RegionDecoder)
         #expect(d.decoder(forCodec: VideoCodec.hevc) is VTRegionDecoder)
     }
@@ -26,7 +27,7 @@ import GlassActWire
     @Test(arguments: [true, false])
     func withAV1OffHEVCAlone(hardwareAV1: Bool) {
         let d = ViewerVideoDecoders.glassAct(av1: false, hardwareAV1: hardwareAV1)
-        #expect(d.caps == WireCaps.videoHEVC)
+        #expect(d.caps == WireCaps.videoHEVC | WireCaps.videoReducedHEVC)
         #expect(d.decoder(forCodec: VideoCodec.av1) == nil)
     }
 
@@ -37,5 +38,12 @@ import GlassActWire
         #expect(d.caps & WireCaps.videoAV1GlassAct != 0)
         #expect((d.caps & WireCaps.videoReducedFrames != 0)
                 == (VTRegionDecoder.canDecodeAV1 || OwnAV1RegionDecoder.showsReducedFramesCheaply))
+        #expect(d.caps & WireCaps.videoReducedHEVC != 0, "VideoToolbox scales a reduced HEVC stream up (Wave 10A)")
+    }
+
+    /// Without the motion scale's bit (a test's choice): HEVC alone, as before Wave 10A.
+    @Test func reducedHEVCCanBeLeftOut() {
+        let d = ViewerVideoDecoders.glassAct(av1: false, hardwareAV1: false, reducedHEVC: false)
+        #expect(d.caps == WireCaps.videoHEVC)
     }
 }

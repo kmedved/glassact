@@ -101,6 +101,29 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     public private(set) var chroma444Accepted = false
     public func setChroma444(_ wanted: Bool) { chroma444 = wanted }
     public var chroma444Active: Bool { chroma444Accepted }
+    /// darko-display Wave 10A, the motion scale (`setMotionScale`, `WireCaps.videoReducedHEVC`):
+    /// the session codes `codedSize` — `motionScale` percent of the region each way — and
+    /// VideoToolbox scales each region-size frame down to it (averaging, `PixelTransferProperties`),
+    /// the Viewer's decoder scaling it back up. Applied at `start`; 100 = the region's size.
+    public private(set) var motionScale = 100
+    public func setMotionScale(_ percent: Int) { motionScale = min(100, max(Self.minMotionScale, percent)) }
+    public var motionScalePercent: Int { codedWidth == width && codedHeight == height ? 100 : motionScale }
+    /// The session's coded size (the region's at full scale).
+    public private(set) var codedWidth = 0
+    public private(set) var codedHeight = 0
+    /// The smallest scale: a third each way (a 4K region coded at 1280×~720).
+    public static let minMotionScale = 33
+
+    /// The coded size of a `width` × `height` region at `percent` each way: even (4:2:0), at least
+    /// 64 × 64, never larger than the region; the region's own size at 100.
+    public static func codedSize(width: Int, height: Int, percent: Int) -> (width: Int, height: Int) {
+        guard percent < 100 else { return (width, height) }
+        func scaled(_ v: Int) -> Int {
+            let s = (v * percent + 50) / 100
+            return min(v, max(64, s & ~1))
+        }
+        return (scaled(width), scaled(height))
+    }
     /// Whether VT accepted each knob (VTSessionSetProperty status).
     public private(set) var maxFrameQPAccepted = false
     public private(set) var constantQualityAccepted = false
@@ -161,11 +184,13 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         self.height = height
         self.onFrame = onFrame
         configClaimed.withLock { $0 = false }
+        let coded = Self.codedSize(width: width, height: height, percent: motionScale)
+        (codedWidth, codedHeight) = coded
 
         func create(_ spec: CFDictionary?) -> VTCompressionSession? {
             var s: VTCompressionSession?
             let status = VTCompressionSessionCreate(
-                allocator: nil, width: Int32(width), height: Int32(height),
+                allocator: nil, width: Int32(coded.width), height: Int32(coded.height),
                 codecType: kCMVideoCodecType_HEVC,
                 encoderSpecification: spec, imageBufferAttributes: nil,
                 compressedDataAllocator: nil, outputCallback: nil, refcon: nil,
@@ -197,7 +222,13 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
                              value: 3600 as CFNumber) // IDRs are on-demand, not periodic
-        baseBitrate = Self.baseBitrate(width: width, height: height, ceiling: bitrateCeiling)
+        if coded.width != width || coded.height != height {
+            // The motion scale: VT scales each region-size frame to the coded size itself (one
+            // pixel transfer on its own pipeline); averaging keeps thin text from aliasing.
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_PixelTransferProperties,
+                                 value: [kVTPixelTransferPropertyKey_DownsamplingMode: kVTDownsamplingMode_Average] as CFDictionary)
+        }
+        baseBitrate = Self.baseBitrate(width: coded.width, height: coded.height, ceiling: bitrateCeiling)
         // Bench-only knob; the key exists from macOS 27.
         if #available(macOS 27, iOS 27, *), let cqf = constantQualityFactor {
             constantQualityAccepted = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ConstantQualityFactor,
@@ -253,7 +284,7 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         guard bitsPerSecond != bitrateCeiling else { return }
         bitrateCeiling = bitsPerSecond
         guard session != nil else { return }
-        baseBitrate = Self.baseBitrate(width: width, height: height, ceiling: bitsPerSecond)
+        baseBitrate = Self.baseBitrate(width: codedWidth, height: codedHeight, ceiling: bitsPerSecond)
         applyBitrate()
     }
 
@@ -607,8 +638,9 @@ public final class VTRegionDecoder: VideoRegionDecoder {
     private var width = 0
     private var height = 0
     private var awaitingSync = false
-    /// AV1: the session outputs at the region's size (see `createSession`).
-    private var scalesToRegion = false
+    /// AV1, and HEVC coded smaller than its region (the motion scale): the session outputs at
+    /// the region's size (see `createSession`).
+    private(set) var scalesToRegion = false
     /// Hardware or nothing (the 4:4:4 probe): no software fallback.
     private let requireHardware: Bool
 
@@ -738,7 +770,21 @@ public final class VTRegionDecoder: VideoRegionDecoder {
         }
         guard status == noErr, let desc else { return false }
         formatDescription = desc
+        // darko-display Wave 10A, the motion scale (`WireCaps.videoReducedHEVC`): a stream coded
+        // smaller than its region decodes at the region's size, VideoToolbox scaling each frame
+        // up, as it does a reduced AV1 frame. A stream at its region's size (the parameter sets'
+        // size within a few pixels of padding of it) decodes as before.
+        let coded = CMVideoFormatDescriptionGetDimensions(desc)
+        scalesToRegion = Self.isReducedHEVC(codedWidth: Int(coded.width), codedHeight: Int(coded.height),
+                                            width: width, height: height)
         return createSession(with: desc)
+    }
+
+    /// An HEVC stream coded smaller than its `width` × `height` region (the motion scale): more
+    /// than 16 pixels short either way, so an encoder's padding to its block size never reads as
+    /// one.
+    static func isReducedHEVC(codedWidth: Int, codedHeight: Int, width: Int, height: Int) -> Bool {
+        codedWidth > 0 && codedHeight > 0 && (codedWidth + 16 < width || codedHeight + 16 < height)
     }
 
     /// True when `createSession` actually queried `MetalYUVKernel.canStartAutomatic` (test hook so

@@ -3108,6 +3108,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     : String(format: "%.2f Mbps", Double(engine.videoRate.rate * 8) / 1e6)
                 let cap = engine.videoRate.bitrateCap.map { String(format: "%.2f Mbps", Double($0) / 1e6) } ?? "none"
                 line += " · vlink \(link) · vcap \(cap)"
+                // The motion scale and thin-link relief (darko-display Wave 10A): the live region
+                // coded below full size, and the looser ceiling and stamp cap in force.
+                if engine.regionMotionScalePercent < 100 { line += " · vscale \(engine.regionMotionScalePercent) %" }
+                if engine.motionReliefActive { line += " · vrelief on" }
                 line += String(format: " · netq %.0f ms · vskips %d",
                                Double(engine.videoNetworkQueueUS ?? 0) / 1000, skips)
                 // The forward one-way delay's queue (Wave 7.2; once the Viewer reports arrivals),

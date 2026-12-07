@@ -381,6 +381,7 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 27 | scrollPhases | fork bit (§15): the host posts INPUT kind 8, a trackpad scroll with its gesture's phases. Only the host's bit matters: a viewer sends kind 8 only when the host's HELLO carries it, kind 7 otherwise |
 | 28 | earlyGeometry | darko-display Wave 8.3 (§4.10). Host's HELLO: its geometry was set from the viewer's EARLY_GEOMETRY, so with `geometryFinal` it's final only while the viewer still wants what it hinted (else HELLO_OK asks, as before). Viewer's HELLO_OK: it sent EARLY_GEOMETRY (informational). The fork's bit, outside upstream's sequential space |
 | 29 | videoArrivalFirstByte | darko-display (§15, Wave 9.1): VIDEO_ARRIVAL's `arrivalUS` is when the FRAME's first byte arrived, not its last (§4.9 forward one-way delay). The host offers it in HELLO beside bit 25; the viewer echoes it in HELLO_OK only to a host whose HELLO carries it, so its HELLO_OK to an older host is as before. With both, the forward queue may steer the video rate; without, `arrivalUS` is the last byte and the forward queue is telemetry. VIDEO_ARRIVAL's bytes are the same either way |
+| 30 | videoReducedHEVC | darko-display (§15, Wave 10A): viewer → host in HELLO_OK: it shows an HEVC stream coded smaller than its region (VIDEO_START's size), scaling each frame up. With it the host may code a moving region's HEVC at a fraction of its size (the motion scale, §4.6); without, every HEVC stream is at its region's size. The stream is ordinary HEVC either way: its parameter sets give the coded size |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
 **Enums:**
@@ -908,6 +909,31 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   frames ≤ 5 fps need their time's bits (BENCHMARKS "Soft video for
   minutes").
 - `MaxAllowedFrameQP = 34` is the quality floor.
+- The motion scale (fork, Wave 10A, §15; `motionScaleLadder`, an A/B, off by
+  default): with the Viewer's caps bit 30 (`videoReducedHEVC`) the session
+  codes `setMotionScale`'s share of the region each way (`codedSize`: even,
+  ≥ 64), VT scaling each region-size frame down itself (averaging,
+  `PixelTransferProperties`), and the Viewer's `VTRegionDecoder` decodes a
+  stream whose parameter sets are more than 16 px short of its region at
+  the region's size (`scalesToRegion`, as for reduced AV1). The level comes
+  from `MotionScaleLadder`: on a link with no room and a measured cap of at
+  most 12 Mbit/s, when the encoder's frames at 24 fps want over 1.3 × the
+  cap and the gate skips over 30 % of the captures for the network, 100 →
+  67 → 50 % (33 % at ≤ 1.5 Mbit/s), with a 3 s dwell; back up only once
+  the next level's frames would fit under 0.7 × the cap for 5 windows
+  (8 s dwell), or the link has room. A new level is a new encoder in place
+  (`rescaleRegion`, as a codec upgrade: a new generation's START and a sync
+  frame, no STOP, nothing repainted); a region forms at the level in force.
+  An app may set a ceiling (`motionScaleCeilingPercent`: darko-display's
+  Compressed mode, instead of halving the capture). Lossless tiles,
+  pointer and geometry stay at full size.
+- Thin-link motion relief (fork, Wave 10A; `thinLinkMotionRelief`, an A/B,
+  off by default): once `MotionScaleLadder` judges the live region over
+  budget on a link with no room, its encoder gets a 50 ms stamp-gap cap
+  (frames after skips no longer get the skipped time's bits) and a frame-QP
+  ceiling of 38 (40 under prefer smooth motion), held while the motion
+  lasts and lifted once the region has been still 1 s, dissolves, or the
+  link has room.
 - Bitrate is set by `VideoRateController` (§4.9). Quality levels 0–3 step it
   by about 0.66× each. The base (before the level and the link cap) is
   ~0.2 bpp at 60 fps, at most 36 Mbit/s (`setBitrateCeiling`: 80 Mbit/s
@@ -2765,7 +2791,17 @@ windows with less work.
   0xD0 VIDEO_ARRIVAL (Wave 7.2, §4.9). 26 `videoHEVC444` (Wave 7.5). 27
   scroll phases (Wave 8.1, with 0xD2 if it needs a type). 28 the early
   geometry hint (Wave 8.3, 0xD1). 29 `videoArrivalFirstByte` (Wave 9.1,
-  §4.9). 30 and 0xD3 are free.
+  §4.9). 30 `videoReducedHEVC` (Wave 10A, §4.6). 0xD3 is free; every fork
+  caps bit is now taken.
+- Caps bit 30 `videoReducedHEVC` (Wave 10A): the Viewer offers it from
+  `ViewerVideoDecoders.videoToolbox(av1:)` and `glassAct(av1:)`
+  (`reducedHEVC`, default on: VideoToolbox scales a reduced stream up);
+  the Host reads it into `HostEngine.reducedHEVCNegotiated` and codes a
+  scaled stream only with it (§4.6 "The motion scale").
+  `VideoRegionEncoder.setMotionScale` / `motionScalePercent` default to
+  no-op / 100, so a wrapping encoder must forward them (darko-display's
+  `BitrateCeilingEncoder` does, and since Wave 10A `setPTSGapCap` too,
+  which it had dropped).
 - Caps bit 26 `videoHEVC444` (Wave 7.5): HEVC Main 4:4:4 regions (§3.8,
   §4.6). Each side's offer is an A/B toggle, off by default
   (`RuntimeToggle`: its UserDefaults key or environment variable turns it

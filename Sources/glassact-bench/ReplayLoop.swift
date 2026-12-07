@@ -91,6 +91,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     videoFaults.armed()
     videoFaults.now = { link.nowUS }
     var viewerCodecs: [UInt8] = []
+    var viewerExtraCaps: UInt32 = 0
     // --decoder: the Viewer's AV1 decoder (--video hybrid); the own decoders made, for their stats
     let viewerDecoder = opts.string("decoder")
     if viewerDecoder != nil && videoMode != "hybrid" { throw BenchError("--decoder: with --video hybrid") }
@@ -129,6 +130,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         decoderFactory = { scored(VTRegionDecoder()) }
         hostCodecs = [VideoCodec.hevc]
         viewerCodecs = [VideoCodec.hevc]
+        // VideoToolbox scales a reduced HEVC stream up, as the apps' Viewer offers (Wave 10A).
+        viewerExtraCaps = WireCaps.videoReducedHEVC
     case "av1":
         guard AOMRegionEncoder.isAvailable else { throw BenchError("--video av1 needs Apple silicon (libaom is arm64 only)") }
         encoderFactory = {
@@ -277,7 +280,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     if opts.has("vp8l-effort") { host.vp8lEffort = Int32(opts.int("vp8l-effort", 4)) }
     if opts.has("keyframe-effort") { host.keyframeEffort = Int32(opts.int("keyframe-effort", 4)) }
     let viewer = ViewerEngine(transport: link.viewerTransport, videoDecoderFactory: decoderFactory,
-                              supportedVideoCodecs: viewerCodecs)
+                              supportedVideoCodecs: viewerCodecs, extraVideoCaps: viewerExtraCaps)
     var viewerFailure: String?
     viewer.onFailed = { reason in
         viewerFailure = reason
@@ -660,6 +663,9 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
       video coverage: \(String(format: "%.1f", coverageSamples == 0 ? 0 : 100 * Double(coverageVideoTiles) / Double(coverageSamples * TileGrid(width: width, height: height).count)))% of screen-time on video  \
     handoffs: reveal \(host.stats.overlayHandoffReveals)  record \(host.stats.overlayHandoffRecords)  \
     re-sharpens \(host.stats.videoRefreshes)
+      motion scale: downs \(host.stats.videoMotionScaleDowns) ups \(host.stats.videoMotionScaleUps)  \
+    rescales \(host.stats.videoMotionRescales)  regions formed scaled \(host.stats.videoRegionsScaled)  \
+    at end \(host.motionScaleLevelPercent) %  relief on \(host.stats.videoMotionReliefOn) off \(host.stats.videoMotionReliefOff)
       rate: \(opts.has("limit-mbit") ? "limit \(opts.int("limit-mbit", 25)) Mbit/s" : "auto")  \
     governor \(String(format: "%.3f", Double(host.stats.governorRate) / 1e6)) MB/s at end  \
     tiles deferred \(host.stats.governorDeferredTiles)
@@ -886,6 +892,8 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     func setBitrateCeiling(_ bitsPerSecond: Int?) { inner.setBitrateCeiling(bitsPerSecond) }
     func setSmoothMotion(_ on: Bool) { inner.setSmoothMotion(on) }
     func setPTSGapCap(_ us: UInt64?) { inner.setPTSGapCap(us) }
+    func setMotionScale(_ percent: Int) { inner.setMotionScale(percent) }
+    var motionScalePercent: Int { inner.motionScalePercent }
 
     /// The stopped encoder drops deliveries still queued.
     func stop() {

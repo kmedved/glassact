@@ -143,6 +143,15 @@ public struct HostStats: Sendable {
     /// Region encoders handed the stamp-gap cap (`videoPTSGapCapUS`): the
     /// link had room.
     public var videoPTSGapCapOn = 0
+    /// The motion scale (darko-display Wave 10A, `motionScaleLadder`): steps down and up the
+    /// ladder, regions formed below full size, and in-place rescales of a live region.
+    public var videoMotionScaleDowns = 0
+    public var videoMotionScaleUps = 0
+    public var videoRegionsScaled = 0
+    public var videoMotionRescales = 0
+    /// Thin-link motion relief (`thinLinkMotionRelief`) put in force and ended.
+    public var videoMotionReliefOn = 0
+    public var videoMotionReliefOff = 0
     public var governorDeferredTiles = 0
     /// RECEIVED reports whose path read queued while the host held back, not
     /// counted as capacity readings: the stack had over half its window
@@ -498,6 +507,47 @@ public final class HostEngine: @unchecked Sendable {
     /// live region moves to its next generation on a new stream, from the newest capture
     /// (`HostEngine+GenerationSkip`, §4.6). Off: nothing changes.
     public var videoGenerationSkip = RuntimeToggle.hostVideoGenerationSkip.isOn
+    /// The motion scale (darko-display Wave 10A, an A/B: `RuntimeToggle.hostMotionScaleLadder`, off
+    /// by default; read when the engine is made): with a Viewer that shows reduced HEVC
+    /// (`reducedHEVCNegotiated`), a moving region whose HEVC overshoots a thin link's cap is coded
+    /// at a fraction of its size (`MotionScaleLadder`), formed so or rescaled in place
+    /// (`rescaleRegion`), and back up as the link allows (§4.6). Off: every region at full size.
+    public var motionScaleLadder = RuntimeToggle.hostMotionScaleLadder.isOn
+    /// Thin-link motion relief (darko-display Wave 10A, an A/B: `RuntimeToggle.hostThinLinkMotionRelief`,
+    /// off by default): while the live region is over budget on a link with no room, a 50 ms
+    /// stamp-gap cap and a looser frame-QP ceiling (`motionReliefActive`), until the motion stops
+    /// or the link has room. Off: nothing changes.
+    public var thinLinkMotionRelief = RuntimeToggle.hostThinLinkMotionRelief.isOn
+    /// The motion budget's judgement and the scale's level (`MotionScaleLadder`), session-long.
+    var motionLadder = MotionScaleLadder()
+    /// The ladder's level, percent each way (the next region forms at it; 100: full size).
+    public var motionScaleLevelPercent: Int { motionLadder.percent }
+    /// When the relief began (0: not in force).
+    var motionReliefSinceUS: UInt64 = 0
+    /// The Viewer shows HEVC coded smaller than its region (`WireCaps.videoReducedHEVC`).
+    public internal(set) var reducedHEVCNegotiated = false
+    /// The largest motion scale a region's HEVC may be coded at, percent each way (nil: full size):
+    /// an app's fixed choice (darko-display's Compressed mode, in place of halving the capture), on
+    /// top of the ladder's. Honoured with the Viewer's bit (`reducedHEVCNegotiated`) whatever
+    /// `motionScaleLadder` says; a change moves the live region at once (`rescaleRegion`).
+    public var motionScaleCeilingPercent: Int? {
+        didSet {
+            guard motionScaleCeilingPercent != oldValue, regionActive,
+                  WireCaps.bit(forVideoCodec: regionCodec) == WireCaps.videoHEVC,
+                  regionEncoder?.motionScalePercent != effectiveMotionScalePercent else { return }
+            rescaleRegion(nowUS: lastEncodeNowUS)
+        }
+    }
+    /// The relief's stamp-gap cap: frames after a run of gate skips get at most this much time's
+    /// bits (50 ms: 20 frames a second's worth), not the skipped seconds'.
+    static let motionReliefPTSGapCapUS: UInt64 = 50_000
+    /// The relief's frame-QP ceiling (the default ceiling is `VTHEVCRegionEncoder.defaultMaxFrameQP`,
+    /// 34), and under prefer smooth motion, whose own ceiling is `smoothMaxFrameQP`.
+    static let motionReliefMaxFrameQP = 38
+    static let motionReliefSmoothMaxFrameQP = 40
+    /// The relief ends once the region has been still this long: what's left on screen settles
+    /// sharp (records, re-sharpen or the dissolve's lossless repaint).
+    static let motionReliefStillUS: UInt64 = 1_000_000
     /// Its judgement: the stream's progress, its frames' ages, the cooldown.
     var genSkip = VideoGenerationSkip()
     /// The transport refused a restart: no more skips this session.
@@ -1330,6 +1380,7 @@ public final class HostEngine: @unchecked Sendable {
                                                               negotiatedCodecs: negotiatedVideoCodecs)
                     cursorNegotiated = caps & WireCaps.cursor != 0
                     reducedFramesNegotiated = videoAV1FromGlassAct && caps & WireCaps.videoReducedFrames != 0
+                    reducedHEVCNegotiated = caps & WireCaps.videoReducedHEVC != 0
                     viewerSentEarlyGeometry = caps & WireCaps.earlyGeometry != 0
                     arrivalFirstByteNegotiated = arrivalReportsCaps & caps & WireCaps.videoArrivalFirstByte != 0
                     // The handshake round trip seeds SRTT so the first batch
@@ -1581,6 +1632,7 @@ public final class HostEngine: @unchecked Sendable {
     /// Timeout resolution + PING cadence (1/s). Call regularly.
     public func tick(nowUS: UInt64) {
         resolveTimeouts(nowUS: nowUS)
+        updateMotionRelief(nowUS: nowUS)  // (ends once the motion stopped; applies the stamp cap)
         applyVideoPTSGapCap()
         // An input nothing followed (it changed nothing on screen).
         if inputPendingSinceUS != 0, nowUS &- inputPendingSinceUS > Self.inputUpdateGiveUpUS { inputPendingSinceUS = 0 }
@@ -2794,7 +2846,8 @@ public final class HostEngine: @unchecked Sendable {
             ptsGapCapEncoder = nil
             return
         }
-        let want: UInt64? = linkRoom.hasRoom ? Self.videoPTSGapCapUS : nil
+        let want: UInt64? = linkRoom.hasRoom ? Self.videoPTSGapCapUS
+            : motionReliefActive ? Self.motionReliefPTSGapCapUS : nil
         let id = ObjectIdentifier(encoder)
         guard id != ptsGapCapEncoder || want != ptsGapCapApplied else { return }
         encoder.setPTSGapCap(want)

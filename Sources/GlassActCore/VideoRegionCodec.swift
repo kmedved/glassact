@@ -75,6 +75,15 @@ public protocol VideoRegionEncoder: AnyObject {
     /// a region's video smaller than the region, its frames scaled up by the decoder. Set before
     /// the region's first frame. Default no-op: only Glass Act's AV1 codes them.
     func setReducedFrames(_ allowed: Bool)
+    /// darko-display Wave 10A, the motion scale (`WireCaps.videoReducedHEVC`, §4.6): code the
+    /// region's video at `percent` of its size each way (100: full size), the Viewer's decoder
+    /// scaling it back up. Set before `start`, never mid-stream: a new scale is a new encoder
+    /// (`HostEngine.rescaleRegion`). Default no-op: only VideoToolbox's HEVC codes it (a wrapping
+    /// encoder forwards it, or its regions stay full size).
+    func setMotionScale(_ percent: Int)
+    /// After a successful `start`: the scale this stream is coded at, percent each way (100: its
+    /// region's size). Default 100.
+    var motionScalePercent: Int { get }
     /// Ask for full-resolution chroma, HEVC Main 4:4:4 (`WireCaps.videoHEVC444`, §4.6, §15): set
     /// before `start`, at the region's formation, never mid-stream; the engine asks only with the
     /// Viewer's bit and the link's headroom. Default no-op: only VideoToolbox's HEVC codes it
@@ -114,6 +123,8 @@ public extension VideoRegionEncoder {
     func setMaxFrameQP(_ qp: Int?) {}
     func setSmoothMotion(_ on: Bool) {}
     func setReducedFrames(_ allowed: Bool) {}
+    func setMotionScale(_ percent: Int) {}
+    var motionScalePercent: Int { 100 }
     func setChroma444(_ wanted: Bool) {}
     var chroma444Active: Bool { false }
     func setPTSGapCap(_ us: UInt64?) {}

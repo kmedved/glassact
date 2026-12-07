@@ -401,12 +401,13 @@ public final class ViewerEngine: @unchecked Sendable {
     private let advertiseCursor: Bool
 
     /// One decoder for every codec it offers: `supportedVideoCodecs`, one caps bit each
-    /// (`WireCaps.bit(forVideoCodec:)`; the rig's mock codecs, and VideoToolbox's).
+    /// (`WireCaps.bit(forVideoCodec:)`; the rig's mock codecs, and VideoToolbox's), plus
+    /// `extraVideoCaps` (the rig's VideoToolbox Viewer: `WireCaps.videoReducedHEVC`).
     public convenience init(transport: any GlassActTransport,
                             videoDecoderFactory: (() -> any VideoRegionDecoder)? = nil,
                             supportedVideoCodecs: [UInt8] = [VideoCodec.hevc],
-                            advertiseCursor: Bool = true) {
-        let caps = supportedVideoCodecs.reduce(UInt32(0)) { $0 | WireCaps.bit(forVideoCodec: $1) }
+                            advertiseCursor: Bool = true, extraVideoCaps: UInt32 = 0) {
+        let caps = supportedVideoCodecs.reduce(extraVideoCaps) { $0 | WireCaps.bit(forVideoCodec: $1) }
         self.init(transport: transport, videoCaps: videoDecoderFactory == nil ? 0 : caps,
                   decoders: videoDecoderFactory.map { f in { _ in f() } }, advertiseCursor: advertiseCursor)
     }

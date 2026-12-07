@@ -96,6 +96,14 @@ public enum WireCaps {
     /// rate by that queue (`HostEngine.forwardOWDQueueControl`). Without it `arrivalUS` is the
     /// frame's last byte, as before. VIDEO_ARRIVAL's bytes are the same either way.
     public static let videoArrivalFirstByte: UInt32 = 1 << 29
+    /// darko-display Wave 10A (§4.6, §15): viewer → host in HELLO_OK: this viewer shows an HEVC
+    /// stream whose coded size is smaller than its region (VIDEO_START's width × height), its
+    /// decoder scaling every frame up to the region. With it the host may code a moving region's
+    /// HEVC at a fraction of its size on a link too thin for it at full size (the motion scale,
+    /// `HostEngine.motionScaleLadder`); without it every HEVC stream is coded at its region's
+    /// size, as before. The stream's bytes are ordinary HEVC either way: its parameter sets give
+    /// the coded size.
+    public static let videoReducedHEVC: UInt32 = 1 << 30
 
     /// Caps bit advertising support for a given region codec id. The rig-only
     /// mock ids map onto the real bits (0x7F → HEVC bit, 0x7E → AV1 bit) so
