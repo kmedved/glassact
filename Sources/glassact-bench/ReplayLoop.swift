@@ -845,6 +845,10 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         print("  \(videoMode!): \(vtPipeline.submits) submits took \(ms(vtPipeline.submitNS)) of host encode  "
               + "waited \(ms(vtPipeline.waitNS)) for output (max \(ms(vtPipeline.maxWaitNS)) at one step)  "
               + "stalls \(vtPipeline.stalls)")
+        // (the engine's queue waits on each start, Wave 10B's session reuse restarts instead)
+        func each(_ ns: UInt64, _ n: Int) -> String { n == 0 ? "-" : String(format: "%.1f ms", Double(ns) / 1e6 / Double(n)) }
+        print("  \(videoMode!) sessions: \(vtPipeline.starts) started (\(each(vtPipeline.startNS, vtPipeline.starts)) each, "
+              + "max \(ms(vtPipeline.maxStartNS))) · \(vtPipeline.restarts) restarted (\(each(vtPipeline.restartNS, vtPipeline.restarts)) each)")
     }
     if opts.has("golden") && !(settled && identical) {
         throw BenchError("golden check FAILED" + (viewerFailure.map { " (viewer failed: \($0))" } ?? ""))
@@ -882,6 +886,12 @@ final class BenchVTPipeline {
     /// part of the host's encode time.
     fileprivate(set) var submitNS: UInt64 = 0
     fileprivate(set) var submits = 0
+    /// Real time in the encoders' starts (the engine's queue waits on each: a session made through
+    /// the encoder service) and their restarts (Wave 10B's session reuse).
+    fileprivate(set) var startNS: UInt64 = 0, maxStartNS: UInt64 = 0
+    fileprivate(set) var starts = 0
+    fileprivate(set) var restartNS: UInt64 = 0
+    fileprivate(set) var restarts = 0
     /// What the Viewer was given (`ReplayVideoScore`).
     var score: ReplayVideoScore?
     static let stallLimitNS: UInt64 = 5_000_000_000
@@ -932,7 +942,13 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     func start(width: Int, height: Int,
                onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
         (self.width, self.height) = (width, height)
-        return inner.start(width: width, height: height, onFrame: counted(onFrame))
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let ok = inner.start(width: width, height: height, onFrame: counted(onFrame))
+        let took = DispatchTime.now().uptimeNanoseconds &- t0
+        pipeline.startNS &+= took
+        pipeline.maxStartNS = max(pipeline.maxStartNS, took)
+        pipeline.starts += 1
+        return ok
     }
 
     /// Each delivery against its submit (`drain`), then the engine's.
@@ -960,7 +976,11 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
         dropPending()
         level = 0
         cap = nil
-        return inner.restartStream(onFrame: counted(onFrame))
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let ok = inner.restartStream(onFrame: counted(onFrame))
+        pipeline.restartNS &+= DispatchTime.now().uptimeNanoseconds &- t0
+        if ok { pipeline.restarts += 1 }
+        return ok
     }
     private func dropPending() {
         pipeline.outstanding = max(0, pipeline.outstanding - pending)
