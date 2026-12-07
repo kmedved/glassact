@@ -80,6 +80,14 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// pressure. Off by default.
     public static let hostLANHeadroomUnlock = RuntimeToggle(defaultsKey: "glassact.host.lanHeadroomUnlock",
                                                             environmentVariable: "GLASSACT_HOST_LAN_HEADROOM_UNLOCK")
+
+    /// Wave 7.4: the skip-to-now generation restart (`HostEngine.videoGenerationSkip`). After a
+    /// stall that left the reliable video stream head-of-line blocked behind stale frames, the
+    /// Host resets it and starts the live region's next generation on a new stream from the
+    /// newest capture, at most once per 2 s (doubling), never on a link under 8 Mbit/s. Off by
+    /// default.
+    public static let hostVideoGenerationSkip = RuntimeToggle(defaultsKey: "glassact.host.videoGenerationSkip",
+                                                              environmentVariable: "GLASSACT_HOST_VIDEO_GENERATION_SKIP")
     /// The Viewer's gateway keep-awake (`GatewayKeepAwake`, role viewer).
     public static let viewerGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.viewer.gatewayKeepAwake",
                                                              environmentVariable: "GLASSACT_VIEWER_GATEWAY_KEEP_AWAKE")
@@ -110,7 +118,7 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let hostExperiments: [RuntimeToggle] = [
         hostGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, hostHotTileFastCodec, hostLosslessScrollLease,
         wifiTightPacerBurst, hostForwardOWDQueueControl, hostVideoHEVC444, hostLANHeadroomUnlock,
-        fastColdConnect,
+        hostVideoGenerationSkip, fastColdConnect,
     ]
 
     /// The Viewer's A/B toggles, in the order its session's `experiments` line logs them.

@@ -3027,6 +3027,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             // The LAN headroom unlock (Wave 7.4, §4.9): 80 Mbit/s and QP 27 on, back off on a spike.
             if s.videoHeadroomOn > p.videoHeadroomOn { line += " · headroom on" }
             if s.videoHeadroomOff > p.videoHeadroomOff { line += " · headroom off (queue/pressure)" }
+            // Generation skips (Wave 7.4, §4.6): a stalled video stream abandoned for a fresh one.
+            let skips = s.videoGenerationSkips - p.videoGenerationSkips
+            if skips > 0 { line += " · gen-skip \(skips) (reclaimed \(s.videoGenerationSkipReclaims - p.videoGenerationSkipReclaims))" }
+            if s.videoGenerationSkipsRefused > p.videoGenerationSkipsRefused { line += " · gen-skip refused" }
             // Still region tiles handed back to exact pixels while video runs
             // (free reveals, lossless records) — soft text with neither
             // showing means the handoff isn't firing.

@@ -192,7 +192,7 @@ extension HostEngine {
         let tileBytes = stats.tilesSent >= Self.settleTileSampleMin
             ? stats.tileBytesOut / stats.tilesSent : Self.settleDefaultTileBytes
         let syncFrames = stats.videoRegionsFormed + stats.videoRefreshes + stats.videoSyncRequestSyncs
-            + stats.videoCodecUpgrades
+            + stats.videoCodecUpgrades + stats.videoGenerationSkips
         let keyframeBytes = syncFrames > 0 ? stats.videoSyncBytesSent / syncFrames : 0
         let rate = max(1, governor.rate(rateLimit))
         let videoRateBps = max(linkCapacityBytesPerSecond, videoRate.rate)
@@ -683,6 +683,7 @@ extension HostEngine {
         regionSubmitHead = 0
         regionEmptyDeliveries = 0
         syncRequestPending = false // the new generation starts on a sync frame
+        generationSkipSyncOwed = false
         resetClaimsInFlight()
         let (c0, r0, c1, r1) = regionTileBox
         for row in r0...r1 {
@@ -805,6 +806,7 @@ extension HostEngine {
             }
         }
         let changed = changedTiles > 0
+        if changed { regionDemandUS = max(nowUS, 1) }
         // Re-sharpen bookkeeping: how much of the region this update touched
         // (dirty rects; unknown counts as all of it).
         let regionArea = regionPixelRect.w * regionPixelRect.h
@@ -821,8 +823,9 @@ extension HostEngine {
         }
         let refresh = refreshDue(nowUS: nowUS, regionArea: regionArea)
         // The viewer's decoder is waiting for a sync frame: send one now,
-        // changed or not (a static region's next frame might be far off).
-        let forced = refresh || syncRequestDue
+        // changed or not (a static region's next frame might be far off). So
+        // is a generation skip's new stream, until its first frame went.
+        let forced = refresh || syncRequestDue || generationSkipSyncOwed
         if changed {
             // A full-screen region must not live on typing. A frame
             // that touches fewer tiles than would FORM a region (caret
@@ -978,6 +981,7 @@ extension HostEngine {
         }
         if revealed > 0, sendVideoMessage(.reveal(region: 0, generation: regionGeneration, tiles: reveal)) {
             stats.overlayHandoffReveals += revealed
+            if videoGenerationSkip { noteRevealOffsets(reveal) }
         }
         if progressed { regionSettle.progressUS = nowUS }
         return pass
@@ -1261,6 +1265,7 @@ extension HostEngine {
         }
         let changed = regionChangesKnown ? regionChanged.map { UnsafeBufferPointer($0) } : nil
         encoder.encode(bgra: UnsafeRawBufferPointer(pixels), forceSync: forceSync, timeUS: lastEncodeNowUS, changed: changed)
+        generationSkipSyncOwed = false
         // (what changes from here on is since this frame)
         if let map = regionChanged {
             map.update(repeating: 0)
@@ -1537,6 +1542,7 @@ extension HostEngine {
             }
             regionStartSent = true
             regionShownGeneration = nil  // (the START replaced it on the Viewer)
+            regionStartOffset = videoHandedBytes
         }
         regionEmptyDeliveries = 0
         // The LWW stamp: any record sent from now on carries a seq ≥ this, so
@@ -1584,6 +1590,9 @@ extension HostEngine {
             stats.videoFrameAgeCount += 1
         }
         stats.videoFramesSent += 1
+        if videoGenerationSkip {
+            genSkip.noteHanded(endOffset: videoHandedBytes, atUS: handedUS != 0 ? handedUS : lastEncodeNowUS)
+        }
         noteUpdateSent(nowUS: clock?() ?? lastEncodeNowUS)
         if sync { stats.videoSyncBytesSent += data.count }
         if stats.videoFramesSent == 1, let onFirstVideoFrame {
@@ -1720,6 +1729,7 @@ extension HostEngine {
         regionEncoder = nil
         regionActive = false
         syncRequestPending = false
+        generationSkipSyncOwed = false
         resetClaimsInFlight()
         for t in claimPendingTiles { claimPending[Int(t)] = false }
         claimPendingTiles.removeAll(keepingCapacity: true)
@@ -1825,6 +1835,7 @@ extension HostEngine {
         }
         stats.videoBytesSent += bytes.count
         stats.bytesOut += bytes.count
+        videoHandedBytes &+= UInt64(bytes.count)
         videoRate.noteHanded(bytes.count)
         transport.sendVideo(Data(bytes))
         return true

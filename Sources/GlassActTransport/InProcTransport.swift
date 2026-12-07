@@ -69,6 +69,10 @@ public final class InProcTransport: GlassActTransport, @unchecked Sendable {
     public var onDatagram: (Data) -> Void = { _ in }
     public var onVideo: (Data) -> Void = { _ in }
     public var onState: (TransportState) -> Void = { _ in }
+    /// Viewer side: the host abandoned its video stream (`restartVideoStream`), delivered in
+    /// order with the video channel, as QUICTransport's `onVideoReset` reports the reset or
+    /// the new stream. (A lost stream, `InProcLink.dropVideoInFlight`, still tells no one.)
+    public var onVideoReset: () -> Void = {}
 
     weak var link: InProcLink?
     let isA: Bool
@@ -119,6 +123,16 @@ public final class InProcTransport: GlassActTransport, @unchecked Sendable {
     }
     /// The host's QUIC RTT view, modeled only with a bottleneck.
     public var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? { isA ? link?.modeledRTT : nil }
+    /// Host: video waiting for the bottleneck plus video on its way (delivered is acknowledged).
+    public var videoUnackedBytes: Int? {
+        guard isA, let link else { return nil }
+        return link.videoSendBufferBytes + link.videoInFlightToBBytes
+    }
+    /// Host: `InProcLink.restartVideo`.
+    public func restartVideoStream() -> Bool {
+        guard isA, let link else { return false }
+        return link.restartVideo()
+    }
     /// When the modeled pacer released the datagram (with a bottleneck).
     public func datagramHandoffUS(index: UInt64) -> UInt64? { isA ? link?.handoffLog.handoffUS(index: index) : nil }
 }
@@ -132,7 +146,7 @@ public final class InProcLink: @unchecked Sendable {
     /// Viewer side by convention.
     public let b: InProcTransport
 
-    enum Channel { case control, datagram, video }
+    enum Channel { case control, datagram, video, videoReset }
 
     private struct Event {
         var deliverUS: UInt64
@@ -174,6 +188,7 @@ public final class InProcLink: @unchecked Sendable {
         pending.removeAll()
         videoSendQueue.removeAll()
         videoSendBufferBytes = 0
+        videoInFlightToBBytes = 0
         a.emit(.failed)
         b.emit(.failed)
     }
@@ -184,6 +199,7 @@ public final class InProcLink: @unchecked Sendable {
         pending.removeAll()
         videoSendQueue.removeAll()
         videoSendBufferBytes = 0
+        videoInFlightToBBytes = 0
         (cancelledByA ? a : b).emit(.cancelled)
         (cancelledByA ? b : a).emit(.failed)
     }
@@ -201,7 +217,51 @@ public final class InProcLink: @unchecked Sendable {
         let lost = before - pending.count + videoSendQueue.count
         videoSendQueue.removeAll()
         videoSendBufferBytes = 0
+        videoInFlightToBBytes = 0
         return lost
+    }
+
+    /// Host → viewer video on its way (in `pending`), bytes.
+    private(set) var videoInFlightToBBytes = 0
+    /// Host video stream restarts (`InProcTransport.restartVideoStream`).
+    public private(set) var videoRestarts = 0
+
+    /// The host abandons its video stream (`InProcTransport.restartVideoStream`), as
+    /// QUICTransport's restart resets it: video still waiting for the bottleneck or on its way
+    /// is gone, and the viewer is told (`onVideoReset`) at the latency the video channel has,
+    /// ahead of anything sent after. Sends from now on don't queue behind the old stream's
+    /// deliveries (the bottleneck still holds whatever had entered it). Not while severed or
+    /// silenced.
+    func restartVideo() -> Bool {
+        guard !blocked(fromA: true) else { return false }
+        videoRestarts += 1
+        pending.removeAll { $0.channel == .video && !$0.toA }
+        videoInFlightToBBytes = 0
+        videoSendQueue.removeAll()
+        videoSendBufferBytes = 0
+        let latency = (faults.latencyMinUS + faults.latencyMaxUS) / 2
+        let deliver = powerSaveDeliver(nowUS &+ latency)
+        lastVideoDeliverToB = deliver
+        seqNo &+= 1
+        pending.append(Event(deliverUS: deliver, seq: seqNo, channel: .videoReset, toA: false, data: Data()))
+        return true
+    }
+
+    /// The path to the viewer stalls until `untilUS` (a Wi-Fi outage its reliable streams ride
+    /// out), with a bottleneck only: what is on its way to the viewer arrives that much later,
+    /// in order, and the bottleneck holds what it has until then, so video sent meanwhile waits
+    /// in the send buffer (`videoBacklogBytes`) for room, and datagrams that don't fit are
+    /// dropped. Afterwards it all drains at the bottleneck's rate. Nothing reliable is lost.
+    public func stallPath(untilUS: UInt64) {
+        guard bottleneck != nil, untilUS > nowUS else { return }
+        let d = untilUS - nowUS
+        for i in pending.indices where !pending[i].toA && pending[i].deliverUS > nowUS {
+            pending[i].deliverUS &+= d
+        }
+        bottleneckFreeUS = max(bottleneckFreeUS, nowUS) &+ d
+        if lastVideoDeliverToB > nowUS { lastVideoDeliverToB &+= d }
+        if lastControlDeliverToB > nowUS { lastControlDeliverToB &+= d }
+        pumpVideo()
     }
 
     /// True if a send from this side must be dropped (severed or silenced).
@@ -330,7 +390,7 @@ public final class InProcLink: @unchecked Sendable {
     /// Video-channel messages still in flight (a STOP's reveal bitmap can be
     /// the last thing a settle is waiting on — no batch tracks it).
     public var pendingVideoCount: Int {
-        pending.reduce(0) { $0 + ($1.channel == .video ? 1 : 0) } + videoSendQueue.count
+        pending.reduce(0) { $0 + ($1.channel == .video || $1.channel == .videoReset ? 1 : 0) } + videoSendQueue.count
     }
 
     public init(faults: FaultConfig = .none) {
@@ -382,6 +442,7 @@ public final class InProcLink: @unchecked Sendable {
             lastVideoDeliverToA = deliver
         }
         seqNo &+= 1
+        if fromA { videoInFlightToBBytes += data.count }
         pending.append(Event(deliverUS: deliver, seq: seqNo, channel: .video, toA: !fromA, data: data))
     }
 
@@ -413,6 +474,7 @@ public final class InProcLink: @unchecked Sendable {
                 let deliver = max(powerSaveDeliver(nowUS &+ latency), lastVideoDeliverToB)
                 lastVideoDeliverToB = deliver
                 seqNo &+= 1
+                videoInFlightToBBytes += queued.data.count
                 pending.append(Event(deliverUS: deliver, seq: seqNo, channel: .video, toA: false, data: queued.data))
             }
             videoSendQueue.removeAll()
@@ -437,6 +499,7 @@ public final class InProcLink: @unchecked Sendable {
                 lastVideoDeliverToB = deliver
                 notePowerSaveRTT(deliverUS: deliver)
                 seqNo &+= 1
+                videoInFlightToBBytes += data.count
                 pending.append(Event(deliverUS: deliver, seq: seqNo, channel: .video, toA: false, data: data))
             }
         }
@@ -529,7 +592,10 @@ public final class InProcLink: @unchecked Sendable {
                 case .control:
                     target.onControl(event.data)
                 case .video:
+                    if !event.toA { videoInFlightToBBytes -= event.data.count }
                     target.onVideo(event.data)
+                case .videoReset:
+                    target.onVideoReset()
                 case .datagram:
                     deliveredDatagrams += 1
                     target.onDatagram(event.data)

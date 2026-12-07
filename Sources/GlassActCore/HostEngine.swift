@@ -157,6 +157,12 @@ public struct HostStats: Sendable {
     public var videoEncoderFailures = 0
     /// Regions dissolved because the transport lost the video stream.
     public var videoChannelResets = 0
+    /// The skip-to-now generation restart (§4.6, `videoGenerationSkip`): skips; restarts the
+    /// transport refused (no more tries that session); and tiles a new generation's first frame
+    /// claimed again because a REVEAL the viewer may not have got went with the old stream.
+    public var videoGenerationSkips = 0
+    public var videoGenerationSkipsRefused = 0
+    public var videoGenerationSkipReclaims = 0
     /// SYNC_REQUESTs for the live region (§4.6), sync frames sent in answer
     /// (requests coalesce: at most one every `syncRequestMinIntervalUS`), and
     /// requests ignored (no live region, or a stale generation).
@@ -476,6 +482,29 @@ public final class HostEngine: @unchecked Sendable {
     /// Experiment (the bench's `--no-codec-upgrade`): false keeps a live region's codec until it
     /// dissolves, as before 26.11.3.
     public var upgradesLiveRegions = true
+    /// The skip-to-now generation restart (darko-display Wave 7.4, an A/B:
+    /// `RuntimeToggle.hostVideoGenerationSkip`, off by default; read when the engine is made):
+    /// after a stall that left the video stream head-of-line blocked behind stale frames, the
+    /// live region moves to its next generation on a new stream, from the newest capture
+    /// (`HostEngine+GenerationSkip`, §4.6). Off: nothing changes.
+    public var videoGenerationSkip = RuntimeToggle.hostVideoGenerationSkip.isOn
+    /// Its judgement: the stream's progress, its frames' ages, the cooldown.
+    var genSkip = VideoGenerationSkip()
+    /// The transport refused a restart: no more skips this session.
+    var videoRestartRefused = false
+    /// A skip's new generation hasn't had a frame go to its encoder yet: the next serviced
+    /// capture sends one, changed or not.
+    var generationSkipSyncOwed = false
+    /// Video bytes handed to the transport (`sendVideoMessage`), across streams: the offsets
+    /// the skip reads against the transport's unacknowledged count.
+    var videoHandedBytes: UInt64 = 0
+    /// `videoHandedBytes` once the live generation's START was handed.
+    var regionStartOffset: UInt64 = 0
+    /// When a serviced capture last found the live region changed.
+    var regionDemandUS: UInt64 = 0
+    /// Per tile (grid-sized): `videoHandedBytes` once the last REVEAL that included it was
+    /// handed (with `videoGenerationSkip`; 0: none).
+    var revealStreamOffset = ContiguousArray<UInt64>()
     /// An encoder stopped answering (engine queue): its codec, and whether
     /// video goes on with another (false: lossless tiles from now on).
     public var onVideoEncoderStalled: ((_ codec: UInt8, _ videoContinues: Bool) -> Void)?
@@ -1080,6 +1109,7 @@ public final class HostEngine: @unchecked Sendable {
         videoClaimSeq = ContiguousArray(repeating: 0, count: grid.count)
         overlayUnrevealed = ContiguousArray(repeating: false, count: grid.count)
         scrollUnconfirmed = ContiguousArray(repeating: 0, count: grid.count)
+        revealStreamOffset = ContiguousArray(repeating: 0, count: grid.count)
         claimMarks = ContiguousArray(repeating: false, count: grid.count)
         handoffDue = ContiguousArray(repeating: false, count: grid.count)
         stillHash = ContiguousArray(repeating: 0, count: grid.count)
@@ -1496,6 +1526,7 @@ public final class HostEngine: @unchecked Sendable {
         // An input nothing followed (it changed nothing on screen).
         if inputPendingSinceUS != 0, nowUS &- inputPendingSinceUS > Self.inputUpdateGiveUpUS { inputPendingSinceUS = 0 }
         checkEncoderStall(nowUS: nowUS)
+        checkGenerationSkip(nowUS: nowUS)
         serviceStillRegion(nowUS: nowUS)
         // Video: captures may stop entirely (video paused on an otherwise-static
         // screen) — quiescence dissolve must not depend on encode ticks.

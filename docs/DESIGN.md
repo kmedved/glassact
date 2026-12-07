@@ -326,7 +326,11 @@ and cache slots.
 The video stream is opened by the host inside the control QUIC group. It starts
 with a single preamble byte `0x56` ('V'), then carries TLVs framed as in §3.5.
 - A body is at most 8 MiB.
-- A newer video stream replaces the old one (`onVideoReset`).
+- A newer video stream replaces the old one (`onVideoReset`). Besides a lost
+  stream, the Host may abandon a stream itself (the generation skip, §4.6):
+  it resets it and opens the next, at most 16 times a connection, and only
+  to a one-connection (`glassact-2`) Viewer, which has always adopted a
+  replacement.
 
 | type | name | body |
 |---|---|---|
@@ -751,8 +755,8 @@ first negotiated codec whose encoder starts; START carries its id.
 
 **Lifecycle:**
 - Each region's stream is a *generation*: a region gets a new one when it
-  forms and when it moves to another codec (above). The viewer drops
-  stragglers from older generations. A region that dissolves right after
+  forms, when it moves to another codec (above), and on a generation skip
+  (below). The viewer drops stragglers from older generations. A region that dissolves right after
   a move, before the new stream's VIDEO_START went, stops the generation
   the Viewer still shows (`regionShownGeneration`).
 - **A stalled encoder ends its codec for the session.** VideoToolbox's calls
@@ -783,7 +787,44 @@ first negotiated codec whose encoder starts; START carries its id.
     needs (the first frame, which carries it, failed) counting as empty: each
     predicts from a frame the viewer never gets;
   - when a frame is too large for the wire;
-  - when the video stream resets.
+  - when the video stream resets (not when the Host abandons it itself, for
+    a generation skip).
+- **Generation skip** (darko-display Wave 7.4, an A/B: `videoGenerationSkip`,
+  `RuntimeToggle.hostVideoGenerationSkip`, off by default; off, none of
+  this runs). After a stall the reliable video stream delivers everything it
+  held before anything newer: live (Build 7, 4K on 6 GHz) it backed up
+  behind Wi-Fi stalls during high-rate HEVC, and the Viewer then played the
+  stall's stale frames. When the stream is head-of-line blocked, the Host
+  abandons it and moves the region to its next generation in place, as a
+  codec upgrade does: a new encoder of the same codec, the transport resets
+  the old stream and opens a new one (`restartVideoStream`), and a
+  VIDEO_START and a sync frame of the newest capture go first on it (a frame
+  owed until one goes to the encoder: the gate may skip the first). No STOP,
+  no repaint; the gate's window forgets the abandoned backlog
+  (`noteStreamRestart`). Judged each `tick` (`VideoGenerationSkip`), from the
+  engine's video bytes handed (`videoHandedBytes`) and the transport's
+  unacknowledged count (`videoUnackedBytes`; a transport without one never
+  skips) and backlog: what the Viewer has is handed − unacknowledged (its
+  stack acknowledges what it holds in order, and delivers that first).
+  - **Stalled, then resumed:** bytes outstanding and neither the
+    acknowledged nor the sent prefix moving for 200 ms; the skip may follow
+    the first move after, within 1 s. Not during the stall: the reset and
+    the new stream couldn't get through either. A thin link keeps moving, so
+    it never stalls by this rule.
+  - **Due:** the oldest frame the Viewer lacks went out ≥ 300 ms ago; the
+    region changed within 100 ms (a fresh capture waits); what the Viewer
+    lacks is at least a sync frame's bytes (the session's mean); the link
+    carries ≥ 8 Mbit/s (the link estimate, the gate's measured rate, or
+    what the startup ramp showed clean) and a sync frame takes ≤ 250 ms of
+    it; the region's START has reached the Viewer.
+  - **Rate limit:** 2 s after a skip; one within 30 s of the last doubles
+    it, up to 16 s. A transport that refuses (its budget spent, a legacy
+    connection) is not asked again that session.
+  - **Claims** stay as an upgrade's (`collectUpgradeClaims`), plus the tiles
+    whose last REVEAL the Viewer may not have got (`revealStreamOffset` past
+    what it acknowledged): gone with the old stream, they may still show its
+    video. The handoff reveals them again on the new stream. Earlier STOPs
+    and REVEALs reached the Viewer with the region's START.
 - While the viewer has paused content (§4.10) the region idles: nothing is
   encoded and it doesn't dissolve, so resuming continues it.
 
@@ -1640,7 +1681,9 @@ the bitmap ACK. That covers records that were:
   while the region stays undecodable. The region recovers in place: no new
   START, and the session carries on.
 - **After a video stream reset** (§3.7) every live region takes only a sync
-  frame: frames the Host sent before it heard of the loss go out on the new
+  frame (a generation skip's new START replaces the region's decoder anyway;
+  the overlay keeps the picture it shows until the new sync frame decodes
+  over it, and frames of the old generation are dropped): frames the Host sent before it heard of the loss go out on the new
   stream under the same generation, after the ones lost with the old stream,
   and may predict from them (HEVC's DPB, AV1's reference slots), which no
   decoder can tell. The rest are undecodable, which asks for a sync frame; a
@@ -1729,6 +1772,11 @@ Negotiation is additive (§12):
     loss of packets sent on the allowance (in flight above the base window) comes to
     over 10 % of what it or the round before resolved, and 8 packets, turns it off for
     the connection: it overfilled a shallow buffer.
+  - The host's video stream counts what the Viewer hasn't acknowledged, from its first
+    gap (`videoUnackedBytes`), and can be abandoned for a fresh one
+    (`restartVideoStream`: RESET_STREAM, the next send opens the next stream; the
+    Viewer's `onVideoReset` fires, the host's doesn't), at most 16 times a connection,
+    one-connection only (§4.6's generation skip).
   - Limits: 64 bidirectional streams, 64 MiB of connection data, 24 MiB per stream,
     `maxDatagramFrameSize = 1400` (1200 B default payload until peer params land).
   - Automatic RFC 9001 §6 key updates rotate 1-RTT keys before AES-128-GCM's $2^{23}$

@@ -66,6 +66,19 @@ public protocol GlassActTransport: AnyObject {
     /// The stack's congestion window and the bytes it has in flight on the
     /// connection now (bytes), or nil if it keeps none. Readable from any queue.
     var stackWindow: (cwnd: Int, bytesInFlight: Int)? { get }
+    /// Host: bytes handed to `sendVideo` (on the current video stream) that the peer's transport
+    /// hasn't acknowledged yet — waiting, unsent, or in flight — counted from the first one it
+    /// lacks, so bytes past a hole it holds but can't deliver count too. What the peer has
+    /// acknowledged it has delivered, in order. Nil: the transport doesn't know (no generation
+    /// skip, §4.6). Readable from any queue.
+    var videoUnackedBytes: Int? { get }
+    /// Host: abandon the video stream now (§3.7, the generation skip of §4.6): reset it, so its
+    /// unsent bytes and retransmissions are dropped and the peer discards what it hasn't
+    /// delivered, and open a new one on the next `sendVideo`, whose arrival the peer takes as
+    /// a reset (its `onVideoReset`). This side's `onVideoReset` doesn't fire. Its backlog and
+    /// unacknowledged counts restart from what's handed after. False, with nothing done: not
+    /// supported, or the connection's budget of streams for it is spent. The sender's queue.
+    func restartVideoStream() -> Bool
 }
 
 public extension GlassActTransport {
@@ -82,6 +95,8 @@ public extension GlassActTransport {
     func datagramHandoffUS(index: UInt64) -> UInt64? { nil }
     var stackLostPackets: Int? { nil }
     var stackWindow: (cwnd: Int, bytesInFlight: Int)? { nil }
+    var videoUnackedBytes: Int? { nil }
+    func restartVideoStream() -> Bool { false }
 }
 
 /// When datagrams left a transport for the wire (`datagramHandoffUS`), as

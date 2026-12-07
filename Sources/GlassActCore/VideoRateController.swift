@@ -278,6 +278,14 @@ public struct VideoRateController: Sendable {
 
     public init() {}
 
+    /// The video stream was abandoned (`HostEngine`'s generation skip, §4.6): the backlog it
+    /// held is gone, not drained. The window in progress counts from an empty backlog and,
+    /// app-limited, measures nothing.
+    public mutating func noteStreamRestart() {
+        windowStartBacklog = 0
+        windowAlwaysBacklogged = false
+    }
+
     /// Bytes just handed to the transport's video channel.
     public mutating func noteHanded(_ bytes: Int) {
         windowHanded += bytes

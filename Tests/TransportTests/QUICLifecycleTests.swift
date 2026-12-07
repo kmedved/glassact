@@ -218,4 +218,58 @@ import GlassActTestSupport
         #expect(waitUntil(5) { lock.lock(); defer { lock.unlock() }; return received == second },
                 "video must flow again on a fresh stream the viewer adopts")
     }
+
+    /// The generation skip's restart (§3.7, §4.6): the host abandons its video stream itself.
+    /// The viewer is told (`onVideoReset`), the host isn't (it asked), the next video rides a
+    /// fresh stream, and the unacknowledged count follows the new stream only. At most
+    /// `maxVideoStreamRestarts` a connection; then it refuses and video goes on where it is.
+    @Test func aRestartedVideoStreamCarriesOn() throws {
+        let (identity, fingerprint) = try QUICLoopbackTests.makeTestIdentity()
+        let lock = NSLock()
+        var received = Data()
+        var hostResets = 0
+        var clientResets = 0
+        guard let session = try QUICLoopbackTests.makeSession(
+            fingerprint: fingerprint, identity: identity,
+            configureHost: { host in
+                host.onVideoReset = { lock.lock(); hostResets += 1; lock.unlock() }
+            },
+            configureClient: { client in
+                client.onVideo = { data in lock.lock(); received.append(data); lock.unlock() }
+                client.onVideoReset = {
+                    lock.lock(); clientResets += 1; received.removeAll(); lock.unlock()
+                }
+            }
+        ) else {
+            Issue.record("session failed to become ready")
+            return
+        }
+        defer {
+            session.client.cancel()
+            session.host.cancel()
+            session.server.cancel()
+        }
+        #expect(session.client.videoUnackedBytes == nil && !session.client.restartVideoStream(), "host only")
+        session.host.sendVideo(Data(repeating: 0xA1, count: 100_000))
+        #expect(waitUntil(5) { lock.lock(); defer { lock.unlock() }; return received.count == 100_000 })
+        #expect(waitUntil(5) { session.host.videoUnackedBytes == 0 }, "all of it acknowledged")
+
+        #expect(session.host.restartVideoStream())
+        #expect(session.host.videoUnackedBytes == 0 && session.host.videoBacklogBytes == 0)
+        let second = Data(repeating: 0xB2, count: 5000)
+        session.host.sendVideo(second)
+        #expect(waitUntil(5) { lock.lock(); defer { lock.unlock() }; return clientResets >= 1 && received == second },
+                "the viewer adopts the new stream, told of the old one's end")
+        #expect(waitUntil(5) { session.host.videoUnackedBytes == 0 })
+        lock.lock()
+        #expect(hostResets == 0, "the host isn't told of a restart it asked for")
+        lock.unlock()
+
+        for _ in 1..<QUICTransport.maxVideoStreamRestarts { #expect(session.host.restartVideoStream()) }
+        #expect(!session.host.restartVideoStream(), "the connection's budget is spent")
+        let third = Data(repeating: 0xC3, count: 3000)
+        session.host.sendVideo(third)
+        #expect(waitUntil(5) { lock.lock(); defer { lock.unlock() }; return received.suffix(3000) == third },
+                "video goes on, on the last stream opened")
+    }
 }

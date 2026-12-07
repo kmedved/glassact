@@ -312,6 +312,10 @@ final class Harness {
             guard let self else { return }
             self.viewer.handleVideo(data, nowUS: self.link.nowUS)
         }
+        // A host's video stream restart (the generation skip), as ViewerSession wires QUICTransport's.
+        link.b.onVideoReset = { [weak self] in
+            self?.viewer.resetVideoStream()
+        }
         host.start(nowUS: 0)
         run(untilUS: 300_000) // complete the handshake (control latency ≤ 50 ms/way)
     }

@@ -210,6 +210,20 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     private var videoStreamID: UInt64?
     private let pendingVideoBytesAtomic = Atomic<Int>(0)
     private let streamUnsentVideoAtomic = Atomic<Int>(0)
+    /// The video stream's bytes written and not yet acknowledged from its first gap
+    /// (`videoUnackedBytes`), as of the last step.
+    private let streamUnackedVideoAtomic = Atomic<Int>(0)
+    /// Host, one connection: video stream restarts left (`restartVideoStream`); 0 otherwise.
+    /// Every host-opened stream counts against the viewer's 64 (rust/quic never raises it),
+    /// shared with control and the darko streams.
+    private let videoRestartsLeft = Atomic<Int>(0)
+    public static let maxVideoStreamRestarts = 16
+    /// The application error a restart resets the old stream with.
+    static let videoStreamRestartError: UInt64 = 2
+    /// Restarts asked for (any thread) and carried out (`queue`): while they differ, the
+    /// per-stream counts read the stream being abandoned, and aren't published.
+    private let videoRestartsRequested = Atomic<Int>(0)
+    private var videoRestartsApplied = 0
 
     // Legacy datagram tunnel (`glassact` fallback only; nil when `oneConnection == true`).
     private var datagramConn: RustQUICConnection?
@@ -373,6 +387,8 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
                        path: (any PacketTransport)? = nil, cleanup: @escaping @Sendable () -> Void) {
         self.controlConn = conn
         self.oneConnection = oneConnection
+        // Only a one-connection Viewer (rust/quic, glassact-2) is known to adopt a replacement.
+        videoRestartsLeft.store(oneConnection ? Self.maxVideoStreamRestarts : 0, ordering: .relaxed)
         self.controlCleanup = cleanup
         pathInfoState.withLock { $0 = pathInfo }
         if let path {
@@ -524,6 +540,50 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             + streamUnsentVideoAtomic.load(ordering: .relaxed))
     }
 
+    /// Host: queued for `queue`, plus the stream's bytes not acknowledged from its first gap
+    /// (rust/quic's `unacked`: written − the acknowledged prefix). Its preamble counts until
+    /// acknowledged. Viewer: nil.
+    public var videoUnackedBytes: Int? {
+        guard role == .host else { return nil }
+        return max(0, pendingVideoBytesAtomic.load(ordering: .relaxed)
+            + streamUnackedVideoAtomic.load(ordering: .relaxed))
+    }
+
+    /// `queue` only: the video stream's unsent and unacknowledged counts, unless a restart is
+    /// on its way (`restartVideoStream` zeroed them for the stream it abandons).
+    private func publishVideoStreamCounts(_ conn: RustQUICConnection, _ vidID: UInt64) {
+        guard videoRestartsRequested.load(ordering: .relaxed) == videoRestartsApplied else { return }
+        streamUnsentVideoAtomic.store(Int(conn.streamUnsent(vidID)), ordering: .relaxed)
+        streamUnackedVideoAtomic.store(Int(conn.streamUnacked(vidID)), ordering: .relaxed)
+    }
+
+    /// Host, one connection: the generation skip's restart (§4.6). On `queue`, in order with
+    /// `sendVideo`: video handed before it goes to the old stream, which is then reset
+    /// (`videoStreamRestartError`; rust/quic drops its unsent bytes and retransmissions), and
+    /// video handed after opens a new stream (preamble first) the Viewer adopts — which, or the
+    /// reset, is its `onVideoReset`. This side's isn't called: the engine started it. The
+    /// backlog and unacknowledged counts drop the old stream's at once, so the caller's next
+    /// reading is of what it hands from here. At most `maxVideoStreamRestarts` a connection.
+    public func restartVideoStream() -> Bool {
+        guard role == .host else { return false }
+        guard videoRestartsLeft.subtract(1, ordering: .relaxed).oldValue > 0 else {
+            videoRestartsLeft.add(1, ordering: .relaxed)
+            return false
+        }
+        videoRestartsRequested.add(1, ordering: .relaxed)
+        streamUnsentVideoAtomic.store(0, ordering: .relaxed)
+        streamUnackedVideoAtomic.store(0, ordering: .relaxed)
+        queue.async { [self] in
+            videoRestartsApplied += 1
+            guard !finished, let conn = controlConn, let vidID = videoStreamID else { return }
+            videoStreamID = nil
+            conn.resetStream(vidID, error: Self.videoStreamRestartError)
+            conn.flush()
+            quicDebug("host: video stream \(vidID) abandoned (restart)")
+        }
+        return true
+    }
+
     public func sendVideo(_ data: Data) {
         pendingVideoBytesAtomic.add(data.count, ordering: .relaxed)
         queue.async { [self] in
@@ -547,7 +607,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
                 conn.flush()
                 // Update unsent BEFORE clearing pending so a concurrent reader never
                 // sees a transient zero dip when bytes remain queued behind cwnd.
-                streamUnsentVideoAtomic.store(Int(conn.streamUnsent(vidID)), ordering: .relaxed)
+                publishVideoStreamCounts(conn, vidID)
                 pendingVideoBytesAtomic.subtract(data.count, ordering: .relaxed)
             } else {
                 pendingVideoBytesAtomic.subtract(data.count, ordering: .relaxed)
@@ -696,6 +756,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             guard !finished, let conn = controlConn, let vidID = videoStreamID else { return }
             videoStreamID = nil
             streamUnsentVideoAtomic.store(0, ordering: .relaxed)
+            streamUnackedVideoAtomic.store(0, ordering: .relaxed)
             conn.resetStream(vidID, error: 1)
             conn.flush()
             onVideoReset()
@@ -872,6 +933,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             } else if streamID == self.videoStreamID {
                 self.videoStreamID = nil
                 self.streamUnsentVideoAtomic.store(0, ordering: .relaxed)
+                self.streamUnackedVideoAtomic.store(0, ordering: .relaxed)
                 self.onVideoReset()
             } else if streamID == self.darkoStreamID {
                 self.darkoStreamID = nil
@@ -1289,7 +1351,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             stackLostAtomic.store(oneConnection ? stats.lostPackets : -1, ordering: .relaxed)
         }
         if let vidID = videoStreamID {
-            streamUnsentVideoAtomic.store(Int(conn.streamUnsent(vidID)), ordering: .relaxed)
+            publishVideoStreamCounts(conn, vidID)
         }
         if let id = darkoStreamID, role == .host {
             streamUnsentDarkoAtomic.store(Int(conn.streamUnsent(id)), ordering: .relaxed)
@@ -1367,6 +1429,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         darkoBulkStreamID = nil
         pendingVideoBytesAtomic.store(0, ordering: .relaxed)
         streamUnsentVideoAtomic.store(0, ordering: .relaxed)
+        streamUnackedVideoAtomic.store(0, ordering: .relaxed)
         streamUnsentDarkoAtomic.store(0, ordering: .relaxed)
         streamUnsentBulkAtomic.store(0, ordering: .relaxed)
         pendingControl.removeAll()
