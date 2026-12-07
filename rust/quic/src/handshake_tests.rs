@@ -1470,3 +1470,164 @@ fn oversized_datagram_is_dropped_after_mtu_shrink() {
     assert_eq!(p.server.stats.datagrams_dropped_send, 1);
     assert_eq!(got, vec![vec![0x22u8; 200]]);
 }
+
+/// Within a single ACK batch, an acknowledged 1300-byte packet proves sizes up to 1300 still get
+/// through, so four ~1280-byte losses plus one 1452-byte loss declared in that same ACK must count
+/// only the 1452-byte loss (not trigger a spurious black-hole drop to 1232). Conversely, if five
+/// 1452-byte packets are lost in the same batch alongside a 1300-byte ACK, fallback still fires.
+#[test]
+fn same_ack_batch_ignores_losses_at_or_below_acked_size() {
+    fn emit_one(p: &mut Pair, stream: u64, payload_len: usize) -> Vec<u8> {
+        let mut buf = [0u8; 2048];
+        p.server.stream_write(stream, &vec![0x5Au8; payload_len]);
+        let n = p.server.poll_transmit(p.now, &mut buf).expect("packet");
+        let mut extra = [0u8; 2048];
+        assert!(
+            p.server.poll_transmit(p.now, &mut extra).is_none(),
+            "payload {payload_len} split across multiple packets"
+        );
+        p.now += 1_000;
+        buf[..n].to_vec()
+    }
+
+    fn deliver_and_ack(p: &mut Pair, mut pkt: Vec<u8>) {
+        p.client.recv(p.now, &mut pkt);
+        let mut ack_buf = [0u8; 2048];
+        let ack_len = p.client.poll_transmit(p.now, &mut ack_buf).unwrap_or_else(|| {
+            p.now += 10_000;
+            p.client.on_timeout(p.now);
+            p.client.poll_transmit(p.now, &mut ack_buf).expect("ACK after ack_delay")
+        });
+        p.server.recv(p.now, &mut ack_buf[..ack_len]);
+    }
+
+    // 1. Single ACK confirms ~1300 B and declares 4 x ~1280 B + 1 x 1452 B lost -> stays 1452.
+    let mut p = mtu_pair(1452, usize::MAX);
+    assert!(p.server.probe_mtu(1452));
+    p.drive(2_000_000, |p| p.server.mtu_state() != MtuState::Probing);
+    assert_eq!((p.server.mtu_state(), p.server.max_packet()), (MtuState::Validated, 1452));
+
+    let s = p.server.open_stream(true, StreamPriority::Control).unwrap();
+    let mut dropped_1280 = 0usize;
+    for _ in 0..4 {
+        let pkt = emit_one(&mut p, s, 1245);
+        assert!(
+            pkt.len() > 1232 && pkt.len() < 1300,
+            "setup: expected ~1280 B packet, got {}",
+            pkt.len()
+        );
+        dropped_1280 = dropped_1280.max(pkt.len());
+    }
+    let big = emit_one(&mut p, s, 1400);
+    assert!(big.len() > 1400 && big.len() <= 1452, "setup: big packet {}", big.len());
+    // Two tiny dropped spacers so the delivered ~1300 B packet is >= 3 PNs past `big`, causing
+    // RFC 9002 packet-threshold loss detection to declare all five larger packets lost in one ACK.
+    for _ in 0..2 {
+        let tiny = emit_one(&mut p, s, 16);
+        assert!(tiny.len() <= 1232);
+    }
+    let acked_mid = emit_one(&mut p, s, 1270);
+    assert!(
+        acked_mid.len() > dropped_1280 && acked_mid.len() < big.len(),
+        "setup: expected acked {} > dropped_1280 {} and < big {}",
+        acked_mid.len(),
+        dropped_1280,
+        big.len()
+    );
+
+    let lost_before = p.server.rec.lost_packets;
+    deliver_and_ack(&mut p, acked_mid);
+    assert!(
+        p.server.rec.lost_packets >= lost_before + 5,
+        "setup: expected >= 5 losses in the single ACK batch, got {}",
+        p.server.rec.lost_packets - lost_before
+    );
+    assert_eq!(
+        (
+            p.server.mtu_state(),
+            p.server.max_packet(),
+            p.server.stats.mtu_black_holes
+        ),
+        (MtuState::Validated, 1452, 0),
+        "losses <= batch max_acked must not trigger a black-hole drop"
+    );
+
+    // 2. Control: a single ACK confirming ~1300 B while 5 x >1400 B packets are lost still falls back.
+    let mut p2 = mtu_pair(1452, usize::MAX);
+    assert!(p2.server.probe_mtu(1452));
+    p2.drive(2_000_000, |p| p.server.mtu_state() != MtuState::Probing);
+    let s2 = p2.server.open_stream(true, StreamPriority::Control).unwrap();
+    for _ in 0..5 {
+        let pkt = emit_one(&mut p2, s2, 1400);
+        assert!(pkt.len() > 1400 && pkt.len() <= 1452);
+    }
+    for _ in 0..2 {
+        let tiny = emit_one(&mut p2, s2, 16);
+        assert!(tiny.len() <= 1232);
+    }
+    let acked_mid2 = emit_one(&mut p2, s2, 1270);
+    assert!(acked_mid2.len() > 1232 && acked_mid2.len() < 1400);
+    deliver_and_ack(&mut p2, acked_mid2);
+    assert_eq!(
+        (
+            p2.server.mtu_state(),
+            p2.server.max_packet(),
+            p2.server.stats.mtu_black_holes
+        ),
+        (MtuState::Base, 1232, 1),
+        "five losses strictly above batch max_acked must still trigger fallback"
+    );
+
+    // 3. Cross-batch: prior 4 x ~1280 B losses are cleared when a later ACK confirms ~1300 B and
+    // declares one >1400 B packet lost in the same batch (so only that 1 big loss remains).
+    // Datagrams aren't retransmitted, so flight 2 sends exact packet sizes without flight-1 retx.
+    fn emit_dgram(p: &mut Pair, payload_len: usize) -> Vec<u8> {
+        let mut buf = [0u8; 2048];
+        assert!(p.server.send_datagram(p.now, &vec![0x5Au8; payload_len]));
+        let n = loop {
+            if let Some(n) = p.server.poll_transmit(p.now, &mut buf) {
+                break n;
+            }
+            p.now += 2_000;
+        };
+        let mut extra = [0u8; 2048];
+        assert!(p.server.poll_transmit(p.now, &mut extra).is_none());
+        p.now += 1_000;
+        buf[..n].to_vec()
+    }
+    let mut p3 = mtu_pair(1452, usize::MAX);
+    assert!(p3.server.probe_mtu(1452));
+    p3.drive(2_000_000, |p| p.server.mtu_state() != MtuState::Probing);
+    for _ in 0..4 {
+        let pkt = emit_dgram(&mut p3, 1245);
+        assert!(pkt.len() > 1232 && pkt.len() < 1300, "got {}", pkt.len());
+    }
+    for _ in 0..2 {
+        let tiny = emit_dgram(&mut p3, 16);
+        assert!(tiny.len() <= 1232);
+    }
+    let small_ok = emit_dgram(&mut p3, 16);
+    assert!(small_ok.len() <= 1232);
+    deliver_and_ack(&mut p3, small_ok);
+    assert_eq!(p3.server.stats.mtu_black_holes, 0);
+
+    // Second flight: one >1400 B lost + one ~1300 B delivered -> prior 1280 B watch clears.
+    let big3 = emit_dgram(&mut p3, 1390);
+    assert!(big3.len() > 1400 && big3.len() <= 1452, "got {}", big3.len());
+    for _ in 0..2 {
+        let tiny = emit_dgram(&mut p3, 16);
+        assert!(tiny.len() <= 1232);
+    }
+    let acked_mid3 = emit_dgram(&mut p3, 1275);
+    assert!(acked_mid3.len() >= 1300 && acked_mid3.len() < big3.len(), "got {}", acked_mid3.len());
+    deliver_and_ack(&mut p3, acked_mid3);
+    assert_eq!(
+        (
+            p3.server.mtu_state(),
+            p3.server.max_packet(),
+            p3.server.stats.mtu_black_holes
+        ),
+        (MtuState::Validated, 1452, 0),
+        "ACK >= prior suspect_size must clear earlier smaller losses before counting the new big loss"
+    );
+}

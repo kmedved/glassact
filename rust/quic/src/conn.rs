@@ -86,6 +86,13 @@ struct MtuProbe {
     ptos: u32,
     suspect_size: usize,
     confirmed_ok: usize,
+}
+
+/// Per-ACK/timeout black-hole watch inputs collected by `Ev` and merged by `watch_mtu_black_hole`.
+#[derive(Clone, Copy, Debug, Default)]
+struct MtuWatchBatch {
+    big_lost: u32,
+    suspect_size: usize,
     max_acked: usize,
     min_acked: usize,
 }
@@ -459,12 +466,9 @@ struct Ev<'a> {
     mtu_pn: Option<u64>,
     /// The base size while a larger one is validated (the black-hole watch), else None.
     mtu_watch: Option<usize>,
-    /// The watch's counts (`MtuProbe::big_lost`, `suspect_size`, `confirmed_ok`, `max_acked`, `min_acked`).
-    mtu_big_lost: &'a mut u32,
-    mtu_suspect_size: &'a mut usize,
+    /// Prior largest confirmed working size (`MtuProbe::confirmed_ok`) and this batch's observations.
     mtu_confirmed_ok: usize,
-    mtu_max_acked: &'a mut usize,
-    mtu_min_acked: &'a mut usize,
+    mtu_batch: MtuWatchBatch,
 }
 
 impl Events for Ev<'_> {
@@ -472,13 +476,13 @@ impl Events for Ev<'_> {
         if p.mtu_probe && self.mtu_pn == Some(p.pn) {
             *self.mtu_outcome = Some(true);
         }
-        if self.mtu_watch.is_some() && p.size > 0 {
+        if space == Space::App && self.mtu_watch.is_some() && p.size > 0 {
             let sz = p.size as usize;
-            *self.mtu_max_acked = (*self.mtu_max_acked).max(sz);
-            *self.mtu_min_acked = if *self.mtu_min_acked == 0 {
+            self.mtu_batch.max_acked = self.mtu_batch.max_acked.max(sz);
+            self.mtu_batch.min_acked = if self.mtu_batch.min_acked == 0 {
                 sz
             } else {
-                (*self.mtu_min_acked).min(sz)
+                self.mtu_batch.min_acked.min(sz)
             };
         }
         for c in p.chunks() {
@@ -512,11 +516,12 @@ impl Events for Ev<'_> {
         if p.mtu_probe && self.mtu_pn == Some(p.pn) {
             *self.mtu_outcome = Some(false);
         }
-        if let Some(base) = self.mtu_watch
-            && p.size as usize > base.max(self.mtu_confirmed_ok)
+        if space == Space::App
+            && let Some(base) = self.mtu_watch
+            && p.size as usize > base.max(self.mtu_confirmed_ok).max(self.mtu_batch.max_acked)
         {
-            *self.mtu_big_lost += 1;
-            *self.mtu_suspect_size = (*self.mtu_suspect_size).max(p.size as usize);
+            self.mtu_batch.big_lost += 1;
+            self.mtu_batch.suspect_size = self.mtu_batch.suspect_size.max(p.size as usize);
         }
         for c in p.chunks() {
             if c.stream == STREAM_CRYPTO {
@@ -997,8 +1002,8 @@ impl<C: Controller> Connection<C> {
         self.mtu_reprobe = None;
     }
 
-    fn apply_mtu_outcome(&mut self, now: u64) {
-        self.watch_mtu_black_hole(now);
+    fn apply_mtu_outcome(&mut self, now: u64, batch: MtuWatchBatch) {
+        self.watch_mtu_black_hole(now, batch);
         match self.mtu.outcome.take() {
             Some(true) if self.mtu.state == MtuState::Probing && self.mtu.pn.is_some() => {
                 self.max_packet = self.mtu.size;
@@ -1014,37 +1019,46 @@ impl<C: Controller> Connection<C> {
     }
 
     /// The black-hole watch (`MTU_BLACK_HOLE_LOSSES`), after a batch of ACK or loss events: an ACK
-    /// at least as large as the suspect lost size clears it (that size still gets through: a loss
-    /// burst was congestion, or a stall delayed everything alike); otherwise enough losses above
-    /// `confirmed_ok` while smaller packets get through falls back to the base size, with a re-probe
-    /// of the larger one `MTU_REPROBE_US` later (`poll_transmit`); after `MTU_MAX_BLACK_HOLES`,
-    /// `Failed` for good on this path (a new path, `reset_mtu`, may probe again). Once PTO probes
-    /// finish and no pre-PTO larger packets remain in flight, `ptos` clears without dropping pending
-    /// loss evidence so normal full-size traffic can resume or complete the watch.
-    fn watch_mtu_black_hole(&mut self, now: u64) {
+    /// at least as large as the prior suspect lost size clears prior watch state (that size still
+    /// gets through: a loss burst was congestion, or a stall delayed everything alike); losses from
+    /// this batch strictly larger than `base.max(confirmed_ok).max(batch.max_acked)` then accrue,
+    /// and enough losses while smaller packets get through falls back to the base size, with a
+    /// re-probe of the larger one `MTU_REPROBE_US` later (`poll_transmit`); after
+    /// `MTU_MAX_BLACK_HOLES`, `Failed` for good on this path (a new path, `reset_mtu`, may probe
+    /// again). Once PTO probes finish and no pre-PTO larger packets remain in flight, `ptos` clears
+    /// without dropping pending loss evidence so normal full-size traffic can resume or complete
+    /// the watch.
+    fn watch_mtu_black_hole(&mut self, now: u64, batch: MtuWatchBatch) {
         let m = &mut self.mtu;
         if m.state != MtuState::Validated {
             return;
         }
-        let max_acked = std::mem::take(&mut m.max_acked);
-        let min_acked = std::mem::take(&mut m.min_acked);
-        let clear_at = if m.suspect_size > 0 {
+        let prior_clear_at = if m.suspect_size > 0 {
             m.suspect_size
         } else {
             self.max_packet
         };
-        if max_acked >= clear_at {
+        if batch.max_acked >= prior_clear_at {
             (m.big_lost, m.small_acked, m.suspect_size, m.confirmed_ok, m.ptos) = (0, 0, 0, 0, 0);
-            return;
+            if batch.big_lost == 0 {
+                return;
+            }
         }
-        if min_acked > 0
-            && (min_acked <= self.base_max_packet
-                || (m.suspect_size > 0 && min_acked < m.suspect_size))
+        if batch.big_lost > 0 {
+            m.big_lost += batch.big_lost;
+            m.suspect_size = m.suspect_size.max(batch.suspect_size);
+        }
+        if batch.min_acked > 0
+            && (batch.min_acked <= self.base_max_packet
+                || (m.suspect_size > 0 && batch.min_acked < m.suspect_size))
         {
             m.small_acked += 1;
         }
-        if m.big_lost > 0 && max_acked > self.base_max_packet && max_acked < clear_at {
-            m.confirmed_ok = m.confirmed_ok.max(max_acked);
+        if m.big_lost > 0
+            && batch.max_acked > self.base_max_packet
+            && batch.max_acked < m.suspect_size
+        {
+            m.confirmed_ok = m.confirmed_ok.max(batch.max_acked);
         }
         if m.big_lost >= MTU_BLACK_HOLE_LOSSES && m.small_acked > 0 {
             let size = self.max_packet;
@@ -1771,17 +1785,15 @@ impl<C: Controller> Connection<C> {
                         mtu_outcome: &mut self.mtu.outcome,
                         mtu_pn: self.mtu.pn,
                         mtu_watch: (self.mtu.state == MtuState::Validated).then_some(self.base_max_packet),
-                        mtu_big_lost: &mut self.mtu.big_lost,
-                        mtu_suspect_size: &mut self.mtu.suspect_size,
                         mtu_confirmed_ok: self.mtu.confirmed_ok,
-                        mtu_max_acked: &mut self.mtu.max_acked,
-                        mtu_min_acked: &mut self.mtu.min_acked,
+                        mtu_batch: MtuWatchBatch::default(),
                     };
                     if self.rec.on_ack(space, now, &a, delay, &mut ev).is_err() {
                         self.abort_transport(ERR_PROTOCOL_VIOLATION, frame::ACK, b"bad ack");
                         return Err(Malformed);
                     }
-                    self.apply_mtu_outcome(now);
+                    let batch = ev.mtu_batch;
+                    self.apply_mtu_outcome(now, batch);
                 }
                 Frame::Crypto { offset, data } => {
                     // Cap CRYPTO reassembly at 64 KiB per space (INV-6).
@@ -2321,20 +2333,19 @@ impl<C: Controller> Connection<C> {
                 mtu_outcome: &mut self.mtu.outcome,
                 mtu_pn: self.mtu.pn,
                 mtu_watch: (self.mtu.state == MtuState::Validated).then_some(self.base_max_packet),
-                mtu_big_lost: &mut self.mtu.big_lost,
-                mtu_suspect_size: &mut self.mtu.suspect_size,
                 mtu_confirmed_ok: self.mtu.confirmed_ok,
-                mtu_max_acked: &mut self.mtu.max_acked,
-                mtu_min_acked: &mut self.mtu.min_acked,
+                mtu_batch: MtuWatchBatch::default(),
             };
-            if let Some(space) = self.rec.on_timeout(now, is_client, has_hs, &mut ev) {
+            let pto_space = self.rec.on_timeout(now, is_client, has_hs, &mut ev);
+            let batch = ev.mtu_batch;
+            if let Some(space) = pto_space {
                 self.stats.ptos += 1;
                 self.spaces[space as usize].probes = 2;
                 if space == Space::App && self.mtu.state == MtuState::Validated {
                     self.mtu.ptos += 1;
                 }
             }
-            self.apply_mtu_outcome(now);
+            self.apply_mtu_outcome(now, batch);
         }
     }
 
