@@ -53,6 +53,10 @@ extension UInt64: AtomicWord {
     @inlinable public var atomicBits: Int64 { Int64(bitPattern: self) }
     @inlinable public init(atomicBits: Int64) { self = UInt64(bitPattern: atomicBits) }
 }
+extension UInt32: AtomicWord {
+    @inlinable public var atomicBits: Int64 { Int64(self) }
+    @inlinable public init(atomicBits: Int64) { self = UInt32(truncatingIfNeeded: atomicBits) }
+}
 extension Bool: AtomicWord {
     @inlinable public var atomicBits: Int64 { self ? 1 : 0 }
     @inlinable public init(atomicBits: Int64) { self = atomicBits != 0 }

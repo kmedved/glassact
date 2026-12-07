@@ -124,4 +124,8 @@ protocol ViewerAppControls: AnyObject {
     /// keep the pin. The session is called `name`. Ignored while a connection
     /// is in progress.
     func connect(host: String, port: UInt16, fingerprint: String, name: String)
+    /// A short status over the session's picture, inside its window (a
+    /// fork's input pause, say: "Connection paused"); nil hides it. Kept for
+    /// a session window that opens later; cleared when the session ends.
+    func showSessionStatus(_ text: String?)
 }

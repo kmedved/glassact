@@ -3007,6 +3007,33 @@ clock) and the Viewer's time at the flip.
   may be there already. The Mac Viewer opens its session window from these,
   without its 100 ms configuration poll and 50 ms first-picture poll, and sets
   the handshake geometry before `start` (the comment always said so).
+- Snapshots, any thread, never a wait on the apply queue (Wave 10C): the
+  host's caps (`hostCaps`, `hostSupportsWindowList`/`VirtualDisplay`/
+  `DisplayList`), the canvas grid (`configuredGrid()`), whether a picture is
+  on it (`hasPictureNow`) and whether a screen choice is pending
+  (`displaySelectPending`) are an atomic and a `Mutex` written on the apply
+  queue as the engine changes them, before the callback that announces the
+  change hops to main: a read in `onRunning` or `onConfigured`, in either
+  order, sees both. Each `queue.sync` they replaced held main for whatever
+  apply work was running. `onGeometryChanged` carries the new grid, and
+  `ViewerSession.onGridConfigured` (apply queue) starts the grid's present
+  surfaces there (`prepareSurfaces`, any thread), before main hears of it.
+  `ViewerController.inputGridIsCurrent` (main) is false while the engine has
+  a grid the app hasn't been handed yet: input mapped then is in the old
+  grid's pixels.
+- The session log's stall probe and telemetry are main-queue
+  `DispatchSource` timers, which fire in every run-loop mode: a default-mode
+  `Timer` waited out an open menu and logged it as a 2 s stall. The
+  clipboard and subtitle timers run in the common modes.
+- The Mac Viewer keeps one session window across sessions
+  (`CanvasWindowReuse`, Wave 10C): made deferred at launch, ordered out
+  (cleared first: no picture, pointer, notice or status left to flash)
+  when a session ends, and ordered in with a fresh canvas view and a fresh
+  window's limits at the next; making it at each connect held main for
+  ~450 ms while the first picture waited. Its close button, windowed, ends
+  the session and orders it out, after the connect window is shown. A
+  window in full screen or its transition is never ordered out: it closes,
+  and the next session makes a new one.
 
 **Input hooks** (one guard per side for every Viewer — Mac, iPad, iPhone —
 and nil by default, which is upstream's behaviour):
@@ -3188,7 +3215,10 @@ main thread:
   `connect(host:port:fingerprint:name:)`, a dial pinned to `fingerprint`
   whatever was typed or remembered for that address (never trust on first
   use), its session called `name`. Its redials keep the pin until the user
-  connects anew; it is ignored while a connection is in progress.
+  connects anew; it is ignored while a connection is in progress. And
+  `showSessionStatus(_:)`: a short status in a pill over the top of the
+  session's picture, inside its window (nil hides it), kept for a session
+  window that opens later and cleared when the session ends.
 - `connectSection()`: a section of the connect window below Nearby, built
   once with the window. `settingsPictureSection()`: rows at the end of
   Settings › Picture. `viewMenuItems()`: items at the end of the View menu,

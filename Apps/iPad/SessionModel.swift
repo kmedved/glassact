@@ -338,9 +338,8 @@ final class SessionModel {
                 break
             }
         }
-        controller.onGeometryChanged = { [weak self, weak controller] _, _ in
-            guard let self, let controller, self.controller === controller,
-                  let grid = controller.configuredGrid() else { return }
+        controller.onGeometryChanged = { [weak self, weak controller] grid in
+            guard let self, let controller, self.controller === controller else { return }
             self.grid = grid
             self.gridGeneration += 1
         }

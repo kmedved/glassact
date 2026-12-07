@@ -55,7 +55,21 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var connectHosting: NSHostingController<ConnectView>?
     private var connectRefitPending = false
     private var settingsWindow: NSWindow?
+    /// The open session window (nil: none open).
     private var canvasWindow: NSWindow?
+    /// The session window kept between sessions (`CanvasWindowReuse`): made
+    /// deferred at launch, ordered out (not closed) when a session ends, and
+    /// ordered in again at the next one, so a connect doesn't hold the main
+    /// thread making a window while the first picture waits. Nil while the
+    /// window is open, and after one closed in full screen (the next session
+    /// makes a fresh one).
+    private var spareCanvasWindow: NSWindow?
+    /// The session window is closing on its own (its close button in full
+    /// screen): the teardown neither closes it again nor keeps it.
+    private var canvasWindowClosing = false
+    /// What a fork shows over the picture (`ViewerAppControls.showSessionStatus`),
+    /// kept for a session window that opens later.
+    private var sessionStatus: String?
     private var controller: ViewerController?
     /// Dialed, waiting for the HELLO to configure the canvas (`onConfigured`).
     private var awaitingConfigure = false
@@ -160,6 +174,11 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         buildMainMenu()
         buildConnectWindow()
         NSApp.activate()
+        // The session window, ahead of the first connect (deferred: no window
+        // server backing until it is first shown), once launch is done.
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated { self?.prewarmCanvasWindow() }
+        }
         NotificationCenter.default.addObserver(forName: ViewerSettings.allowAgentsChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateAgentSharing() }
         }
@@ -323,6 +342,16 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         connectWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate()
+    }
+
+    /// The connect window, back in place of a session window that is going:
+    /// at once, without the window's appear animation.
+    private func showConnectWindowInstantly() {
+        guard let window = connectWindow else { return }
+        let behavior = window.animationBehavior
+        window.animationBehavior = .none
+        showConnectWindow()
+        window.animationBehavior = behavior
     }
 
     @objc private func showSettings() {
@@ -629,9 +658,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             guard let self, let controller, self.controller === controller else { return }
             self.handleIncompatibleHost(version)
         }
-        controller.onGeometryChanged = { [weak self, weak controller] w, h in
+        controller.onGeometryChanged = { [weak self, weak controller] grid in
             guard let self, let controller, self.controller === controller else { return }
-            self.handleGeometryChanged(w, h)
+            self.handleGeometryChanged(grid)
         }
         controller.onDisplayPickerChanged = { [weak self, weak controller] in
             guard let self, let controller, self.controller === controller else { return }
@@ -706,6 +735,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         awaitingConfigure = false
         approvalWaitStarted = nil
         rememberHostKeyIfNew()
+        // (a snapshot written on the apply queue before this callback hopped here: no wait on it)
         let supportsWindowList = controller?.hostSupportsWindowList() == true
         if singleWindowFlow.userChoseSingleWindow && singleWindowFlow.selectedWindowID == 0
             && !supportsWindowList && singleWindowFlow.hostNotice != HostNotice.screenLocked {
@@ -731,12 +761,17 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         pictureWait = sharedWindow
         let generation = pictureWaitGeneration
         model.phase = .loadingPicture
-        // The picture may be here already; `onPictureReady` brings it otherwise.
+        // The picture may be here already; `onPictureReady` brings it otherwise. Read from the
+        // controller's snapshot (written on the apply queue before `onPictureReady` hops here,
+        // so a picture that isn't there yet is announced later), on the next turn: never a wait
+        // on the apply queue, and never a window opened in the middle of the caller's actions.
         guard let controller else { return }
-        controller.hasPicture { [weak self] ready in
-            guard let self, ready, self.pictureWaitGeneration == generation, self.controller === controller,
-                  let grid = controller.configuredGrid() else { return }
-            self.pictureReady(grid: grid)
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.pictureWaitGeneration == generation, self.controller === controller,
+                      controller.hasPictureNow, let grid = controller.configuredGrid() else { return }
+                self.pictureReady(grid: grid)
+            }
         }
     }
 
@@ -861,7 +896,12 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         awaitingConfigure = false
         stopPictureWait()
         windowPicker?.close(); windowPicker = nil
-        teardownCanvasWindow()
+        // The connect window comes back as it stays, idle: not animating
+        // out of the session's status as it appears.
+        var still = Transaction()
+        still.disablesAnimations = true
+        withTransaction(still) { model.phase = .idle }
+        teardownCanvasWindow(showConnect: true)
         controller?.agentDriver?.endAgentSession()
         let ended = controller != nil
         controller?.stop(); controller = nil
@@ -879,6 +919,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         singleWindowFlow.reset() // the next Connect re-picks a window
         selectedWindowTitle = ""
         canvasNotice = nil
+        sessionStatus = nil
         handshakeUsedRememberedSize = false
         model.phase = .idle
         showConnectWindow()
@@ -917,9 +958,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// real frame so no stale Lock Screen frame flashes; otherwise rebuild its
     /// present surfaces to the new grid in place — no reconnect, no window
     /// recreation.
-    private func handleGeometryChanged(_ width: Int, _ height: Int) {
-        guard let grid = controller?.configuredGrid() else { return }
-        note("geometry \(width)×\(height)")
+    private func handleGeometryChanged(_ grid: TileGrid) {
+        note("geometry \(grid.width)×\(grid.height)")
         if canvasWindow == nil {
             if let action = singleWindowFlow.receivedGeometryChanged(canvasOpen: false) {
                 applySingleWindowActions([action])
@@ -1034,7 +1074,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         windowPicker = nil
         singleWindowFlow.connectionLost()
         canvasNotice = nil
-        teardownCanvasWindow()
+        teardownCanvasWindow(showConnect: wasInSession)
         failed.stop()
         controller = nil
         for e in extensions { e.sessionDidEnd() }
@@ -1221,8 +1261,11 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     /// Drop the presentation window and everything scoped to it (otherwise
     /// the title timer and occlusion observer would pile up across
-    /// reconnects and keep polling the old session).
-    private func teardownCanvasWindow() {
+    /// reconnects and keep polling the old session). The window itself is
+    /// kept, cleared and ordered out, for the next session
+    /// (`CanvasWindowReuse`), unless it is in full screen: then it closes.
+    /// `showConnect`: the connect window takes its place, shown first.
+    private func teardownCanvasWindow(showConnect: Bool = false) {
         saveWindowSizeOnTeardown()
         activeWindowMode = nil
         windowSizeEditedByUser = false
@@ -1238,11 +1281,77 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             NotificationCenter.default.removeObserver(occlusionObserver)
             self.occlusionObserver = nil
         }
-        (canvasWindow?.contentView as? CanvasView)?.stopPresenting()
-        canvasWindow?.delegate = nil
-        canvasWindow?.orderOut(nil)
-        canvasWindow = nil
         displaysMenu.attach(to: nil)
+        guard let window = canvasWindow else {
+            if showConnect { showConnectWindowInstantly() }
+            return
+        }
+        let steps = CanvasWindowReuse.teardownSteps(fullScreen: window.styleMask.contains(.fullScreen),
+                                                    inTransition: inFullScreenTransition,
+                                                    alreadyClosing: canvasWindowClosing, showConnect: showConnect)
+        let canvas = window.contentView as? CanvasView
+        // No delegate calls from here on (a close below ends nothing twice).
+        window.delegate = nil
+        for step in steps {
+            switch step {
+            case .stopPresenting:
+                canvas?.stopPresenting()
+            case .clearPicture:
+                canvas?.clearForReuse()
+            case .showConnectWindow:
+                showConnectWindowInstantly()
+            case .orderOut:
+                // At once: no fade showing the cleared window on its way out.
+                let behavior = window.animationBehavior
+                window.animationBehavior = .none
+                window.orderOut(nil)
+                window.animationBehavior = behavior
+                // Hidden, and no transform animation under way: the canvas view (and the ended session it holds)
+                // goes now, not at the next connect.
+                window.contentView = nil
+            case .close:
+                window.close()
+            }
+        }
+        canvasWindow = nil
+        spareCanvasWindow = CanvasWindowReuse.keepsWindow(steps) ? window : nil
+        // Per window: the next one starts windowed, with no limits saved from this one's full screen.
+        inFullScreenTransition = false
+        windowedLimits = nil
+    }
+
+    /// The session window, made ahead of the first connect.
+    private func prewarmCanvasWindow() {
+        guard canvasWindow == nil, spareCanvasWindow == nil else { return }
+        spareCanvasWindow = Self.makeCanvasWindow()
+    }
+
+    /// A new session window, deferred: the window server's side of it waits until it is first shown.
+    private static func makeCanvasWindow() -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 600),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false // ARC owns it; avoid AppKit double-release on close
+        return window
+    }
+
+    /// The session window for a new session, `size` in content points: the
+    /// kept one if there is one, else a new one. Either way it starts as a
+    /// fresh window would (`CanvasWindowReuse.Limits.fresh`), with nothing of
+    /// the last session's aspect lock, limits or titles.
+    private func takeCanvasWindow(contentSize size: NSSize) -> NSWindow {
+        let window = spareCanvasWindow ?? Self.makeCanvasWindow()
+        spareCanvasWindow = nil
+        let fresh = CanvasWindowReuse.Limits.fresh
+        window.resizeIncrements = fresh.resizeIncrements // clears an aspect lock
+        window.contentResizeIncrements = fresh.resizeIncrements
+        window.contentMinSize = fresh.contentMinSize
+        window.contentMaxSize = fresh.contentMaxSize
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        window.title = ""
+        window.subtitle = ""
+        window.setContentSize(size)
+        return window
     }
 
     // MARK: - Agents (Settings › Agents)
@@ -1344,7 +1453,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             case let .requestWindowList(closeTemporaryCanvas):
                 stopPictureWait()
                 if closeTemporaryCanvas {
-                    teardownCanvasWindow()
+                    teardownCanvasWindow(showConnect: true)
                     controller?.windowVisibilityChanged(visible: true)
                     showConnectWindow()
                 }
@@ -1354,7 +1463,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             case let .presentFullDisplay(closeExistingCanvas):
                 if closeExistingCanvas {
                     stopPictureWait()
-                    teardownCanvasWindow()
+                    teardownCanvasWindow(showConnect: true)
                     controller?.windowVisibilityChanged(visible: true)
                     showConnectWindow()
                 }
@@ -1477,10 +1586,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         SessionLog.shared.write("presenting",
                                 "canvas=\(grid.width)x\(grid.height) single_window=\(sharedWindow ? 1 : 0)"
                                     + " window=\(Int(size.width))x\(Int(size.height)) remembered=\(remembered != nil ? 1 : 0)")
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                              backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false // ARC owns it; avoid AppKit double-release on close
+        let window = takeCanvasWindow(contentSize: size)
         if sharedWindow {
             // Present the remote window as a native-feeling local window: its
             // own title, and the traffic-light buttons drive the host window
@@ -1498,7 +1604,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             // Full screen takes over the whole screen (aspect-fit on black;
             // edge to edge with Virtual Display). Pushing the pointer to the
             // very top reveals the menu bar and window controls as usual.
-            window.collectionBehavior.insert(.fullScreenPrimary)
+            // (`takeCanvasWindow` makes every session window full-screen capable.)
             window.delegate = self
         }
         if sharedWindow {
@@ -1531,8 +1637,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         windowSizeEditedByUser = false
         openedCanvasSize = size
         isProgrammaticResize = true
-        window.contentView = canvas
+        window.contentView = canvas // the window is ordered out: no transform animation to upset
         canvas.showNotice(canvasNotice)
+        canvas.showStatus(sessionStatus)
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(canvas) // keyboard/mouse capture
         window.acceptsMouseMovedEvents = true
@@ -1570,9 +1677,12 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         // on full-display sessions. The title stays the host's (or the shared
         // window's) name.
         shownGrid = grid
-        titleTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        // Common modes: the subtitle keeps up while a menu is open.
+        let titleTimer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshSubtitle(grid: self?.shownGrid ?? grid, sharedWindow: sharedWindow) }
         }
+        RunLoop.main.add(titleTimer, forMode: .common)
+        self.titleTimer = titleTimer
     }
 
     /// The picture's size, and the host display's beside it where they differ (HOST_DISPLAY: Scale
@@ -1887,20 +1997,46 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         return NSSize(width: (vis.width - 20).rounded(.down), height: (vis.height - chromeH - 20).rounded(.down))
     }
 
-    /// Closing the session window ends the session and returns to the
-    /// connect window (whose own close quits the app).
+    /// The session window closed on its own (its close button in full
+    /// screen, `windowShouldClose`): the session ends and the connect window
+    /// returns (whose own close quits the app).
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window == canvasWindow else { return }
-        disconnect()
+        canvasWindowClosing = true
+        endSessionForClosedCanvas()
+        canvasWindowClosing = false
     }
 
-    /// Red → tell the host to stop single-window capture (revert to display),
-    /// then let the window close (which ends the session).
+    /// Red → end the session and return to the connect window; a shared
+    /// window's session first tells the host to stop single-window capture
+    /// (revert to display). Windowed, the session window doesn't close: it
+    /// is ordered out, kept for the next session (`CanvasWindowReuse`), after
+    /// the connect window is shown, so the app never finds itself without a
+    /// window. In full screen (or its transition) it closes as usual.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if sender == canvasWindow, selectedWindowID != 0 {
-            controller?.windowControl(action: WindowAction.endSession)
+        switch CanvasWindowReuse.closeAction(isCanvas: sender == canvasWindow,
+                                             fullScreen: sender.styleMask.contains(.fullScreen),
+                                             inTransition: inFullScreenTransition,
+                                             sharedWindowID: selectedWindowID) {
+        case .close:
+            return true
+        case let .closeAndEndSession(endHostWindow):
+            if endHostWindow { controller?.windowControl(action: WindowAction.endSession) }
+            return true // `windowWillClose` ends the session
+        case let .keepForNextSession(endHostWindow):
+            if endHostWindow { controller?.windowControl(action: WindowAction.endSession) }
+            endSessionForClosedCanvas()
+            return false
         }
-        return true
+    }
+
+    /// The person closed the session window: the session ends.
+    private func endSessionForClosedCanvas() {
+        if controller != nil {
+            disconnect()
+        } else {
+            teardownCanvasWindow(showConnect: true)
+        }
     }
 
     /// Resize-drag ended → commit the host window to the new size (points).
@@ -1927,6 +2063,11 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
 extension ViewerAppDelegate: ViewerAppControls {
     var nearbyHosts: [NearbyHost] { model.nearby.hosts }
+
+    func showSessionStatus(_ text: String?) {
+        sessionStatus = text
+        (canvasWindow?.contentView as? CanvasView)?.showStatus(text)
+    }
 
     func connect(host: String, port: UInt16, fingerprint: String, name: String) {
         guard controller == nil, model.phase == .idle else { return }

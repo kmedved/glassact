@@ -105,8 +105,11 @@ public final class ViewerController: @unchecked Sendable {
     // Session-log telemetry, main thread only.
     private let sessionTarget: String
     private let cursorMode: String
-    private var telemetryTimer: Timer?
-    private var stallProbe: Timer?
+    /// Main-queue timer sources, not run-loop `Timer`s: they fire in every
+    /// run-loop mode (a menu's tracking, a modal panel), so an open menu is
+    /// neither a stall nor a gap in the telemetry, and they cancel safely.
+    private var telemetryTimer: (any DispatchSourceTimer)?
+    private var stallProbe: (any DispatchSourceTimer)?
     private var telemetryLastUS: UInt64 = 0
     private var telemetryLastStallFire: UInt64 = 0
     private var telemetryStallMaxUS: UInt64 = 0
@@ -241,7 +244,8 @@ public final class ViewerController: @unchecked Sendable {
         guard let pasteboard else { return }
         clipboardChangeCount = pasteboard.changeCount
         clipboardTimer?.invalidate()
-        clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+        // Common modes: a copy made while a menu is open still reaches the host.
+        let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
             guard let self, let pasteboard = self.pasteboard else { return }
             guard pasteboard.changeCount != self.clipboardChangeCount else { return }
             self.clipboardChangeCount = pasteboard.changeCount
@@ -252,6 +256,8 @@ public final class ViewerController: @unchecked Sendable {
             self.lastClipboardHash = hash
             send(1, bytes)
         }
+        RunLoop.main.add(timer, forMode: .common)
+        clipboardTimer = timer
     }
 
     private func applyInboundClipboard(_ format: UInt8, _ data: [UInt8]) {
@@ -347,9 +353,11 @@ public final class ViewerController: @unchecked Sendable {
     /// Main thread: what the session window's presenter got (`first_picture`'s `surfaces=`).
     private var presenterSurfaces = "-"
 
-    /// Main thread (`RuntimeToggle.fastColdConnect`): make `SurfacePresenter`'s flip pair for
+    /// Any thread (`RuntimeToggle.fastColdConnect`): make `SurfacePresenter`'s flip pair for
     /// `grid` off main, in the handshake's shadow, replacing a pair made (or being made) for
-    /// another grid. Nothing waits on it: a window that comes first makes its own.
+    /// another grid. Nothing waits on it: a window that comes first makes its own. Started on
+    /// `queue` the moment the engine configures a grid (`ViewerSession.onGridConfigured`), the
+    /// first and each in-session one, so the new grid's pair is under way before main hears of it.
     public func prepareSurfaces(for grid: TileGrid) {
         guard let generation = preparedSurfaces.withLock({ $0.begin(grid: grid) }) else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -541,12 +549,31 @@ public final class ViewerController: @unchecked Sendable {
     }
 
     /// In-session geometry change (re-HELLO on the live connection): the canvas
-    /// was reconfigured to new dims without a reconnect. Fired on the main
+    /// was reconfigured to `grid` without a reconnect. Fired on the main
     /// thread; the app opens or rebuilds the present surfaces to the new grid.
-    public var onGeometryChanged: ((_ width: Int, _ height: Int) -> Void)?
+    public var onGeometryChanged: ((_ grid: TileGrid) -> Void)?
     /// Main thread: the HELLO configured the canvas (once a connection), with
     /// its grid — what an app polled `configuredGrid` for.
     public var onConfigured: ((TileGrid) -> Void)?
+    /// Main thread: the canvas grid the app was last handed (`onConfigured`,
+    /// `onGeometryChanged`), set once its handler has run: the grid the app
+    /// maps input with. Nil before the first.
+    public private(set) var announcedGrid: TileGrid?
+    /// Main thread: the app maps input with the engine's grid. False from an
+    /// in-session reconfigure on the apply queue (whose HELLO_OK lets the host
+    /// admit input at the new size) until its hop here: input the app maps
+    /// meanwhile is in the old grid's pixels.
+    public var inputGridIsCurrent: Bool {
+        Self.inputGridIsCurrent(announced: announcedGrid, configured: configuredGrid())
+    }
+
+    /// `inputGridIsCurrent` for an app told of `announced` while the engine has `configured`: nothing told yet
+    /// (no canvas maps input), or the same grid.
+    public static func inputGridIsCurrent(announced: TileGrid?, configured: TileGrid?) -> Bool {
+        guard let announced else { return true }
+        return announced == configured
+    }
+
     /// Main thread: real content reached the canvas grid it carries (first
     /// after configuring, and again after each in-session reconfigure) —
     /// what an app polled `hasPicture` for. A wait that begins later checks
@@ -706,12 +733,20 @@ public final class ViewerController: @unchecked Sendable {
         }
         session.onHostEndedSession = { [weak self] reason in self?.onHostEndedSession?(reason) }
         session.onIncompatibleHost = { [weak self] version in self?.onIncompatibleHost?(version) }
-        session.onGeometryChanged = { [weak self] w, h in self?.onGeometryChanged?(w, h) }
-        session.onConfigured = { [weak self] grid in
-            // Wave 8.3: the grid is known now; the first picture is still a round trip and a
-            // keyframe away, so its surfaces are made meanwhile (kept if the guess was right).
+        session.onGeometryChanged = { [weak self] grid in
+            self?.onGeometryChanged?(grid)
+            self?.announcedGrid = grid
+        }
+        // Wave 8.3: the grid is known now; the first picture is still a round trip and a
+        // keyframe away, so its surfaces are made meanwhile (kept if the guess was right). On
+        // `queue`, before the main-thread callbacks: an in-session reconfigure's pair is then
+        // under way while the hop to main (and the canvas's rebuild there) is still to come.
+        session.onGridConfigured = { [weak self] grid in
             if RuntimeToggle.fastColdConnect.isOn { self?.prepareSurfaces(for: grid) }
+        }
+        session.onConfigured = { [weak self] grid in
             self?.onConfigured?(grid)
+            self?.announcedGrid = grid
         }
         session.onPictureReady = { [weak self] grid in self?.onPictureReady?(grid) }
         session.onConnectionFailed = { [weak self] in self?.onConnectionFailed?() }
@@ -745,10 +780,15 @@ public final class ViewerController: @unchecked Sendable {
     /// quitting Viewer's goodbye reach the host.
     public func waitUntilClosed(timeout: Double) { session.waitUntilClosed(timeout: timeout) }
 
-    /// Main thread: the configured canvas grid, synchronously — waits for
-    /// the apply queue, so only for one-off events (a geometry change), never
-    /// for polling (use the async form).
+    /// The configured canvas grid (any thread; a snapshot, never a wait on
+    /// the apply queue).
     public func configuredGrid() -> TileGrid? { session.configuredGrid() }
+
+    /// Real content has reached the current canvas grid (any thread; a snapshot).
+    public var hasPictureNow: Bool { session.hasPictureNow }
+
+    /// The host's caps from its last HELLO (any thread; a snapshot).
+    public var hostCaps: UInt32 { session.hostCaps }
 
     /// Main-thread poll: non-nil once the HELLO has configured the canvas.
     public func configuredGrid(_ done: @escaping @MainActor (TileGrid?) -> Void) { session.configuredGrid(done) }
@@ -933,11 +973,23 @@ public final class ViewerController: @unchecked Sendable {
         }
     }
 
+    /// A repeating timer on the main queue (`DispatchSource`): it fires in
+    /// every run-loop mode, unlike a `Timer` scheduled in the default mode,
+    /// which an open menu holds back (a 2 s "stall" that was a menu).
+    public static func mainQueueTimer(every interval: DispatchTimeInterval,
+                                      _ handler: @escaping @Sendable () -> Void) -> any DispatchSourceTimer {
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + interval, repeating: interval)
+        timer.setEventHandler(handler: handler)
+        timer.resume()
+        return timer
+    }
+
     private func startTelemetry() {
         telemetryLastStallFire = SurfacePresenter.uptimeUS()
-        // Stall probe: a 20 ms main-runloop timer can't fire while main is
+        // Stall probe: a 20 ms main-queue timer can't fire while main is
         // blocked, so its lateness is main-thread unresponsiveness.
-        stallProbe = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { [weak self] _ in
+        stallProbe = Self.mainQueueTimer(every: .milliseconds(20)) { [weak self] in
             guard let self else { return }
             let now = SurfacePresenter.uptimeUS()
             let late = now > self.telemetryLastStallFire + 20_000 ? now - self.telemetryLastStallFire - 20_000 : 0
@@ -946,7 +998,7 @@ public final class ViewerController: @unchecked Sendable {
             if late > 50_000 { self.telemetryStalls50 += 1 }
             if late > 250_000 { self.telemetryStalls250 += 1 }
         }
-        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+        telemetryTimer = Self.mainQueueTimer(every: .seconds(5)) { [weak self] in
             self?.writeTelemetryLine()
         }
         telemetryLastUS = SurfacePresenter.uptimeUS()
@@ -955,17 +1007,23 @@ public final class ViewerController: @unchecked Sendable {
     private func stopTelemetry(reason: String) {
         guard telemetryTimer != nil else { return }
         writeTelemetryLine()
-        stallProbe?.invalidate(); stallProbe = nil
-        telemetryTimer?.invalidate(); telemetryTimer = nil
+        stallProbe?.cancel(); stallProbe = nil
+        telemetryTimer?.cancel(); telemetryTimer = nil
         g2gLock.lock()
         let all = g2gSamplesUS
         g2gLock.unlock()
-        let s = queue.sync { engine.stats } // once, at session end
-        SessionLog.shared.write("session_end", "reason=\(reason)"
-            + " rx_bytes=\(s.bytesIn) dgrams=\(s.datagramsReceived) records_applied=\(s.recordsApplied)"
-            + " video_frames=\(s.videoFramesApplied) keyframes=\(s.keyframesApplied)"
-            + " malformed=\(s.malformedDatagrams) records_nacked=\(s.recordsRejectedNacked)"
-            + " " + (LatencySummary(all)?.fields("g2g_session") ?? "g2g_session_n=0"))
+        let g2g = LatencySummary(all)?.fields("g2g_session") ?? "g2g_session_n=0"
+        // The engine's totals, read on its queue: main never waits on apply
+        // work. Ahead of the stop's own blocks on that queue, so a quitting
+        // Viewer's `waitUntilClosed` covers this line too.
+        queue.async { [engine] in
+            let s = engine.stats
+            SessionLog.shared.write("session_end", "reason=\(reason)"
+                + " rx_bytes=\(s.bytesIn) dgrams=\(s.datagramsReceived) records_applied=\(s.recordsApplied)"
+                + " video_frames=\(s.videoFramesApplied) keyframes=\(s.keyframesApplied)"
+                + " malformed=\(s.malformedDatagrams) records_nacked=\(s.recordsRejectedNacked)"
+                + " " + g2g)
+        }
     }
 
     /// Main thread, every 5 s: engine deltas (snapshotted on the apply

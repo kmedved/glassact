@@ -177,6 +177,81 @@ final class CanvasView: NSView {
         noticeLabel?.stringValue = notice.text
     }
 
+    /// A short status over the top of the picture, e.g. a fork's input pause
+    /// ("Connection paused"); nil hides it. Inside the session window, not a
+    /// window of its own: it moves, resizes and goes full screen with the
+    /// picture, and never takes a click or the keyboard.
+    private var statusView: NoticeOverlayView?
+    private var statusLabel: NSTextField?
+    func showStatus(_ text: String?) {
+        guard let text else {
+            statusView?.removeFromSuperview()
+            statusView = nil
+            statusLabel = nil
+            return
+        }
+        if statusView == nil {
+            let pill = NoticeOverlayView()
+            pill.material = .hudWindow
+            pill.blendingMode = .withinWindow
+            pill.state = .active
+            pill.wantsLayer = true
+            pill.layer?.cornerRadius = 15
+            pill.layer?.borderWidth = 1
+            pill.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.6).cgColor
+            pill.translatesAutoresizingMaskIntoConstraints = false
+            let label = NSTextField(labelWithString: "")
+            label.font = .systemFont(ofSize: NSFont.systemFontSize(for: .regular), weight: .medium)
+            label.lineBreakMode = .byTruncatingTail
+            var views: [NSView] = [label]
+            if let symbol = NSImage(systemSymbolName: "pause.circle.fill", accessibilityDescription: nil) {
+                let icon = NSImageView(image: symbol)
+                icon.contentTintColor = .systemOrange
+                icon.symbolConfiguration = .init(pointSize: 13, weight: .medium)
+                views.insert(icon, at: 0)
+            }
+            let stack = NSStackView(views: views)
+            stack.orientation = .horizontal
+            stack.alignment = .centerY
+            stack.spacing = 6
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            pill.addSubview(stack)
+            addSubview(pill)
+            NSLayoutConstraint.activate([
+                stack.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 14),
+                stack.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -14),
+                stack.topAnchor.constraint(equalTo: pill.topAnchor, constant: 7),
+                stack.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -7),
+                pill.centerXAnchor.constraint(equalTo: centerXAnchor),
+                pill.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+                pill.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -32),
+            ])
+            statusView = pill
+            statusLabel = label
+        }
+        statusLabel?.stringValue = text
+    }
+
+    /// The session is over and this view's window is kept for the next one
+    /// (`CanvasWindowReuse`): stop presenting, then leave nothing of this
+    /// session on screen — no picture, pointer, notice or status — so the
+    /// window never shows a stale frame when it is ordered in again. A blit
+    /// still running lands nowhere.
+    func clearForReuse() {
+        stopPresenting()
+        presenterGeneration += 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contentLayer.contents = nil
+        cursorLayer.contents = nil
+        cursorLayer.isHidden = true
+        CATransaction.commit()
+        localCursor = nil
+        showNotice(nil)
+        showStatus(nil)
+        controller.onCursorUpdate = nil
+    }
+
     /// In-session resize (§4.10): adopt a new canvas grid IN PLACE — fresh flip
     /// surfaces, reset present state — without recreating the view. Swapping a
     /// window's contentView mid-transaction crashes AppKit's window animation

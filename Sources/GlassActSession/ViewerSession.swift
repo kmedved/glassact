@@ -4,6 +4,7 @@ public import Foundation
 import SystemConfiguration
 #endif
 public import GlassActCore
+import GlassActSync
 public import GlassActTransport
 public import Security
 public import GlassActWire
@@ -89,8 +90,14 @@ public final class ViewerSession: @unchecked Sendable {
     /// Main thread: the host runs a different build (its wire version);
     /// redialing can't help until one side updates.
     public var onIncompatibleHost: ((_ hostVersion: UInt8) -> Void)?
-    /// Main: in-session geometry change (the canvas was reconfigured).
-    public var onGeometryChanged: ((_ width: Int, _ height: Int) -> Void)?
+    /// Main: in-session geometry change (the canvas was reconfigured), with
+    /// the grid it was reconfigured to.
+    public var onGeometryChanged: ((_ grid: TileGrid) -> Void)?
+    /// `queue`: the canvas grid was configured (the HELLO that starts the
+    /// session, and each in-session re-HELLO), before `onConfigured` /
+    /// `onGeometryChanged` hop to main: work for the new grid that needs no
+    /// main thread (its present surfaces, say) can start here.
+    public var onGridConfigured: ((TileGrid) -> Void)?
     /// Main: the HELLO configured the canvas (once a connection, just after
     /// `onRunning`), with its grid.
     public var onConfigured: ((TileGrid) -> Void)?
@@ -150,6 +157,36 @@ public final class ViewerSession: @unchecked Sendable {
     private var everReady = false
     /// Signalled when the transport reaches its terminal state.
     private let closed = DispatchSemaphore(value: 0)
+
+    // What the main thread reads of the engine without waiting on `queue`
+    // (§8: no `queue.sync` from main). Each is written on `queue` the moment
+    // the engine's caps, grid or picture change, before that change's
+    // callback hops to main, so a read in `onRunning`, `onConfigured`,
+    // `onGeometryChanged` or `onPictureReady` (or any time after) sees at
+    // least what the callback announced.
+    /// The host's caps from its last HELLO.
+    private let hostCapsSnapshot = Atomic<UInt32>(0)
+    /// The canvas grid and whether real content has reached it.
+    private struct PictureSnapshot {
+        var grid: TileGrid?
+        var hasPicture = false
+    }
+    private let pictureSnapshot = Mutex(PictureSnapshot())
+    /// A screen choice is in flight or queued behind one.
+    private let displaySelectBusy = Atomic<Bool>(false)
+
+    /// `queue`: the engine's caps, grid and picture as they are now.
+    private func publishSnapshot(_ engine: ViewerEngine) {
+        hostCapsSnapshot.store(engine.hostCaps, ordering: .sequentiallyConsistent)
+        let grid = engine.grid, hasPicture = engine.hasCurrentPicture
+        pictureSnapshot.withLock { $0 = PictureSnapshot(grid: grid, hasPicture: hasPicture) }
+    }
+
+    /// `queue`: after any change to the pending screen choices.
+    private func publishDisplaySelectBusy() {
+        displaySelectBusy.store(displaySelectInFlight != nil || displaySelectQueued != nil,
+                                ordering: .sequentiallyConsistent)
+    }
 
     /// `identity`: this viewer's certificate (mutual TLS) — the host admits
     /// only fingerprints its user approved. `fingerprint` pins the host;
@@ -231,23 +268,31 @@ public final class ViewerSession: @unchecked Sendable {
             DispatchQueue.main.async { self?.onDisplayList?(displays) }
         }
         engine.onRunning = { [weak self, weak engine] caps in
-            let grid = engine?.grid
+            guard let self, let engine else { return }
+            // Caps and grid first, on this queue: `onRunning` and `onConfigured`
+            // read them in either order without a race.
+            self.publishSnapshot(engine)
+            let grid = engine.grid
+            if let grid { self.onGridConfigured?(grid) }
             DispatchQueue.main.async {
-                self?.onRunning?(caps)
-                if let grid { self?.onConfigured?(grid) }
+                self.onRunning?(caps)
+                if let grid { self.onConfigured?(grid) }
             }
         }
         engine.onPictureReady = { [weak self, weak engine] in
-            guard let grid = engine?.grid else { return }
-            DispatchQueue.main.async { self?.onPictureReady?(grid) }
+            guard let self, let engine, let grid = engine.grid else { return }
+            self.publishSnapshot(engine)
+            DispatchQueue.main.async { self.onPictureReady?(grid) }
         }
         engine.onDisplaySelected = { [weak self] result in // engine queue = `queue`
             guard let self else { return }
             self.displaySelectInFlight = nil
+            self.publishDisplaySelectBusy()
             DispatchQueue.main.async { self.onDisplaySelected?(result) }
             if let next = self.displaySelectQueued {
                 self.displaySelectQueued = nil
                 self.sendDisplaySelectNow(next.id, next.point)
+                self.publishDisplaySelectBusy()
             }
         }
         engine.onWindowList = { [weak self] windows in
@@ -259,8 +304,12 @@ public final class ViewerSession: @unchecked Sendable {
         engine.onIncompatibleHost = { [weak self] version in
             DispatchQueue.main.async { self?.onIncompatibleHost?(version) }
         }
-        engine.onGeometryChanged = { [weak self] w, h in
-            DispatchQueue.main.async { self?.onGeometryChanged?(w, h) }
+        engine.onGeometryChanged = { [weak self, weak engine] _, _ in
+            // The canvas is reallocated (and its picture gone) before this fires.
+            guard let self, let engine, let grid = engine.grid else { return }
+            self.publishSnapshot(engine)
+            self.onGridConfigured?(grid)
+            DispatchQueue.main.async { self.onGeometryChanged?(grid) }
         }
         // Weak: the engine holds the transport, so strong captures here would
         // form an engine ↔ transport cycle that leaks a whole session (canvas,
@@ -439,6 +488,7 @@ public final class ViewerSession: @unchecked Sendable {
                     self.onStatus("screen choice \(dropped.id) replaced by \(id) while \(waiting.id) is pending")
                 }
                 self.displaySelectQueued = (id, point)
+                self.publishDisplaySelectBusy()
             } else {
                 self.sendDisplaySelectNow(id, point)
             }
@@ -453,6 +503,7 @@ public final class ViewerSession: @unchecked Sendable {
             return
         }
         displaySelectInFlight = (id, point)
+        publishDisplaySelectBusy()
         engine.sendDisplaySelect(displayID: id, placePointer: point != nil, x: point?.x ?? 0, y: point?.y ?? 0)
     }
 
@@ -461,6 +512,7 @@ public final class ViewerSession: @unchecked Sendable {
         let ids = [displaySelectInFlight?.id, displaySelectQueued?.id].compactMap { $0 }
         displaySelectInFlight = nil
         displaySelectQueued = nil
+        publishDisplaySelectBusy()
         guard !ids.isEmpty else { return }
         DispatchQueue.main.async {
             for id in ids {
@@ -469,14 +521,13 @@ public final class ViewerSession: @unchecked Sendable {
         }
     }
 
-    /// True while a screen choice waits for its answer (`queue`-safe from any thread).
+    /// True while a screen choice waits for its answer. Any thread, without
+    /// waiting on `queue`.
     public func displaySelectPending() -> Bool {
-        queue.sync { displaySelectInFlight != nil || displaySelectQueued != nil }
+        displaySelectBusy.load(ordering: .sequentiallyConsistent)
     }
 
-    public func hostSupportsDisplayList() -> Bool {
-        queue.sync { engine.hostCaps & WireCaps.displayList != 0 }
-    }
+    public func hostSupportsDisplayList() -> Bool { hostCaps & WireCaps.displayList != 0 }
 
     /// Share one window (0 = back to the whole display).
     public func selectWindow(_ id: UInt32) {
@@ -492,39 +543,38 @@ public final class ViewerSession: @unchecked Sendable {
         }
     }
 
-    // MARK: - Reads
+    // MARK: - Reads (any thread; snapshots, never a wait on `queue`)
 
-    public func hostSupportsVirtualDisplay() -> Bool {
-        queue.sync { engine.hostCaps & WireCaps.virtualDisplay != 0 }
-    }
+    /// The host's caps from its last HELLO (0 before the session runs).
+    public var hostCaps: UInt32 { hostCapsSnapshot.load(ordering: .sequentiallyConsistent) }
 
-    public func hostSupportsWindowList() -> Bool {
-        queue.sync { engine.hostCaps & WireCaps.windowList != 0 }
-    }
+    public func hostSupportsVirtualDisplay() -> Bool { hostCaps & WireCaps.virtualDisplay != 0 }
 
-    /// The configured canvas grid, synchronously — waits for the apply
-    /// queue, so only for one-off events, never for polling.
+    public func hostSupportsWindowList() -> Bool { hostCaps & WireCaps.windowList != 0 }
+
+    /// The configured canvas grid (nil until the HELLO configures it).
     public func configuredGrid() -> TileGrid? {
-        queue.sync { engine.grid }
+        pictureSnapshot.withLock { $0.grid }
+    }
+
+    /// True once real content (a tile, keyframe or video frame) has reached
+    /// the current canvas grid, so a window shown now isn't black or a stale
+    /// placeholder from before an in-session reconfigure.
+    public var hasPictureNow: Bool {
+        pictureSnapshot.withLock { $0.hasPicture }
     }
 
     /// Main-thread poll: non-nil once the HELLO has configured the canvas.
-    /// Read on the apply queue, delivered on main.
+    /// Delivered on main.
     public func configuredGrid(_ done: @escaping @MainActor (TileGrid?) -> Void) {
-        queue.async { [engine] in
-            let grid = engine.grid
-            DispatchQueue.main.async { MainActor.assumeIsolated { done(grid) } }
-        }
+        let grid = configuredGrid()
+        DispatchQueue.main.async { MainActor.assumeIsolated { done(grid) } }
     }
 
-    /// Main-thread poll: true once real content (a tile, keyframe or video
-    /// frame) has reached the current canvas grid, so a window shown now isn't
-    /// black or a stale placeholder from before an in-session reconfigure.
+    /// Main-thread poll: `hasPictureNow`, delivered on main.
     public func hasPicture(_ done: @escaping @MainActor (Bool) -> Void) {
-        queue.async { [engine] in
-            let ready = engine.hasCurrentPicture
-            DispatchQueue.main.async { MainActor.assumeIsolated { done(ready) } }
-        }
+        let ready = hasPictureNow
+        DispatchQueue.main.async { MainActor.assumeIsolated { done(ready) } }
     }
 }
 
