@@ -2,7 +2,10 @@
 //! holds, what it lets through, when it wakes the connection, and that it never drops a datagram.
 
 use crate::conn::{Connection, StreamPriority};
-use crate::recovery::{Controller, PACE_MIN_BURST, SentPacket};
+use crate::recovery::{
+    Controller, PACE_BURST_US, PACE_MAX_BURST, PACE_MIN_BURST, PACE_THIN_FULL_RATE, PACE_THIN_RATE, Pacer, SentPacket,
+    thin_link_min_burst,
+};
 use crate::sim::test_keys;
 
 /// A window and a pacing rate that stay put (and, for the burst ceiling's tests, startup or not).
@@ -10,6 +13,9 @@ struct Fixed {
     cwnd: u64,
     rate: u64,
     startup: bool,
+    /// What the connection's pacing floor (half of it a smoothed RTT) reads: the window, or less
+    /// so a thin rate isn't lifted by a window sized to hold a whole write without ACKs.
+    pace_window: u64,
 }
 
 impl Controller for Fixed {
@@ -23,6 +29,9 @@ impl Controller for Fixed {
     }
     fn in_startup(&self) -> bool {
         self.startup
+    }
+    fn pacing_window(&self) -> u64 {
+        self.pace_window
     }
 }
 
@@ -39,6 +48,7 @@ fn pair(cwnd: u64, rate: u64) -> (Connection<Fixed>, Connection<Fixed>) {
                 cwnd,
                 rate,
                 startup: false,
+                pace_window: cwnd,
             },
         ),
         Connection::with_controller(
@@ -48,6 +58,7 @@ fn pair(cwnd: u64, rate: u64) -> (Connection<Fixed>, Connection<Fixed>) {
                 cwnd,
                 rate,
                 startup: false,
+                pace_window: cwnd,
             },
         ),
     )
@@ -456,6 +467,27 @@ fn normal_streams_in_open_order_or_taking_turns() {
 /// The largest send between two pacing wakes after the first, and the rate, for a 600 KB write at
 /// `rate` with `max_burst` (0: none) and the controller `startup` or not.
 fn burst_run(rate: u64, max_burst: u64, startup: bool) -> (usize, u64, bool) {
+    let r = pace_run(rate, max_burst, startup, false);
+    (r.largest, r.rate, r.capped)
+}
+
+/// A 600 KB write through the pacer, driven at each wake the connection asks for.
+struct PaceRun {
+    /// What left at once.
+    first: usize,
+    /// The largest send between two pacing wakes after the first.
+    largest: usize,
+    /// Bytes/s after the first burst.
+    rate: u64,
+    capped: bool,
+    /// The pacer's burst at the end.
+    burst: u64,
+    /// Every wake: (µs, bytes sent).
+    wakes: Vec<(u64, usize)>,
+}
+
+/// `burst_run` with the thin-link burst `thin` on or off (`Some`), or never set (`None`).
+fn pace_run(rate: u64, max_burst: u64, startup: bool, thin: impl Into<Option<bool>>) -> PaceRun {
     let (hk, _) = test_keys(b"pacing").unwrap();
     let mut host = Connection::with_controller(
         hk,
@@ -464,13 +496,20 @@ fn burst_run(rate: u64, max_burst: u64, startup: bool) -> (usize, u64, bool) {
             cwnd: 4 << 20,
             rate,
             startup,
+            // As the window (a floor of 6.3 MB/s at the initial RTT) at 4 MB/s and up, where the
+            // Wave 7.1 runs measured it; under that, none, so the rate is the one asked for.
+            pace_window: if rate >= 4_000_000 { 4 << 20 } else { 0 },
         },
     );
     host.pacer.set_max_burst(max_burst);
+    if let Some(on) = thin.into() {
+        host.pacer.set_thin_link_burst(on);
+    }
     let video = host.open_stream(true, StreamPriority::Normal).unwrap();
     host.stream_write(video, &vec![0x56; 600_000]);
     let (_, first) = drain(&mut host, 0);
     let (mut now, mut sent, mut largest) = (0u64, first, 0usize);
+    let mut wakes = Vec::new();
     while host.stream_unsent(video) > 0 {
         let t = host.timeout().expect("paced data must arm the timer");
         assert!(t > now, "a wake at {t} µs, not after {now} µs");
@@ -479,8 +518,16 @@ fn burst_run(rate: u64, max_burst: u64, startup: bool) -> (usize, u64, bool) {
         let (_, bytes) = drain(&mut host, now);
         largest = largest.max(bytes);
         sent += bytes;
+        wakes.push((now, bytes));
     }
-    (largest, (sent - first) as u64 * 1_000_000 / now, host.pacer.capped())
+    PaceRun {
+        first,
+        largest,
+        rate: (sent - first) as u64 * 1_000_000 / now,
+        capped: host.pacer.capped(),
+        burst: host.pacer.burst(),
+        wakes,
+    }
 }
 
 /// Wave 7.1: at 10 MB/s the bucket holds 40 KB, and each wake sends half of it (~20 KB). With a
@@ -503,4 +550,197 @@ fn a_burst_ceiling_waits_out_startup() {
     let (open, _, _) = burst_run(10_000_000, 0, true);
     let (startup, _, _) = burst_run(10_000_000, 16 * 1024, true);
     assert_eq!(startup, open, "startup: {startup} B a wake vs {open} B");
+}
+
+/// Bytes/s for `mbit` Mbit/s × 10 (so 0.5 Mbit/s is `mbps10(5)`).
+const fn mbps10(mbit10: u64) -> u64 {
+    mbit10 * 100_000 / 8
+}
+
+/// Wave 10A, the thin-link burst's rule (`thin_link_min_burst`) at the rates the design names, with
+/// 1452- and 1232-byte packets: 16 KB from 11 Mbit/s, 6 ms of the rate at 8 Mbit/s and under, linear
+/// in bytes between, never under 2 packets.
+#[test]
+fn the_thin_link_burst_follows_the_rate_between_two_packets_and_16_kb() {
+    let cases: [(u64, u64, u64); 9] = [
+        // (Mbit/s × 10, 1452-byte packets, 1232-byte packets)
+        (5, 2 * 1452, 2 * 1232),  // 0.5: 375 B of rate, the 2-packet floor (46 / 39 ms)
+        (10, 2 * 1452, 2 * 1232), // 1: 750 B, the floor
+        (30, 2 * 1452, 2 * 1232), // 3: 2 250 B, the floor (7.7 / 6.6 ms)
+        (50, 3_750, 3_750),       // 5: 6 ms
+        (80, 6_000, 6_000),       // 8: 6 ms, the lower knee
+        (100, 12_922, 12_922),    // 10: on the ramp (10.3 ms)
+        (110, PACE_MIN_BURST, PACE_MIN_BURST), // 11: the upper knee, 16 KB (11.9 ms)
+        (120, PACE_MIN_BURST, PACE_MIN_BURST),
+        (200, PACE_MIN_BURST, PACE_MIN_BURST),
+    ];
+    for (mbit10, big, small) in cases {
+        let rate = mbps10(mbit10);
+        assert_eq!(
+            thin_link_min_burst(rate, 1452),
+            big,
+            "{} Mbit/s, 1452 B",
+            mbit10 as f64 / 10.0
+        );
+        assert_eq!(
+            thin_link_min_burst(rate, 1232),
+            small,
+            "{} Mbit/s, 1232 B",
+            mbit10 as f64 / 10.0
+        );
+    }
+    assert_eq!(mbps10(80), PACE_THIN_RATE);
+    assert_eq!(mbps10(110), PACE_THIN_FULL_RATE);
+    // Never over 16 KB, even for jumbo packets: it only lowers the floor.
+    assert_eq!(thin_link_min_burst(mbps10(30), 9_000), PACE_MIN_BURST);
+}
+
+/// The thin-link burst on a connection: 16 KB at 12 Mbit/s and up, exactly as off (same wakes,
+/// same bytes); at 3 Mbit/s 2 of its 1452-byte packets, 7.7 ms of the rate, at most that a wake, at
+/// the same rate; at 0.5 Mbit/s the 2-packet floor.
+#[test]
+fn the_thin_link_burst_shrinks_only_on_a_thin_path() {
+    for mbit10 in [120, 150, 200, 400] {
+        let rate = mbps10(mbit10);
+        let (on, off) = (
+            pace_run(rate, 16 * 1024, false, true),
+            pace_run(rate, 16 * 1024, false, false),
+        );
+        assert_eq!(on.burst, PACE_MIN_BURST, "{} Mbit/s", mbit10 / 10);
+        assert_eq!((on.first, &on.wakes), (off.first, &off.wakes), "{} Mbit/s", mbit10 / 10);
+    }
+
+    let rate = mbps10(30);
+    let (on, off) = (
+        pace_run(rate, 16 * 1024, false, true),
+        pace_run(rate, 16 * 1024, false, false),
+    );
+    assert_eq!(off.burst, PACE_MIN_BURST);
+    assert_eq!(on.burst, 2 * MTU as u64);
+    let burst_us = on.burst * 1_000_000 / rate;
+    assert!((5_000..=8_000).contains(&burst_us), "3 Mbit/s: a {burst_us} µs burst");
+    // Half a burst is one packet; a packet a little under it leaves a token, so each wake sends
+    // two: the whole burst, 7.7 ms apart (off: 8 KB half-burst steps, 22 ms apart).
+    assert!(on.largest as u64 <= on.burst, "3 Mbit/s: {} B a wake", on.largest);
+    assert!(off.largest >= 6 * 1024, "3 Mbit/s, off: {} B a wake", off.largest);
+    for r in [on.rate, off.rate] {
+        assert!((rate * 95 / 100..=rate * 105 / 100).contains(&r), "{r} B/s at {rate}");
+    }
+
+    let rate = mbps10(5);
+    let on = pace_run(rate, 0, false, true);
+    assert_eq!(on.burst, 2 * MTU as u64, "0.5 Mbit/s: the 2-packet floor");
+    assert!(on.largest as u64 <= on.burst, "0.5 Mbit/s: {} B a wake", on.largest);
+    assert!(
+        (rate * 95 / 100..=rate * 105 / 100).contains(&on.rate),
+        "{} B/s",
+        on.rate
+    );
+}
+
+/// Monotonic and continuous: the burst never falls as the controller's rate rises, and never
+/// jumps (a 1 KB/s step moves it at most 28 B: the ramp's slope), from 0.08 to 40 Mbit/s, with and
+/// without the 16 KB ceiling, with either packet size.
+#[test]
+fn the_thin_link_burst_is_monotonic_and_continuous_in_the_rate() {
+    for (packet, max_burst) in [(1452, 16 * 1024), (1232, 16 * 1024), (1452, 0)] {
+        let mut p = Pacer::default();
+        p.set_thin_link_burst(true);
+        p.set_packet(packet);
+        p.set_max_burst(max_burst);
+        let mut last = 0;
+        for rate in (10_000..=5_000_000).step_by(1_000) {
+            p.update(0, rate);
+            let b = p.burst();
+            assert!(b >= last, "{b} B at {rate} B/s after {last} B");
+            assert!(last == 0 || b - last <= 28, "{last} → {b} B at {rate} B/s: a cliff");
+            assert_eq!(b, b.max(2 * packet), "{rate} B/s: under 2 packets");
+            last = b;
+        }
+    }
+}
+
+/// Startup is untouched: the controller's first rounds burst 16 KB as before (the first flight and
+/// the window's growth), and the thin-link burst applies from the update after it leaves.
+#[test]
+fn the_thin_link_burst_waits_out_startup() {
+    let rate = mbps10(30);
+    let (on, off) = (
+        pace_run(rate, 16 * 1024, true, true),
+        pace_run(rate, 16 * 1024, true, false),
+    );
+    assert_eq!(on.burst, PACE_MIN_BURST);
+    assert_eq!((on.first, &on.wakes), (off.first, &off.wakes));
+    assert!(on.first >= PACE_MIN_BURST as usize - MTU, "first flight {} B", on.first);
+
+    let mut p = Pacer::default();
+    p.set_thin_link_burst(true);
+    p.set_packet(1452);
+    p.set_startup(true);
+    p.update(0, rate);
+    assert_eq!(p.burst(), PACE_MIN_BURST, "in startup");
+    p.set_startup(false);
+    p.update(1, rate);
+    assert_eq!(p.burst(), 2 * 1452, "past startup");
+}
+
+/// Off, the pacer is as before Wave 10A, exactly: never set or set off, a connection's wakes are
+/// the same, and the burst is 4 ms of the rate within 16–256 KB (under any ceiling past startup)
+/// across a sweep of rates, ceilings and startup.
+#[test]
+fn the_thin_link_burst_off_is_as_before() {
+    for mbit10 in [5, 30, 80, 100, 150] {
+        let rate = mbps10(mbit10);
+        for max_burst in [0, 16 * 1024] {
+            let (unset, off) = (
+                pace_run(rate, max_burst, false, None),
+                pace_run(rate, max_burst, false, false),
+            );
+            assert_eq!(
+                (unset.first, unset.burst, &unset.wakes),
+                (off.first, off.burst, &off.wakes)
+            );
+            assert_eq!(off.burst, PACE_MIN_BURST, "{} Mbit/s", mbit10 as f64 / 10.0);
+        }
+    }
+    for (startup, max_burst, max_rate) in [
+        (false, 0, 0),
+        (false, 16 * 1024, 0),
+        (true, 16 * 1024, 0),
+        (false, 0, 300_000),
+    ] {
+        let mut p = Pacer::default();
+        p.set_thin_link_burst(false);
+        p.set_packet(1452);
+        p.set_startup(startup);
+        p.set_max_burst(max_burst);
+        p.set_max_rate(max_rate);
+        for rate in (1_000..=80_000_000).step_by(7_919) {
+            p.update(0, rate);
+            let paced = if max_rate > 0 { rate.min(max_rate) } else { rate };
+            let mut before = (paced * PACE_BURST_US / 1_000_000).clamp(PACE_MIN_BURST, PACE_MAX_BURST);
+            if max_burst > 0 && !startup {
+                before = before.min(max_burst);
+            }
+            assert_eq!(p.burst(), before, "{rate} B/s, startup {startup}, ceiling {max_burst}");
+        }
+    }
+}
+
+/// The burst follows the controller's rate, not the application's ceiling: a fast path paced down
+/// to 3 Mbit/s by the engine keeps 16 KB (it drains in a few ms at the bottleneck), and a thin path
+/// under a higher ceiling shrinks as without one.
+#[test]
+fn the_thin_link_burst_reads_the_controllers_rate_not_the_ceiling() {
+    let mut p = Pacer::default();
+    p.set_thin_link_burst(true);
+    p.set_packet(1452);
+    p.set_max_rate(mbps10(30));
+    p.update(0, mbps10(200));
+    assert!(p.capped());
+    assert_eq!((p.rate(), p.burst()), (mbps10(30), PACE_MIN_BURST));
+    p.set_max_rate(mbps10(200));
+    p.update(1, mbps10(30));
+    assert!(!p.capped());
+    assert_eq!((p.rate(), p.burst()), (mbps10(30), 2 * 1452));
 }

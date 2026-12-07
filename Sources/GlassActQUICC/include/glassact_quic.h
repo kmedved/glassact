@@ -126,6 +126,11 @@ void gq_set_max_pacing_rate(gq_conn_t *conn, uint64_t bytes_per_s);
 /// on a Wi-Fi link whose buffer overflows on larger bursts at the same rate. 0 removes it; clamped to
 /// 16..=256 KB. The pacing rate and the controller's probing are untouched.
 void gq_set_max_pace_burst(gq_conn_t *conn, uint64_t bytes);
+/// The thin-link burst (off by default): once the congestion controller leaves startup, a path
+/// paced under 11 Mbit/s bursts less than 16 KB — linearly down to 6 ms of the controller's rate at
+/// 8 Mbit/s and under, never under 2 packets. 11 Mbit/s and over, and startup, are unchanged; the
+/// pacing rate and `gq_set_max_pace_burst`'s ceiling are untouched. Off: as before, exactly.
+void gq_set_thin_link_pace_burst(gq_conn_t *conn, bool enabled);
 size_t gq_local_cid(const gq_conn_t *conn, uint8_t *out);
 bool gq_peek_dcid(const uint8_t *pkt, size_t pkt_len, size_t local_cid_len,
                   uint8_t *dcid_out, size_t *dcid_len, bool *is_initial);

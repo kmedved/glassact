@@ -821,7 +821,9 @@ final class RustQUICConnection: @unchecked Sendable {
             }
         }
         guard let ptr else { return nil }
-        return RustQUICConnection(raw: ptr, queue: queue, egress: .path(path))
+        let conn = RustQUICConnection(raw: ptr, queue: queue, egress: .path(path))
+        if RuntimeToggle.thinLinkPacerBurst.isOn { conn.useThinLinkPacerBurst() }
+        return conn
     }
 
     /// `presenting`: tests only — a certificate sent in place of `identity`'s,
@@ -870,6 +872,7 @@ final class RustQUICConnection: @unchecked Sendable {
         guard let ptr else { return nil }
         let conn = RustQUICConnection(raw: ptr, queue: queue, egress: egress)
         if RuntimeToggle.wifiTightPacerBurst.isOn { conn.useTightPacerBurst() }
+        if RuntimeToggle.thinLinkPacerBurst.isOn { conn.useThinLinkPacerBurst() }
         return conn
     }
 
@@ -1022,6 +1025,19 @@ final class RustQUICConnection: @unchecked Sendable {
         guard let raw else { return }
         tightPacerBurst = true
         gq_set_max_pace_burst(raw, Self.tightPaceBurstBytes)
+    }
+
+    /// The thin-link burst (A/B `RuntimeToggle.thinLinkPacerBurst`, Wave 10A), either side: past
+    /// startup, a path the controller paces under 11 Mbit/s bursts under 16 KB, down to 6 ms of its
+    /// rate (at least 2 packets) at 8 Mbit/s and under; faster paths, the rate and the tight burst's
+    /// ceiling are as before. `updateTimer` needs nothing new: a late wake sends at most the
+    /// (smaller) burst, the bucket's capacity.
+    private(set) var thinLinkPacerBurst = false
+
+    func useThinLinkPacerBurst() {
+        guard let raw else { return }
+        thinLinkPacerBurst = true
+        gq_set_thin_link_pace_burst(raw, true)
     }
 
     // MARK: - Stream & datagram operations

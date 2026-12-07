@@ -1179,6 +1179,7 @@ impl<C: Controller> Connection<C> {
             cwnd * 1_000_000 * n / d / srtt
         });
         self.pacer.set_startup(self.rec.cc.in_startup());
+        self.pacer.set_packet(self.max_packet as u64);
         self.pacer.update(now, rate.max(floor));
     }
 

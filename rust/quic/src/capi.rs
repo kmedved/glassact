@@ -657,6 +657,17 @@ pub unsafe extern "C" fn gq_set_max_pace_burst(conn: *mut GqConn, bytes: u64) {
     unsafe { &mut (*conn).0 }.pacer.set_max_burst(bytes);
 }
 
+/// The thin-link burst, off by default: once the controller leaves startup, the pacer's smallest
+/// burst follows the controller's rate under 11 Mbit/s (`Pacer::set_thin_link_burst`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_set_thin_link_pace_burst(conn: *mut GqConn, enabled: bool) {
+    if conn.is_null() {
+        return;
+    }
+    // SAFETY: `conn` is valid.
+    unsafe { &mut (*conn).0 }.pacer.set_thin_link_burst(enabled);
+}
+
 /// Turns the stack's pacer on (the default) or off, for A/B measurements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gq_set_pacing(conn: *mut GqConn, enabled: bool) {

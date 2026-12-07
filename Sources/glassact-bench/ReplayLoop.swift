@@ -51,6 +51,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                               hostPowerSave: hostWake.map { (UInt64($0.lo) * 1000, UInt64($0.hi) * 1000) },
                               stackPaces: opts.has("quic-pacer"),
                               stackMaxBurst: opts.int("quic-pace-burst-kb", 0) * 1024,
+                              stackThinLinkBurst: opts.has("quic-pace-burst-adaptive"),
                               stalls: opts.span("stall-ms").map { stall in
                                   let every = opts.span("stall-every-ms") ?? (1500, 6000)
                                   return QUICSenderLink.Stalls(

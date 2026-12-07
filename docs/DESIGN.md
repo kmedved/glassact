@@ -1913,7 +1913,10 @@ Negotiation is additive (§12):
     when each datagram left its ring for the stack (§4.9).
   - Underneath, the stack paces its own 1-RTT packets (`rust/quic` `Pacer`, RFC 9002
     §7.7) at `DeliveryRate`'s bandwidth estimate × 2.89 in startup, × 1.25 after, in
-    bursts of 4 ms of that rate (16–256 KB). Datagrams and the video stream wait for
+    bursts of 4 ms of that rate (16–256 KB; with the opt-in `thinLinkPacerBurst`, past
+    startup a path the controller paces under 11 Mbit/s bursts less, linearly down to
+    6 ms of its rate at 8 Mbit/s and under, at least 2 packets: a 16 KB burst is ~44 ms
+    at a 3 Mbit/s bottleneck). Datagrams and the video stream wait for
     it, and `gq_datagram_room` counts it, so the sender's own queue holds what can't
     leave yet; control borrows up to a burst ahead; ACKs, probes and CONNECTION_CLOSE
     don't wait. Unpaced, a reliable stream left as one window in microseconds, over a

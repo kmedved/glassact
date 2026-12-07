@@ -313,8 +313,22 @@ import Testing
         #expect(viewer.split(separator: " ").count == RuntimeToggle.viewerExperiments.count)
     }
 
+    /// Wave 10A's thin-link pacer burst: a transport toggle each side reads for its own connection,
+    /// named as documented, off by default, in both sides' `experiments` lines.
+    @Test func theThinLinkPacerBurstIsInBothExperimentsLines() {
+        let toggle = RuntimeToggle.thinLinkPacerBurst
+        #expect(toggle.defaultsKey == "glassact.transport.thinLinkPacerBurst")
+        #expect(toggle.environmentVariable == "GLASSACT_THIN_LINK_PACER_BURST")
+        #expect(!toggle.defaultOn)
+        #expect(RuntimeToggle.hostExperiments.contains(toggle) && RuntimeToggle.viewerExperiments.contains(toggle))
+        let field = "glassact.transport.thinLinkPacerBurst=\(toggle.isOn ? "on" : "off")"
+        #expect(RuntimeToggle.logLine(RuntimeToggle.hostExperiments).contains(field))
+        #expect(RuntimeToggle.logLine(RuntimeToggle.viewerExperiments).contains(field))
+    }
+
     /// Wave 9's defaults: the macOS live-proven toggles are on; forward-OWD steering and telemetry
-    /// stay off until sparse/stall/ambient-delay qualification passes; iOS/iPadOS holds
+    /// stay off until sparse/stall/ambient-delay qualification passes, and Wave 10A's thin-link
+    /// pacer burst until it's benched; iOS/iPadOS holds
     /// `fastColdConnect` and `viewerNativeYUVDecode` opt-in until device-tested. Either way the
     /// environment or UserDefaults still turns each one off or on for an A/B.
     @Test func theLiveProvenTogglesAreOnByDefaultAndTheRestOff() {
@@ -325,7 +339,7 @@ import Testing
         let off: [RuntimeToggle] = [.viewerGatewayKeepAwake, .wifiVideoServiceType, .hostLosslessScrollLease,
                                     .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
                                     .hostMotionScaleLadder, .hostThinLinkMotionRelief,
-                                    .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases]
+                                    .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases, .thinLinkPacerBurst]
         #elseif os(macOS)
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec]
@@ -333,7 +347,7 @@ import Testing
                                     .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
                                     .hostMotionScaleLadder, .hostThinLinkMotionRelief,
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases,
-                                    .viewerNativeYUVDecode]
+                                    .viewerNativeYUVDecode, .thinLinkPacerBurst]
         #else
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .hostHotTileFastCodec]
@@ -341,7 +355,7 @@ import Testing
                                     .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
                                     .hostMotionScaleLadder, .hostThinLinkMotionRelief,
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases,
-                                    .fastColdConnect, .viewerNativeYUVDecode]
+                                    .fastColdConnect, .viewerNativeYUVDecode, .thinLinkPacerBurst]
         #endif
         for toggle in on { #expect(toggle.defaultOn, "\(toggle.defaultsKey)") }
         for toggle in off { #expect(!toggle.defaultOn, "\(toggle.defaultsKey)") }

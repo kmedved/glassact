@@ -91,6 +91,16 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let wifiTightPacerBurst = RuntimeToggle(defaultsKey: "glassact.transport.wifiTightPacerBurst",
                                                           environmentVariable: "GLASSACT_WIFI_TIGHT_PACER_BURST",
                                                           defaultOn: true)
+
+    /// Wave 10A: the thin-link pacer burst (`RustQUICConnection.thinLinkPacerBurst`), read by each
+    /// side for its own QUIC connection. Once its controller leaves startup, a connection whose
+    /// controller paces under 11 Mbit/s bursts less than 16 KB: linearly down to 6 ms of that rate at
+    /// 8 Mbit/s and under, never under 2 packets (rust/quic `thin_link_min_burst`). On a 3 Mbit/s
+    /// cellular path that's 2.9 KB (7.7 ms at the bottleneck) where 16 KB held a click or cursor
+    /// packet ~44 ms. 11 Mbit/s and up (Wi-Fi), startup and the pacing rate are unchanged. Off by
+    /// default until benched.
+    public static let thinLinkPacerBurst = RuntimeToggle(defaultsKey: "glassact.transport.thinLinkPacerBurst",
+                                                         environmentVariable: "GLASSACT_THIN_LINK_PACER_BURST")
     /// Wave 8.3 fast cold connect (DESIGN §4.10), read by each side for itself. The Viewer sends its
     /// handshake geometry early (EARLY_GEOMETRY, 0xD1) and prepares its present surfaces during the
     /// handshake; the Host invites that hint, starts capture at the hinted geometry and answers with
@@ -200,14 +210,15 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// The Host's A/B toggles, in the order its session's `experiments` line logs them.
     public static let hostExperiments: [RuntimeToggle] = [
         hostGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, hostHotTileFastCodec, hostLosslessScrollLease,
-        wifiTightPacerBurst, hostForwardOWDQueueControl, hostForwardOWDTelemetry, hostVideoHEVC444, hostLANHeadroomUnlock,
-        hostVideoGenerationSkip, hostFastFocusSettle, fastColdConnect, hostMotionScaleLadder, hostThinLinkMotionRelief,
+        wifiTightPacerBurst, thinLinkPacerBurst, hostForwardOWDQueueControl, hostForwardOWDTelemetry, hostVideoHEVC444,
+        hostLANHeadroomUnlock, hostVideoGenerationSkip, hostFastFocusSettle, fastColdConnect, hostMotionScaleLadder,
+        hostThinLinkMotionRelief,
     ]
 
     /// The Viewer's A/B toggles, in the order its session's `experiments` line logs them.
     public static let viewerExperiments: [RuntimeToggle] = [
-        viewerGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, viewerVideoHEVC444, viewerScrollPhases,
-        viewerNativeYUVDecode, fastColdConnect,
+        viewerGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, thinLinkPacerBurst, viewerVideoHEVC444,
+        viewerScrollPhases, viewerNativeYUVDecode, fastColdConnect,
     ]
 
     /// `key=on|off` for each of `toggles`, space-separated.
