@@ -34,9 +34,47 @@ import Testing
     }
 
     @Test(arguments: ["", "5", "5@", "@3", "x@0", "5@x", "-1@0", "5@-1", "5@8,3@8", "5@8,3@2", "5@0,0@28",
-                      "0.01@0", "5@0,,3@8", "5@0@1", "inf@0", "nan@0"])
+                      "0.01@0", "5@0,,3@8", "5@0@1", "inf@0", "nan@0",
+                      // the seconds rise strictly: equal (also once rounded to the µs), falling, and among zeros
+                      "5@0,3@0", "5@0,3@8,2@8.0000001", "5@0,0@28,0@28,5@31", "5@0,0@29,0@28,5@31", "5@0,0@28,5@27",
+                      // zeros in a row still need a non-zero entry to end them
+                      "5@0,0@28,0@29"])
     func malformedStepsAreRefused(_ text: String) {
         #expect(throws: BenchError.self) { try LinkSteps(text, baseBytesPerSecond: Self.mbit4) }
+    }
+
+    /// The refusal names the two entries out of order.
+    @Test func timesThatDontRiseNameTheirEntries() {
+        do {
+            _ = try LinkSteps("5@0, 3@8,2@8", baseBytesPerSecond: Self.mbit4)
+            Issue.record("accepted")
+        } catch {
+            #expect(String(describing: error) == "--link-steps: '2@8' must come after '3@8': the seconds must rise strictly (5@0, 3@8,2@8)")
+        }
+    }
+
+    /// Zeros in a row are one blackout, to the next non-zero entry: as two windows that touch,
+    /// what the first released at its end would land inside the second.
+    @Test func zerosInARowAreOneBlackout() throws {
+        let s = try LinkSteps("5@0,0@28,0@29,5@31", baseBytesPerSecond: Self.mbit4)
+        #expect(s.blackoutsUS == [LinkSteps.Window(start: 28_000_000, end: 31_000_000)])
+        #expect(s.startsUS == [0, 31_000_000])
+        #expect(s.rates == [625_000, 625_000])
+        #expect(s.rate(atUS: 29_500_000) == 625_000) // (the rate before the blackout holds)
+        #expect(s.summary == "link steps 5@0,0@28,0@29,5@31 (Mbit/s@s), blackouts 28.0–31.0 s")
+        var stalls = QUICSenderLink.Stalls(windowsUS: s.blackoutsUS)
+        #expect(stalls.release(28_500_000) == 31_000_000) // (not 29 s, inside the second zero)
+        #expect(stalls.release(29_000_000) == 31_000_000)
+        #expect(stalls.release(30_999_999) == 31_000_000)
+        #expect(stalls.release(31_000_000) == 31_000_000)
+        // three, and a step after; the rate between two blackouts splits them
+        let three = try LinkSteps("3@0,0@10,0@11,0@12,4@13", baseBytesPerSecond: Self.mbit4)
+        #expect(three.blackoutsUS == [LinkSteps.Window(start: 10_000_000, end: 13_000_000)])
+        #expect(three.rates == [375_000, 500_000])
+        let split = try LinkSteps("5@0,0@10,4@11,0@12,5@13", baseBytesPerSecond: Self.mbit4)
+        #expect(split.blackoutsUS == [LinkSteps.Window(start: 10_000_000, end: 11_000_000),
+                                      LinkSteps.Window(start: 12_000_000, end: 13_000_000)])
+        #expect(split.rate(atUS: 12_500_000) == 500_000)
     }
 
     /// One rate: what the fixed-rate bottleneck computes (QUICSenderLink without --link-steps).
@@ -86,6 +124,9 @@ import Testing
         let base = ["--trace", "t.scap", "--mode", "loop", "--link-mbit", "5"]
         _ = try Options(base + ["--quic-sender", "--link-steps", "5@0,3@8,1.5@16,5@24,0@28,5@31"], for: replayCommand)
         _ = try Options(base + ["--quic-sender", "--link-steps", "3@8", "--stall-ms", "400-1600"], for: replayCommand)
+        _ = try Options(base + ["--quic-sender", "--link-steps", "5@0,0@28,0@29,5@31"], for: replayCommand)
+        #expect(throws: UsageError.self) { try Options(base + ["--quic-sender", "--link-steps", "5@0,0@28,0@28,5@31"], for: replayCommand) }
+        #expect(throws: UsageError.self) { try Options(base + ["--quic-sender", "--link-steps", "5@0,3@0"], for: replayCommand) }
         #expect(throws: UsageError.self) { try Options(base + ["--link-steps", "3@8"], for: replayCommand) }
         #expect(throws: UsageError.self) { try Options(base + ["--quic-sender", "--link-steps", "3@8,2@4"], for: replayCommand) }
         #expect(throws: UsageError.self) {

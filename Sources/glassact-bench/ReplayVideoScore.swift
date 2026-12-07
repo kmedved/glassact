@@ -32,7 +32,15 @@ final class ReplayVideoScore {
     private var order: [UInt64] = []
     /// The submit being delivered: its virtual time and luma (one at a time: the loop drains each).
     private var pendingSubmits: [Submitted] = []
-    private var submits = 0
+    private(set) var submits = 0
+    /// Every frame the encoder delivered that the Viewer hasn't decoded, by its bytes' hash (a
+    /// count; no pixels, no cap — unlike `byHash`, which keeps the latest 240 for the g2g): what
+    /// `framesSummary` counts shown and never shown by.
+    private var undecoded: [UInt64: Int] = [:]
+    /// Submits whose delivery was empty (a failed encode), or that the encoder's stop dropped.
+    private(set) var failedEncodes = 0, droppedAtStop = 0
+    /// Frames delivered with bytes, and those the Viewer then decoded (each submit once).
+    private(set) var encodedFrames = 0, shownFrames = 0
     private(set) var encodeLatencies: [Double] = []
     private(set) var g2g: [Double] = []
     private(set) var psnrs: [Double] = []
@@ -64,16 +72,39 @@ final class ReplayVideoScore {
     func delivered(_ data: [UInt8], latency: Double) {
         guard !pendingSubmits.isEmpty else { return }
         let s = pendingSubmits.removeFirst()
-        guard !data.isEmpty else { return }
+        guard !data.isEmpty else {
+            failedEncodes += 1
+            return
+        }
         encodeLatencies.append(latency)
         let h = Self.hash(data)
+        encodedFrames += 1
+        undecoded[h, default: 0] += 1
         byHash[h] = s
         order.append(h)
         if order.count > 240 { byHash[order.removeFirst()] = nil }
     }
 
     func dropped() {
-        if !pendingSubmits.isEmpty { pendingSubmits.removeFirst() }
+        guard !pendingSubmits.isEmpty else { return }
+        pendingSubmits.removeFirst()
+        droppedAtStop += 1
+    }
+
+    /// Submitted frames, how many the Viewer showed and how many it never did:
+    ///
+    ///     video frames: submitted <n> · shown <n> (timed <n>) · never shown <n> (failed encodes <n>, dropped at stop <n>, never delivered <n>, encoded but never decoded <n>)
+    ///
+    /// Shown: a submit whose frame the Viewer decoded; timed: those in the g2g (`byHash` keeps the
+    /// latest 240 delivered, so one decoded later than that is shown but not timed). Never shown =
+    /// submitted − shown: failed encodes (an empty delivery), submits the encoder's stop dropped,
+    /// submits never delivered (an encoder the pipeline gave up on), and frames encoded that the
+    /// Viewer never decoded (lost with a reset stream, refused, or still on the way at the end).
+    /// Real codecs only (the mock isn't scored).
+    var framesSummary: String {
+        "  video frames: submitted \(submits) · shown \(shownFrames) (timed \(g2g.count)) · never shown \(submits - shownFrames) "
+            + "(failed encodes \(failedEncodes), dropped at stop \(droppedAtStop), never delivered \(pendingSubmits.count), "
+            + "encoded but never decoded \(encodedFrames - shownFrames))"
     }
 
     /// Each frame the Viewer decoded: when it was submitted and when decoded (virtual).
@@ -115,6 +146,10 @@ final class ReplayVideoScore {
     func decoded(_ data: [UInt8], pixels: UnsafeRawBufferPointer?, bytesPerRow: Int, decoder: String) {
         decoderName = decoder
         let h = Self.hash(data)
+        if let n = undecoded[h] {
+            shownFrames += 1
+            undecoded[h] = n > 1 ? n - 1 : nil
+        }
         guard let s = byHash.removeValue(forKey: h) else { return }
         g2g.append(Double(now() &- s.virtualUS) / 1000)
         shown.append((s.virtualUS, now()))

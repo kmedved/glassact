@@ -336,6 +336,13 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     var nextPaceSampleUS: UInt64 = 0
     // The tile bytes sent in the 1 s after each video dissolve (DissolveBursts), looked at every step.
     var dissolveBursts = DissolveBursts()
+    // Each settle, motion stops → exact (SettleEpisodes): the still periods and the settle after
+    // the last frame, opened and closed with their time to exact (driveStill, the §7 settle); the
+    // bottleneck's queue is sampled every step while one is open.
+    var settleEpisodes = SettleEpisodes()
+    func settleCounters() -> SettleEpisodes.Counters {
+        .init(tileBytes: host.stats.tileBytesOut, tiles: host.stats.tilesSent, keyframeBytes: host.stats.keyframeBytesSent)
+    }
     // the video faults that come by the Host's frame count
     var hostResetDueUS: UInt64?
     func videoFaultsTick() {
@@ -381,6 +388,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             appDrainTick?(link.nowUS)
             dissolveBursts.observe(nowUS: link.nowUS, dissolved: host.stats.videoRegionsDissolved,
                                    tileBytes: host.stats.tileBytesOut, tiles: host.stats.tilesSent)
+            if settleEpisodes.isOpen && link.bottleneckShape != nil { settleEpisodes.sample(queueUS: link.bottleneckBacklogUS) }
             if timeline && t >= nextTimelineUS {
                 nextTimelineUS = t + 1_000_000
                 print("  t=\(t / 1_000_000)s video \(viewer.overlayVisibleTileCount) region \(host.activeVideoRegionCount) "
@@ -465,6 +473,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             return
         }
         stillPeriods += 1
+        settleEpisodes.begin(startUS: stillSinceUS, counters: settleCounters(),
+                             queueUS: link.bottleneckShape == nil ? nil : link.bottleneckBacklogUS, afterLastFrame: false)
         var exactUS: UInt64?
         while link.nowUS < untilUS {
             if viewerExact() {
@@ -474,6 +484,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             }
             drive(untilUS: min(untilUS, link.nowUS + 50_000))
         }
+        settleEpisodes.end(nowUS: link.nowUS, counters: settleCounters(), exact: exactUS != nil)
         if stillPeriodLog.count < 12 { stillPeriodLog.append(exactUS) }
         drive(untilUS: untilUS)
     }
@@ -564,9 +575,15 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     // When the settle went quiet (exactness is checked every 50 ms: a settle
     // that goes quiet first reads "never" however fast it was).
     var settledAfterUS: UInt64?
+    // (the last settle episode: from the last frame to exact, or to the settle's end)
+    if frames > 0 {
+        settleEpisodes.begin(startUS: lastFeedUS, counters: settleCounters(),
+                             queueUS: link.bottleneckShape == nil ? nil : link.bottleneckBacklogUS, afterLastFrame: true)
+    }
     for _ in 0..<(opts.int("settle-s", 60) * 1000) {
         if finalExactUS == nil && frames > 0 && (link.nowUS - lastFeedUS) % 50_000 < 1_000 && viewerExact() {
             finalExactUS = link.nowUS - lastFeedUS
+            settleEpisodes.end(nowUS: link.nowUS, counters: settleCounters(), exact: true)
         }
         if sinceEncodeMS >= 16 {
             host.encodeTick(frame: UnsafeRawBufferPointer(frameBuf), bytesPerRow: width * 4,
@@ -587,6 +604,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         drive(untilUS: link.nowUS + 1_000)
         sinceEncodeMS += 1
     }
+    // (exact at the quiet tick, or never: the episode ends here)
+    settleEpisodes.end(nowUS: link.nowUS, counters: settleCounters(), exact: finalExactUS != nil)
 
     let identical = viewer.withCanvas { canvas in
         lastFrame.withUnsafeBytes { expected in
@@ -735,6 +754,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                            tileBytes: host.stats.tileBytesOut, tiles: host.stats.tilesSent)
     dissolveBursts.finish()
     print(dissolveBursts.summary)
+    for line in settleEpisodes.lines { print(line) }
     let exact = exactAfterUS.sorted()
     let exactP50 = exact.isEmpty ? "-" : "\(exact[exact.count / 2] / 1000) ms"
     let exactMax = exact.isEmpty ? "-" : "\(exact.last! / 1000) ms"
@@ -763,6 +783,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         func pct(_ p: Double) -> String { seen.isEmpty ? "-" : String(format: "%.0f ms", seen[min(seen.count - 1, Int(Double(seen.count) * p))]) }
         print("  frame → shown (captures fed while a region was live, to the decode of the next frame the encoder got): "
               + "p50 \(pct(0.5)) p95 \(pct(0.95)) (n \(update.count), never \(update.count - seen.count))")
+        print(score.framesSummary)
         if score.rgbEvery > 0 { print(score.rgbSummary()) }
         print(score.decodeTimeSummary)
         if !ownDecoders.isEmpty {

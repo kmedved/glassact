@@ -3,11 +3,13 @@ import Foundation
 
 /// `--link-steps "5@0,3@8,1.5@16,5@24"`: from each entry's virtual second on, the bottleneck
 /// runs at its Mbit/s, the last holding to the end; before the first, at `--link-mbit`'s rate.
-/// An entry of 0 is a blackout until the next entry: nothing reaches either side meanwhile and
-/// nothing is lost (`QUICSenderLink.Stalls`, as `--stall-ms`), while the bottleneck keeps the
-/// rate before it. The buffer stays `--link-buffer-ms` at `--link-mbit`, in bytes, as the rate
-/// steps (a cellular queue's depth is bytes, so a lower rate queues longer). Virtual time (the
-/// link's clock, from the handshake), so it's deterministic: no draws.
+/// An entry of 0 is a blackout until the next non-zero entry: nothing reaches either side
+/// meanwhile and nothing is lost (`QUICSenderLink.Stalls`, as `--stall-ms`), while the bottleneck
+/// keeps the rate before it. Zeros in a row are one blackout (`0@28,0@29,5@31` is 28–31 s: as
+/// two windows that touch, what the first released at 29 s would land inside the second). The
+/// seconds must rise strictly. The buffer stays `--link-buffer-ms` at `--link-mbit`, in bytes, as
+/// the rate steps (a cellular queue's depth is bytes, so a lower rate queues longer). Virtual time
+/// (the link's clock, from the handshake), so it's deterministic: no draws.
 struct LinkSteps: Equatable {
     /// Where each rate starts (µs, ascending, the first at 0) and the rate (bytes/s).
     let startsUS: [UInt64]
@@ -32,14 +34,17 @@ struct LinkSteps: Equatable {
             return (UInt64((s * 1_000_000).rounded()), rate)
         }
         guard !entries.isEmpty else { throw BenchError("--link-steps: no entries") }
-        for (a, b) in zip(entries, entries.dropFirst()) where b.us <= a.us {
-            throw BenchError("--link-steps: the seconds must rise (\(text))")
+        let raws = text.split(separator: ",", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+        for i in entries.indices.dropFirst() where entries[i].us <= entries[i - 1].us {
+            throw BenchError("--link-steps: '\(raws[i])' must come after '\(raws[i - 1])': the seconds must rise strictly (\(text))")
         }
-        guard entries.last!.rate > 0 else { throw BenchError("--link-steps: a blackout (0) needs an entry after it to end it") }
+        guard entries.last!.rate > 0 else { throw BenchError("--link-steps: a blackout (0) needs a non-zero entry after it to end it") }
         var starts: [UInt64] = [0], rates = [baseBytesPerSecond], blackouts: [Window] = []
         for (i, e) in entries.enumerated() {
             if e.rate == 0 {
-                blackouts.append(Window(start: e.us, end: entries[i + 1].us))
+                // (zeros in a row: one blackout, from the first to the next non-zero entry)
+                if i > 0 && entries[i - 1].rate == 0 { continue }
+                blackouts.append(Window(start: e.us, end: entries[(i + 1)...].first { $0.rate > 0 }!.us))
             } else if e.us == 0 {
                 rates[0] = e.rate
             } else {

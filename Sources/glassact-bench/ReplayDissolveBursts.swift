@@ -6,6 +6,8 @@
 /// the 1 s that followed; the largest is the run's burst. Counted from the look before the one
 /// that saw the dissolve, so a repaint sent in the dissolving tick is in it. The rig looks once a
 /// virtual millisecond (`observe`); a window the run ends inside closes at the end (`finish`).
+/// The settle as a user sees it, from motion stopping to exact, is `SettleEpisodes`; this line
+/// stays for the summaries that compare it.
 struct DissolveBursts {
     static let windowUS: UInt64 = 1_000_000
 
