@@ -415,6 +415,32 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### A 16 KB pacer burst ceiling past startup (darko-display fork, Wave 7.1, A/B off) (2026-12-06)
+
+Live Build 7 (4K, Mac Studio → MacBook Air, 6 GHz): at 8.6–10.1 MB/s rust/quic's pacer released
+33–39 KB bursts (4 ms of the rate) and the path queued: srtt 113–139 ms, netq 63 ms, 31–67 video
+skips a stats line. Probe B's paced sender on the same link passed 16 KB bursts at 100 Mbit/s
+with no loss, where 48 KB bursts lost 18.7 % (882 ms p95). `RuntimeToggle.wifiTightPacerBurst`
+caps the Host's burst at 16 KB once DeliveryRate leaves startup, without touching the rate, and
+keeps the timer's sub-4 ms pacing wakes apart.
+
+Rig (`bench-hotspot.sh`, `QUIC_EXTRA=--quic-pacer` vs `--quic-pacer --quic-pace-burst-kb 16`,
+one release binary at `2b042c6`, 57 runs each: hotspot-quic ×3 seeds, ethernet-quic,
+truepos-quic, lan-quic, lan-quic-ps, thinrtt-1m-quic; tiles and mock video, M5 Max):
+
+| row | before → after |
+|---|---|
+| hotspot-quic (15 Mbit/s), every trace | identical (the burst is already ~16 KB at ~2 MB/s) |
+| truepos-quic, thinrtt-1m-quic | identical; rungs 5.2–7.2 s as before |
+| ethernet-quic, lan-quic | identical |
+| lan-quic-ps desk-4k mock (1 seed) | exact after the last frame 1,150 → 1,550 ms; 74.6 → 93.0 MB |
+| lan-quic-ps tiles rows, switch-4k | identical |
+
+The rig's 1 Gbit/s bottleneck has no Wi-Fi drop-tail behaviour for a 32–48 KB burst to overflow,
+so it can't show the gain the live link should; it only shows the ceiling costs nothing where it
+doesn't bind and, at LAN rates, one row of mock video settled 400 ms later. Kept, off by default:
+the live A/B decides.
+
 ### Wi-Fi polish: stall-proof LinkEstimate, `latest_rtt` cuts, pre-encode large-churn video, and 2 s reform window (darko-display fork, Wave 5 / 5b) (2026-12-06)
 
 Live R5 on home 6 GHz Wi-Fi (Mac Studio M5 Max → MacBook Air M4 over Tailscale, Test Build 4 /
