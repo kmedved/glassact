@@ -318,26 +318,27 @@ import Testing
     /// off or on for an A/B.
     @Test func theLiveProvenTogglesAreOnByDefaultAndTheRestOff() {
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
-                                   .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec]
+                                   .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec,
+                                   .hostForwardOWDQueueControl, .viewerNativeYUVDecode]
         let off: [RuntimeToggle] = [.viewerGatewayKeepAwake, .wifiVideoServiceType, .hostLosslessScrollLease,
-                                    .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
-                                    .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases, .viewerNativeYUVDecode]
+                                    .hostVideoGenerationSkip, .hostForwardOWDTelemetry,
+                                    .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases]
         for toggle in on { #expect(toggle.defaultOn, "\(toggle.defaultsKey)") }
         for toggle in off { #expect(!toggle.defaultOn, "\(toggle.defaultsKey)") }
         let listed = Set((RuntimeToggle.hostExperiments + RuntimeToggle.viewerExperiments).map(\.defaultsKey))
         #expect(listed == Set((on + off).map(\.defaultsKey)), "every A/B toggle has its default decided here")
     }
 
-    /// Wave 8.2's Viewer toggle: off by default, named as documented, and in the Viewer's
-    /// `experiments` line. (Wave 9 removed the other two, pre-tick prep and the playout pacer.)
+    /// Wave 8.2 + 9.2's Viewer toggle: on by default since Wave 9, named as documented, and in the
+    /// Viewer's `experiments` line. (Wave 9 removed the other two, pre-tick prep and the playout pacer.)
     @Test func theViewerExperimentsLineNamesTheWave82Toggles() {
         let viewer = RuntimeToggle.logLine(RuntimeToggle.viewerExperiments)
         let toggles: [(RuntimeToggle, String, String)] = [
             (.viewerNativeYUVDecode, "glassact.viewer.nativeYUVDecode", "GLASSACT_VIEWER_NATIVE_YUV_DECODE"),
         ]
         for (toggle, key, variable) in toggles {
-            #expect(toggle.defaultsKey == key && toggle.environmentVariable == variable && !toggle.defaultOn)
-            #expect(viewer.contains("\(key)=off"))
+            #expect(toggle.defaultsKey == key && toggle.environmentVariable == variable && toggle.defaultOn)
+            #expect(viewer.contains("\(key)=on"))
         }
         #expect(!viewer.contains("preTickPrep") && !viewer.contains("motionPlayoutDelay"))
     }

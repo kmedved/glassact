@@ -18,19 +18,21 @@ import GlassActTestSupport
         }
     }
 
-    /// Sustained SRTT inflation (video queuing) lowers quality.
+    /// Sustained bandwidth queuing lowers quality (under the shipping default-on forward OWD
+    /// queue control, real bottleneck queueing — not flat distance latency — triggers pressure).
     @Test func bandwidthPressureLowersQuality() {
         var faults = FaultConfig()
-        faults.latencyMinUS = 70_000 // > videoQualitySrttUS (45 ms) → bandwidth signal
-        faults.latencyMaxUS = 90_000
+        faults.latencyMinUS = 10_000
+        faults.latencyMaxUS = 15_000
         faults.seed = 5
         var rng = SplitMix64(seed: 2001)
-        let h = Harness(width: 512, height: 512, faults: faults, video: true)
+        let h = Harness(width: 512, height: 512, faults: faults, video: true, sendClock: true)
+        h.link.bottleneck = .init(bytesPerSecond: 200_000, bufferBytes: 256_000)
         h.frame.fillRandom(&rng)
         h.encodeFrame()
         h.run(untilUS: h.now + 400_000)
 
-        churn(h, &rng, ticks: 40, stepMS: 20) // keep the region + let SRTT settle high
+        churn(h, &rng, ticks: 40, stepMS: 20) // keep the region + build standing queue
         #expect(h.host.stats.videoRegionsFormed >= 1, "region must form")
         churn(h, &rng, ticks: 120, stepMS: 20) // sustained pressure → quality steps down
         #expect(h.host.stats.qualityDowngrades > 0, "bandwidth pressure must lower quality")
@@ -43,10 +45,11 @@ import GlassActTestSupport
     @Test func qualityResetsOnDissolve() {
         var rng = SplitMix64(seed: 2002)
         var faults = FaultConfig()
-        faults.latencyMinUS = 70_000
-        faults.latencyMaxUS = 90_000
+        faults.latencyMinUS = 10_000
+        faults.latencyMaxUS = 15_000
         faults.seed = 6
-        let h = Harness(width: 512, height: 512, faults: faults, video: true)
+        let h = Harness(width: 512, height: 512, faults: faults, video: true, sendClock: true)
+        h.link.bottleneck = .init(bytesPerSecond: 200_000, bufferBytes: 256_000)
         h.frame.fillRandom(&rng)
         h.encodeFrame()
         h.run(untilUS: h.now + 400_000)

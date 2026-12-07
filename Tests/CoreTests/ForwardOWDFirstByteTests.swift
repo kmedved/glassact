@@ -293,6 +293,7 @@ import GlassActTestSupport
         func negotiated(offers: Bool, echo: Bool) -> Bool {
             let host = HostEngine(width: 128, height: 128, transport: CaptureTransport())
             host.forwardOWDTelemetry = offers
+            host.forwardOWDQueueControl = false
             host.start(nowUS: 0)
             let ok = ControlMessage.helloOK(ver: WireVersion.current,
                                             caps: WireCaps.videoArrivalReports | (echo ? WireCaps.videoArrivalFirstByte : 0),

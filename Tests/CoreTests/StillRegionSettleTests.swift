@@ -165,12 +165,13 @@ import GlassActTestSupport
         #expect(h.host.stats.videoRegionsFormed == formed, "one held region throughout")
     }
 
-    /// A fast link: settling is cheap, so nothing changes — no records while
-    /// the motion has just stopped, and the region dissolves at its quiet
-    /// limit (2.1 s), its repaint making the screen exact.
+    /// A fast link without fast focus settle: settling is cheap, so nothing changes — no records
+    /// while the motion has just stopped, and the region dissolves at its quiet limit (2.1 s), its
+    /// repaint making the screen exact.
     @Test func cheapStillRegionDissolvesAsBefore() {
         var rng = SplitMix64(seed: 7203)
         let h = Harness(width: Self.side, height: Self.side, video: true, fastLink: true)
+        h.host.fastFocusSettle = false
         h.frame.fillRandom(&rng)
         h.encodeFrame()
         h.run(untilUS: h.now + 100_000)

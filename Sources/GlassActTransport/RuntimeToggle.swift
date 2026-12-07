@@ -114,11 +114,15 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let viewerGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.viewer.gatewayKeepAwake",
                                                              environmentVariable: "GLASSACT_VIEWER_GATEWAY_KEEP_AWAKE")
 
-    /// Wave 7.2: the forward one-way delay's standing queue (VIDEO_ARRIVAL reports), not the
-    /// transport's RTT queue, drives the video rate while fresh (`HostEngine.forwardOWDQueueControl`).
-    /// Off by default; the reports and their telemetry run either way when both sides have them.
+    /// Wave 7.2 + 9.1: the forward one-way delay's standing queue (first-byte VIDEO_ARRIVAL reports,
+    /// caps bit 29), not the transport's RTT queue, drives the video rate while fresh
+    /// (`HostEngine.forwardOWDQueueControl`). On by default since Wave 9 (Build 9 live 4K60 Wi-Fi:
+    /// 61.7 Mbit/s mean / 78.3 Mbit/s peak scroll at 15.3 ms p95 ping, 0 % loss across 73,941 packets,
+    /// fowd_q 4.3–12.3 ms; 56-run QUIC hotspot/cellular/blackout/stall replays strictly better or
+    /// identical; older Viewers without bit 29 keep RTT steering).
     public static let hostForwardOWDQueueControl = RuntimeToggle(
-        defaultsKey: "glassact.host.forwardOWDQueueControl", environmentVariable: "GLASSACT_HOST_FORWARD_OWD_QUEUE_CONTROL")
+        defaultsKey: "glassact.host.forwardOWDQueueControl", environmentVariable: "GLASSACT_HOST_FORWARD_OWD_QUEUE_CONTROL",
+        defaultOn: true)
 
     /// Wave 7.2's reports and their telemetry (`fowd_q`, `fowd_min`) without the control: the Host asks
     /// for VIDEO_ARRIVAL (`WireCaps.videoArrivalReports`) only with this or the control on, so the
@@ -142,11 +146,15 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let viewerScrollPhases = RuntimeToggle(defaultsKey: "glassact.viewer.scrollPhases",
                                                          environmentVariable: "GLASSACT_VIEWER_SCROLL_PHASES")
 
-    /// Wave 8.2: the Viewer's VideoToolbox decoder outputs its own 4:2:0 ('420v') and converts it
+    /// Wave 8.2 + 9.2: the Viewer's VideoToolbox decoder outputs its own 4:2:0 ('420v') and converts it
     /// to BGRA itself, instead of VideoToolbox converting to '32BGRA' (`VTRegionDecoder`; 8-bit
-    /// 4:2:0 streams only): on the GPU where Metal runs (Wave 9.2), else with vImage. Off by default.
+    /// 4:2:0 streams only): on the GPU where Metal runs (Wave 9.2), else with vImage. On by default
+    /// since Wave 9 (Build 9 live M4 Air: 100 % metal path, scroll g2g p50/p95 64–70/116–129 →
+    /// 42.6–43.3/59.7–61.5 ms, present_gap p95 71–88 → 26–34 ms, Air Viewer CPU 61.4 % vImage →
+    /// 41.5–42.1 % Metal).
     public static let viewerNativeYUVDecode = RuntimeToggle(defaultsKey: "glassact.viewer.nativeYUVDecode",
-                                                            environmentVariable: "GLASSACT_VIEWER_NATIVE_YUV_DECODE")
+                                                            environmentVariable: "GLASSACT_VIEWER_NATIVE_YUV_DECODE",
+                                                            defaultOn: true)
 
     /// The Host's A/B toggles, in the order its session's `experiments` line logs them.
     public static let hostExperiments: [RuntimeToggle] = [
