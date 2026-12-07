@@ -318,13 +318,20 @@ import Testing
     /// `fastColdConnect` and `viewerNativeYUVDecode` opt-in until device-tested. Either way the
     /// environment or UserDefaults still turns each one off or on for an A/B.
     @Test func theLiveProvenTogglesAreOnByDefaultAndTheRestOff() {
-        #if os(macOS)
+        #if os(macOS) && arch(arm64)
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec,
                                    .viewerNativeYUVDecode]
         let off: [RuntimeToggle] = [.viewerGatewayKeepAwake, .wifiVideoServiceType, .hostLosslessScrollLease,
                                     .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases]
+        #elseif os(macOS)
+        let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
+                                   .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec]
+        let off: [RuntimeToggle] = [.viewerGatewayKeepAwake, .wifiVideoServiceType, .hostLosslessScrollLease,
+                                    .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
+                                    .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases,
+                                    .viewerNativeYUVDecode]
         #else
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .hostHotTileFastCodec]
@@ -347,7 +354,7 @@ import Testing
         let toggles: [(RuntimeToggle, String, String)] = [
             (.viewerNativeYUVDecode, "glassact.viewer.nativeYUVDecode", "GLASSACT_VIEWER_NATIVE_YUV_DECODE"),
         ]
-        #if os(macOS)
+        #if os(macOS) && arch(arm64)
         let expectedDefault = true
         let expectedField = "on"
         #else

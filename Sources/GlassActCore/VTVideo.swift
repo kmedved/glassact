@@ -671,6 +671,7 @@ public final class VTRegionDecoder: VideoRegionDecoder {
         scalesToRegion = codec == VideoCodec.av1
         wantsNativeYUV = nativeYUVOverride ?? RuntimeToggle.viewerNativeYUVDecode.isOn
         yuvConverter = nil
+        didProbeMetalAvailability = false
         switch codec {
         case VideoCodec.hevc: return startHEVC(config: config)
         case VideoCodec.av1: return startAV1(config: config)
@@ -740,17 +741,28 @@ public final class VTRegionDecoder: VideoRegionDecoder {
         return createSession(with: desc)
     }
 
+    /// True when `createSession` actually queried `MetalYUVKernel.canStartAutomatic` (test hook so
+    /// disabled/non-4:2:0 decoders can assert zero Metal device lookup without global counters).
+    var didProbeMetalAvailability = false
+
     private func createSession(with desc: CMVideoFormatDescription) -> Bool {
         // AV1 at the region's size: VideoToolbox scales a reduced frame (coded smaller than the
         // region, with the region as its render size) up to it itself, which it otherwise outputs
         // at its coded size; its scaling scores as vImage's Lanczos (BENCHMARKS "reduced frames
         // for video"). HEVC as it was.
-        // Native 4:2:0 only where the stream is 8-bit 4:2:0 (a 4:4:4 stream would lose chroma), the
-        // region's size is even (the 4:2:0 conversions), and the conversion is viable: under
-        // `.automatic`, that requires a unified-memory Metal GPU whose kernel hasn't failed so
-        // discrete-GPU Macs stay on VideoToolbox's '32BGRA' rather than running vImage permanently.
-        let metalViable = conversion != .automatic || MetalYUVKernel.canStartAutomatic(faults: nativeYUVFaults)
-        if wantsNativeYUV, metalViable, width % 2 == 0, height % 2 == 0, Self.isEightBit420(desc), yuvConverter == nil {
+        // Native 4:2:0 only where enabled, the stream is 8-bit 4:2:0 (a 4:4:4 stream would lose
+        // chroma), the region's size is even (the 4:2:0 conversions), and the conversion is viable:
+        // under `.automatic`, that requires a unified-memory Metal GPU whose kernel hasn't failed
+        // so discrete-GPU Macs stay on VideoToolbox's '32BGRA' rather than running vImage
+        // permanently. Gate `canStartAutomatic` behind `wantsNativeYUV` and format checks so
+        // disabling native YUV (e.g. default iPad or A/B OFF arm) never triggers Metal device init.
+        func automaticMetalViable() -> Bool {
+            if conversion != .automatic { return true }
+            didProbeMetalAvailability = true
+            return MetalYUVKernel.canStartAutomatic(faults: nativeYUVFaults)
+        }
+        if wantsNativeYUV, width % 2 == 0, height % 2 == 0, Self.isEightBit420(desc), yuvConverter == nil,
+           automaticMetalViable() {
             let candidate = NativeYUVConverter(width: width, height: height, conversion: conversion, faults: nativeYUVFaults)
             if candidate?.gpuPermanentlyUnavailable == true {
                 yuvConverter = nil

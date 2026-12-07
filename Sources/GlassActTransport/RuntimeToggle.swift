@@ -37,11 +37,17 @@ public struct RuntimeToggle: Sendable, Equatable {
     public var logField: String { "\(defaultsKey)=\(isOn ? "on" : "off")" }
 
     /// On macOS, toggles live-validated on Studio ↔ Air ship on by default; on iOS/iPadOS they
-    /// stay opt-in until validated on a physical iPad.
+    /// stay opt-in until validated on a physical iPad. Metal 4:2:0 decode additionally requires
+    /// Apple Silicon (`arch(arm64)`) so unmeasured Intel integrated GPUs stay opt-in.
     #if os(macOS)
     private static let macOSDefaultOn = true
     #else
     private static let macOSDefaultOn = false
+    #endif
+    #if os(macOS) && arch(arm64)
+    private static let appleSiliconMacDefaultOn = true
+    #else
+    private static let appleSiliconMacDefaultOn = false
     #endif
 
     /// `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI` on the QUIC UDP sockets
@@ -90,9 +96,10 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// handshake; the Host invites that hint, starts capture at the hinted geometry and answers with
     /// one final HELLO, and skips a display-mode switch the display is already in. On by default on
     /// macOS since Wave 9 (eliminates the duplicate HELLO: `hellos=1`, `early_geometry=used`,
-    /// `surfaces=prepared`, Host `running_ms` 510–569 → 481–529 ms; end-to-end `first_picture` is
-    /// still dominated by post-HELLO startup and any display-mode switch); default-off (opt-in) on
-    /// iOS/iPadOS until device-tested. A peer without `WireCaps.earlyGeometry` gets the old handshake.
+    /// `surfaces=prepared`, Build 9c/9d counterbalanced Host `running_ms` 604 → 514 ms; end-to-end
+    /// `first_picture` is still dominated by post-HELLO startup and any display-mode switch);
+    /// default-off (opt-in) on iOS/iPadOS until device-tested. A peer without `WireCaps.earlyGeometry`
+    /// gets the old handshake.
     public static let fastColdConnect = RuntimeToggle(defaultsKey: "glassact.transport.fastColdConnect",
                                                       environmentVariable: "GLASSACT_FAST_COLD_CONNECT",
                                                       defaultOn: macOSDefaultOn)
@@ -162,16 +169,16 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// instead of VideoToolbox converting to '32BGRA'. Devices without a unified-memory Metal GPU
     /// (e.g. discrete-GPU Intel Macs) stay on '32BGRA' at start, and a decoder whose async shader
     /// compile resolves unavailable or hits repeated GPU errors switches once to '32BGRA' so vImage
-    /// is only transient warm-up. On by default on macOS since Wave 9; default-off (opt-in) on
-    /// iOS/iPadOS until device-tested. Controlled M5 Max 4K decode bench (wall / process CPU per
-    /// frame, BENCHMARKS.md): '32BGRA' 4.76 / 0.64 ms, '420v'+vImage 3.09 / 3.87 ms, '420v'+Metal
-    /// 3.45 / 0.69 ms (shorter decode wall time at similar bench CPU; allocates per-frame Metal
-    /// objects outside ScrollAllocationTests; Intel integrated GPUs report unified memory and remain
-    /// unmeasured). Single-run live M4 Air P2 scroll vs '32BGRA': Viewer CPU 34 % → 42 %,
-    /// present_gap p95 71–88 → 26–34 ms.
+    /// permanently unavailable. On by default on Apple Silicon Macs since Wave 9c; default-off
+    /// (opt-in) on Intel Macs and iOS/iPadOS until device-tested. Controlled M5 Max 4K decode bench
+    /// (wall / process CPU per frame, BENCHMARKS.md): '32BGRA' 4.76 / 0.64 ms, '420v'+vImage
+    /// 3.09 / 3.87 ms, '420v'+Metal 3.45 / 0.69 ms (shorter decode wall time at similar bench CPU;
+    /// allocates per-frame Metal objects outside ScrollAllocationTests). Build 9c 5-pair M4 Air A/B
+    /// vs '32BGRA': 10,788 Metal / 0 vImage / 0 failures, `yuv_gpu_wait` p50 1.4–1.9 ms, Air Viewer
+    /// CPU +1.6–1.8 pts (32.4 → 34.2 % P2 scroll, 36.3 → 37.9 % P4; vs 61 % under vImage).
     public static let viewerNativeYUVDecode = RuntimeToggle(defaultsKey: "glassact.viewer.nativeYUVDecode",
                                                             environmentVariable: "GLASSACT_VIEWER_NATIVE_YUV_DECODE",
-                                                            defaultOn: macOSDefaultOn)
+                                                            defaultOn: appleSiliconMacDefaultOn)
 
     /// The Host's A/B toggles, in the order its session's `experiments` line logs them.
     public static let hostExperiments: [RuntimeToggle] = [

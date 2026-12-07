@@ -302,6 +302,19 @@ import GlassActTestSupport
         decoder.stop()
     }
 
+    /// Disabling native YUV (`nativeYUV: false`, e.g. default iPad/Intel Mac or A/B OFF arm)
+    /// must not call `MetalYUVKernel.canStartAutomatic` or trigger synchronous Metal device lookup.
+    @Test func disabledNativeYUVSkipsMetalAvailabilityCheck() throws {
+        let (width, height) = (256, 128)
+        let (_, stream) = try #require(VTVideoTests.encodeHEVC(width: width, height: height, count: 1))
+        let config = try #require(stream.first?.2)
+        let decoder = VTRegionDecoder(nativeYUV: false, conversion: .automatic)
+        #expect(decoder.start(codec: VideoCodec.hevc, config: config, width: width, height: height))
+        #expect(!decoder.decodesNativeYUV)
+        #expect(!decoder.didProbeMetalAvailability, "disabled native YUV must never probe Metal availability")
+        decoder.stop()
+    }
+
     /// Under `.automatic`, a device without a unified-memory Metal GPU (`.noDevice`) or whose GPU
     /// setup already fails at `start` (`.pipeline`, `.textureCache`) stays on VideoToolbox's
     /// `'32BGRA'` immediately rather than sitting on `vImage` for the session.
