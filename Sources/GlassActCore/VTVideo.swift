@@ -752,24 +752,40 @@ public final class VTRegionDecoder: VideoRegionDecoder {
             yuvConverter = NativeYUVConverter(width: width, height: height, conversion: conversion, faults: nativeYUVFaults)
         }
         let yuv = wantsNativeYUV && yuvConverter != nil
-        var attrs: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: yuv ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA,
-        ]
-        if yuv {
-            // The GPU wraps the planes as textures: IOSurface-backed and Metal-compatible.
-            attrs[kCVPixelBufferIOSurfacePropertiesKey] = [:] as CFDictionary
-            attrs[kCVPixelBufferMetalCompatibilityKey] = true
+        func makeSession(yuv: Bool) -> VTDecompressionSession? {
+            if yuv && nativeYUVFaults.contains(.sessionAttributes) { return nil }
+            var attrs: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: yuv ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA,
+            ]
+            if yuv {
+                // The GPU wraps the planes as textures: IOSurface-backed and Metal-compatible.
+                attrs[kCVPixelBufferIOSurfacePropertiesKey] = [:] as CFDictionary
+                attrs[kCVPixelBufferMetalCompatibilityKey] = true
+            }
+            if scalesToRegion { (attrs[kCVPixelBufferWidthKey], attrs[kCVPixelBufferHeightKey]) = (width, height) }
+            var s: VTDecompressionSession?
+            guard VTDecompressionSessionCreate(
+                allocator: nil, formatDescription: desc,
+                decoderSpecification: requireHardware
+                    ? [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: kCFBooleanTrue!] as CFDictionary
+                    : nil,
+                imageBufferAttributes: attrs as CFDictionary, outputCallback: nil,
+                decompressionSessionOut: &s) == noErr else { return nil }
+            return s
         }
-        if scalesToRegion { (attrs[kCVPixelBufferWidthKey], attrs[kCVPixelBufferHeightKey]) = (width, height) }
-        decodesNativeYUV = yuv
-        var s: VTDecompressionSession?
-        guard VTDecompressionSessionCreate(
-            allocator: nil, formatDescription: desc,
-            decoderSpecification: requireHardware
-                ? [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: kCFBooleanTrue!] as CFDictionary
-                : nil,
-            imageBufferAttributes: attrs as CFDictionary, outputCallback: nil,
-            decompressionSessionOut: &s) == noErr, let s else { return false }
+        if yuv, let s = makeSession(yuv: true) {
+            decodesNativeYUV = true
+            session = s
+            return true
+        }
+        if yuv {
+            // VideoToolbox rejected the '420v' + Metal-compatible attributes: fall back once to
+            // ordinary '32BGRA' rather than dropping the video region.
+            wantsNativeYUV = false
+            yuvConverter = nil
+        }
+        decodesNativeYUV = false
+        guard let s = makeSession(yuv: false) else { return false }
         session = s
         return true
     }

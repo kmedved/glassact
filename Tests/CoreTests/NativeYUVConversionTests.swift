@@ -276,6 +276,32 @@ import GlassActTestSupport
         decoder.stop()
     }
 
+    /// If VideoToolbox rejects the '420v' + Metal-compatible output attributes during session
+    /// creation, `start` retries once with ordinary '32BGRA' rather than failing and dropping the
+    /// video region.
+    @Test func nativeSessionAttributeRejectionFallsBackToBGRA() throws {
+        let (width, height) = (256, 128)
+        let (_, stream) = try #require(VTVideoTests.encodeHEVC(width: width, height: height, count: 2))
+        let config = try #require(stream.first?.2)
+        let decoder = VTRegionDecoder(nativeYUV: true)
+        decoder.nativeYUVFaults = [.sessionAttributes]
+        #expect(decoder.start(codec: VideoCodec.hevc, config: config, width: width, height: height))
+        #expect(!decoder.decodesNativeYUV, "retried with ordinary '32BGRA'")
+        var delivered = 0
+        var wellFormed = true
+        for (data, sync, _) in stream {
+            let ok = decoder.decode(data, sync: sync) { pixels, stride in
+                delivered += 1
+                wellFormed = wellFormed && stride >= width * 4 && pixels.count >= (height - 1) * stride + width * 4
+            }
+            #expect(ok)
+        }
+        #expect(wellFormed)
+        #expect(delivered == stream.count)
+        #expect(decoder.lastConversion == .bgra)
+        decoder.stop()
+    }
+
     // MARK: - A real stream
 
     /// VideoToolbox's '420v' through the decoder: on the GPU once the kernel is loaded, within 1 of

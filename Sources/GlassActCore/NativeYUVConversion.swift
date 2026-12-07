@@ -65,6 +65,8 @@ struct NativeYUVFaults: OptionSet {
     static let vImageSetup = NativeYUVFaults(rawValue: 1 << 6)
     /// vImage refuses a frame.
     static let vImage = NativeYUVFaults(rawValue: 1 << 7)
+    /// VideoToolbox refuses the native '420v' + Metal-compatible decompression session attributes.
+    static let sessionAttributes = NativeYUVFaults(rawValue: 1 << 8)
 }
 
 /// The '420v' → BGRA arithmetic both conversions implement: video range (Y 16–235, CbCr 16–240,
@@ -392,8 +394,12 @@ public final class NativeYUVConverter {
                                          threadsPerThreadgroup: MTLSize(width: across, height: down, depth: 1))
             encoder.endEncoding()
             let start = DispatchTime.now().uptimeNanoseconds
-            commands.commit()
-            commands.waitUntilCompleted()
+            // Core Video requires CVMetalTexture wrappers to remain alive until the GPU finishes
+            // reading the underlying IOSurface planes (CVMetalTextureCache.h).
+            withExtendedLifetime((lumaRef, chromaRef)) {
+                commands.commit()
+                commands.waitUntilCompleted()
+            }
             lastGPUWaitUS = (DispatchTime.now().uptimeNanoseconds - start) / 1000
             lastGPUPrepUS = (start - prep) / 1000
             lastGPUTimeUS = UInt64(max(0, commands.gpuEndTime - commands.gpuStartTime) * 1_000_000)

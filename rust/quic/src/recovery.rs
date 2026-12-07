@@ -820,6 +820,14 @@ impl<C: Controller> Recovery<C> {
         self.spaces[space as usize].largest_acked
     }
 
+    /// Whether any packet in `space` larger than `bytes` is still in flight.
+    pub fn has_in_flight_above(&self, space: Space, bytes: usize) -> bool {
+        self.spaces[space as usize]
+            .sent
+            .iter()
+            .any(|p| p.state == State::InFlight && p.size as usize > bytes)
+    }
+
     pub fn is_discarded(&self, space: Space) -> bool {
         self.spaces[space as usize].discarded
     }

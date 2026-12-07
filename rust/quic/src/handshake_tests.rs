@@ -1337,3 +1337,136 @@ fn an_old_paths_probe_lost_late_doesnt_fail_the_new_one() {
         "the new probe's own ACK decides it"
     );
 }
+
+/// A PTO triggered by a lost small packet on an idle validated connection must not wedge future
+/// bulk traffic at the 1232-byte base size: once the PTO probes finish and no pre-PTO larger
+/// packets remain in flight, normal sends resume 1452-byte packets.
+#[test]
+fn an_idle_small_packet_pto_keeps_1452() {
+    let mut p = mtu_pair(1452, usize::MAX);
+    assert!(p.server.probe_mtu(1452));
+    p.drive(2_000_000, |p| p.server.mtu_state() != MtuState::Probing);
+    assert_eq!((p.server.mtu_state(), p.server.max_packet()), (MtuState::Validated, 1452));
+
+    // Send one small control message and drop it without delivering so a PTO fires with zero
+    // >1232-byte packets in flight.
+    let ctrl = p.server.open_stream(true, StreamPriority::Control).unwrap();
+    p.server.stream_write(ctrl, b"ping");
+    let mut buf = [0u8; 2048];
+    let n = p.server.poll_transmit(p.now, &mut buf).expect("small packet");
+    assert!(n <= 1232, "setup: small control packet ({n})");
+    // Advance until PTO fires and delivers the retransmit + ACK.
+    p.drive(5_000_000, |p| {
+        p.server.stats.ptos > 0 && p.client.stream_readable(ctrl) == b"ping"
+    });
+    assert!(p.server.stats.ptos > 0, "setup: PTO fired on lost small packet");
+    assert_eq!(p.client.stream_readable(ctrl), b"ping");
+    p.client.stream_consume(ctrl, 4);
+    // Let the probe ACK reach the server.
+    p.drive(1_000_000, |p| p.server.rec.bytes_in_flight == 0);
+
+    p.largest_s2c = 0;
+    bulk_s2c(&mut p);
+    assert_eq!(
+        (
+            p.server.mtu_state(),
+            p.server.max_packet(),
+            p.server.stats.mtu_black_holes
+        ),
+        (MtuState::Validated, 1452, 0)
+    );
+    assert!(
+        p.largest_s2c > 1232,
+        "bulk traffic after idle PTO must use 1452-byte packets, got {}",
+        p.largest_s2c
+    );
+}
+
+/// On a path that shrinks to 1350 bytes after 1452 is validated, interleaved ~1300-byte packets
+/// that succeed must not clear the loss evidence for dropped 1452-byte packets.
+#[test]
+fn intermediate_acks_dont_clear_full_size_black_hole() {
+    let mut p = mtu_pair(1452, usize::MAX);
+    assert!(p.server.probe_mtu(1452));
+    p.drive(2_000_000, |p| p.server.mtu_state() != MtuState::Probing);
+    assert_eq!((p.server.mtu_state(), p.server.max_packet()), (MtuState::Validated, 1452));
+
+    // Path now drops > 1350 bytes, but 1300-byte packets get through.
+    p.path_mtu = 1350;
+    let bulk = p.server.open_stream(true, StreamPriority::Normal).unwrap();
+    let mid = p.server.open_stream(true, StreamPriority::Control).unwrap();
+    let mut sent_bulk = 0usize;
+    let mut sent_mid = 0usize;
+    let mut recv_bulk = 0usize;
+    let mut recv_mid = 0usize;
+    let mut buf = [0u8; 2048];
+    let mut saw_mid_acked_packet = false;
+    for _ in 0..8 {
+        // Queue a 1452-byte bulk chunk (dropped by path_mtu=1350), then a ~1300-byte control
+        // chunk (delivered & ACKed by client, > 1232 and <= 1350).
+        p.server.stream_write(bulk, &[0xAAu8; 1430]);
+        sent_bulk += 1430;
+        while let Some(n) = p.server.poll_transmit(p.now, &mut buf) {
+            p.enqueue(false, buf[..n].to_vec());
+        }
+        p.server.stream_write(mid, &[0x55u8; 1260]);
+        sent_mid += 1260;
+        while let Some(n) = p.server.poll_transmit(p.now, &mut buf) {
+            if n > 1232 && n <= 1350 {
+                saw_mid_acked_packet = true;
+            }
+            p.enqueue(false, buf[..n].to_vec());
+        }
+        p.drive(60_000, |p| {
+            let nb = p.client.stream_readable(bulk).len();
+            p.client.stream_consume(bulk, nb);
+            recv_bulk += nb;
+            let nm = p.client.stream_readable(mid).len();
+            p.client.stream_consume(mid, nm);
+            recv_mid += nm;
+            false
+        });
+    }
+    p.drive(10_000_000, |p| {
+        let nb = p.client.stream_readable(bulk).len();
+        p.client.stream_consume(bulk, nb);
+        recv_bulk += nb;
+        let nm = p.client.stream_readable(mid).len();
+        p.client.stream_consume(mid, nm);
+        recv_mid += nm;
+        recv_bulk == sent_bulk && recv_mid == sent_mid
+    });
+    assert!(saw_mid_acked_packet, "setup: sent 1233..=1350-byte packets that got through");
+    assert_eq!((recv_bulk, recv_mid), (sent_bulk, sent_mid));
+    assert_eq!(p.server.max_packet(), 1232);
+    assert!(
+        p.server.stats.mtu_black_holes >= 1,
+        "interleaved 1300 B ACKs must not prevent 1452 B black-hole fallback"
+    );
+}
+
+/// If the MTU shrinks after an oversized datagram was queued, `pack_datagram` drops the
+/// unsendable datagram on an empty packet rather than wedging subsequent datagrams behind it.
+#[test]
+fn oversized_datagram_is_dropped_after_mtu_shrink() {
+    let mut p = mtu_pair(1452, usize::MAX);
+    assert!(p.server.probe_mtu(1452));
+    p.drive(2_000_000, |p| p.server.mtu_state() != MtuState::Probing);
+    assert!(p.server.max_datagram_payload() >= 1350);
+
+    assert!(p.server.send_datagram(p.now, &[0x11u8; 1350]));
+    assert!(p.server.send_datagram(p.now, &[0x22u8; 200]));
+    p.server.reset_mtu(); // max_packet drops to 1232
+    assert_eq!(p.server.max_packet(), 1232);
+
+    let mut got: Vec<Vec<u8>> = Vec::new();
+    let mut dg_buf = [0u8; 2048];
+    p.drive(2_000_000, |p| {
+        while let Some(n) = p.client.recv_datagram(&mut dg_buf) {
+            got.push(dg_buf[..n].to_vec());
+        }
+        !got.is_empty()
+    });
+    assert_eq!(p.server.stats.datagrams_dropped_send, 1);
+    assert_eq!(got, vec![vec![0x22u8; 200]]);
+}
