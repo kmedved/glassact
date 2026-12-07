@@ -1142,8 +1142,11 @@ carries them to the encoder with its next frame, which doesn't claim them.
   record's seq is at least every earlier claim's stamp, so it wins the tie
   at the Viewer (§1 INV-2) and shows exactly (INV-8); its confirmation
   hands the tile back as a handoff record's does (`noteExactCopyConfirmed`),
-  a loss times out into the usual cold repaint, and a dissolve keeps it in
-  flight (`keepBits`). A tile the next frames change again is video's again.
+  and a dissolve keeps it in flight (`keepBits`). Lost, it times out cold as
+  any record, and since no frame carried the change and no handoff pass
+  would send it before the dissolve, the tile is owed a handoff record at
+  once (`routedRecordSeq`): its absolute repaint goes by the tile path while
+  the region lives. A tile the next frames change again is video's again.
 - Counted as quiet like any small frame, so typing still dissolves the
   region (`regionQuietLimit`, or at once once exact).
 

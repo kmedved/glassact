@@ -298,6 +298,15 @@ extension HostEngine {
         // (§4.4 cold-on-timeout; see resolveTimeouts).
         if ledger.invalidate(tile, seq: seq) {
             traceTile(tile, "host timeout-invalidate seq=\(seq)")
+            // A small change to an idle region went by this record, now lost (Wave 10B,
+            // `idleRegionLossless`): no frame carried the change, so the Viewer shows the tile older
+            // than the screen (its canvas, or an old frame's video), and nothing else would send it
+            // before the dissolve: its cold repaint goes by the tile path now, owed as a handoff
+            // record (newer than any claim).
+            if idleRegionLossless, routedRecordSeq[tile] == seq {
+                routedRecordSeq[tile] = 0
+                if regionActive, inRegion[tile], !claimPending[tile] { handoffDue[tile] = true }
+            }
         }
     }
 

@@ -733,6 +733,10 @@ public final class HostEngine: @unchecked Sendable {
     /// Still and owed a lossless record: the tile path may send it although
     /// it lies in the region.
     var handoffDue = ContiguousArray<Bool>()
+    /// The batch that carried a tile's small change to an idle region as a record (Wave 10B,
+    /// `idleRegionLossless`): lost, its tile is owed a handoff record at once (no frame carried
+    /// the change, so the Viewer shows the tile older than the screen, canvas or video).
+    var routedRecordSeq = ContiguousArray<UInt32>()
     /// The tile's content hash, taken once it went still (0 = not yet).
     var stillHash = ContiguousArray<UInt64>()
     /// When a lossless record last handed the tile back (0 = not recently),
@@ -1406,6 +1410,7 @@ public final class HostEngine: @unchecked Sendable {
         revealStreamOffset = ContiguousArray(repeating: 0, count: grid.count)
         claimMarks = ContiguousArray(repeating: false, count: grid.count)
         handoffDue = ContiguousArray(repeating: false, count: grid.count)
+        routedRecordSeq = ContiguousArray(repeating: 0, count: grid.count)
         stillHash = ContiguousArray(repeating: 0, count: grid.count)
         recordHandoffUS = ContiguousArray(repeating: 0, count: grid.count)
         handoffBackoffUS = ContiguousArray(repeating: 0, count: grid.count)

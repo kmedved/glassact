@@ -171,6 +171,38 @@ import GlassActCodec
         #expect(h.canvasMatchesFrame(), "exact once settled")
     }
 
+    /// The record is lost: it times out, and its tile's cold repaint goes by the tile path at once,
+    /// newer than any claim, while the region lives (no frame carried the change; nothing else
+    /// would send it before the dissolve). ACKs by hand over a capture transport.
+    @Test func aLostRecordIsRepaintedWhileTheRegionLives() {
+        let rig = SaturatedFormationTests.Rig(seed: 10_214)
+        rig.host.idleRegionLossless = true
+        rig.host.fastFocusSettle = false
+        rig.host.assumeFastLinkForTests()
+        let all = DirtyRect(x: 0, y: 0, width: 512, height: 512)
+        for _ in 0..<3 {
+            rig.frame.fillRandom(&rig.rng)
+            rig.encode([all])
+            rig.ackAll()
+        }
+        #expect(rig.host.activeVideoRegionCount == 1, "setup: a live region")
+        rig.now += 300_000
+        rig.frame.fillRect(x: 0, y: 0, w: 64, h: 64, &rig.rng)
+        rig.encode([SaturatedFormationTests.tile0])
+        #expect(rig.host.stats.idleRegionLosslessTicks == 1 && rig.host.stats.idleRegionLosslessTiles == 1)
+        let lost = rig.host.inflight(forTile: 0)
+        #expect(lost.seq != 0)
+        rig.capture.sentDatagrams.removeAll() // lost
+        rig.now += 2 * rig.host.timeoutUS(serializationUS: 0) + 100_000
+        rig.encode([])
+        let again = rig.host.inflight(forTile: 0)
+        #expect(again.seq != 0 && Serial.newer(again.seq, than: lost.seq), "repainted now, newer")
+        #expect(again.hash == lost.hash, "the same content, absolute")
+        #expect(rig.host.activeVideoRegionCount == 1, "while the region lives")
+        rig.ackAll()
+        #expect(rig.host.ackedHash(forTile: 0) == again.hash)
+    }
+
     @Test func offAKeystrokeIsAFrame() {
         let rig = Rig(on: false, seed: 10_212)
         let frames = rig.h.host.stats.videoFramesSent

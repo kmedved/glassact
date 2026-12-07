@@ -1443,6 +1443,7 @@ extension HostEngine {
                 // carries as a record: no claim, so no frame shows video over it (the record's seq
                 // beats any older claim there, `noteExactCopyConfirmed`).
                 if tickRoutesRegionChange && routedRegionSeq != 0 && ledger[idx].inflightSeq == routedRegionSeq {
+                    routedRecordSeq[idx] = routedRegionSeq
                     routedRegionTiles += 1
                     stats.idleRegionLosslessTiles += 1
                     continue
