@@ -69,6 +69,10 @@ public enum WireCaps {
     /// (github.com/Stratechery/duo-desktop), taken as they encode them so its app and this Host
     /// work together; only the host's bit matters.
     public static let displayList: UInt32 = 1 << 31
+    /// darko-display Wave 7.2 (§15): both ways — the host asks for, and the viewer sends,
+    /// VIDEO_ARRIVAL reports (when its video frames arrive), for the forward one-way delay's queue.
+    /// A darko-display fork bit (24–30 are the fork's; upstream allocates from 13 up).
+    public static let videoArrivalReports: UInt32 = 1 << 25
 
     /// Caps bit advertising support for a given region codec id. The rig-only
     /// mock ids map onto the real bits (0x7F → HEVC bit, 0x7E → AV1 bit) so

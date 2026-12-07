@@ -554,6 +554,25 @@ public final class HostEngine: @unchecked Sendable {
     /// residual work piling up, or a SCROLL_ACK needing a large repair. Read
     /// from the toggle when the engine is made.
     public var losslessScrollLease = RuntimeToggle.hostLosslessScrollLease.isOn
+    /// The forward one-way delay of video frames (Wave 7.2, §4.9): VIDEO_ARRIVAL
+    /// reports matched to each frame's hand-off. Negotiated
+    /// (`WireCaps.videoArrivalReports`) and logged whether or not it controls.
+    var forwardOWD = ForwardOWDEstimator()
+    /// A/B (`RuntimeToggle.hostForwardOWDQueueControl`, off by default): while
+    /// fresh, the forward standing queue, not the transport's RTT queue, is
+    /// the video rate's queue signal, in real µs against its own bands
+    /// (`VideoRateController.forwardQueueHighUS` 15 ms / `LowUS` 7.5 ms), and
+    /// the tile path's queue reading doesn't clamp it. A reverse path that
+    /// holds ACKs (the Viewer's radio dozing) inflates the RTT, not this.
+    /// Stale or unnegotiated: the RTT signal, as before. Read from the toggle
+    /// when the engine is made.
+    public var forwardOWDQueueControl = RuntimeToggle.hostForwardOWDQueueControl.isOn
+
+    /// The forward one-way delay's standing queue now, and the newest frame's
+    /// (nil before any frame's arrival was matched, or once stale): telemetry.
+    public var forwardOWDStandingUS: UInt64? { forwardOWD.standingQueueUS(nowUS: max(lastEncodeNowUS, lastControlNowUS)) }
+    public var forwardOWDLatestUS: UInt64? { forwardOWD.samples > 0 ? forwardOWD.latestQueueUS : nil }
+    public var forwardOWDSamples: Int { forwardOWD.samples }
     var regionSelectiveClaims = false
     /// The formation's claims (ascending tile indices), and the scratch its
     /// hashes go through: settled tiles to hash, their hashes, and each by
@@ -1138,7 +1157,8 @@ public final class HostEngine: @unchecked Sendable {
                            width: UInt16(grid.width), height: UInt16(grid.height),
                            tileSize: UInt8(TileGrid.tileSize),
                            pixfmt: PixelFormat.bgra8sRGB,
-                           caps: extraHelloCaps | videoCaps | deliveryReportsCaps | WireCaps.smoothnessPreference))
+                           caps: extraHelloCaps | videoCaps | deliveryReportsCaps | WireCaps.smoothnessPreference
+                               | WireCaps.videoArrivalReports))
     }
 
     public func handleControl(_ data: Data, nowUS: UInt64) {
@@ -1305,6 +1325,8 @@ public final class HostEngine: @unchecked Sendable {
                                           limitedSinceUS: limitedSinceUS, stallEndedUS: stallEndedUS)
             case let .syncRequest(region, generation):
                 noteSyncRequest(region: region, generation: generation)
+            case let .videoArrival(captureUS, arrivalUS):
+                forwardOWD.noteArrival(captureUS: captureUS, arrivalUS: arrivalUS, nowUS: nowUS)
             case let .darkoExtension(sub, body):
                 if let handler = onDarkoExtensionAt {
                     handler(sub, body, nowUS)
@@ -2690,7 +2712,8 @@ public final class HostEngine: @unchecked Sendable {
                            width: UInt16(grid.width), height: UInt16(grid.height),
                            tileSize: UInt8(TileGrid.tileSize),
                            pixfmt: PixelFormat.bgra8sRGB,
-                           caps: extraHelloCaps | videoCaps | deliveryReportsCaps | WireCaps.smoothnessPreference))
+                           caps: extraHelloCaps | videoCaps | deliveryReportsCaps | WireCaps.smoothnessPreference
+                               | WireCaps.videoArrivalReports))
     }
     private var deliveryReportsCaps: UInt32 { requestDeliveryReports ? WireCaps.deliveryReports : 0 }
 

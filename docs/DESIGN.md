@@ -294,6 +294,7 @@ TileLedger / batches ◄────── QUIC control ─── ACK, NACKs, SC
 | 0x1D | HOST_NOTICE | H→V | code u8 (`HostNotice`: 0 none, 1 the host's session is off the screen, 2 the host's screen is locked). Sent on a change, and at the handshake while one is in force. Viewers ignore codes they don't know |
 | 0x1E | VIEWER_BYE | V→H | reason u8 (`ViewerBye`: 1 its user disconnected or closed the window, 2 its user quit, 3 nothing from the host, redialing, 4 the session failed at the viewer, redialing). The control stream's last message: the viewer then ends the stream and gives the host 1 s to hang up before closing (a quitting Viewer waits that long). Hosts treat codes they don't know as no goodbye |
 | 0x1F | HOST_DISPLAY | H→V | width u16, height u16: the pixel size of the display the host shares, its current mode's. Sent at the handshake and on a change, only to a viewer whose HELLO_OK carries `hostDisplaySize` (§3.8), never in single-window mode. The viewer shows it beside its picture's size where they differ (Scale Down, a halved capture). Display only |
+| 0xD0 | VIDEO_ARRIVAL | V→H | captureUS u64, arrivalUS u64: the newest video FRAME received (its `captureUS`, echoed) and when it arrived, at the viewer's clock. darko-display (§15, Wave 7.2): sent only to a host advertising `videoArrivalReports`, at most every 50 ms and only after a frame arrived (§4.9 forward one-way delay) |
 | 0x60 | DISPLAY_LIST | H→V | count u8, then each display: id u32, name (varint length + UTF-8), x i32, y i32 (global points), width u16, height u16 (points), pixelsPerPoint×100 u16, rotation u16 (degrees), flags u8 (1 main, 2 shown now), thumbFormat u8 (as WINDOW_LIST's, ≤ 2), thumbWidth u16, thumbHeight u16, thumb (varint length + bytes). Sent on DISPLAY_SELECT 0 and again when displays change, to a viewer that asked (§4.10 display choice) |
 | 0x61 | DISPLAY_SELECT | V→H | displayID u32 (0 = send DISPLAY_LIST), placePointer u8 (0/1), pointerX i32, pointerY i32 (global points). Share that display, in session; with placePointer, put the pointer there, clamped inside it. Only to a host whose HELLO carries `displayList` (§3.8) |
 | 0x62 | DISPLAY_SELECTED | H→V | requestedID u32, status u8 (0 ok, 1 not offered, 2 not now, 3 failed; 255 is the viewer's own "connection lost", never sent), displayID u32 (now shared; on a refusal the one still shared), x i32, y i32, width u16, height u16 (its place, points), pictureWidth u16, pictureHeight u16 (the picture sent, pixels), pointerPlaced u8, pointerX i32, pointerY i32. The answer to each DISPLAY_SELECT but 0, once the new session runs |
@@ -370,6 +371,7 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 10 | virtualDisplay | geoMode 4 allowed |
 | 11 | agentControl | TEXT_INPUT, AGENT_STATE, UI_TREE*, agent-flagged INPUT |
 | 12 | hostDisplaySize | the viewer shows the shared display's size: a host sends it HOST_DISPLAY (§3.5). Only the viewer's bit matters |
+| 25 | videoArrivalReports | darko-display (§15, Wave 7.2): the host asks for VIDEO_ARRIVAL, and the viewer sends it to a host whose HELLO carries the bit (§4.9 forward one-way delay). Both sides advertise it |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
 **Enums:**
@@ -1295,6 +1297,23 @@ is the lower of this and the stack's share, below):
   span reaching back across a pause reads close to nothing (#144). The video rate and the startup cap
   stay ≤ 0.9 × capacity. With no queued span, or no reports (an older
   viewer), there's no ceiling.
+- **Forward one-way delay** (darko-display Wave 7.2, `ForwardOWDEstimator`):
+  with `videoArrivalReports` negotiated, the viewer reports the newest video
+  frame's arrival (VIDEO_ARRIVAL: its `captureUS`, its own clock) at most every
+  50 ms, and the host matches it to when it handed that frame to the
+  transport. The clocks are unrelated, so only deltas between deltas count:
+  the baseline is the smallest `arrival − handed` of the last minute (six
+  10 s buckets, which follow a drift either way), the queue is how far a frame
+  stands above it, and the standing queue is the smallest of the last 150 ms
+  (one late frame on Wi-Fi is jitter); stale after 1 s without a match. It
+  sees the forward path alone: a viewer whose ACKs wait on its own radio
+  inflates the RTT queue, not this. Logged whenever negotiated (`fowd_q`,
+  `fowd_min` beside `netq`). With `RuntimeToggle.hostForwardOWDQueueControl`
+  (off by default) and a fresh reading, it is the video rate's queue signal
+  (`HostEngine.videoQueueSignals`): real µs against its own bands
+  (`VideoRateController.forwardQueueHighUS` 15 ms, `forwardQueueLowUS`
+  7.5 ms; quality pressure at 11.25 ms), and the tile path's queue reading
+  doesn't clamp it. Stale or unnegotiated: the RTT signal, as before.
 
 **Resolution rung:** `onScalePressureConstrained` asks the app to halve the
 capture (`ScalePressure`) after any of:
@@ -2437,6 +2456,12 @@ windows with less work.
   ignores it, or a stock one, still returns its credit.
 - Darko-display claims caps bit `1 << 24` in its own package and sets it
   through `HostEngine.extraHelloCaps`; this package gives it no meaning.
+- Fork allocations, away from upstream's sequential space (caps bits from 13
+  up, control types from 0x20 up): caps bits 24–30 and control types 0xD0–0xD3
+  are the fork's. 24: darko-display's package. 25 `videoArrivalReports` and
+  0xD0 VIDEO_ARRIVAL (Wave 7.2, §4.9). 26 `videoHEVC444` (Wave 7.5). 27
+  scroll phases (Wave 8.1, with 0xD2 if it needs a type). 28 the early
+  geometry hint (Wave 8.3, 0xD1). 29–30 and 0xD3 are free.
 
 **Handshake order.** `ViewerEngine.onHello` fires on every HELLO, with its
 caps, before the engine answers: a DARKO_EXT sent from it reaches the host

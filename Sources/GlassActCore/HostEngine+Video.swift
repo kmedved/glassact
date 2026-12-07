@@ -1178,9 +1178,11 @@ extension HostEngine {
         // rate (VideoRateController). A byte limit (512 KB) would be 1.6 s of
         // lag at the 2.5 Mbps a remote Wi-Fi link carries.
         let backlog = transport.videoBacklogBytes
-        if videoRate.observe(nowUS: lastEncodeNowUS, backlogBytes: backlog, networkQueueUS: videoSmoothedQueueUS,
-                             freshQueueUS: freshQueueSignal ? videoFreshQueueUS : nil,
-                             linkCapacity: linkCapacityBytesPerSecond) {
+        let signals = videoQueueSignals(nowUS: lastEncodeNowUS)
+        let forwardQueue = signals.forward ? signals.network : nil
+        if videoRate.observe(nowUS: lastEncodeNowUS, backlogBytes: backlog,
+                             networkQueueUS: signals.network, freshQueueUS: signals.fresh,
+                             linkCapacity: linkCapacityBytesPerSecond, forwardQueue: signals.forward) {
             regionEncoder?.setBitrateCap(videoRate.bitrateCap)
         }
         let encoderFull = regionFramesPending >= min(max(1, encoder.maxPendingFrames), Self.videoPendingFramesCap)
@@ -1193,7 +1195,8 @@ extension HostEngine {
             // transient token-bucket payback must not slam qualityLevel to 3
             // (11.9 Mbps ceiling for seconds while the link carries 34 Mbps).
             let transportBacked = backlog >= videoRate.queueLimitBytes
-            let netQueued = videoNetworkQueueUS.map { $0 > Self.videoQualityQueueUS } ?? (srttUS > Self.videoQualitySrttUS)
+            let netQueued = forwardQueue.map { $0 > Self.forwardQualityQueueUS }
+                ?? videoNetworkQueueUS.map { $0 > Self.videoQualityQueueUS } ?? (srttUS > Self.videoQualitySrttUS)
             let capBelowLadder = videoRate.bitrateCap.map { $0 < 12_000_000 } ?? false
             notePressure(bandwidth: transportBacked || netQueued || capBelowLadder, cpu: encoderFull)
             evaluateQualityPressure()
@@ -1201,7 +1204,8 @@ extension HostEngine {
         }
         // Queueing, not distance: a 250 ms path with an empty queue is not
         // pressure. Transports without an RTT view fall back to PING SRTT.
-        let queued = videoNetworkQueueUS.map { $0 > Self.videoQualityQueueUS } ?? (srttUS > Self.videoQualitySrttUS)
+        let queued = forwardQueue.map { $0 > Self.forwardQualityQueueUS }
+            ?? videoNetworkQueueUS.map { $0 > Self.videoQualityQueueUS } ?? (srttUS > Self.videoQualitySrttUS)
         notePressure(bandwidth: queued, cpu: encoderFull)
         evaluateQualityPressure()
         guard !encoderFull else {
@@ -1246,6 +1250,20 @@ extension HostEngine {
 
     static let videoQualitySrttUS: UInt64 = 45_000 // SRTT above this = video queuing (no transport RTT)
     static let videoQualityQueueUS: UInt64 = 45_000 // standing network queue above this = pressure
+    /// The same for the forward one-way delay's queue (Wave 7.2): its bands are a quarter of the
+    /// RTT queue's (`VideoRateController.forwardQueueHighUS`), and so is this.
+    static let forwardQualityQueueUS: UInt64 = 11_250
+
+    /// The video rate's queue signals now: the forward one-way delay's standing queue when it
+    /// controls (`forwardOWDQueueControl`, Wave 7.2) and is fresh — real µs, against the
+    /// controller's forward bands (`forward`) — else the transport's RTT queue and the fresher
+    /// reading for cuts, as before.
+    func videoQueueSignals(nowUS: UInt64) -> (network: UInt64?, fresh: UInt64?, forward: Bool) {
+        if forwardOWDQueueControl, let forward = forwardOWD.standingQueueUS(nowUS: nowUS) {
+            return (forward, forward, true)
+        }
+        return (videoSmoothedQueueUS, freshQueueSignal ? videoFreshQueueUS : nil, false)
+    }
 
     /// Standing queue in the network: transport smoothed − minimum RTT.
     var videoSmoothedQueueUS: UInt64? {
@@ -1498,6 +1516,7 @@ extension HostEngine {
             return
         }
         let handedUS = clock?() ?? 0
+        forwardOWD.noteSent(captureUS: frameCaptureUS, handedUS: handedUS != 0 ? handedUS : lastEncodeNowUS)
         lastVideoFrameStages = VideoFrameStages(captureUS: frameCaptureUS, submitUS: frameSubmitUS,
                                                 encodedUS: encodedUS, handedUS: handedUS)
         if handedUS != 0, frameCaptureUS != 0, handedUS >= frameCaptureUS {

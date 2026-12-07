@@ -95,6 +95,12 @@ public final class ViewerEngine: @unchecked Sendable {
     /// Datagram and video-stream bytes received, for RECEIVED (§3.5). Not
     /// control: a PING alone mustn't make an idle session report (INV-10).
     private var deliveredBytes = 0
+    /// The newest video frame received since the last VIDEO_ARRIVAL report
+    /// (its FRAME's `captureUS`, and this clock's arrival), and when that report
+    /// went (`WireCaps.videoArrivalReports`, Wave 7.2).
+    private var pendingArrival: (captureUS: UInt64, arrivalUS: UInt64)?
+    private var lastArrivalReportUS: UInt64 = 0
+    static let arrivalReportIntervalUS: UInt64 = 50_000
     /// Cursor as metadata (§5): fired on the engine's confining queue; the app
     /// composites at present time (canvas untouched — INV-8).
     public var onCursorPos: ((Int, Int, Bool) -> Void)?
@@ -447,7 +453,8 @@ public final class ViewerEngine: @unchecked Sendable {
                     // Accept unconditionally in-session (geoMode 0): window mode
                     // is host-authoritative — no geometry to negotiate.
                     sendControl(.helloOK(ver: WireVersion.current,
-                                         caps: (advertiseCursor ? WireCaps.cursor : 0) | videoCaps | WireCaps.hostDisplaySize,
+                                         caps: (advertiseCursor ? WireCaps.cursor : 0) | videoCaps | WireCaps.hostDisplaySize
+                                             | WireCaps.videoArrivalReports,
                                          geoMode: GeometryMode.none, geoWidth: 0, geoHeight: 0, geoScale: 0))
                     break
                 }
@@ -474,7 +481,8 @@ public final class ViewerEngine: @unchecked Sendable {
                 // Reply first so the host learns our version even on mismatch;
                 // both sides then fail symmetrically.
                 sendControl(.helloOK(ver: WireVersion.current,
-                                     caps: (advertiseCursor ? WireCaps.cursor : 0) | videoCaps | WireCaps.hostDisplaySize,
+                                     caps: (advertiseCursor ? WireCaps.cursor : 0) | videoCaps | WireCaps.hostDisplaySize
+                                             | WireCaps.videoArrivalReports,
                                      geoMode: geo?.mode ?? GeometryMode.none,
                                      geoWidth: UInt16(clamping: geo?.w ?? 0),
                                      geoHeight: UInt16(clamping: geo?.h ?? 0),
@@ -551,7 +559,7 @@ public final class ViewerEngine: @unchecked Sendable {
                 onDarkoExtension?(sub, body)
             case .helloOK, .ack, .pong, .scrollAck, .pauseHint, .keyframeAck, .deltaNack,
                  .resize, .input, .quality, .windowSelect, .viewerLog, .textInput, .agentState, .uiTreeRequest,
-                 .viewerInfo, .syncRequest, .received, .viewerBye, .displaySelect:
+                 .viewerInfo, .syncRequest, .received, .viewerBye, .displaySelect, .videoArrival:
                 break // viewer-originated / not addressed to the viewer
             }
         }
@@ -669,6 +677,7 @@ public final class ViewerEngine: @unchecked Sendable {
     private func applyVideoFrame(region: Int, generation: UInt32, stamp: UInt32,
                                  sync: Bool, captureUS: UInt64, claims: VideoClaims,
                                  data: [UInt8], nowUS: UInt64) {
+        if captureUS != 0 { pendingArrival = (captureUS, nowUS) } // (arrived, shown or not)
         guard let canvas, let grid else {
             stats.videoDropped += 1
             return
@@ -952,6 +961,14 @@ public final class ViewerEngine: @unchecked Sendable {
             lastReceivedReportUS = nowUS
             lastReceivedReportBytes = deliveredBytes
             sendControl(.received(bytes: UInt64(deliveredBytes), tUS: nowUS))
+        }
+        // The newest video frame's arrival, for the host's forward one-way delay (Wave 7.2): only
+        // after a frame arrived (INV-10), at most every 50 ms.
+        if hostCaps & WireCaps.videoArrivalReports != 0, let arrival = pendingArrival,
+           nowUS &- lastArrivalReportUS >= Self.arrivalReportIntervalUS {
+            pendingArrival = nil
+            lastArrivalReportUS = nowUS
+            sendControl(.videoArrival(captureUS: arrival.captureUS, arrivalUS: arrival.arrivalUS))
         }
         acks.tick(nowUS: nowUS) { sendAck(frameSeq: $0, dgramCnt: $1, bitmap: $2) }
         reassembler.expire(nowUS: nowUS) { tile, seq in

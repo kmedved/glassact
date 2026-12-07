@@ -3043,6 +3043,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 line += " · vlink \(link) · vcap \(cap)"
                 line += String(format: " · netq %.0f ms · vskips %d",
                                Double(engine.videoNetworkQueueUS ?? 0) / 1000, skips)
+                // The forward one-way delay's queue (Wave 7.2; once the Viewer reports arrivals).
+                if let latest = engine.forwardOWDLatestUS {
+                    line += String(format: " · fowd_q %.1f ms · fowd_min %.1f ms",
+                                   Double(latest) / 1000, Double(engine.forwardOWDStandingUS ?? 0) / 1000)
+                }
                 // The encoder's side: frames skipped because it was still
                 // busy, and its mean submit → delivery time.
                 let encoded = s.videoEncodeCount - p.videoEncodeCount

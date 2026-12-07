@@ -71,10 +71,16 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let viewerGatewayKeepAwake = RuntimeToggle(defaultsKey: "glassact.viewer.gatewayKeepAwake",
                                                              environmentVariable: "GLASSACT_VIEWER_GATEWAY_KEEP_AWAKE")
 
+    /// Wave 7.2: the forward one-way delay's standing queue (VIDEO_ARRIVAL reports), not the
+    /// transport's RTT queue, drives the video rate while fresh (`HostEngine.forwardOWDQueueControl`).
+    /// Off by default; the reports and their telemetry run either way when both sides have them.
+    public static let hostForwardOWDQueueControl = RuntimeToggle(
+        defaultsKey: "glassact.host.forwardOWDQueueControl", environmentVariable: "GLASSACT_HOST_FORWARD_OWD_QUEUE_CONTROL")
+
     /// The Host's A/B toggles, in the order its session's `experiments` line logs them.
     public static let hostExperiments: [RuntimeToggle] = [
         hostGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, hostHotTileFastCodec, hostLosslessScrollLease,
-        wifiTightPacerBurst,
+        wifiTightPacerBurst, hostForwardOWDQueueControl,
     ]
 
     /// The Viewer's A/B toggles, in the order its session's `experiments` line logs them.

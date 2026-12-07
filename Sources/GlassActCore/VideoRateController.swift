@@ -56,6 +56,11 @@ public struct VideoRateController: Sendable {
     public static let initialQueueBytes = 64 << 10
     public static let queueHighUS: UInt64 = 60_000
     public static let queueLowUS: UInt64 = 30_000
+    /// The bands when the queue signal is the forward one-way delay's standing queue (Wave 7.2,
+    /// `observe(…forwardQueue: true)`): the forward path alone, min-filtered, so a standing queue
+    /// shows at a quarter of the RTT signal's depth — target ≤ 10–15 ms.
+    public static let forwardQueueHighUS: UInt64 = 15_000
+    public static let forwardQueueLowUS: UInt64 = 7_500
     public static let capFraction = 0.85
     public static let burstUS = 100_000
     public static let probeFactor = 1.03
@@ -214,7 +219,12 @@ public struct VideoRateController: Sendable {
     /// cap).
     @discardableResult
     public mutating func observe(nowUS: UInt64, backlogBytes: Int, networkQueueUS: UInt64?,
-                                 freshQueueUS: UInt64? = nil, linkCapacity: Int = 0) -> Bool {
+                                 freshQueueUS: UInt64? = nil, linkCapacity: Int = 0,
+                                 forwardQueue: Bool = false) -> Bool {
+        // The queue signal's bands: the RTT queue's, or the forward one-way delay's (`forwardQueue`,
+        // Wave 7.2), all in real µs either way.
+        let queueHigh = forwardQueue ? Self.forwardQueueHighUS : Self.queueHighUS
+        let queueLow = forwardQueue ? Self.forwardQueueLowUS : Self.queueLowUS
         if rate > 0, nowUS > tokensAtUS {
             let burst = max(Self.minQueueBytes, rate * Self.burstUS / 1_000_000)
             tokens = min(burst, tokens + Int((nowUS - tokensAtUS) * UInt64(rate) / 1_000_000))
@@ -266,7 +276,10 @@ public struct VideoRateController: Sendable {
         let rawQueue = networkQueueUS ?? 0
         if rawQueue >= Self.jitterCeilingUS {
             growthQueue = max(growthQueue, rawQueue)
-        } else if pathQueueAtUS != 0, nowUS <= pathQueueAtUS || nowUS - pathQueueAtUS <= Self.growthQueueFilterUS {
+        } else if !forwardQueue, pathQueueAtUS != 0,
+                  nowUS <= pathQueueAtUS || nowUS - pathQueueAtUS <= Self.growthQueueFilterUS {
+            // (Not over the forward one-way delay's queue: a tile ACK's path reading carries the
+            // reverse path the forward signal is there to leave out.)
             growthQueue = min(growthQueue, pathQueueUS)
             cutQueue = min(cutQueue, pathQueueUS)
         }
@@ -283,7 +296,7 @@ public struct VideoRateController: Sendable {
         offeredRingNext = (offeredRingNext + 1) % offeredRing.count
         let notOurs = rate > 0 && !backlogged && offeredRing.max()! * 2 < rate
         var cleanProbe = false
-        if cutQueue > Self.queueHighUS, rate > 0 || sample > 0, !notOurs {
+        if cutQueue > queueHigh, rate > 0 || sample > 0, !notOurs {
             guard nowUS &- lastBackoffUS >= Self.backoffHoldUS else {
                 startWindow(nowUS, backlogBytes)
                 return false
@@ -294,7 +307,7 @@ public struct VideoRateController: Sendable {
             // queue never backed up — e.g. a 150 ms tether: `vlink
             // unmeasured`, queue standing at 80–100 ms): start from what is
             // being sent, so the encoder gets a cap at all.
-            let excess = Double(cutQueue - Self.queueHighUS) / 1_000_000
+            let excess = Double(cutQueue - queueHigh) / 1_000_000
             // With a startup cap in force, cut from the cap: a quiet screen
             // sends far less than it allows, and cutting from that (~27 KB/s
             // at a connect with a 200 ms queue) would land on the 0.3 Mbit/s
@@ -333,7 +346,7 @@ public struct VideoRateController: Sendable {
             let used = sample * 2 >= rate
             rate = max(rate, sample)
             lastSentRate = sample
-            if used, growthQueue < Self.queueLowUS {
+            if used, growthQueue < queueLow {
                 cleanProbeWindows += 1
                 let factor: Double
                 if recovering {
@@ -346,7 +359,7 @@ public struct VideoRateController: Sendable {
                 rate = Int(Double(rate) * factor)
                 grewSinceBackoff = true
                 cleanProbe = true
-            } else if growthQueue >= Self.queueLowUS {
+            } else if growthQueue >= queueLow {
                 cleanProbeWindows = 0
             }
         }
@@ -357,13 +370,13 @@ public struct VideoRateController: Sendable {
         // below 0.9× itself for a full minute (or snaps a 34 Mbit/s Wi-Fi
         // stream down to 5 Mbit/s on a 250 ms pause) even when the path is
         // empty (live R4/R5).
-        if rate > 0, linkCapacity > 0, !cleanProbe, (backlogged || growthQueue >= Self.queueLowUS) {
+        if rate > 0, linkCapacity > 0, !cleanProbe, (backlogged || growthQueue >= queueLow) {
             rate = min(rate, Int(Double(linkCapacity) * Self.linkHeadroom))
         }
         if rate == 0, linkCapacity > 0 {
             // The startup ramp too: on clean readings it grows to uncapped,
             // past a link that has shown its size.
-            let startupClean = !backlogged && growthQueue < Self.queueLowUS
+            let startupClean = !backlogged && growthQueue < queueLow
                 && (startupCap.map { sample * 8 * 2 >= $0 } ?? false)
             if !startupClean {
                 startupCap = min(startupCap ?? Int.max, Int(Double(linkCapacity * 8) * Self.linkHeadroom))
@@ -383,7 +396,7 @@ public struct VideoRateController: Sendable {
             // Clean is the growth filter's reading (its minimum over 300 ms),
             // not the raw one: jitter blocked the ramp for good; a queue the
             // ramp builds stands through the window and stops it there.
-            if let cap = startupCap, !backlogged, growthQueue < Self.queueLowUS,
+            if let cap = startupCap, !backlogged, growthQueue < queueLow,
                sample * 8 * 2 >= cap {
                 let next = Int(Double(cap) * Self.startupProbeFactor)
                 startupCap = next >= Self.maxRate * 8 ? nil : next
