@@ -139,7 +139,8 @@ final class SessionModel {
     static let log = Logger(subsystem: "app.glassact.viewer", category: "ipad")
     private var identity: SecIdentity?
     private(set) var viewerFingerprint = ""
-    private let knownHosts = KnownHosts(url: AppPaths.dataDirectory.appendingPathComponent(IdentityFiles.knownHosts))
+    /// The app's one store, shared by every window (`KnownHosts.shared`).
+    private let knownHosts = KnownHosts.shared(url: AppPaths.dataDirectory.appendingPathComponent(IdentityFiles.knownHosts))
     private var dialHost = ""
     private var dialPort: UInt16 = 0
     private var dialPin = ""

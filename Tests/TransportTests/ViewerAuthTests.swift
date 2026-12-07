@@ -340,6 +340,38 @@ import GlassActTestSupport
         #expect(agreeing.fingerprint(host: "2001:0db8::7", port: 4433) == a)
     }
 
+    /// One store per file (darko-display Wave 10B-2 sign-off): every window of an iPad Viewer shares
+    /// it, so a key change confirmed in one survives another's seed of another Mac, on disk too (a
+    /// copy per window wrote its stale file back), and mutations from many threads all reach the file
+    /// (each writes it under the lock).
+    @Test func knownHostsSharedByEveryWindowNeverWriteBackAStaleCopy() throws {
+        let fm = FileManager.default
+        let url = fm.temporaryDirectory.appendingPathComponent("glassact-known-\(UInt64.random(in: 0...UInt64.max))")
+        defer { try? fm.removeItem(at: url) }
+        let a = String(repeating: "ab", count: 32), b = String(repeating: "cd", count: 32)
+        let c = String(repeating: "ef", count: 32)
+        try Data("2001:db8::89:4433 \(a)\n2001:db8:0:0:0:0:0:89:4433 \(b)\n".utf8).write(to: url)
+        let window1 = KnownHosts.shared(url: url)
+        let window2 = KnownHosts.shared(url: URL(fileURLWithPath: url.path))
+        #expect(window1 === window2, "one store for the file")
+        try window1.remember(host: "2001:db8::89", port: 4433, fingerprint: c) // a key change confirmed
+        #expect(try window2.seed(host: "studio.local", port: 4433, fingerprint: a)) // another Mac, elsewhere
+        let reloaded = KnownHosts(url: url)
+        #expect(reloaded.pin(host: "2001:db8:0:0:0:0:0:89", port: 4433) == .key(c), "the replaced pins stay gone")
+        #expect(reloaded.all.map(\.key) == ["2001:db8::89:4433", "studio.local:4433"])
+        #expect(reloaded.fingerprint(host: "studio.local", port: 4433) == a)
+        // Concurrent mutations, each writing the file whole: none writes back an older copy.
+        let n = 48
+        DispatchQueue.concurrentPerform(iterations: n) { i in
+            try? window2.remember(host: "mac\(i).local", port: 4433,
+                                  fingerprint: String(repeating: "0", count: 62) + String(format: "%02x", i))
+        }
+        let after = KnownHosts(url: url)
+        #expect((0..<n).filter { after.fingerprint(host: "mac\($0).local", port: 4433) == nil }.isEmpty,
+                "every mutation on disk")
+        #expect(after.pin(host: "2001:db8::89", port: 4433) == .key(c))
+    }
+
     /// Trust on first use: no pin → the dial succeeds and reports the key the
     /// host presented, for the caller to remember.
     @Test func unpinnedDialTrustsOnFirstUseAndReportsTheKey() throws {

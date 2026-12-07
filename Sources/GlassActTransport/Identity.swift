@@ -429,6 +429,22 @@ public final class KnownHosts: Sendable {
     private let url: URL
     private let entries: Mutex<[String: String]>
 
+    /// The one instance for the file at `url` in this process. Every window of a multi-window app
+    /// (iPad) shares it: separate instances each held their own copy of the file and wrote it whole,
+    /// so one window's stale copy could bring back pins another window had just replaced
+    /// (darko-display Wave 10B-2 sign-off). `init(url:)` stays for a throwaway file (tests).
+    public static func shared(url: URL) -> KnownHosts {
+        let path = url.standardizedFileURL.path
+        return registry.withLock { map in
+            if let known = map[path] { return known }
+            let made = KnownHosts(url: url)
+            map[path] = made
+            return made
+        }
+    }
+
+    private static let registry = Mutex<[String: KnownHosts]>([:])
+
     public init(url: URL) {
         self.url = url
         var loaded: [String: String] = [:]
@@ -529,12 +545,11 @@ public final class KnownHosts: Sendable {
         let fp = QUICIdentity.normalize(fingerprint)
         guard fp.count == 64, fp.allSatisfy(\.isHexDigit) else { throw QUICError.invalidFingerprint }
         let canonical = Self.key(host: host, port: port)
-        let snapshot = entries.withLock { map -> [String: String] in
+        try entries.withLock { map in
             map = map.filter { stored, _ in Self.canonicalKey(stored) != canonical }
             map[canonical] = fp
-            return map
+            try persist(map)
         }
-        try persist(snapshot)
     }
 
     /// Pins `host:port` to `fingerprint` only when this device holds nothing for it in any spelling
@@ -546,33 +561,29 @@ public final class KnownHosts: Sendable {
     public func seed(host: String, port: UInt16, fingerprint: String) throws -> Bool {
         let fp = QUICIdentity.normalize(fingerprint)
         guard fp.count == 64, fp.allSatisfy(\.isHexDigit) else { throw QUICError.invalidFingerprint }
-        let snapshot = entries.withLock { map -> [String: String]? in
-            guard Self.pin(in: map, host: host, port: port) == .none else { return nil }
+        return try entries.withLock { map in
+            guard Self.pin(in: map, host: host, port: port) == .none else { return false }
             map[Self.key(host: host, port: port)] = fp
-            return map
+            try persist(map)
+            return true
         }
-        guard let snapshot else { return false }
-        try persist(snapshot)
-        return true
     }
 
     /// Forgets `host:port` in every spelling of it.
     public func forget(host: String, port: UInt16) throws {
         let canonical = Self.key(host: host, port: port)
-        let snapshot = entries.withLock { map -> [String: String] in
+        try entries.withLock { map in
             map = map.filter { stored, _ in Self.canonicalKey(stored) != canonical }
-            return map
+            try persist(map)
         }
-        try persist(snapshot)
     }
 
     /// Forget by `key(host:port:)`, as listed by `all`.
     public func forget(key: String) throws {
-        let snapshot = entries.withLock { map -> [String: String] in
+        try entries.withLock { map in
             map[key] = nil
-            return map
+            try persist(map)
         }
-        try persist(snapshot)
     }
 
     /// Every remembered host as (`host:port` key, fingerprint), sorted by key.
@@ -580,6 +591,8 @@ public final class KnownHosts: Sendable {
         entries.withLock { map in map.keys.sorted().map { ($0, map[$0]!) } }
     }
 
+    /// Writes the whole file; called with `entries` locked, so mutations replace the file in the
+    /// order they took the lock and none writes back a copy older than another's.
     private func persist(_ map: [String: String]) throws {
         let text = map.keys.sorted().map { "\($0) \(map[$0]!)\n" }.joined()
         try Data(text.utf8).write(to: url, options: .atomic)
