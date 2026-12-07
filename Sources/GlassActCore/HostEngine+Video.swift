@@ -563,6 +563,7 @@ extension HostEngine {
             stats.videoRegionsWithoutAV1 += 1
         }
         regionActive = true
+        regionFormedUS = max(nowUS, 1)
         regionTileBox = (c0, r0, c1, r1)
         regionPixelRect = (x, y, w, h)
         regionQuietTicks = 0
@@ -2004,7 +2005,7 @@ extension HostEngine {
         if videoGenerationSkip {
             genSkip.noteHanded(endOffset: videoHandedBytes, atUS: handedUS != 0 ? handedUS : lastEncodeNowUS)
         }
-        noteUpdateSent(nowUS: clock?() ?? lastEncodeNowUS)
+        noteUpdateSent(nowUS: clock?() ?? lastEncodeNowUS, path: .videoLive)  // (`.videoForm` if it formed since)
         if sync { stats.videoSyncBytesSent += data.count }
         if stats.videoFramesSent == 1, let onFirstVideoFrame {
             let now = clock?() ?? lastEncodeNowUS

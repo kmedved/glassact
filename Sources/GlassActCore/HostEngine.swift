@@ -14,7 +14,12 @@ public struct HostStats: Sendable {
     public var datagramsSent = 0
     public var tilesSent = 0
     public var batchesSent = 0
+    /// Captures INV-4 skipped because sending was busy (both batches open, or the pacer holding
+    /// more than its limit; §4.3 step 1): the Host's `send-busy-skips`. Not ScreenCaptureKit's own
+    /// drops (the app's latest slot superseding an unprocessed frame, its `superseded` count).
     public var batchesDropped = 0
+    /// `batchesDropped` by its log name (darko-display Wave 10B).
+    public var sendBusySkips: Int { batchesDropped }
     public var lastTickQualifiedTiles = 0
     public var acksReceived = 0
     public var webpProbes = 0
@@ -73,6 +78,16 @@ public struct HostStats: Sendable {
     public var inputUpdateUSSum: UInt64 = 0
     public var inputUpdateCount = 0
     public var inputUpdateMaxUS: UInt64 = 0
+    /// The same split by the path that carried that first update (darko-display Wave 10B, the
+    /// stage probe; `InputUpdatePath`): tile datagrams; a video frame of a region formed after
+    /// the input arrived (its sync frame: the formation's cost); a frame of a region already live
+    /// then. Sums and counts as above; their counts add up to `inputUpdateCount`.
+    public var inputUpdateLosslessUSSum: UInt64 = 0
+    public var inputUpdateLosslessCount = 0
+    public var inputUpdateVideoFormUSSum: UInt64 = 0
+    public var inputUpdateVideoFormCount = 0
+    public var inputUpdateVideoLiveUSSum: UInt64 = 0
+    public var inputUpdateVideoLiveCount = 0
     /// Regions formed on another codec because the link had no room for the
     /// preferred AV1 (`LinkRoomPolicy`).
     public var videoRegionsWithoutAV1 = 0
@@ -234,6 +249,17 @@ public struct HostStats: Sendable {
     /// counted in batchesDropped).
     public var pacerBacklogSkips = 0
     public var videoColdStarts = 0
+}
+
+/// Which path carried the first update after an input (`HostStats.inputUpdate*`, darko-display
+/// Wave 10B).
+public enum InputUpdatePath: Sendable, Equatable {
+    /// Tile datagrams (lossless records).
+    case lossless
+    /// A video frame of a region formed after the input arrived.
+    case videoForm
+    /// A video frame of a region that was already live when the input arrived.
+    case videoLive
 }
 
 /// §4 — host engine.
@@ -492,6 +518,9 @@ public final class HostEngine: @unchecked Sendable {
     var regionFramesPending = 0
     /// When the oldest input not yet followed by an update arrived; 0 none.
     var inputPendingSinceUS: UInt64 = 0
+    /// When the live region formed (`formRegion`, engine time): a frame of it closing an input →
+    /// update measurement that opened earlier is the formation's (`InputUpdatePath.videoForm`).
+    var regionFormedUS: UInt64 = 0
     static let inputUpdateGiveUpUS: UInt64 = 5_000_000
     /// When the oldest frame still in the encoder went in (engine time); 0
     /// with none pending.
@@ -1790,15 +1819,28 @@ public final class HostEngine: @unchecked Sendable {
         if inputPendingSinceUS == 0 { inputPendingSinceUS = max(nowUS, 1) }
     }
 
-    /// An update left: close the input → update measurement, if one is open.
-    func noteUpdateSent(nowUS: UInt64) {
+    /// An update left by `path`: close the input → update measurement, if one is open. A video
+    /// frame is the formation's (`.videoForm`) when its region formed after the input arrived.
+    func noteUpdateSent(nowUS: UInt64, path: InputUpdatePath) {
         guard inputPendingSinceUS != 0 else { return }
         let latency = nowUS &- inputPendingSinceUS
+        let since = inputPendingSinceUS
         inputPendingSinceUS = 0
         guard latency < Self.inputUpdateGiveUpUS else { return }
         stats.inputUpdateUSSum &+= latency
         stats.inputUpdateCount += 1
         stats.inputUpdateMaxUS = max(stats.inputUpdateMaxUS, latency)
+        switch path == .lossless ? .lossless : regionFormedUS >= since ? .videoForm : InputUpdatePath.videoLive {
+        case .lossless:
+            stats.inputUpdateLosslessUSSum &+= latency
+            stats.inputUpdateLosslessCount += 1
+        case .videoForm:
+            stats.inputUpdateVideoFormUSSum &+= latency
+            stats.inputUpdateVideoFormCount += 1
+        case .videoLive:
+            stats.inputUpdateVideoLiveUSSum &+= latency
+            stats.inputUpdateVideoLiveCount += 1
+        }
     }
 
     /// The viewer-reported link for the resolution rung: the recent queued
@@ -2588,7 +2630,7 @@ public final class HostEngine: @unchecked Sendable {
             let size = datagram.count
             outgoingDatagrams.append(Data(datagram))
             stats.datagramsSent += 1
-            if i == 0 { noteUpdateSent(nowUS: lastEncodeNowUS) }
+            if i == 0 { noteUpdateSent(nowUS: lastEncodeNowUS, path: .lossless) }
             stats.bytesOut += size
             stats.tileBytesOut += size
             batchBytes += size

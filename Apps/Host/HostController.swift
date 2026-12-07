@@ -294,6 +294,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// The QUIC path's cumulative loss/send counts at the last telemetry line.
     private var telePrevPath: QUICPathStats?
     private var telePrevUS: UInt64 = 0
+    /// `supersededFrames` at the last telemetry line: ScreenCaptureKit frames the latest slot
+    /// replaced before the encode queue took them (real capture drops, not the engine's
+    /// send-busy skips).
+    private var telePrevSuperseded = 0
     /// The engine `telePrevStats` came from: a new session's engine starts
     /// its counters at 0, and diffing against the old one's would print
     /// negative rates (`bw -5675 Kbps · tiles -16974`).
@@ -3022,7 +3026,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 line += " · scroll-search \(searches) (2d \(s.scroll2DProbes - p.scroll2DProbes),"
                     + " backoff \(s.scroll2DBackoffSkips - p.scroll2DBackoffSkips))"
             }
-            if dropped > 0 { line += " · capture-drops \(dropped)" }
+            // INV-4's skips while sending was busy (both batches open, or the pacer backed up;
+            // the engine's `batchesDropped`), and apart from them the captures ScreenCaptureKit's
+            // latest slot superseded (Wave 10B: both were "capture-drops" before).
+            if dropped > 0 { line += " · send-busy-skips \(dropped)" }
+            let superseded = supersededFrames - min(telePrevSuperseded, supersededFrames)
+            if superseded > 0 { line += " · superseded \(superseded)" }
             let qdown = s.qualityDowngrades - p.qualityDowngrades
             let qup = s.qualityUpgrades - p.qualityUpgrades
             if qdown > 0 { line += " · quality↓\(qdown)" }
@@ -3033,7 +3042,17 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             let inputs = s.inputUpdateCount - p.inputUpdateCount
             if inputs > 0 {
                 let avgMS = Double(s.inputUpdateUSSum &- p.inputUpdateUSSum) / Double(inputs) / 1000
-                line += String(format: " · input→update %.0f ms (%d)", avgMS, inputs)
+                line += String(format: " · input→update %.0f ms (%d", avgMS, inputs)
+                // By the path the first update took (Wave 10B): tiles, a region's formation, a live region.
+                for (name, n, sum) in [("tiles", s.inputUpdateLosslessCount - p.inputUpdateLosslessCount,
+                                        s.inputUpdateLosslessUSSum &- p.inputUpdateLosslessUSSum),
+                                       ("form", s.inputUpdateVideoFormCount - p.inputUpdateVideoFormCount,
+                                        s.inputUpdateVideoFormUSSum &- p.inputUpdateVideoFormUSSum),
+                                       ("live", s.inputUpdateVideoLiveCount - p.inputUpdateVideoLiveCount,
+                                        s.inputUpdateVideoLiveUSSum &- p.inputUpdateVideoLiveUSSum)] where n > 0 {
+                    line += String(format: ": %@ %.0f ms ×%d", name, Double(sum) / Double(n) / 1000, n)
+                }
+                line += ")"
             }
             if sharpOff > 0 { line += " · sharp off (pressure)" }
             if s.smoothFloorOn > p.smoothFloorOn { line += " · smooth on (thin link)" }
@@ -3151,6 +3170,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             line += " · " + changeHotspots.summaryAndReset()
             onStatus(line)
             telePrevStats = s
+            telePrevSuperseded = supersededFrames
             telePrevUS = nowUS
         } else {
             // Transition detection must not wait for the heartbeat window.

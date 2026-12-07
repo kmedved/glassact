@@ -3029,6 +3029,19 @@ DARKO_EXT for the handshake (§13's held messages act on this Mac; this one
 only sets the session's mode), so a mode it carries is in force before the
 session opens and its first encode tick.
 
+**The Host's stage probe** (Wave 10B; telemetry only). Input → update
+(`HostStats.inputUpdate*`, from a key, click, scroll or text arriving to the
+first update that leaves after it) is split by the path of that update
+(`InputUpdatePath`): tile datagrams (`inputUpdateLossless*`), a video frame
+of a region that formed after the input arrived (`inputUpdateVideoForm*`:
+its sync frame, the formation's cost), or a frame of a region already live
+(`inputUpdateVideoLive*`). The Host's 2 s status line reads
+`input→update <mean> ms (<n>: tiles … ms ×n, form … ms ×n, live … ms ×n)`.
+INV-4's skips while sending is busy (`batchesDropped`, `sendBusySkips`) log
+as `send-busy-skips`, and the captures ScreenCaptureKit's latest slot
+superseded before the encode queue took them as `superseded`: both were
+`capture-drops` before.
+
 **Engine knobs** (Host, engine queue, set per engine — a rebuilt engine
 starts with upstream's defaults, so the app re-applies them, below):
 - `lossyFirstPaintEnabled` (default true): the cold start's q90 first paint

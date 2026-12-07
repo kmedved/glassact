@@ -154,7 +154,7 @@ func cmdReplayEncode(_ reader: ScapReader, traceName: String, opts: Options) thr
       excluding cold start: \(formatBytes(steadyBytes)) total, \
     sustained \(formatBytes(traceSeconds > 0.001 ? Int(Double(steadyBytes) / traceSeconds) : 0))/s
       datagrams: \(transport.totalDatagrams)   tiles sent: \(host.stats.tilesSent)   \
-    batches: \(host.stats.batchesSent)   captures dropped: \(host.stats.batchesDropped)
+    batches: \(host.stats.batchesSent)   send-busy skips: \(host.stats.sendBusySkips)
       paths: scrolls \(host.stats.scrollsSent) (satisfied \(host.stats.scrollSatisfiedTiles) tiles) · deltas \(host.stats.deltasSent) · cache refs \(host.stats.cacheRefsSent) · keyframes \(host.stats.keyframesSent) (\(formatBytes(host.stats.keyframeBytesSent)))
       vp8l routing: \(host.stats.webpProbes) probes, \(host.stats.webpProbesSkipped) skipped by positional memory \
     (\(String(format: "%.0f", 100.0 * Double(host.stats.webpProbesSkipped) / Double(max(1, host.stats.webpProbes + host.stats.webpProbesSkipped))))% avoided)
