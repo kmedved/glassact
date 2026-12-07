@@ -376,7 +376,7 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 10 | virtualDisplay | geoMode 4 allowed |
 | 11 | agentControl | TEXT_INPUT, AGENT_STATE, UI_TREE*, agent-flagged INPUT |
 | 12 | hostDisplaySize | the viewer shows the shared display's size: a host sends it HOST_DISPLAY (§3.5). Only the viewer's bit matters |
-| 25 | videoArrivalReports | darko-display (§15, Wave 7.2): the host asks for VIDEO_ARRIVAL, and the viewer sends it to a host whose HELLO carries the bit (§4.9 forward one-way delay). Both sides advertise it |
+| 25 | videoArrivalReports | darko-display (§15, Wave 7.2): the host asks for VIDEO_ARRIVAL, and the viewer sends it to a host whose HELLO carries the bit (§4.9 forward one-way delay). The viewer always advertises it; the host only with `RuntimeToggle.hostForwardOWDTelemetry` or `hostForwardOWDQueueControl` on, so the baseline sends none |
 | 26 | videoHEVC444 | darko-display fork (§15, Wave 7.5): HEVC regions may be Main 4:4:4 (codec 1, the same VIDEO_START and frames; the parameter sets say 4:4:4). A Viewer advertises it only when opted in and it decodes 4:4:4 in hardware; a Host, when opted in. With both, a region forms 4:4:4 when the link has proven the headroom (§4.6), else 4:2:0. Bits 24–28 are the fork's (24 darko-display's own) |
 | 27 | scrollPhases | fork bit (§15): the host posts INPUT kind 8, a trackpad scroll with its gesture's phases. Only the host's bit matters: a viewer sends kind 8 only when the host's HELLO carries it, kind 7 otherwise |
 | 28 | earlyGeometry | darko-display Wave 8.3 (§4.10). Host's HELLO: its geometry was set from the viewer's EARLY_GEOMETRY, so with `geometryFinal` it's final only while the viewer still wants what it hinted (else HELLO_OK asks, as before). Viewer's HELLO_OK: it sent EARLY_GEOMETRY (informational). The fork's bit, outside upstream's sequential space |
@@ -1431,8 +1431,10 @@ is the lower of this and the stack's share, below):
   stands above it, and the standing queue is the smallest of the last 150 ms
   (one late frame on Wi-Fi is jitter); stale after 1 s without a match. It
   sees the forward path alone: a viewer whose ACKs wait on its own radio
-  inflates the RTT queue, not this. Logged whenever negotiated (`fowd_q`,
-  `fowd_min` beside `netq`). With `RuntimeToggle.hostForwardOWDQueueControl`
+  inflates the RTT queue, not this. The host asks for the reports only with
+  `RuntimeToggle.hostForwardOWDTelemetry` (telemetry alone) or the control
+  below on, so the all-off baseline sends no VIDEO_ARRIVAL; while reports
+  come, the host logs `fowd_q` and `fowd_min` beside `netq`. With `RuntimeToggle.hostForwardOWDQueueControl`
   (off by default) and a fresh reading, it is the video rate's queue signal
   (`HostEngine.videoQueueSignals`): real µs against its own bands
   (`VideoRateController.forwardQueueHighUS` 15 ms, `forwardQueueLowUS`

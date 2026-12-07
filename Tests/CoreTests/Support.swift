@@ -250,6 +250,7 @@ final class Harness {
     private var hostAV1FromGlassAct: Bool
     private var hostClock: (@Sendable () -> UInt64)?
     private var hostHEVC444: Bool
+    private var hostForwardOWD: Bool
 
     var now: UInt64 { link.nowUS }
 
@@ -264,9 +265,11 @@ final class Harness {
          sendClock: Bool = false,
          encodeTimer: (@Sendable () -> UInt64)? = nil,
          viewerQualityPolicy: (floor: Int, preferSharpness: Bool, preferSmoothness: Bool)? = nil,
-         hostHEVC444: Bool = false) {
+         hostHEVC444: Bool = false,
+         hostForwardOWD: Bool = false) {
         frame = TestFrame(width: width, height: height)
         self.hostHEVC444 = hostHEVC444
+        self.hostForwardOWD = hostForwardOWD
         let link = InProcLink(faults: faults)
         self.link = link
         // sendClock: the host stamps sends with the link's clock at hand-off
@@ -288,6 +291,7 @@ final class Harness {
                           encodeTimer: encodeTimer)
         if fastLink { host.assumeFastLinkForTests() }
         host.videoHEVC444 = hostHEVC444
+        host.forwardOWDTelemetry = hostForwardOWD
         if let viewerDecoders {
             viewer = ViewerEngine(transport: link.b, videoDecoders: video ? viewerDecoders : nil)
         } else {
@@ -339,6 +343,7 @@ final class Harness {
                           clock: hostClock)
         host.continueSession(from: previous)
         host.videoHEVC444 = hostHEVC444
+        host.forwardOWDTelemetry = hostForwardOWD
         link.a.onControl = { [weak self] data in
             guard let self else { return }
             self.host.handleControl(data, nowUS: self.link.nowUS)

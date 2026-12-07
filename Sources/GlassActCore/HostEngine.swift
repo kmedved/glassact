@@ -607,9 +607,19 @@ public final class HostEngine: @unchecked Sendable {
     /// from the toggle when the engine is made.
     public var losslessScrollLease = RuntimeToggle.hostLosslessScrollLease.isOn
     /// The forward one-way delay of video frames (Wave 7.2, §4.9): VIDEO_ARRIVAL
-    /// reports matched to each frame's hand-off. Negotiated
-    /// (`WireCaps.videoArrivalReports`) and logged whether or not it controls.
+    /// reports matched to each frame's hand-off. Asked for
+    /// (`WireCaps.videoArrivalReports` in HELLO) only with `forwardOWDTelemetry`
+    /// or `forwardOWDQueueControl` on, and logged whenever the viewer reports.
     var forwardOWD = ForwardOWDEstimator()
+    /// A/B (`RuntimeToggle.hostForwardOWDTelemetry`, off by default): ask for
+    /// the reports for their telemetry alone. With it and the control both off
+    /// (the baseline), HELLO doesn't carry the bit and no VIDEO_ARRIVAL is sent.
+    /// Set before `start` (read from the toggle when the engine is made).
+    public var forwardOWDTelemetry = RuntimeToggle.hostForwardOWDTelemetry.isOn
+    /// HELLO's `videoArrivalReports`, when either asks for the reports.
+    var arrivalReportsCaps: UInt32 {
+        forwardOWDTelemetry || forwardOWDQueueControl ? WireCaps.videoArrivalReports : 0
+    }
     /// A/B (`RuntimeToggle.hostForwardOWDQueueControl`, off by default): while
     /// fresh, the forward standing queue, not the transport's RTT queue, is
     /// the video rate's queue signal, in real µs against its own bands
@@ -1249,7 +1259,7 @@ public final class HostEngine: @unchecked Sendable {
                            tileSize: UInt8(TileGrid.tileSize),
                            pixfmt: PixelFormat.bgra8sRGB,
                            caps: extraHelloCaps | videoCaps | deliveryReportsCaps | WireCaps.smoothnessPreference
-                               | WireCaps.videoArrivalReports))
+                               | arrivalReportsCaps))
     }
 
     public func handleControl(_ data: Data, nowUS: UInt64) {
@@ -2822,7 +2832,7 @@ public final class HostEngine: @unchecked Sendable {
                            tileSize: UInt8(TileGrid.tileSize),
                            pixfmt: PixelFormat.bgra8sRGB,
                            caps: extraHelloCaps | videoCaps | deliveryReportsCaps | WireCaps.smoothnessPreference
-                               | WireCaps.videoArrivalReports))
+                               | arrivalReportsCaps))
     }
     private var deliveryReportsCaps: UInt32 { requestDeliveryReports ? WireCaps.deliveryReports : 0 }
 

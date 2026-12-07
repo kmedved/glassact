@@ -103,6 +103,12 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// Off by default; the reports and their telemetry run either way when both sides have them.
     public static let hostForwardOWDQueueControl = RuntimeToggle(
         defaultsKey: "glassact.host.forwardOWDQueueControl", environmentVariable: "GLASSACT_HOST_FORWARD_OWD_QUEUE_CONTROL")
+
+    /// Wave 7.2's reports and their telemetry (`fowd_q`, `fowd_min`) without the control: the Host asks
+    /// for VIDEO_ARRIVAL (`WireCaps.videoArrivalReports`) only with this or the control on, so the
+    /// all-off baseline sends none (`HostEngine.forwardOWDTelemetry`). Off by default.
+    public static let hostForwardOWDTelemetry = RuntimeToggle(
+        defaultsKey: "glassact.host.forwardOWDTelemetry", environmentVariable: "GLASSACT_HOST_FORWARD_OWD_TELEMETRY")
     /// Wave 7.5: the Host offers HEVC 4:4:4 (`WireCaps.videoHEVC444`) and, to a Viewer that offers it
     /// too, codes a region 4:4:4 when the link has proven the headroom at its formation
     /// (`HostEngine.videoHEVC444`). Off by default.
@@ -141,7 +147,7 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// The Host's A/B toggles, in the order its session's `experiments` line logs them.
     public static let hostExperiments: [RuntimeToggle] = [
         hostGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, hostHotTileFastCodec, hostLosslessScrollLease,
-        wifiTightPacerBurst, hostForwardOWDQueueControl, hostVideoHEVC444, hostLANHeadroomUnlock,
+        wifiTightPacerBurst, hostForwardOWDQueueControl, hostForwardOWDTelemetry, hostVideoHEVC444, hostLANHeadroomUnlock,
         hostVideoGenerationSkip, hostFastFocusSettle, fastColdConnect,
     ]
 

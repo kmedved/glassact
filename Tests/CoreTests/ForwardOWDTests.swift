@@ -193,11 +193,11 @@ import GlassActTestSupport
         #expect(WireCaps.videoArrivalReports == 1 << 25)
     }
 
-    /// End to end: both sides advertise the bit, the Viewer reports its frames' arrivals (at most
-    /// every 50 ms), and the Host matches them.
+    /// End to end: the Host asks (its telemetry on), the Viewer reports its frames' arrivals (at
+    /// most every 50 ms), and the Host matches them.
     @Test func theViewerReportsAndTheHostMatches() {
         var rng = SplitMix64(seed: 7201)
-        let h = Harness(width: 640, height: 384, video: true, fastLink: true)
+        let h = Harness(width: 640, height: 384, video: true, fastLink: true, hostForwardOWD: true)
         h.frame.fillRandom(&rng)
         h.encodeFrame()
         _ = h.settle()
@@ -211,6 +211,25 @@ import GlassActTestSupport
         #expect(reports >= 12 && reports <= 22, "\(reports) reports in 1 s (≤ 20 at 50 ms)")
         #expect(h.host.forwardOWD.unmatched == 0)
         #expect(h.host.forwardOWDStandingUS != nil)
+    }
+
+    /// The all-off baseline: a Host with neither the telemetry nor the control on doesn't ask, so a
+    /// session's video carries no VIDEO_ARRIVAL at all.
+    @Test func theBaselineAsksForNoReports() {
+        var rng = SplitMix64(seed: 7203)
+        let h = Harness(width: 640, height: 384, video: true, fastLink: true)
+        #expect(!h.host.forwardOWDTelemetry && !h.host.forwardOWDQueueControl, "setup: the toggles' defaults")
+        #expect(h.viewer.hostCaps & WireCaps.videoArrivalReports == 0, "HELLO doesn't ask")
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()
+        _ = h.settle()
+        for _ in 0..<40 {
+            h.frame.fillRect(x: 0, y: 0, w: 384, h: 384, &rng)
+            h.encodeFrame(dirtyRects: [DirtyRect(x: 0, y: 0, width: 384, height: 384)])
+            h.run(untilUS: h.now + 16_667)
+        }
+        #expect(h.host.stats.videoFramesSent > 10, "setup: video flowed")
+        #expect(h.host.forwardOWDSamples == 0 && h.host.forwardOWD.unmatched == 0, "no VIDEO_ARRIVAL reached it")
     }
 
     /// A Viewer whose host's HELLO has the bit reports a frame's arrival; one whose host's doesn't (an
