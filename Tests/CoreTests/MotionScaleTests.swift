@@ -392,6 +392,40 @@ import GlassActWire
         }
     }
 
+    /// A step whose encoder answers after the scale wanted moved on (75 % starting, then 50 % wanted)
+    /// is dropped, and the latest target starts at once, not at the ladder's next step. One that
+    /// answers while the Viewer is paused (PAUSE_HINT) sends nothing then; its sync frame is owed,
+    /// and goes on resume.
+    @Test func aSupersededRescaleStartsTheLatestTargetAndAPausedOneWaits() {
+        let log = SizedEncoder.Log()
+        var rng = SplitMix64(seed: 10_06)
+        let h = Self.makeThin(ladder: false, relief: false, viewerOffers: true, bottleneck: false, log: log)
+        Self.move(h, &rng, ticks: 10)
+        #expect(h.host.activeVideoRegionCount == 1 && log.scales == [100], "setup: a full-size region")
+        log.deferStarts = true
+        h.host.motionScaleCeilingPercent = 75
+        #expect(log.pendingStarts.count == 1 && log.scales.last == 75, "setup: 75 % starting")
+        h.host.motionScaleCeilingPercent = 50  // (the scale wanted moves on while it starts)
+        #expect(log.pendingStarts.count == 1, "one at a time")
+        log.pendingStarts.removeFirst()()
+        #expect(h.host.stats.videoMotionRescalesAbandoned == 1)
+        #expect(log.pendingStarts.count == 1 && log.scales.last == 50, "the latest target starts at once: \(log.scales)")
+
+        h.viewer.setContentPaused(true)
+        h.run(untilUS: h.now + 100_000)
+        #expect(h.host.contentPaused, "setup: paused")
+        let framesBefore = h.host.stats.videoFramesSent
+        log.pendingStarts.removeFirst()()
+        #expect(h.host.stats.videoMotionRescales == 1 && h.host.regionMotionScalePercent == 50)
+        h.run(untilUS: h.now + 600_000)
+        #expect(h.host.stats.videoFramesSent == framesBefore, "nothing sent while paused")
+        #expect(h.host.generationSkipSyncOwed && !h.host.regionStartSent, "the sync frame is owed")
+        h.viewer.setContentPaused(false)
+        h.run(untilUS: h.now + 100_000)
+        Self.move(h, &rng, ticks: 2)
+        #expect(h.host.regionStartSent && h.host.stats.videoFramesSent > framesBefore, "sent on resume")
+    }
+
     /// A generation skip's new encoder keeps the motion scale the region runs at.
     @Test func aGenerationSkipKeepsTheMotionScale() {
         let log = SizedEncoder.Log()

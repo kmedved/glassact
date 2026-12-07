@@ -3153,6 +3153,12 @@ public final class HostEngine: @unchecked Sendable {
             drainPendingRepaint()
             return
         }
+        // A damage rect covering the whole screen (ScreenCaptureKit reports one for a full-screen
+        // change, a keystroke among it) is a full scan too: the thin-link settle budget then keeps
+        // its unchanged background tiles background (`demoteUnchangedThinBackground`).
+        tickFullScan = rects.contains { r in
+            Int(r.x) <= 0 && Int(r.y) <= 0 && Int(r.x) + Int(r.width) >= grid.width && Int(r.y) + Int(r.height) >= grid.height
+        }
         let ts = TileGrid.tileSize
         for r in rects {
             guard r.width > 0 && r.height > 0 else { continue }

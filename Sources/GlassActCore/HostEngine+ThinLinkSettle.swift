@@ -72,15 +72,18 @@ extension HostEngine {
     /// the fresh reading (`recentCapacityBytesPerSecond`, else the newest in the
     /// last minute), or what was delivered lately if that's more; never the
     /// minute's peak, which a link that stepped down (12 → 2 Mbit/s) keeps
-    /// reading for 60 s. Nil with the toggle off, a link with room
-    /// (`linkRoom`), fewer than `thinLinkMinReadings` readings, no reading, or
+    /// reading for 60 s. Nil with the toggle off, a link with room (`linkRoom`)
+    /// and no fresh reading, fewer than `thinLinkMinReadings` readings, no reading, or
     /// a share the governor's rate doesn't exceed (the budget would change
     /// nothing).
     func thinLinkCapacity() -> Int? {
-        guard thinLinkSettleBudget, !linkRoom.hasRoom,
-              linkEstimate.queuedSamples >= Self.thinLinkMinReadings else { return nil }
+        guard thinLinkSettleBudget, linkEstimate.queuedSamples >= Self.thinLinkMinReadings else { return nil }
         let nowUS = lastEncodeNowUS
         var fresh = linkEstimate.recentCapacityBytesPerSecond(nowUS: nowUS)
+        // Room (`linkRoom`) rules it out unless a fresh reading is thin outright (under
+        // `LinkRoomPolicy.thinBitsPerSecond`): the bit stands until 3 s of thin readings clear it,
+        // so one 6 Mbit/s blip mustn't switch the budget off while the link reads thin now.
+        guard !linkRoom.hasRoom || (fresh > 0 && fresh * 8 < LinkRoomPolicy.thinBitsPerSecond) else { return nil }
         if fresh == 0 { fresh = linkEstimate.latestCapacityBytesPerSecond(nowUS: nowUS) }
         guard fresh > 0 else { return nil }
         let capacity = max(fresh, linkEstimate.deliveredBytesPerSecond(nowUS: nowUS))

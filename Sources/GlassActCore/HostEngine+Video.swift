@@ -523,7 +523,7 @@ extension HostEngine {
         // The motion scale (Wave 10A): a region after a long while without one, or on a link that
         // has room now, starts the ladder over at full size (the link it stepped down on may be
         // long gone).
-        if motionLadder.percent < 100, linkRoom.hasRoom
+        if motionLadder.percent < 100, linkRoomConfirmed(nowUS: nowUS)
             || (lastDissolveUS != 0 && Self.elapsedUS(nowUS, since: lastDissolveUS) >= Self.motionLadderResetUS) {
             motionLadder.reset(nowUS: nowUS)
         }
@@ -1681,6 +1681,14 @@ extension HostEngine {
 
     // MARK: The motion budget (darko-display Wave 10A, §4.6)
 
+    /// The link has room (`linkRoom`) and no fresh reading says otherwise: the bit stands until 3 s
+    /// of thin readings clear it, so a brief 6 Mbit/s blip alone mustn't undo the motion scale.
+    func linkRoomConfirmed(nowUS: UInt64) -> Bool {
+        guard linkRoom.hasRoom else { return false }
+        let fresh = linkEstimate.recentCapacityBytesPerSecond(nowUS: nowUS)
+        return fresh == 0 || fresh * 8 >= LinkRoomPolicy.thinBitsPerSecond
+    }
+
     /// Thin-link motion relief in force (`thinLinkMotionRelief`).
     public var motionReliefActive: Bool { motionReliefSinceUS != 0 }
     /// The scale an HEVC region is coded at now, percent each way: the ladder's level (with
@@ -1716,7 +1724,6 @@ extension HostEngine {
         updateMotionRelief(nowUS: nowUS)
         guard let percent = moved else { return }
         if percent < before { stats.videoMotionScaleDowns += 1 } else { stats.videoMotionScaleUps += 1 }
-        lastMotionStepUS = max(nowUS, 1)
         traceDrag("motion scale \(before) → \(percent) tick=\(videoTickCounter) cap=\(videoRate.bitrateCap ?? 0)")
         guard regionActive, regionCodec == VideoCodec.hevc,
               regionEncoder?.motionScalePercent != effectiveMotionScalePercent else { return }
@@ -1791,6 +1798,12 @@ extension HostEngine {
               effectiveMotionScalePercent == prep.percent else {
             prep.encoder.stop()
             stats.videoMotionRescalesAbandoned += 1
+            // Superseded (the scale wanted moved on while it started: 100 → 75 pending, then 50):
+            // the latest target now, not at the ladder's next step.
+            if regionActive, regionCodec == VideoCodec.hevc,
+               regionEncoder?.motionScalePercent != effectiveMotionScalePercent {
+                rescaleRegion(nowUS: lastEncodeNowUS)
+            }
             return
         }
         let encoder = prep.encoder
@@ -1803,10 +1816,12 @@ extension HostEngine {
         beginRegionStream(encoder, codec: regionCodec, nowUS: lastEncodeNowUS)
         if selective { regionSelectiveClaims = true }
         stats.videoMotionRescales += 1
+        lastMotionStepUS = max(lastEncodeNowUS, 1)  // (the resolution rung waits for it: `motionScaleSettling`)
         regionChroma = .off  // (a scaled stream is 4:2:0)
         traceDrag("region rescale tick=\(videoTickCounter) scale=\(encoder.motionScalePercent) bytesOut=\(stats.bytesOut)")
         generationSkipSyncOwed = true  // (cleared once a frame goes to the new encoder)
-        if !submittingRegionFrame { submitRegionFrame(forceSync: true) }
+        // Not while paused (PAUSE_HINT): the owed frame goes on resume.
+        if !submittingRegionFrame && !contentPaused { submitRegionFrame(forceSync: true) }
     }
 
     /// The LAN headroom unlock's state (`videoRate.headroom`, §4.9) onto the live encoder when

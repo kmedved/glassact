@@ -469,7 +469,12 @@ import GlassActTestSupport
     /// the link, the bottleneck's queue short), not fresh tiles at the governor's rate. A
     /// keystroke's tile, found by the same full scan, changed: fresh, on its own tick, landing
     /// promptly. The screen converges byte-exact.
-    @Test func theAppsFullScanDrainKeepsTheRepaintUnderTheBudget() {
+    ///
+    /// The same with an explicit full-screen damage rect (ScreenCaptureKit reports one for a whole-
+    /// screen change, a keystroke among it): the rect's unchanged background tiles stay background.
+    @Test(arguments: [false, true])
+    func theAppsFullScanDrainKeepsTheRepaintUnderTheBudget(explicitFullRect: Bool) {
+        let rects: [DirtyRect]? = explicitFullRect ? [DirtyRect(x: 0, y: 0, width: Self.width, height: Self.height)] : nil
         var (h, rng) = session(seed: 10_701, on: true)
         pointer(h, x: 20, y: 20)
         move(h, &rng)
@@ -481,7 +486,7 @@ import GlassActTestSupport
         var pendingKey: (idx: Int, atMS: Int)?
         var dissolvedAtMS: Int?
         let grid = TileGrid(width: Self.width, height: Self.height)
-        driveStill(h, ms: 6_000, rects: nil) { ms in
+        driveStill(h, ms: 6_000, rects: rects) { ms in
             if dissolvedAtMS == nil, h.host.stats.videoRegionsDissolved > dissolved { dissolvedAtMS = ms }
             if ms >= 1_000 { worstBacklogUS = max(worstBacklogUS, h.link.bottleneckBacklogUS) }
             if ms % 250 == 0 { h.viewer.sendInput(kind: 1, x: 20 + ms / 100, y: 20, a: 0, b: 0) }
@@ -490,7 +495,7 @@ import GlassActTestSupport
                 h.viewer.sendInput(kind: 5, x: 0, y: 0, a: 4, b: 0)
                 h.run(untilUS: h.now + 1_000)
                 _ = Self.solid(h, tile: idx, value: UInt8(16 + keys))
-                h.encodeFrame(dirtyRects: nil) // (a capture without rects: the full scan finds it)
+                h.encodeFrame(dirtyRects: rects) // (a capture without rects, or a full-screen one: the scan finds it)
                 if h.host.ledger[idx].inflightHash == XXH64.hash(h.frame.tightTile(idx)) { keysSentOnTheirTick += 1 }
                 pendingKey = (idx, ms)
                 keys += 1
@@ -504,7 +509,7 @@ import GlassActTestSupport
                 windowStart = h.host.stats.tileBytesOut
             }
         }
-        print("thin budget full-scan drain: windows \(windows) worst backlog \(worstBacklogUS / 1000) ms "
+        print("thin budget full-scan drain (explicit \(explicitFullRect)): windows \(windows) worst backlog \(worstBacklogUS / 1000) ms "
               + "keys \(keyLatenciesMS) ms on-tick \(keysSentOnTheirTick) deferred \(h.host.stats.thinLinkDeferredTiles)")
         #expect(dissolvedAtMS != nil, "setup: the region dissolved")
         let busy = windows.filter { $0 > 50_000 }
@@ -514,7 +519,7 @@ import GlassActTestSupport
         #expect(h.host.stats.thinLinkDeferredTiles > 0, "the full scans' repaint waited on the budget")
         #expect(keys == 6 && keysSentOnTheirTick == 6, "each keystroke's tile goes on its own tick: \(keysSentOnTheirTick)")
         #expect(keyLatenciesMS.count == 6 && keyLatenciesMS.allSatisfy { $0 <= 40 }, "keystrokes land promptly: \(keyLatenciesMS) ms")
-        #expect(untilExact(h, ms: 15_000, rects: nil) != nil, "the repaint converges")
+        #expect(untilExact(h, ms: 15_000, rects: rects) != nil, "the repaint converges")
         #expect(h.canvasMatchesFrame())
     }
 
