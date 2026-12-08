@@ -311,12 +311,13 @@ extension HostEngine {
                   + "settleMs=\(cost.settleUS / 1000) reformMs=\(cost.reformUS / 1000)")
     }
 
-    /// A region would form now, on video tick `tick` (`videoTickCounter`'s
-    /// number for this encode tick) whose fresh demand is `demand` tiles: true
+    /// A region would form now, on capture `tick` (`freshCaptureCounter`'s
+    /// number for this capture: full-scan drain ticks have none, so they
+    /// neither count nor break the streak) whose fresh demand is `demand` tiles: true
     /// while the re-form hold stands — within `thinLinkReformHoldUS` of a
     /// costly dissolve on a thin link, its repaint not all confirmed — and
     /// the motion isn't heavy: the hold ends on the `thinLinkHoldBreakTicks`th
-    /// consecutive tick with `demand` over `webpTileLimit`. Ends the hold
+    /// consecutive capture with `demand` over `webpTileLimit`. Ends the hold
     /// otherwise. Each hold that puts a formation off counts once
     /// (`thinLinkReformsHeld`).
     func thinLinkHoldsReform(nowUS: UInt64, demand: Int, tick: Int) -> Bool {

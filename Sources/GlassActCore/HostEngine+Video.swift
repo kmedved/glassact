@@ -321,6 +321,7 @@ extension HostEngine {
     func videoSaturatedTick(frame: UnsafeRawBufferPointer, bytesPerRow: Int,
                             dirtyRects: [DirtyRect]?, nowUS: UInt64) {
         videoTickCounter += 1
+        if dirtyRects != nil { freshCaptureCounter += 1 }
         guard regionActive else {
             formOnSaturatedTick(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects, nowUS: nowUS)
             return
@@ -424,7 +425,7 @@ extension HostEngine {
             // decide (its heavy streak counts it), so a recovery each would allow on its second
             // capture forms on that one, not a third.
             let second = !twoTickVideoForm || secondChurnTick(nowUS: nowUS) || rectDemand > Self.webpTileLimit
-            let held = thinLinkHoldsReform(nowUS: nowUS, demand: rectDemand, tick: videoTickCounter)
+            let held = thinLinkHoldsReform(nowUS: nowUS, demand: rectDemand, tick: freshCaptureCounter)
             if !second {
                 stats.videoFormsDeferred += 1
             } else if !held {
@@ -450,28 +451,31 @@ extension HostEngine {
     func videoPhase(frame: UnsafeRawBufferPointer, bytesPerRow: Int,
                     dirtyRects: [DirtyRect]?, demandCount: Int, nowUS: UInt64) {
         videoTickCounter += 1
+        let churning = !regionActive && demandCount >= Self.pinnedFormMinTiles
+            && churningCandidateCount(atLeast: Self.pinnedFormMinTiles)
+        // A capture: its own rects, or motion a full scan found. A full scan that found none (the
+        // 100 ms drain of a retained frame) isn't one: it neither counts nor breaks the thin-link
+        // hold's heavy streak.
+        if dirtyRects != nil || churning { freshCaptureCounter += 1 }
         // A 3-tick guard after a dissolve only prevents same-instant thrash.
         // The trigger is CHURN, not qualification: a dissolve repaint's cold
         // tiles qualify for their whole ACK round trip, and any lost to
         // datagram loss re-qualify again on timeout — counting those would
         // re-form the full-screen region from its own repaint on a static
         // screen.
-        if !regionActive
-            && demandCount >= Self.pinnedFormMinTiles
-            && videoTickCounter - lastDissolveTick >= Self.videoReformGuardTicks
-            && churningCandidateCount(atLeast: Self.pinnedFormMinTiles) {
+        if churning && videoTickCounter - lastDissolveTick >= Self.videoReformGuardTicks {
             if twoTickVideoForm && !secondChurnTick(nowUS: nowUS) {
                 // The first capture of churn (Wave 10B): its tiles went out above, as records; a
                 // second in a row forms the region. The thin-link hold looks at this one too (its
                 // heavy streak counts it): a recovery it would allow on its second heavy capture
                 // forms on that one, not a third.
                 stats.videoFormsDeferred += 1
-                _ = thinLinkHoldsReform(nowUS: nowUS, demand: demandCount, tick: videoTickCounter)
+                _ = thinLinkHoldsReform(nowUS: nowUS, demand: demandCount, tick: freshCaptureCounter)
             } else if scrollLeaseHolds(nowUS: nowUS) {
                 // A verified scroll's residual fits the tile budget: the
                 // scrolled content stays exact (the lossless scroll lease).
                 stats.scrollLeaseFormationsHeld += 1
-            } else if !thinLinkHoldsReform(nowUS: nowUS, demand: demandCount, tick: videoTickCounter) {
+            } else if !thinLinkHoldsReform(nowUS: nowUS, demand: demandCount, tick: freshCaptureCounter) {
                 formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
                 if regionActive { return }
             }

@@ -1003,6 +1003,11 @@ public final class HostEngine: @unchecked Sendable {
     static let videoReformWindowUS: UInt64 = 2_000_000
     var regionQuietLimit = HostEngine.videoQuietTicksLimit
     var videoTickCounter = 0
+    /// Video ticks that were captures: their own dirty rects, or motion a full scan found
+    /// (`videoTickCounter` counts the quiet full-scan drain ticks too). The thin-link hold's heavy
+    /// streak counts captures, so a 100 ms drain between two heavy captures neither counts nor
+    /// breaks it (Wave 10B review).
+    var freshCaptureCounter = 0
     var lastDissolveTick = Int.min / 2
     var lastDissolveUS: UInt64 = 0
     /// darko-display Wave 10B, the express slot (an A/B: `RuntimeToggle.hostExpressTileSlot`, off by
@@ -2370,8 +2375,9 @@ public final class HostEngine: @unchecked Sendable {
                 if seen != 0 && h != seen && h != ledger[idx].ackedHash { freshChurning += 1 }
             }
             if freshDemand > Self.webpTileLimit && freshChurning >= Self.pinnedFormMinTiles
-                && !thinLinkHoldsReform(nowUS: nowUS, demand: freshDemand, tick: videoTickCounter + 1) {
+                && !thinLinkHoldsReform(nowUS: nowUS, demand: freshDemand, tick: freshCaptureCounter + 1) {
                 videoTickCounter += 1
+                freshCaptureCounter += 1
                 formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
                 if regionActive {
                     for i in 0..<worklist.count {
@@ -2385,6 +2391,7 @@ public final class HostEngine: @unchecked Sendable {
                     return
                 }
                 videoTickCounter -= 1
+                freshCaptureCounter -= 1
             }
         }
 

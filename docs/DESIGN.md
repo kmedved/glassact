@@ -685,8 +685,10 @@ side.
   cold start still form at once. The thin-link re-form hold (§4.9) looks at
   every churning capture too, the first of a pair included, so its heavy
   streak and the pair end together: a recovery each allows on its second
-  capture forms there, not on a third. `videoFormsDeferred` counts the first
-  captures.
+  capture forms there, not on a third. Its streak counts captures (a
+  capture's own rects, or motion a full scan found), so the 100 ms drain of
+  a retained frame between two heavy captures neither counts nor breaks it.
+  `videoFormsDeferred` counts the first captures.
 - Region edges are trimmed to even dimensions, because HEVC 4:2:0 needs them.
 
 **Codecs:** the encoder factory is keyed by codec id. The host's preference

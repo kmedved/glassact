@@ -166,6 +166,39 @@ import GlassActCodec
         #expect(rig.host.stats.videoRegionsFormed == formed + 1, "forms on the second capture")
     }
 
+    /// Astra: the thin-link hold's heavy streak counts captures, not video ticks. Two heavy captures
+    /// 125 ms apart with a 100 ms drain between them (a full scan, nothing changed) end the hold on
+    /// the second, as two in a row do; a light capture between them (a keystroke's tile) still
+    /// breaks the streak.
+    @Test(arguments: [false, true])
+    func aDrainBetweenTwoHeavyCapturesKeepsTheHoldsStreak(_ lightBetween: Bool) {
+        let rig = Rig(side: 1472, seed: 10_209)
+        rig.host.assumeFastLinkForTests()
+        rig.ackAll()
+        rig.host.thinReformHoldUntilUS = rig.now + 10_000_000 // (a costly dissolve's hold, its repaint owed)
+        rig.host.thinBackgroundCount = 1
+        let formed = rig.host.stats.videoRegionsFormed
+        let all = DirtyRect(x: 0, y: 0, width: 1472, height: 1472)
+        rig.frame.fillRandom(&rig.rng)
+        rig.encode([all], stepUS: 25_000)
+        #expect(rig.host.stats.videoRegionsFormed == formed && rig.host.stats.thinLinkReformsHeld == 1,
+                "setup: the first heavy capture held")
+        rig.encode(nil, stepUS: 100_000) // the drain: a full scan, nothing changed
+        if lightBetween {
+            rig.frame.fillRect(x: 0, y: 0, w: 64, h: 64, &rig.rng)
+            rig.encode([SaturatedFormationTests.tile0])
+        }
+        rig.frame.fillRandom(&rig.rng)
+        rig.encode([all])
+        if lightBetween {
+            #expect(rig.host.stats.thinLinkHoldsBroken == 0 && rig.host.stats.videoRegionsFormed == formed,
+                    "a light capture between: not two heavy in a row")
+        } else {
+            #expect(rig.host.stats.thinLinkHoldsBroken == 1, "the drain neither counts nor breaks the streak")
+            #expect(rig.host.stats.videoRegionsFormed == formed + 1, "forms on the second heavy capture")
+        }
+    }
+
     /// Large fresh churn (over `webpTileLimit` fresh tiles) still forms on its own tick:
     /// 1472 × 1024 is 23 × 16 = 368 tiles.
     @Test func largeFreshChurnStillFormsAtOnce() {
