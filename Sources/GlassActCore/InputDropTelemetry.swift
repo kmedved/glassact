@@ -119,6 +119,9 @@ public enum HostFeatureActivity {
         // A small change to an idle region by records (Wave 10B, `idleRegionLossless`): captures, their tiles.
         f.delta("idle_ll", s.idleRegionLosslessTicks, p.idleRegionLosslessTicks)
         f.delta("idle_ll_tiles", s.idleRegionLosslessTiles, p.idleRegionLosslessTiles)
+        // Why a change to an idle region stayed on video (Wave 11's byte bound): over the budget, or motion.
+        f.delta("idle_ll_over", s.idleRegionOverBudget, p.idleRegionOverBudget)
+        f.delta("idle_ll_motion", s.idleRegionMotionOnVideo, p.idleRegionMotionOnVideo)
         // Two ticks of churn (Wave 10B, `twoTickVideoForm`): formations put off a tick.
         f.delta("two_tick", s.videoFormsDeferred, p.videoFormsDeferred)
         // Session reuse (Wave 10B, `videoSessionReuse`): regions that restarted a parked encoder.

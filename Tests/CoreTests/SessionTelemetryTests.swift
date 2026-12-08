@@ -86,8 +86,11 @@ import Testing
         now.videoMotionOverBudgetWindows = 3
         now.thinLinkHoldVideoRegions = 1
         now.thinLinkHoldVideoOn = 1
+        now.idleRegionOverBudget = 2
+        now.idleRegionMotionOnVideo = 1
         #expect(HostFeatureActivity.fields(now: now, before: before, motionScalePercent: 75, motionReliefActive: true)
-                    == "vscale=75 vscale_dn=2 vscale_fit=3 relief=1 idle_ll=3 idle_ll_tiles=12 two_tick=1 reuse=1"
+                    == "vscale=75 vscale_dn=2 vscale_fit=3 relief=1 idle_ll=3 idle_ll_tiles=12 idle_ll_over=2"
+                        + " idle_ll_motion=1 two_tick=1 reuse=1"
                         + " express=4 express_tiles=37 burst_bound=1 settle_deferred=120 hold_video=1 hold_video_on=1"
                         + " drain_ignored=5")
         // The next interval with nothing new: only the states still in force.
