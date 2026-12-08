@@ -364,7 +364,7 @@ import Testing
                                     .hostVideoSessionReuse,
                                     .hostTwoTickVideoForm, .hostIdleRegionLossless,
                                     .hostExpressTileSlot,
-                                    .hostInputInjectionQueue]
+                                    .hostInputInjectionQueue, .hostVideoIdleStamps]
         #elseif os(macOS)
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec]
@@ -378,7 +378,7 @@ import Testing
                                     .hostVideoSessionReuse,
                                     .hostTwoTickVideoForm, .hostIdleRegionLossless,
                                     .hostExpressTileSlot,
-                                    .hostInputInjectionQueue]
+                                    .hostInputInjectionQueue, .hostVideoIdleStamps]
         #else
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .hostHotTileFastCodec]
@@ -392,7 +392,7 @@ import Testing
                                     .hostVideoSessionReuse,
                                     .hostTwoTickVideoForm, .hostIdleRegionLossless,
                                     .hostExpressTileSlot,
-                                    .hostInputInjectionQueue]
+                                    .hostInputInjectionQueue, .hostVideoIdleStamps]
         #endif
         for toggle in on { #expect(toggle.defaultOn, "\(toggle.defaultsKey)") }
         for toggle in off { #expect(!toggle.defaultOn, "\(toggle.defaultsKey)") }

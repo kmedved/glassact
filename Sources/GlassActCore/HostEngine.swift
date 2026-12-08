@@ -217,6 +217,8 @@ public struct HostStats: Sendable {
     /// 32 tiles or more within `idleRegionLosslessUS` (motion).
     public var idleRegionOverBudget = 0
     public var idleRegionMotionOnVideo = 0
+    /// Frames stamped one frame past the last after an idle spell (Wave 11.5, `videoIdleStamps`).
+    public var videoIdleStamps = 0
     /// Session reuse (Wave 10B, `videoSessionReuse`): encoders a quiet dissolve parked, regions
     /// that restarted one, reused streams whose first frame failed and got a new encoder at once,
     /// and parked encoders stopped unused (another region formed, or `videoSessionParkUS` passed).
@@ -1130,6 +1132,23 @@ public final class HostEngine: @unchecked Sendable {
     var lastLargeIdleRouteUS: UInt64 = 0
     /// When the live region's encoder last got a frame (`submitRegionFrame`, engine time).
     var lastRegionSubmitUS: UInt64 = 0
+    /// darko-display Wave 11.5 (an A/B: `RuntimeToggle.hostVideoIdleStamps`, off by default; read
+    /// when the engine is made; §4.6 "Stamps after an idle spell"): an HEVC frame that ends an idle
+    /// spell — at least `VideoIdleStamps.minGapUS` since the region's encoder last got a frame, none
+    /// refused meanwhile (`regionFrameRefused`: the send gate, a full encoder) — and isn't forced is
+    /// stamped `VideoIdleStamps.gapUS` past the frame before it instead of at its capture time, and
+    /// every stamp after it runs that much further behind capture time (`idleStamps`). VideoToolbox
+    /// spends its average bitrate over presentation time and reads the frame rate from it: given an
+    /// idle spell's seconds, a click under an idle 4K region came back 190–355 KB and took 45–50 ms
+    /// (p50) to code (M5 Max, clicks 250 ms–2 s apart; the Studio's live `venc` 36–43 ms), against ~15 KB
+    /// and 15–17 ms stamped a frame on (`glassact-bench encodercold`). A forced frame (a re-sharpen, a sync
+    /// answer, a stream's first) keeps its time's bits, and so does a frame after a refused one (a thin
+    /// link's gate skips: the capture-time rule, `setPTSGapCap`). Off: capture time, as before.
+    public var videoIdleStamps = RuntimeToggle.hostVideoIdleStamps.isOn
+    /// The stamps the region's encoders get (`videoIdleStamps`; capture time while it's off).
+    var idleStamps = VideoIdleStamps()
+    /// A frame the send gate or a full encoder refused since the region's encoder last got one.
+    var regionFrameRefused = false
     /// This tick's small change to an idle region goes by records (`idleRegionLossless`): its
     /// region tiles join the tick's candidates, and those of them it sends (`routedRegionSeq`)
     /// the region's diff leaves unclaimed.

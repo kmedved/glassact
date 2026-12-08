@@ -206,6 +206,14 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let hostIdleRegionLossless = RuntimeToggle(defaultsKey: "glassact.host.idleRegionLossless",
                                                              environmentVariable: "GLASSACT_HOST_IDLE_REGION_LOSSLESS")
 
+    /// Wave 11.5: an HEVC frame after an idle spell — at least 200 ms with no frame to the encoder
+    /// and none refused, not forced — is stamped one 60 Hz frame past the frame before it, not at
+    /// its capture time (`HostEngine.videoIdleStamps`): VideoToolbox doesn't spend the idle spell's
+    /// bitrate on it, which took a click under an idle 4K region 45–50 ms (p50) to code and 190–355 KB
+    /// (M5 Max; 15–17 ms and ~15 KB stamped a frame on). Off by default.
+    public static let hostVideoIdleStamps = RuntimeToggle(defaultsKey: "glassact.host.videoIdleStamps",
+                                                          environmentVariable: "GLASSACT_HOST_VIDEO_IDLE_STAMPS")
+
     /// Wave 10B: an express batch for a few fresh tiles while both regular batches are open
     /// (`HostEngine.expressTileSlot`; an INV-4 extension): nothing in flight on them, strictly newer
     /// seq, size-capped, charged to the governor, never read by the pace controller. Off by default.
@@ -288,6 +296,7 @@ public struct RuntimeToggle: Sendable, Equatable {
         hostLANHeadroomUnlock, hostVideoGenerationSkip, hostFastFocusSettle, fastColdConnect, hostMotionScaleLadder,
         hostThinLinkMotionRelief, hostThinLinkSettleBudget, hostThinLinkHoldVideo,
         hostVideoBurstBound, hostVideoSessionReuse, hostTwoTickVideoForm, hostIdleRegionLossless, hostInputInjectionQueue, hostExpressTileSlot,
+        hostVideoIdleStamps,
     ]
 
     /// The Viewer's A/B toggles, in the order its session's `experiments` line logs them.

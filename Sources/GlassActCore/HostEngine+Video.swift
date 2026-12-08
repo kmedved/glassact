@@ -1594,6 +1594,7 @@ extension HostEngine {
         let encoderFull = regionFramesPending >= min(max(1, encoder.maxPendingFrames), Self.videoPendingFramesCap)
         guard videoRate.allowsFrame(backlogBytes: backlog) else {
             stats.videoBacklogSkips += 1
+            regionFrameRefused = true
             motionLadder.noteNetworkSkip()
             noteLimited(nowUS: lastEncodeNowUS)
             // Bandwidth pressure: backlog is full, the path is queued, or the
@@ -1619,10 +1620,12 @@ extension HostEngine {
         evaluateQualityPressure()
         guard !encoderFull else {
             stats.videoEncoderFullSkips += 1
+            regionFrameRefused = true
             return false
         }
         let slot = (regionSubmitHead + regionFramesPending) % Self.videoPendingFramesCap
         lastRegionSubmitUS = max(lastEncodeNowUS, 1)
+        let stampUS = encoderStampUS(forceSync: forceSync)
         regionSubmitUS[slot] = clock?() ?? 0
         regionCaptureUS[slot] = currentCaptureUS
         if regionFramesPending == 0 { regionPendingSinceUS = max(lastEncodeNowUS, 1) }
@@ -1636,7 +1639,7 @@ extension HostEngine {
             takePendingClaims()
         }
         let changed = regionChangesKnown ? regionChanged.map { UnsafeBufferPointer($0) } : nil
-        encoder.encode(bgra: UnsafeRawBufferPointer(pixels), forceSync: forceSync, timeUS: lastEncodeNowUS, changed: changed)
+        encoder.encode(bgra: UnsafeRawBufferPointer(pixels), forceSync: forceSync, timeUS: stampUS, changed: changed)
         // (A delivery inside the encode replaced the live region's encoder — a reused session's
         // first frame failed, `recreateReusedRegionEncoder` — and owes the new one its sync frame.)
         if regionActive, regionEncoder !== encoder { return false }
@@ -1661,6 +1664,18 @@ extension HostEngine {
             stats.videoSyncRequestSyncs += 1
         }
         return true
+    }
+
+    /// The stamp the region's encoder gets for the frame about to go (`videoIdleStamps`, Wave 11.5):
+    /// its capture time, less how far idle spells have put the stamps behind (`VideoIdleStamps`). Only
+    /// an HEVC region's frame that isn't forced and follows no refused one may end a spell. Once a
+    /// submit; the refusal is forgotten here.
+    func encoderStampUS(forceSync: Bool) -> UInt64 {
+        let eligible = videoIdleStamps && !forceSync && !regionFrameRefused && regionCodec == VideoCodec.hevc
+        regionFrameRefused = false
+        let (stampUS, endedSpell) = idleStamps.stamp(captureUS: lastEncodeNowUS, mayEndSpell: eligible)
+        if endedSpell { stats.videoIdleStamps += 1 }
+        return stampUS
     }
 
     static let videoQualitySrttUS: UInt64 = 45_000 // SRTT above this = video queuing (no transport RTT)

@@ -969,6 +969,28 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   (`VideoPTSClock`). A thin link keeps capture time: there
   frames ≤ 5 fps need their time's bits (BENCHMARKS "Soft video for
   minutes").
+- **Stamps after an idle spell** (fork, Wave 11.5; `videoIdleStamps`,
+  `RuntimeToggle.hostVideoIdleStamps`, an A/B, off by default): an HEVC
+  region's frame that ends an idle spell — at least 200 ms since its
+  encoder last got a frame (`VideoIdleStamps.minGapUS`), none refused
+  meanwhile by the send gate or a full encoder (`regionFrameRefused`), not
+  forced — is stamped one frame (16.7 ms) past the frame before it, and
+  every later stamp runs that spell less a frame further behind capture
+  time (`VideoIdleStamps`, applied by the engine to the time it passes
+  `encode`, so a wrapping encoder needs nothing new). VT reads its budget
+  and the frame rate from the stamps: given the spell's seconds, a click
+  under an idle 4K region came back 190–355 KB and took 45–50 ms (p50) to code
+  (M5 Max, clicks 250 ms to 2 s apart; the Studio's live `venc` was 36–43
+  ms on such clicks), against ~15 KB and 15–17 ms stamped a frame on
+  (BENCHMARKS "The HEVC encoder's first frame after idle"). Nothing on
+  the Host's side goes cold in the spell — no session is made, no pool
+  buffer allocated, no property set — and no frame is sent to keep the
+  encoder busy: the frame is slow because its stamp tells VT it has time.
+  The trade: the click's frame gets a frame's bits, not the spell's (its
+  changed area 1–3 dB PSNR lower until the handoff's lossless records).
+  Forced frames (a re-sharpen, a sync answer, a stream's first) keep
+  their time's bits, as does a frame after a refused one (the thin-link
+  rule above); 24 or 10 fps content keeps its spacing.
 - `MaxAllowedFrameQP = 34` is the quality floor.
 - The motion scale (fork, Wave 10A, §15; `motionScaleLadder`, an A/B, off by
   default): with the Viewer's caps bit 30 (`videoReducedHEVC`) the session
