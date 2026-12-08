@@ -358,8 +358,13 @@ extension HostEngine {
     /// reads them between ticks.
     func formOnSaturatedTick(frame: UnsafeRawBufferPointer, bytesPerRow: Int,
                              dirtyRects: [DirtyRect]?, nowUS: UInt64) {
-        guard let rects = dirtyRects, firstBatchSent, videoEncoderFactory != nil, !videoStalled, !videoSuppressed,
-              videoTickCounter - lastDissolveTick >= Self.videoReformGuardTicks else { return }
+        // (a full scan gets no look, nor does it break a two-capture run: `twoTickVideoForm`)
+        guard let rects = dirtyRects else { return }
+        guard firstBatchSent, videoEncoderFactory != nil, !videoStalled, !videoSuppressed,
+              videoTickCounter - lastDissolveTick >= Self.videoReformGuardTicks else {
+            formChurnUS = 0
+            return
+        }
         worklist.removeAll(keepingCapacity: true)
         defer {
             worklist.removeAll(keepingCapacity: true)
@@ -389,7 +394,10 @@ extension HostEngine {
             }
         }
         let total = worklist.count
-        guard total >= Self.pinnedFormMinTiles else { return }
+        guard total >= Self.pinnedFormMinTiles else {
+            formChurnUS = 0  // (a capture that can't churn: a two-capture run starts over)
+            return
+        }
         if total > Self.saturatedFormHashCap {
             // Evenly over the rects' tiles, in place (index i * total / cap ≥ i).
             for i in 0..<Self.saturatedFormHashCap {
@@ -407,20 +415,29 @@ extension HostEngine {
             let seen = lastObservedHash[idx]
             if seen != 0 && h != seen && h != ledger[idx].ackedHash { churning += 1 }
         }
-        // (the thin-link hold reads the rects' demand: the sample's, scaled to all of them)
-        let churned = demand >= Self.pinnedFormMinTiles && churning >= Self.pinnedFormMinTiles
-        // (Wave 10B, `twoTickVideoForm`: only the second churning tick in a row forms)
-        let second = !churned || !twoTickVideoForm || secondChurnTick()
-        if churned && !second { stats.videoFormsDeferred += 1 }
-        if churned && second
-            && !thinLinkHoldsReform(nowUS: nowUS, demand: demand * total / worklist.count, tick: videoTickCounter) {
-            formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
-            if regionActive {
-                stats.videoSaturatedForms += 1
-                traceDrag("region form on a saturated tick tick=\(videoTickCounter) now=\(nowUS) "
-                          + "rectTiles=\(total) hashed=\(worklist.count) churning=\(churning)")
-                return
+        if demand >= Self.pinnedFormMinTiles && churning >= Self.pinnedFormMinTiles {
+            // (the thin-link hold reads the rects' demand: the sample's, scaled to all of them)
+            let rectDemand = demand * total / worklist.count
+            // Wave 10B, `twoTickVideoForm`: only the second churning capture in a row forms, but
+            // large fresh churn (> `webpTileLimit` by the sample, as a normal tick's in
+            // `encodeTick`) at once; the thin-link hold looks at this capture whatever two ticks
+            // decide (its heavy streak counts it), so a recovery each would allow on its second
+            // capture forms on that one, not a third.
+            let second = !twoTickVideoForm || secondChurnTick(nowUS: nowUS) || rectDemand > Self.webpTileLimit
+            let held = thinLinkHoldsReform(nowUS: nowUS, demand: rectDemand, tick: videoTickCounter)
+            if !second {
+                stats.videoFormsDeferred += 1
+            } else if !held {
+                formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
+                if regionActive {
+                    stats.videoSaturatedForms += 1
+                    traceDrag("region form on a saturated tick tick=\(videoTickCounter) now=\(nowUS) "
+                              + "rectTiles=\(total) hashed=\(worklist.count) churning=\(churning)")
+                    return
+                }
             }
+        } else {
+            formChurnUS = 0  // (no churn: a two-capture run starts over)
         }
         noteObservedHashes()
     }
@@ -443,10 +460,13 @@ extension HostEngine {
             && demandCount >= Self.pinnedFormMinTiles
             && videoTickCounter - lastDissolveTick >= Self.videoReformGuardTicks
             && churningCandidateCount(atLeast: Self.pinnedFormMinTiles) {
-            if twoTickVideoForm && !secondChurnTick() {
-                // The first tick of churn (Wave 10B): its tiles went out above, as records; a
-                // second in a row forms the region.
+            if twoTickVideoForm && !secondChurnTick(nowUS: nowUS) {
+                // The first capture of churn (Wave 10B): its tiles went out above, as records; a
+                // second in a row forms the region. The thin-link hold looks at this one too (its
+                // heavy streak counts it): a recovery it would allow on its second heavy capture
+                // forms on that one, not a third.
                 stats.videoFormsDeferred += 1
+                _ = thinLinkHoldsReform(nowUS: nowUS, demand: demandCount, tick: videoTickCounter)
             } else if scrollLeaseHolds(nowUS: nowUS) {
                 // A verified scroll's residual fits the tile budget: the
                 // scrolled content stays exact (the lossless scroll lease).
@@ -455,6 +475,8 @@ extension HostEngine {
                 formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
                 if regionActive { return }
             }
+        } else if !regionActive && dirtyRects != nil {
+            formChurnUS = 0  // (a capture without churn starts a two-capture run over; a full scan doesn't)
         }
         noteObservedHashes()
         if regionActive {
@@ -465,11 +487,12 @@ extension HostEngine {
         }
     }
 
-    /// This video tick churned enough to form a region (`twoTickVideoForm`): whether the tick
-    /// before it did too (the second in a row forms); this one is recorded either way.
-    func secondChurnTick() -> Bool {
-        let second = formChurnTick == videoTickCounter - 1
-        formChurnTick = videoTickCounter
+    /// This capture churned enough to form a region (`twoTickVideoForm`): whether it is the second
+    /// in a row (the last churning capture within `twoTickFormWindowUS` before it, with no capture
+    /// without churn between them: `formChurnUS`), which forms; this one is recorded either way.
+    func secondChurnTick(nowUS: UInt64) -> Bool {
+        let second = formChurnUS != 0 && Self.elapsedUS(nowUS, since: formChurnUS) <= Self.twoTickFormWindowUS
+        formChurnUS = max(nowUS, 1)
         return second
     }
 
@@ -603,6 +626,7 @@ extension HostEngine {
         regionTileBox = (c0, r0, c1, r1)
         regionPixelRect = (x, y, w, h)
         regionQuietTicks = 0
+        formChurnUS = 0  // (a two-capture run ends with the region it formed)
         regionSettle = RegionSettle()
         regionLastChangeUS = nowUS
         regionUpgradeFailed = false

@@ -659,17 +659,27 @@ side.
 - Paused ticks never form a region (§4.10).
 - Two ticks of churn (fork, Wave 10B; `twoTickVideoForm`,
   `RuntimeToggle.hostTwoTickVideoForm`, an A/B, off by default): a region
-  forms only on the second video tick in a row (`videoTickCounter`, normal
-  and saturated ticks alike) whose churn would form one, on either rule
-  above (`secondChurnTick`); the first tick's tiles go out in its own batch
-  as lossless records, never held back for the decision (a saturated
-  tick's wait for a slot, as every saturated tick's, INV-4). A tick short
-  of it in between starts the run over. A click that opens a menu or a
-  dialog (one capture of 32–320 tiles) then costs its records, not a
-  whole-screen sync frame and the handoff after it; motion keeps capturing
-  and forms a tick later. Large fresh churn (over `webpTileLimit`, the
-  page swap or scroll start above) and the cold start still form at once.
-  `videoFormsDeferred` counts the first ticks.
+  forms only on the second capture in a row (normal and saturated ticks
+  alike) whose churn would form one, on either rule above
+  (`secondChurnTick`), and only within 150 ms of the first
+  (`twoTickFormWindowUS`, by time, not video ticks: two clicks a quarter
+  second or ten seconds apart on a quiet screen are consecutive video ticks,
+  never a region). The first capture's tiles go out in its own batch as
+  lossless records, never held back for the decision (a saturated tick's
+  wait for a slot, as every saturated tick's, INV-4). A capture with rects
+  that doesn't churn in between starts the run over; a full scan (nil
+  rects: the app's drain ticks, every 100 ms while a repaint goes out)
+  neither counts nor breaks it, so slow motion still forms. A click that
+  opens a menu or a dialog (one capture of 32–320 tiles) then costs its
+  records, not a whole-screen sync frame and the handoff after it; motion
+  keeps capturing and forms a capture later. Large fresh churn (over
+  `webpTileLimit`: the page swap or scroll start above, and on a saturated
+  tick its bounded sample's demand scaled to all the rects' tiles) and the
+  cold start still form at once. The thin-link re-form hold (§4.9) looks at
+  every churning capture too, the first of a pair included, so its heavy
+  streak and the pair end together: a recovery each allows on its second
+  capture forms there, not on a third. `videoFormsDeferred` counts the first
+  captures.
 - Region edges are trimmed to even dimensions, because HEVC 4:2:0 needs them.
 
 **Codecs:** the encoder factory is keyed by codec id. The host's preference

@@ -1014,13 +1014,19 @@ public final class HostEngine: @unchecked Sendable {
     static let expressMaxBytes = 24 * 1024
     /// darko-display Wave 10B, two ticks of churn (an A/B: `RuntimeToggle.hostTwoTickVideoForm`, off
     /// by default; read when the engine is made; §4.6 Formation): a region forms only on the
-    /// second consecutive video tick (`videoTickCounter`) whose fresh candidates churn on
-    /// ≥ `pinnedFormMinTiles` tiles (a normal tick's rule or a saturated tick's look), the first
-    /// one's tiles going out as lossless records meanwhile; large fresh churn
-    /// (> `webpTileLimit`) and the cold start still form at once. Off: the first such tick forms.
+    /// second capture in a row whose fresh candidates churn on ≥ `pinnedFormMinTiles` tiles (a
+    /// normal tick's rule or a saturated tick's look), within `twoTickFormWindowUS` of the first;
+    /// the first one's tiles go out as lossless records meanwhile. A capture with rects that
+    /// doesn't churn starts the run over; a full scan (nil rects: a drain tick) neither counts nor
+    /// breaks it. Large fresh churn (> `webpTileLimit`, a saturated tick's by its sample) and the
+    /// cold start still form at once. Off: the first such capture forms.
     public var twoTickVideoForm = RuntimeToggle.hostTwoTickVideoForm.isOn
-    /// The last video tick that churned enough to form without forming (`twoTickVideoForm`).
-    var formChurnTick = Int.min / 2
+    /// When the last capture that churned enough to form came without forming (engine time; 0:
+    /// none since a quiet capture or a formation), `twoTickVideoForm`.
+    var formChurnUS: UInt64 = 0
+    /// How soon after a churning capture the next must come to form (`twoTickVideoForm`): two
+    /// clicks seconds apart on a quiet screen are two first captures, never a region.
+    static let twoTickFormWindowUS: UInt64 = 150_000
     /// darko-display Wave 10B (an A/B: `RuntimeToggle.hostIdleRegionLossless`, off by default; read
     /// when the engine is made; §4.6 "Small changes to an idle region"): a capture whose dirty
     /// rects touch fewer than `pinnedFormMinTiles` tiles of a live region no frame went to for

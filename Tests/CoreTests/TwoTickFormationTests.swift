@@ -7,9 +7,10 @@ import GlassActCodec
 
 /// darko-display Wave 10B, two ticks of churn before a region forms (an A/B:
 /// `HostEngine.twoTickVideoForm`, `RuntimeToggle.hostTwoTickVideoForm`, off by default; §4.6
-/// Formation): the first tick's tiles go out as lossless records at once, the second consecutive
-/// churning tick forms, on a normal tick and a saturated one; large fresh churn and the cold start
-/// still form at once. Explicit dirty rects throughout.
+/// Formation): the first tick's tiles go out as lossless records at once, the second churning
+/// capture in a row (within 150 ms; a drain tick between doesn't count) forms, on a normal tick and
+/// a saturated one; large fresh churn and the cold start still form at once. Explicit dirty rects
+/// throughout.
 @Suite struct TwoTickFormationTests {
     typealias Rig = SaturatedFormationTests.Rig
     static let box = SaturatedFormationTests.box
@@ -78,6 +79,91 @@ import GlassActCodec
         rig.encode([Self.box], stepUS: 2_000)
         #expect(rig.host.stats.videoRegionsFormed == formed + 1 && rig.host.stats.videoSaturatedForms == 1)
         #expect(rig.capture.sentDatagrams.count == datagrams, "INV-4: no third batch")
+    }
+
+    /// Two clicks that each open a menu (one capture of 36 tiles), apart on a quiet screen (no
+    /// capture between them: consecutive video ticks): never a region, 250 ms or seconds apart.
+    /// Within `twoTickFormWindowUS` of each other they form, as two captures of motion do.
+    @Test func isolatedClicksApartNeverForm() {
+        let rig = Rig(seed: 10_205)
+        rig.host.twoTickVideoForm = true
+        rig.host.assumeFastLinkForTests()
+        rig.ackAll()
+        let formed = rig.host.stats.videoRegionsFormed
+        for gapUS: UInt64 in [250_000, 3_000_000, 10_000_000] {
+            rig.now += gapUS
+            rig.moveBox()
+            rig.encode([Self.box])
+            rig.ackAll()
+        }
+        #expect(rig.host.stats.videoRegionsFormed == formed && rig.host.activeVideoRegionCount == 0,
+                "each click a first capture")
+        #expect(rig.host.stats.videoFormsDeferred == 3)
+        rig.now += HostEngine.twoTickFormWindowUS - 16_000 - 1_000 // (the rig steps 16 ms after each capture)
+        rig.moveBox()
+        rig.encode([Self.box])
+        #expect(rig.host.stats.videoRegionsFormed == formed + 1, "the second within the window forms")
+    }
+
+    /// Slow motion (two captures 100 ms apart) with a full-scan drain tick between them (nil
+    /// rects, nothing changed): the drain doesn't break the run, the second capture forms. On a
+    /// saturated tick the same.
+    @Test(arguments: [false, true])
+    func aDrainTickBetweenTwoChurningCapturesKeepsTheRun(_ saturated: Bool) {
+        let rig = Rig(seed: 10_206)
+        rig.host.twoTickVideoForm = true
+        rig.host.assumeFastLinkForTests()
+        rig.ackAll()
+        if saturated { rig.openTwoBatches() }
+        let formed = rig.host.stats.videoRegionsFormed
+        rig.moveBox()
+        rig.encode([Self.box], stepUS: 50_000)
+        if !saturated { rig.ackAll() }
+        rig.encode(nil, stepUS: 50_000) // the drain: a full scan, nothing changed
+        #expect(rig.host.stats.videoRegionsFormed == formed && rig.host.stats.videoFormsDeferred == 1)
+        rig.moveBox()
+        rig.encode([Self.box])
+        #expect(rig.host.stats.videoRegionsFormed == formed + 1, "the second churning capture, 100 ms on, forms")
+    }
+
+    /// A large change on a saturated tick (its sample's demand over `webpTileLimit`: a page swap
+    /// under two open batches) still forms at once, as on a normal tick. 1472² is 23 × 23 tiles.
+    @Test func aLargeChangeOnASaturatedTickStillFormsAtOnce() {
+        let rig = Rig(side: 1472, seed: 10_207)
+        rig.host.twoTickVideoForm = true
+        rig.host.assumeFastLinkForTests()
+        rig.openTwoBatches()
+        #expect(rig.host.openBatchCount == 2, "setup: both slots open")
+        let formed = rig.host.stats.videoRegionsFormed
+        let dropped = rig.host.stats.batchesDropped
+        rig.frame.fillRandom(&rig.rng)
+        rig.encode([DirtyRect(x: 0, y: 0, width: 1472, height: 1472)], stepUS: 2_000)
+        #expect(rig.host.stats.batchesDropped == dropped + 1, "an INV-4 skip: the saturated tick's look formed it")
+        // (the mock's random 1472² frame is too big for one video message: the region then
+        // dissolves to tiles at once, which `videoSaturatedForms` doesn't count)
+        #expect(rig.host.stats.videoRegionsFormed == formed + 1, "formed on its capture")
+        #expect(rig.host.stats.videoFormsDeferred == 0)
+    }
+
+    /// The thin-link re-form hold and two ticks both look at every churning capture: heavy motion
+    /// (a full scan's 529 fresh tiles, no rects for `encodeTick`'s large-churn path) under a hold
+    /// forms on its second capture — the second in a row, and the hold's second heavy one — not a
+    /// third.
+    @Test func aThinLinkHoldAndTwoTicksBothEndOnTheSecondCapture() {
+        let rig = Rig(side: 1472, seed: 10_208)
+        rig.host.twoTickVideoForm = true
+        rig.host.assumeFastLinkForTests()
+        rig.ackAll()
+        rig.host.thinReformHoldUntilUS = rig.now + 10_000_000 // (a costly dissolve's hold, its repaint owed)
+        rig.host.thinBackgroundCount = 1
+        let formed = rig.host.stats.videoRegionsFormed
+        rig.frame.fillRandom(&rig.rng)
+        rig.encode(nil)
+        #expect(rig.host.stats.videoRegionsFormed == formed && rig.host.stats.videoFormsDeferred == 1)
+        rig.frame.fillRandom(&rig.rng)
+        rig.encode(nil)
+        #expect(rig.host.stats.thinLinkHoldsBroken == 1, "the hold's second heavy capture")
+        #expect(rig.host.stats.videoRegionsFormed == formed + 1, "forms on the second capture")
     }
 
     /// Large fresh churn (over `webpTileLimit` fresh tiles) still forms on its own tick:
