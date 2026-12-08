@@ -2279,10 +2279,22 @@ the bitmap ACK. That covers records that were:
   while it's shown, while it's in a pass, or right after the flip away from
   it, when the window server may still hold it. Without the toggle the
   present path is the two-surface pool above, byte for byte; a presenter of
-  an engine that has native frames but only the synchronous `blit` (the
-  iPad's) composites them on the GPU and waits. The Mac view logs
-  `first_picture` as the first frame lands for its current presenter, so a
+  an engine that has native frames but only the synchronous `blit` (the PiP
+  pump below) composites them on the GPU and waits. The views log
+  `first_picture` as the first frame lands for their current presenter, so a
   failed pass, or one for a presenter a resize replaced, doesn't take it.
+- **The views' loop** (`PresentLoop`; the Mac's `CanvasView` runs the same
+  steps inline): a display tick starts a present only when none is in
+  flight, and its frame is shown only if the presenter it was started for is
+  still the view's (a generation `reconfigure` bumps). `PresentLoop.run`,
+  on the apply queue, presents without waiting for a GPU pass and hands the
+  frame to main as it lands. The iPad's canvas uses it since darko-display
+  Wave 11.5, as does darko's iPhone and iPad canvas, whose Picture in Picture
+  tee reads each landing's surface on the apply queue before main hears of
+  it (`run`'s `queued`), so in the layer's order and before any later
+  present writes it; its background pump (a synchronous `blit`) waits out a
+  display-link present still landing, and stopping the canvas drops one in
+  flight from the layer and the tee alike.
 - The surfaces are tagged sRGB (§3.2). Core Animation shows an untagged
   surface's values as the screen's own colours, which oversaturates sRGB
   content on a P3 screen.

@@ -442,10 +442,10 @@ public final class ViewerController: @unchecked Sendable {
         }
     }
 
-    /// Any thread: as many surfaces as the Mac view's presenter uses — it's made with
+    /// Any thread: as many surfaces as the views' presenters use — they're made with
     /// `gpuComposite: engine.gpuCompositeRequested` (fixed as the engine is made), so the GPU
     /// composite's three when the session asked for it (Wave 11: none made on main at first
-    /// picture). The iPad's presenter, the flip pair, takes the first two.
+    /// picture; the iPad's too since darko-display Wave 11.5).
     func makePreparedSurfaces(for grid: TileGrid) -> SurfacePresenter.PreparedSurfaces {
         SurfacePresenter.PreparedSurfaces(grid: grid, gpuComposite: engine.gpuCompositeRequested)
     }
