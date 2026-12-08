@@ -589,7 +589,10 @@ final class CanvasView: NSView {
     private func sendMouse(_ event: NSEvent, kind: UInt8, button: Int) {
         // (a release outside the picture still goes, at the last position: dropped, the Host
         // would keep the button down)
-        guard let (cx, cy) = canvasPoint(event) ?? (kind == 3 ? controller.lastInputPosition : nil) else { return }
+        guard let (cx, cy) = canvasPoint(event) ?? (kind == 3 ? controller.lastInputPosition : nil) else {
+            controller.noteInputOffPicture(kind: kind, b: button) // (a button's: counted and logged)
+            return
+        }
         noteLocalCursor(cx, cy)
         // Buttons carry this Mac's click count (its double-click speed and
         // slop decide), so the host posts a real double or triple click.

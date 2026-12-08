@@ -21,6 +21,10 @@ import GlassActWire
         /// The Host's policy for a key made view only: nothing, releases included.
         var viewOnly = false
         var holdNextPost = false
+        /// Quartz can't make these (`postMouse`, `postScroll`, `postKey` answer false): "mouse", "scroll", "key".
+        var failing: Set<String> = []
+        /// Every `buttonDropped`, in order.
+        var buttonDrops: [String] = []
         let held = DispatchSemaphore(value: 0)
         let letGo = DispatchSemaphore(value: 0)
         private func record(_ s: String) {
@@ -46,22 +50,38 @@ import GlassActWire
         func scale(for mapping: HostInputInjector.Mapping) -> Double {
             lock.withLock { measuredScale } ?? mapping.fallbackScale
         }
-        func postMouse(_ event: HostInputInjector.MouseEvent, button: Int, x: Double, y: Double, clickState: Int64) {
+        private func fails(_ what: String) -> Bool { lock.withLock { failing.contains(what) } }
+        func postMouse(_ event: HostInputInjector.MouseEvent, button: Int, x: Double, y: Double, clickState: Int64) -> Bool {
+            guard !fails("mouse") else { return false }
             record("mouse \(event) b\(button) \(Int(x)),\(Int(y)) c\(clickState)")
+            return true
         }
-        func postScroll(pixels: Bool, wheel1: Int32, wheel2: Int32) { record("scroll \(pixels ? "px" : "lines") \(wheel1),\(wheel2)") }
+        func postScroll(pixels: Bool, wheel1: Int32, wheel2: Int32) -> Bool {
+            guard !fails("scroll") else { return false }
+            record("scroll \(pixels ? "px" : "lines") \(wheel1),\(wheel2)")
+            return true
+        }
         func postPhasedScroll(_ scroll: PhasedScroll) -> Bool {
             record("phased \(scroll.phase) \(scroll.momentum) \(scroll.dx),\(scroll.dy)")
             return true
         }
-        func postKey(code: Int, down: Bool, repeated: Bool, modifiers: UInt32) {
+        func postKey(code: Int, down: Bool, repeated: Bool, modifiers: UInt32) -> Bool {
+            guard !fails("key") else { return false }
             record("key \(code) \(down ? "down" : "up")\(repeated ? " repeat" : "") m\(modifiers)")
+            return true
         }
         func postKeyRelease(code: Int) { record("release key \(code)") }
         func postText(_ text: String) { record("text \(text)") }
         func releasedHeldInput(keys: [Int], mouseButtons: Int, gestureEvents: Int, reason: String) {
             record("released \(keys) m\(mouseButtons) g\(gestureEvents) \(reason)")
         }
+        func buttonDropped(down: Bool, button: Int, reason: HostInputInjector.DropReason, arrivedGeneration: UInt64,
+                           generation: UInt64) {
+            lock.withLock {
+                buttonDrops.append("\(down ? "down" : "up") b\(button) \(reason.logName) \(arrivedGeneration)/\(generation)")
+            }
+        }
+        var droppedButtons: [String] { lock.withLock { buttonDrops } }
     }
 
     /// A display shared at the origin, 2 canvas pixels a point; `x` moves its origin.
@@ -208,6 +228,9 @@ import GlassActWire
         injector.drain()
         #expect(poster.recorded == ["key 12 down m0", "key 12 up m0", "key 14 down m0"])
         #expect(injector.staleDropped == 4)
+        // (Wave 11: the click's down, the one button among them, told for the immediate line, with its fence)
+        #expect(injector.drops == .init(stale: 4, refused: 0, postFailed: 0))
+        #expect(poster.droppedButtons == ["down b0 stale 0/1"])
         #expect(injector.keysDown == [14] && injector.mouseButtonsDown == 0)
     }
 
@@ -270,6 +293,49 @@ import GlassActWire
         injector.input(kind: 2, x: 10, y: 10, a: 1, b: -3, mapping: Self.mapping())
         injector.input(kind: 3, x: 10, y: 10, a: 1, b: 9, mapping: Self.mapping())
         #expect(poster.recorded.suffix(2) == ["mouse down b0 5,5 c1", "mouse up b0 5,5 c1"] && injector.mouseButtonsDown == 0)
+    }
+
+    /// darko-display Wave 11: every step that posts nothing counts by its reason — a fence's (stale),
+    /// the policy's (refused: input and typed text), Quartz's (post failed: a click, a scroll, a key)
+    /// — and each button's down or up among them is told to the poster, with its generation; a
+    /// move's, a key's or a scroll's isn't. What posts counts nothing.
+    @Test func dropsCountByReasonAndTellTheButtons() {
+        let poster = Recorder()
+        let injector = HostInputInjector(queue: nil, poster: poster)
+        injector.input(kind: 2, x: 10, y: 10, a: 1, b: 0, mapping: Self.mapping())
+        injector.input(kind: 3, x: 10, y: 10, a: 1, b: 0, mapping: Self.mapping())
+        #expect(injector.drops == .init() && poster.droppedButtons.isEmpty)
+        // The policy refuses clicks (not their releases) and, view only, typed text.
+        poster.lock.withLock { poster.denyKinds = [2] }
+        injector.input(kind: 2, x: 10, y: 10, a: 1, b: 1, mapping: Self.mapping())
+        poster.lock.withLock { poster.denyKinds = []; poster.viewOnly = true }
+        injector.text("typed")
+        injector.input(kind: 1, x: 12, y: 10, a: 0, b: 0, mapping: Self.mapping())
+        poster.lock.withLock { poster.viewOnly = false }
+        #expect(injector.drops == .init(stale: 0, refused: 3, postFailed: 0))
+        #expect(poster.droppedButtons == ["down b1 refused 0/0"])
+        // Quartz can't make a click, a scroll or a key: each counted, the click's down and up told.
+        poster.lock.withLock { poster.failing = ["mouse", "scroll", "key"] }
+        injector.input(kind: 2, x: 10, y: 10, a: 1, b: 2, mapping: Self.mapping())
+        injector.input(kind: 3, x: 10, y: 10, a: 1, b: 2, mapping: Self.mapping())
+        injector.input(kind: 1, x: 11, y: 10, a: 0, b: 0, mapping: Self.mapping())
+        injector.input(kind: 7, x: 11, y: 10, a: 0, b: 3, mapping: Self.mapping())
+        injector.input(kind: 5, x: 30, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        #expect(injector.drops == .init(stale: 0, refused: 3, postFailed: 5))
+        #expect(poster.droppedButtons == ["down b1 refused 0/0", "down b2 post_failed 0/0", "up b2 post_failed 0/0"])
+        // A fence's drop: a down that waited behind it, its generation and the new one.
+        poster.lock.withLock { poster.failing = [] }
+        let queued = HostInputInjector(queue: DispatchQueue(label: "test.input.drops"), poster: poster)
+        poster.holdNextPost = true
+        queued.input(kind: 5, x: 40, y: 0, a: 0, b: 0, mapping: Self.mapping()) // stuck posting
+        poster.held.wait()
+        queued.input(kind: 2, x: 10, y: 10, a: 1, b: 0, mapping: Self.mapping())
+        queued.input(kind: 1, x: 12, y: 10, a: 0, b: 0, mapping: Self.mapping())
+        queued.invalidate()
+        poster.letGo.signal()
+        queued.drain()
+        #expect(queued.drops == .init(stale: 2, refused: 0, postFailed: 0))
+        #expect(poster.droppedButtons.last == "down b0 stale 0/1")
     }
 
     /// A display pick's pointer placement drags while a button is held.

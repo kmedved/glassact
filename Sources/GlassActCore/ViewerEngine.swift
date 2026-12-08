@@ -75,6 +75,9 @@ public struct ViewerStats: Sendable {
     /// Total wire bytes received (control + datagrams + video stream) —
     /// the app samples this for the title-bar bandwidth readout.
     public var bytesIn = 0
+    /// INPUT not sent because the engine wasn't running (before its first HELLO, or failed):
+    /// `sendInput`'s drops (darko-display Wave 11, the stats line's `in_drop_not_running`).
+    public var inputsDroppedNotRunning = 0
 }
 
 /// §5 — viewer engine. The canvas is a grid of last-writer-wins registers:
@@ -1596,11 +1599,17 @@ public final class ViewerEngine: @unchecked Sendable {
                             scale: UInt8(clamping: scale)))
     }
 
-    /// Remote input (viewer → host, reliable). Canvas-pixel coordinates.
-    public func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int) {
-        guard state == .running else { return }
+    /// Remote input (viewer → host, reliable). Canvas-pixel coordinates. False: not sent, the
+    /// engine isn't running (`stats.inputsDroppedNotRunning`).
+    @discardableResult
+    public func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int) -> Bool {
+        guard state == .running else {
+            stats.inputsDroppedNotRunning += 1
+            return false
+        }
         sendControl(.input(kind: kind, x: UInt16(clamping: x), y: UInt16(clamping: y),
                            a: Int32(clamping: a), b: Int32(clamping: b)))
+        return true
     }
 
     /// An input and the Darko extension that qualifies it (its prefix), as
@@ -1609,19 +1618,26 @@ public final class ViewerEngine: @unchecked Sendable {
     /// `sendInput`), each was its own write and flush: two packets for one
     /// keystroke, the second waiting on the first's pacing. A prefix too big
     /// to send is dropped and the input goes alone, as before.
-    public func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int, afterDarkoExtension sub: UInt8, body: [UInt8]) {
-        guard state == .running else { return }
+    /// False, as the plain `sendInput`'s: the engine isn't running (an INPUT always encodes).
+    @discardableResult
+    public func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int, afterDarkoExtension sub: UInt8,
+                          body: [UInt8]) -> Bool {
+        guard state == .running else {
+            stats.inputsDroppedNotRunning += 1
+            return false
+        }
         let input = ControlMessage.input(kind: kind, x: UInt16(clamping: x), y: UInt16(clamping: y),
                                          a: Int32(clamping: a), b: Int32(clamping: b))
-        guard let inputBytes = input.encodedForSend() else { return }
+        guard let inputBytes = input.encodedForSend() else { return true } // (fixed size: never)
         guard let prefix = ControlMessage.darkoExtension(sub: sub, body: body).encodedForSend() else {
             transport.sendControl(Data(inputBytes))
-            return
+            return true
         }
         var data = Data(capacity: prefix.count + inputBytes.count)
         data.append(contentsOf: prefix)
         data.append(contentsOf: inputBytes)
         transport.sendControl(data)
+        return true
     }
 
     /// Pause content entirely (keep-alives only — the viewer can't be seen)

@@ -20,19 +20,33 @@ public protocol HostInputPoster: AnyObject {
     /// on the caller's queue as a pointer input arrives: its whole transform is the arrival's.
     func scale(for mapping: HostInputInjector.Mapping) -> Double
     /// A mouse event at a global point. `button`: 0 left, 1 right, 2 other; `clickState` 0: none set.
-    func postMouse(_ event: HostInputInjector.MouseEvent, button: Int, x: Double, y: Double, clickState: Int64)
-    /// A wheel's lines (`pixels` false, INPUT kind 4) or a trackpad's points (kind 7).
-    func postScroll(pixels: Bool, wheel1: Int32, wheel2: Int32)
+    /// False when Quartz couldn't make it (nothing posted; `Drops.postFailed`).
+    func postMouse(_ event: HostInputInjector.MouseEvent, button: Int, x: Double, y: Double, clickState: Int64) -> Bool
+    /// A wheel's lines (`pixels` false, INPUT kind 4) or a trackpad's points (kind 7); false when
+    /// Quartz couldn't make it.
+    func postScroll(pixels: Bool, wheel1: Int32, wheel2: Int32) -> Bool
     /// A trackpad's scroll with its gesture's phases (kind 8); false when Quartz couldn't make it.
     func postPhasedScroll(_ scroll: PhasedScroll) -> Bool
-    /// A key down or up, a repeat or not, with the modifier flags `KeyModifiers.posted` gave.
-    func postKey(code: Int, down: Bool, repeated: Bool, modifiers: UInt32)
+    /// A key down or up, a repeat or not, with the modifier flags `KeyModifiers.posted` gave; false
+    /// when Quartz couldn't make it.
+    func postKey(code: Int, down: Bool, repeated: Bool, modifiers: UInt32) -> Bool
     /// A held key let go by `releaseAll`: its up with no flags at all.
     func postKeyRelease(code: Int)
     /// Unicode text, typed (TEXT_INPUT).
     func postText(_ text: String)
     /// `releaseAll` let go of `keys` keys, `mouse` buttons and `gesture` trackpad events.
     func releasedHeldInput(keys: [Int], mouseButtons: Int, gestureEvents: Int, reason: String)
+    /// A mouse button's down or up (INPUT kind 2 or 3; `button` 0–2 as it posts) that posted
+    /// nothing, in its turn: `reason`, and the generation it arrived in against the injector's now
+    /// (they differ for a fence's drop). Already counted (`HostInputInjector.drops`); this is for
+    /// the session log's immediate line (darko-display Wave 11). Default: nothing.
+    func buttonDropped(down: Bool, button: Int, reason: HostInputInjector.DropReason, arrivedGeneration: UInt64,
+                       generation: UInt64)
+}
+
+public extension HostInputPoster {
+    func buttonDropped(down: Bool, button: Int, reason: HostInputInjector.DropReason, arrivedGeneration: UInt64,
+                       generation: UInt64) {}
 }
 
 /// The Host's injection of the Viewer's input into this Mac (darko-display Wave 10B, DESIGN §15
@@ -54,9 +68,13 @@ public protocol HostInputPoster: AnyObject {
 /// runs after them. Policy is asked in each step's turn too (`HostInputPoster.admit`, `admitText`):
 /// a key made view only since an input arrived posts nothing.
 ///
+/// Drops (darko-display Wave 11): a step that posts nothing counts by why (`drops`: stale, refused,
+/// post failed), and a click's down or up among them is told to the poster (`buttonDropped`) for the
+/// session log's immediate line.
+///
 /// Confinement: `@unchecked Sendable`, every held-state field touched only by steps, which run one at
 /// a time on `queue` (or on the caller's queue inline, which must then be serial: the engine's); the
-/// generation under `fenceLock`.
+/// generation and the drop counts under `fenceLock`.
 public final class HostInputInjector: @unchecked Sendable {
     /// Where an input lands: the shared picture as the engine's queue knew it when the input arrived.
     public struct Mapping: Sendable, Equatable {
@@ -104,11 +122,49 @@ public final class HostInputInjector: @unchecked Sendable {
     /// The trackpad gesture this session's phased scrolls left open.
     public private(set) var gesture = ScrollGestureState()
     /// Steps a fence made stale that posted nothing (inputs, text, pointer placements).
-    public private(set) var staleDropped = 0
+    public var staleDropped: Int { drops.stale }
 
-    /// The current generation (`releaseAll`, `invalidate`): set on the caller's queue, read by steps.
+    /// Why a step posted nothing (darko-display Wave 11; the Host's `in_drop_<reason>`).
+    public enum DropReason: Sendable, Equatable {
+        /// A fence came since it arrived (`releaseAll`, `invalidate`): `stale`.
+        case stale
+        /// The poster refused it in its turn (`admit`, `admitText`: a key made view only, the agent
+        /// policy, no Accessibility): `refused`.
+        case refused
+        /// Quartz couldn't make the event (`postMouse`, `postScroll`, `postKey`, `postPhasedScroll`
+        /// false): `post_failed`.
+        case postFailed
+
+        /// The session log's name for it.
+        public var logName: String {
+            switch self {
+            case .stale: "stale"
+            case .refused: "refused"
+            case .postFailed: "post_failed"
+            }
+        }
+    }
+
+    /// The steps that posted nothing, by reason, since the injector began (every session's). Plain
+    /// counts, bumped in a step's turn; read with `drops` from any thread.
+    public struct Drops: Sendable, Equatable {
+        public var stale = 0
+        public var refused = 0
+        public var postFailed = 0
+
+        public init(stale: Int = 0, refused: Int = 0, postFailed: Int = 0) {
+            (self.stale, self.refused, self.postFailed) = (stale, refused, postFailed)
+        }
+    }
+
+    /// The drops so far (any thread).
+    public var drops: Drops { fenceLock.withLock { dropCounts } }
+
+    /// The current generation (`releaseAll`, `invalidate`): set on the caller's queue, read by steps;
+    /// and `dropCounts`, bumped by steps, read by anyone.
     private let fenceLock = NSLock()
     private var fenceGeneration: UInt64 = 0
+    private var dropCounts = Drops()
 
     /// `queue` nil: every step runs inline on the caller's (serial) queue.
     public init(queue: DispatchQueue?, poster: any HostInputPoster) {
@@ -117,6 +173,22 @@ public final class HostInputInjector: @unchecked Sendable {
     }
 
     private var generation: UInt64 { fenceLock.withLock { fenceGeneration } }
+
+    /// A step posted nothing for `reason` (in its turn): counted, and a button's down or up (`kind` 2
+    /// or 3) told to the poster for the immediate line.
+    private func noteDrop(_ reason: DropReason, kind: Int = 0, button: Int = 0, arrivedGeneration: UInt64 = 0) {
+        let now = fenceLock.withLock { () -> UInt64 in
+            switch reason {
+            case .stale: dropCounts.stale += 1
+            case .refused: dropCounts.refused += 1
+            case .postFailed: dropCounts.postFailed += 1
+            }
+            return fenceGeneration
+        }
+        guard kind == 2 || kind == 3 else { return }
+        poster?.buttonDropped(down: kind == 2, button: button, reason: reason, arrivedGeneration: arrivedGeneration,
+                              generation: now)
+    }
 
     /// A new generation, at once: every step asked before now that hasn't run posts nothing but
     /// its releases of what this session holds. Caller's queue.
@@ -168,10 +240,13 @@ public final class HostInputInjector: @unchecked Sendable {
         step { [self] in
             guard let poster else { return }
             guard arrived == generation else {
-                staleDropped += 1
+                noteDrop(.stale)
                 return
             }
-            guard poster.admitText(text) else { return }
+            guard poster.admitText(text) else {
+                noteDrop(.refused)
+                return
+            }
             poster.postText(text)
         }
     }
@@ -215,7 +290,7 @@ public final class HostInputInjector: @unchecked Sendable {
             for code in keys { poster.postKeyRelease(code: code) }
             let at = pointer()
             for bit in 0..<3 where buttons & (1 << bit) != 0 {
-                poster.postMouse(.up, button: bit, x: at.x, y: at.y, clickState: 0)
+                _ = poster.postMouse(.up, button: bit, x: at.x, y: at.y, clickState: 0)
             }
             poster.releasedHeldInput(keys: keys, mouseButtons: buttons, gestureEvents: gestureEvents, reason: reason)
         }
@@ -229,15 +304,16 @@ public final class HostInputInjector: @unchecked Sendable {
         step { [self] in
             guard let poster else { return }
             guard arrived == generation else {
-                staleDropped += 1
+                noteDrop(.stale)
                 return
             }
             guard mayPost() else { return }
-            if mouseButtonsDown != 0 {
+            let posted = if mouseButtonsDown != 0 {
                 poster.postMouse(.dragged, button: heldButton, x: x, y: y, clickState: heldClickState)
             } else {
                 poster.postMouse(.moved, button: 0, x: x, y: y, clickState: 0)
             }
+            if !posted { noteDrop(.postFailed) }
         }
     }
 
@@ -262,11 +338,14 @@ public final class HostInputInjector: @unchecked Sendable {
         let release = (kind == 3 && mouseButtonsDown & (1 << b) != 0)
             || (kind == 6 && keysDown.contains(canvasX)) || gestureEnd
         guard release || arrival.generation == generation else {
-            staleDropped += 1
+            noteDrop(.stale, kind: kind, button: b, arrivedGeneration: arrival.generation)
             return
         }
         guard poster.admit(rawKind: raw, kind: kind, x: canvasX, y: canvasY, a: a, b: b,
-                           release: release, gestureEnd: gestureEnd) else { return }
+                           release: release, gestureEnd: gestureEnd) else {
+            noteDrop(.refused, kind: kind, button: b, arrivedGeneration: arrival.generation)
+            return
+        }
         let mapping = arrival.mapping, scale = arrival.scale
         // (sharing a display, the pointer stays on it: a drag past the picture's edge doesn't
         // land on a neighbouring screen the viewer can't see)
@@ -274,9 +353,10 @@ public final class HostInputInjector: @unchecked Sendable {
             : PointerInput.onPicture(kind: kind, x: canvasX, y: canvasY, width: mapping.width, height: mapping.height)
         let gx = mapping.originX + Double(cx) / scale
         let gy = mapping.originY + Double(cy) / scale
+        let posted: Bool
         switch kind {
         case 1: // move (or drag if a button is held)
-            if mouseButtonsDown != 0 {
+            posted = if mouseButtonsDown != 0 {
                 poster.postMouse(.dragged, button: heldButton, x: gx, y: gy, clickState: heldClickState)
             } else {
                 poster.postMouse(.moved, button: 0, x: gx, y: gy, clickState: 0)
@@ -289,11 +369,13 @@ public final class HostInputInjector: @unchecked Sendable {
             // state 1 then 2 — stamped 1 every time, apps would see only single clicks.
             let clickState = Int64(max(1, min(a, 32)))
             if kind == 2 { heldClickState = clickState }
-            poster.postMouse(kind == 2 ? .down : .up, button: button, x: gx, y: gy, clickState: clickState)
+            posted = poster.postMouse(kind == 2 ? .down : .up, button: button, x: gx, y: gy, clickState: clickState)
         case 4, 7: // scroll: 4 = lines (wheel mouse), 7 = points (trackpad)
-            poster.postScroll(pixels: kind == 7, wheel1: Int32(truncatingIfNeeded: b), wheel2: Int32(truncatingIfNeeded: a))
+            posted = poster.postScroll(pixels: kind == 7, wheel1: Int32(truncatingIfNeeded: b),
+                                       wheel2: Int32(truncatingIfNeeded: a))
         case 8: // a trackpad's scroll in points with its gesture's phases (§3.8 kind 8)
-            if poster.postPhasedScroll(phased) { gesture.note(phased) }
+            posted = poster.postPhasedScroll(phased)
+            if posted { gesture.note(phased) }
         case 5, 6: // key down / up
             // A down for a key already down is the Viewer's key repeat: marked one, as a keyboard's
             // repeats are (and Screen Sharing's), so apps and VMs don't read it as a fresh press.
@@ -301,8 +383,10 @@ public final class HostInputInjector: @unchecked Sendable {
             if kind == 5 { keysDown.insert(cx) } else { keysDown.remove(cx) }
             // Each held modifier's side, as a keyboard's events carry it (`KeyModifiers.posted`).
             let flags = KeyModifiers.posted(UInt32(bitPattern: Int32(truncatingIfNeeded: a)), heldKeyCodes: keysDown)
-            poster.postKey(code: cx, down: kind == 5, repeated: repeated, modifiers: flags)
-        default: break
+            posted = poster.postKey(code: cx, down: kind == 5, repeated: repeated, modifiers: flags)
+        default:
+            posted = true
         }
+        if !posted { noteDrop(.postFailed, kind: kind, button: b, arrivedGeneration: arrival.generation) }
     }
 }

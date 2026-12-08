@@ -3247,6 +3247,51 @@ as `send-busy-skips`, and the captures ScreenCaptureKit's latest slot
 superseded before the encode queue took them as `superseded`: both were
 `capture-drops` before.
 
+**Input drops and feature activity in the logs** (Wave 11; telemetry only).
+Every place either side can drop, refuse or block an input counts it, as a
+plain integer where the drop happens (strings only at log time), and each
+side's periodic line reports this interval's non-zero counts as
+`in_drop_<reason>=N` (`TelemetryFields`):
+- Viewer, the session log's 5 s `stats` line (`ViewerController`):
+  `off_picture` (a button pressed or released off the picture, the app's:
+  `noteInputOffPicture`), `left_grid` (`dropsInputMappedInLeftGrid`'s drops
+  on the queue), `not_running` (the engine wasn't running at the send:
+  `ViewerStats.inputsDroppedNotRunning`; checked before the grid), then a
+  fork's own (`telemetryExtraFields`, main): darko-display's input lease
+  and the app's gate.
+- Host, the 2 s status line (`bw …`, `HostController.reportTelemetry`):
+  `pre_handshake` (the handshake gate's, §13:
+  `HostStats.inputsDroppedBeforeHandshake`, INPUT and TEXT_INPUT; an
+  in-session rebuild's new engine drops what came before its HELLO_OK),
+  the injector's `stale` (a fence), `refused` (`admit`/`admitText`: a key
+  made view only, the agent policy, no Accessibility) and `post_failed`
+  (Quartz couldn't make the event: `HostInputPoster`'s posts answer false),
+  `HostInputInjector.drops`; then each extension's
+  (`HostSessionExtension.inputDropFields`).
+
+A mouse button's down or up that is dropped also gets a line of its own as
+it happens, on the side that dropped it (`InputDropLine`): the Viewer's
+session log `input_drop side=viewer kind=down button=0 reason=<reason> …`
+(`ViewerController.logInputDrop`, main; a fork's drops go through it too),
+the Host's status line `input_drop side=host …` (the injector's
+`HostInputPoster.buttonDropped`, with the generation the click arrived in
+and the injector's now; the handshake gate's `onInputDroppedBeforeHandshake`).
+Each side writes at most `InputDropLineLimiter.linesPerWindow` (4) such lines
+a second; the drops held back past that are counted into the next line's
+`suppressed=N`. Moves, keys and scrolls are only counted: a paused gate drops
+every move.
+
+The Host's status line also carries an `ab` group: which A/B features fired
+this interval (`HostFeatureActivity`, deltas of their `HostStats` counters
+and two states read at the line, only what fired): `vscale` (the live
+region's motion scale while below 100 %), `vscale_dn`/`vscale_up`, `relief`
+(thin-link relief in force) and `relief_on`/`relief_off`, `idle_ll` /
+`idle_ll_tiles`, `two_tick`, `reuse`, `express` / `express_tiles`,
+`burst_bound`, `settle_deferred` / `settle_costly` / `settle_held`,
+`drain_ignored`; then each extension's own
+(`HostSessionExtension.featureActivityFields`). A feature joins the group
+with one line in `HostFeatureActivity.fields`.
+
 **Input injection** (Wave 10B; `GlassActShare.HostInputInjector`). The Host
 posts the Viewer's input (INPUT, TEXT_INPUT, a synthetic release, the release
 of everything at a session's end, a display pick's pointer placement) through
@@ -3271,7 +3316,8 @@ tick (an encoder starting, VP8L) holds no post.
   everything (a session's end, a key made view only) and `invalidate`
   (`HostControls.invalidateQueuedInput`: darko-display's input lease starting
   a new generation, before its releases) start a new one at once: steps from
-  before that haven't run post nothing in their turn (`staleDropped`) except
+  before that haven't run post nothing in their turn (`staleDropped`,
+  `drops.stale`) except
   a release of what the session holds (an up, a key up, a gesture's end, a
   synthetic release), which still goes, in order, so nothing is left down;
   the release of everything runs after them. A reconnect's input never posts
@@ -3388,8 +3434,9 @@ and nil by default, which is upstream's behaviour):
   `sendInput` dropped stays held, for `releaseHeldInput` to retry; one
   `releaseHeldInput` dropped is gone, left to the Host's lease expiry); and
   `.allowWithPrefixExtension(sub:body:)` sends DARKO_EXT (`sub`, `body`) then
-  the input in one engine-queue turn (`engine.sendDarkoExtension`, then
-  `engine.sendInput`, only while the engine runs), so the two are adjacent on
+  the input in one engine-queue turn (one control write, only while the
+  engine runs: otherwise it counts in `inputsDroppedNotRunning`), so the two
+  are adjacent on
   the ordered control stream and the Host hears the extension first. Any
   stamp is taken by the hook itself, never re-stamped on an async queue.
   With `ViewerController.dropsInputMappedInLeftGrid` on (off by default,

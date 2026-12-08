@@ -50,9 +50,15 @@ import GlassActWire
     @Test func nothingActsBeforeHelloOK() {
         let host = HostEngine(width: 128, height: 128, transport: CaptureTransport())
         let calls = wire(host)
+        var droppedClicks: [(UInt8, Int32)] = []
+        host.onInputDroppedBeforeHandshake = { kind, b in droppedClicks.append((kind, b)) }
         host.start(nowUS: 0)
         sendAll(host, nowUS: 500)
         #expect(calls.inputs == [3, 6], "only releases pass before the handshake")
+        // (darko-display Wave 11: the click's down, the key down and the typed text counted as dropped,
+        // and the click told for the Host's immediate line)
+        #expect(host.stats.inputsDroppedBeforeHandshake == 3)
+        #expect(droppedClicks.count == 1 && droppedClicks.first?.0 == 2 && droppedClicks.first?.1 == 0)
         #expect(calls.windowControl == [WindowAction.endSession], "ending the session always passes")
         #expect(calls.clipboard == 0 && calls.text == 0 && calls.windowSelect == 0)
         #expect(calls.uiTree == 0 && calls.agentState == 0 && calls.resize == 0)
@@ -64,6 +70,7 @@ import GlassActWire
         #expect(host.sessionOpen)
         sendAll(host, nowUS: 2_000)
         #expect(calls.inputs == [3, 6, 2, 3, 5, 6])
+        #expect(host.stats.inputsDroppedBeforeHandshake == 3 && droppedClicks.count == 1, "open, nothing drops")
         #expect(calls.windowControl == [WindowAction.endSession, 1, WindowAction.endSession])
         #expect(calls.clipboard == 1 && calls.text == 1 && calls.windowSelect == 1)
         #expect(calls.uiTree == 1 && calls.agentState == 1 && calls.resize == 1)

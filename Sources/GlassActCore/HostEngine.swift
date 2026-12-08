@@ -284,6 +284,10 @@ public struct HostStats: Sendable {
     /// counted in batchesDropped).
     public var pacerBacklogSkips = 0
     public var videoColdStarts = 0
+    /// INPUT and TEXT_INPUT that arrived before the session opened (HELLO_OK) and were dropped by the
+    /// handshake gate (§13; ups and key ups pass it): an in-session rebuild's new engine drops what the
+    /// Viewer sent before it answered the new HELLO (darko-display Wave 11, `in_drop_pre_handshake`).
+    public var inputsDroppedBeforeHandshake = 0
 }
 
 /// Which path carried the first update after an input (`HostStats.inputUpdate*`, darko-display
@@ -1257,6 +1261,10 @@ public final class HostEngine: @unchecked Sendable {
     /// to the engine queue (`MonotonicClock`). Asked instead of `onFilterInput` when set.
     public var onFilterInputAt: ((_ kind: UInt8, _ x: Int32, _ y: Int32, _ a: Int32, _ b: Int32,
                                   _ arrivedUS: UInt64) -> Bool)?
+    /// Engine queue: a mouse button's down (`kind` with its flags, `b` the button) the handshake
+    /// gate dropped because it came before the session opened (`HostStats.inputsDroppedBeforeHandshake`;
+    /// darko-display Wave 11: the Host's immediate drop line). Default nil.
+    public var onInputDroppedBeforeHandshake: ((_ kind: UInt8, _ b: Int32) -> Void)?
     /// Clipboard sync (bidirectional): fired on inbound; the app applies.
     public var onClipboard: ((_ format: UInt8, _ data: [UInt8]) -> Void)?
     public func sendClipboard(format: UInt8, data: [UInt8]) {
@@ -1615,7 +1623,10 @@ public final class HostEngine: @unchecked Sendable {
             // the app loads this session's policy (View Only, agent access)
             // as the session comes up, and a viewer sends none of these
             // before its HELLO_OK.
-            if !sessionOpen && Self.waitsForHandshake(message) { continue }
+            if !sessionOpen && Self.waitsForHandshake(message) {
+                noteDroppedBeforeHandshake(message)
+                continue
+            }
             switch message {
             case let .helloOK(ver, caps, geoMode, geoWidth, geoHeight, geoScale):
                 guard WireVersion.isCompatible(ver) else {
@@ -1870,6 +1881,20 @@ public final class HostEngine: @unchecked Sendable {
 
     /// Messages that act on this Mac, held back until `sessionOpen`.
     /// Releases pass, so nothing held down stays down.
+    /// An input the handshake gate dropped (darko-display Wave 11): counted, and a button's down
+    /// reported (`onInputDroppedBeforeHandshake`) for the Host's immediate drop line.
+    private func noteDroppedBeforeHandshake(_ message: ControlMessage) {
+        switch message {
+        case let .input(kind, _, _, _, b):
+            stats.inputsDroppedBeforeHandshake += 1
+            if InputDropLine.isButton(kind) { onInputDroppedBeforeHandshake?(kind, b) }
+        case .textInput:
+            stats.inputsDroppedBeforeHandshake += 1
+        default:
+            break
+        }
+    }
+
     static func waitsForHandshake(_ message: ControlMessage) -> Bool {
         switch message {
         case let .input(kind, _, _, _, _):

@@ -294,6 +294,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     // Video telemetry snapshot (encodeQueue-confined): transition lines fire
     // the moment a region forms or dissolves; rates ride the 2 s heartbeat.
     private var telePrevStats = HostStats()
+    /// The injector's drops at the last status line (encodeQueue; darko-display Wave 11).
+    private var telePrevInjectorDrops = HostInputInjector.Drops()
+    /// The immediate input-drop line's rate limit (any queue: the injector's, `encodeQueue`).
+    private let inputDropLimiter = OSAllocatedUnfairLock(initialState: InputDropLineLimiter())
     /// The QUIC path's cumulative loss/send counts at the last telemetry line.
     private var telePrevPath: QUICPathStats?
     private var telePrevUS: UInt64 = 0
@@ -1525,12 +1529,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         })
     }
 
+    /// False when Quartz couldn't make the event (nothing posted).
     private func post(mouse type: CGEventType, at pt: CGPoint,
-                      button: CGMouseButton, clickState: Int64 = 0) {
+                      button: CGMouseButton, clickState: Int64 = 0) -> Bool {
         guard let ev = CGEvent(mouseEventSource: nil, mouseType: type,
-                               mouseCursorPosition: pt, mouseButton: button) else { return }
+                               mouseCursorPosition: pt, mouseButton: button) else { return false }
         if clickState > 0 { ev.setIntegerValueField(.mouseEventClickState, value: clickState) }
         ev.post(tap: .cghidEventTap)
+        return true
     }
 
     /// A key-down for the audit log: shortcuts (⌘, ⌃ or ⌥ held) by key code;
@@ -3051,6 +3057,26 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                                    Double(s.videoFrameAgeUSSum &- p.videoFrameAgeUSSum) / Double(aged) / 1000)
                 }
             }
+            // Input that never reached this Mac (darko-display Wave 11), this interval's, by reason,
+            // only the non-zero ones: the handshake gate's, the injector's (a fence, the policy,
+            // Quartz) and each extension's (darko-display's input lease).
+            var drops = TelemetryFields()
+            drops.drop("pre_handshake", s.inputsDroppedBeforeHandshake, p.inputsDroppedBeforeHandshake)
+            let injected = inputInjector.drops
+            drops.drop("stale", injected.stale, telePrevInjectorDrops.stale)
+            drops.drop("refused", injected.refused, telePrevInjectorDrops.refused)
+            drops.drop("post_failed", injected.postFailed, telePrevInjectorDrops.postFailed)
+            telePrevInjectorDrops = injected
+            for e in sessionExtensions { drops.append(e.inputDropFields()) }
+            if !drops.isEmpty { line += " · " + drops.text }
+            // Which A/B features fired this interval (the `ab` group): the engine's, then each
+            // extension's (`HostFeatureActivity` is where an engine counter joins it).
+            var activity = TelemetryFields()
+            activity.append(HostFeatureActivity.fields(now: s, before: p,
+                                                       motionScalePercent: engine.regionMotionScalePercent,
+                                                       motionReliefActive: engine.motionReliefActive))
+            for e in sessionExtensions { activity.append(e.featureActivityFields()) }
+            if !activity.isEmpty { line += " · ab " + activity.text }
             line += " · " + changeHotspots.summaryAndReset()
             onStatus(line)
             telePrevStats = s
@@ -3392,6 +3418,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         engine.onInput = { [weak self] kind, cx, cy, a, b in
             self?.keepAwake.noteActivity()
             self?.injectInput(kind: kind, canvasX: cx, canvasY: cy, a: a, b: b)
+        }
+        // A click that came before this engine's session opened (an in-session rebuild's new engine,
+        // before the Viewer's HELLO_OK): the handshake gate drops it (`inputsDroppedBeforeHandshake`).
+        engine.onInputDroppedBeforeHandshake = { [weak self] kind, b in
+            self?.logInputDrop(kind: kind, button: Int(b), reason: "pre_handshake", detail: "")
         }
         engine.onClipboard = { [weak self] format, data in
             guard let self else { return }
@@ -4795,7 +4826,7 @@ extension HostController: HostInputPoster {
         return w > 0 ? Double(mapping.width) / Double(w) : mapping.fallbackScale
     }
 
-    func postMouse(_ event: HostInputInjector.MouseEvent, button: Int, x: Double, y: Double, clickState: Int64) {
+    func postMouse(_ event: HostInputInjector.MouseEvent, button: Int, x: Double, y: Double, clickState: Int64) -> Bool {
         let mouse: CGMouseButton = button == 1 ? .right : (button == 2 ? .center : .left)
         let type: CGEventType
         switch (event, mouse) {
@@ -4810,12 +4841,14 @@ extension HostController: HostInputPoster {
         case (.up, .right): type = .rightMouseUp
         case (.up, _): type = .otherMouseUp
         }
-        post(mouse: type, at: CGPoint(x: x, y: y), button: event == .moved ? .left : mouse, clickState: clickState)
+        return post(mouse: type, at: CGPoint(x: x, y: y), button: event == .moved ? .left : mouse, clickState: clickState)
     }
 
-    func postScroll(pixels: Bool, wheel1: Int32, wheel2: Int32) {
-        CGEvent(scrollWheelEvent2Source: nil, units: pixels ? .pixel : .line,
-                wheelCount: 2, wheel1: wheel1, wheel2: wheel2, wheel3: 0)?.post(tap: .cghidEventTap)
+    func postScroll(pixels: Bool, wheel1: Int32, wheel2: Int32) -> Bool {
+        guard let ev = CGEvent(scrollWheelEvent2Source: nil, units: pixels ? .pixel : .line,
+                               wheelCount: 2, wheel1: wheel1, wheel2: wheel2, wheel3: 0) else { return false }
+        ev.post(tap: .cghidEventTap)
+        return true
     }
 
     func postPhasedScroll(_ scroll: PhasedScroll) -> Bool {
@@ -4824,8 +4857,8 @@ extension HostController: HostInputPoster {
         return true
     }
 
-    func postKey(code: Int, down: Bool, repeated: Bool, modifiers: UInt32) {
-        guard let ev = CGEvent(keyboardEventSource: keySource, virtualKey: CGKeyCode(code), keyDown: down) else { return }
+    func postKey(code: Int, down: Bool, repeated: Bool, modifiers: UInt32) -> Bool {
+        guard let ev = CGEvent(keyboardEventSource: keySource, virtualKey: CGKeyCode(code), keyDown: down) else { return false }
         if repeated { ev.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
         // Keep the flags a key carries itself (numeric pad and
         // function on arrows and the like), which an agent's flags
@@ -4839,6 +4872,7 @@ extension HostController: HostInputPoster {
         // VM as V without them).
         ev.flags = CGEventFlags(rawValue: UInt64(modifiers)).union(own)
         ev.post(tap: .cghidEventTap)
+        return true
     }
 
     func postKeyRelease(code: Int) {
@@ -4851,5 +4885,23 @@ extension HostController: HostInputPoster {
         if gestureEvents > 0 { onStatus("\(reason) mid-scroll — ended the trackpad gesture") }
         guard !keys.isEmpty || mouseButtons != 0 else { return }
         onStatus("\(reason) with input held — released \(keys.count) key(s)" + (mouseButtons != 0 ? " and the mouse" : ""))
+    }
+
+    /// A click's down or up the injector dropped in its turn (counted there, `drops`): the
+    /// immediate line, with the generation it arrived in and the injector's now.
+    func buttonDropped(down: Bool, button: Int, reason: HostInputInjector.DropReason, arrivedGeneration: UInt64,
+                       generation: UInt64) {
+        logInputDrop(kind: down ? 2 : 3, button: button, reason: reason.logName,
+                     detail: "arrived_gen=\(arrivedGeneration) gen=\(generation)")
+    }
+
+    /// The Host's immediate line for a mouse button's down or up it dropped (darko-display Wave 11):
+    /// `input_drop side=host kind=down button=0 reason=… …`, at most
+    /// `InputDropLineLimiter.linesPerWindow` a second (the rest go into the next line's
+    /// `suppressed`). Any queue (the injector's, `encodeQueue`).
+    func logInputDrop(kind: UInt8, button: Int, reason: String, detail: @autoclosure () -> String) {
+        guard let suppressed = inputDropLimiter.withLock({ $0.admit(nowUS: MonotonicClock.nowUS) }) else { return }
+        onStatus("input_drop side=host " + InputDropLine.fields(kind: kind, button: button, reason: reason,
+                                                                detail: detail(), suppressed: suppressed))
     }
 }

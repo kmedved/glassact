@@ -131,6 +131,12 @@ public final class ViewerController: @unchecked Sendable {
     private var telemetryPresentGaps: [UInt64] = []
     private var presentGaps = PresentGapTracker()
     private var telemetryPrevStats: ViewerStats?
+    /// Input drops at the last stats line (darko-display Wave 11): the app's off-picture buttons and
+    /// `leftGridDrops`, main thread; the immediate line's rate limit.
+    private var telemetryPrevOffPicture = 0
+    private var telemetryPrevLeftGrid = 0
+    private var offPictureDrops = 0
+    private var inputDropLimiter = InputDropLineLimiter()
     private var g2gLock = NSLock()
     private var lastG2GPrint = Date()
 
@@ -327,39 +333,73 @@ public final class ViewerController: @unchecked Sendable {
                                      Int32(clamping: e.a), Int32(clamping: e.b)) ?? .allow
         // The grid this input was mapped in, rechecked on `queue` right before the send.
         let epoch = dropsInputMappedInLeftGrid ? announcedGridEpoch : nil
+        let prefix: (sub: UInt8, body: [UInt8])?
         switch action {
         case .drop:
+            // (the hook's own reasons are its to count and log: `telemetryExtraFields`, `logInputDrop`)
             return false
-        case .allow where epoch == nil:
-            session.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b)
         case .allow:
-            let drops = leftGridDrops
-            queue.async { [weak session] in
-                guard let engine = session?.engine, Self.stillMaps(e, mappedIn: epoch, on: engine, drops: drops)
-                else { return }
+            prefix = nil
+        case let .allowWithPrefixExtension(sub, body):
+            prefix = (sub, body)
+        }
+        let drops = leftGridDrops
+        queue.async { [weak self] in
+            guard let self else { return }
+            let engine = self.engine
+            // Not running first (the engine's own drop, `ViewerStats.inputsDroppedNotRunning`), then the grid.
+            if engine.state == .running,
+               !Self.queuedInputStillMaps(kind: e.kind, mappedInGridEpoch: epoch, engineGridEpoch: engine.gridEpoch) {
+                drops.add(1, ordering: .relaxed)
+                self.queueDropped(e, reason: "left_grid")
+                return
+            }
+            let sent = if let prefix {
+                // One control write: the prefix and its input leave in one packet.
+                engine.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b,
+                                 afterDarkoExtension: prefix.sub, body: prefix.body)
+            } else {
                 engine.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b)
             }
-        case let .allowWithPrefixExtension(sub, body):
-            let drops = leftGridDrops
-            queue.async { [weak session] in
-                guard let engine = session?.engine, engine.state == .running,
-                      Self.stillMaps(e, mappedIn: epoch, on: engine, drops: drops) else { return }
-                // One control write: the prefix and its input leave in one packet.
-                engine.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b, afterDarkoExtension: sub, body: body)
-            }
+            if !sent { self.queueDropped(e, reason: "not_running") }
         }
         return true
     }
 
-    /// `queue`: `e`, mapped in the grid of `epoch`, may still go on `engine` (`queuedInputStillMaps`); a drop is
-    /// counted in `drops`.
-    private static func stillMaps(_ e: HeldInput.Event, mappedIn epoch: UInt64?, on engine: ViewerEngine,
-                                  drops: Atomic<Int>) -> Bool {
-        guard queuedInputStillMaps(kind: e.kind, mappedInGridEpoch: epoch, engineGridEpoch: engine.gridEpoch) else {
-            drops.add(1, ordering: .relaxed)
-            return false
+    /// `queue`: `e` was dropped there; a button's down or up gets its immediate line, on main.
+    private func queueDropped(_ e: HeldInput.Event, reason: String) {
+        guard InputDropLine.isButton(e.kind) else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.logInputDrop(kind: e.kind, b: e.b, reason: reason)
         }
-        return true
+    }
+
+    // MARK: - Input drops (darko-display Wave 11, DESIGN §15)
+
+    /// Main thread, at each 5 s stats line: fields a fork adds to it (`key=value`, space-separated,
+    /// only the non-zero ones; "" for none), such as the input its `onPrepareInput` dropped by reason
+    /// (`in_drop_<reason>=N`) since the last line. Nil: none.
+    public var telemetryExtraFields: (() -> String)?
+
+    /// Main thread: the app dropped a mouse button's down or up the person made outside the picture
+    /// (nothing to map it to, and no position sent yet for a release): counted (`in_drop_off_picture`)
+    /// and logged as it happens. Other kinds aren't counted (a move off the picture is no input).
+    public func noteInputOffPicture(kind: UInt8, b: Int) {
+        guard InputDropLine.isButton(kind) else { return }
+        offPictureDrops += 1
+        logInputDrop(kind: kind, b: b, reason: "off_picture")
+    }
+
+    /// Main thread: the immediate session-log line for a mouse button's down or up dropped on this
+    /// Viewer (`input_drop side=viewer kind=down button=0 reason=… …`), at most
+    /// `InputDropLineLimiter.linesPerWindow` a second (the rest are counted into the next line's
+    /// `suppressed`). Other kinds log nothing. `detail` (`key=value`) is built only for a line written.
+    /// The caller counts the drop itself.
+    public func logInputDrop(kind: UInt8, b: Int, reason: String, detail: @autoclosure () -> String = "") {
+        guard InputDropLine.isButton(kind),
+              let suppressed = inputDropLimiter.admit(nowUS: SurfacePresenter.uptimeUS()) else { return }
+        SessionLog.shared.write("input_drop", "side=viewer " + InputDropLine.fields(
+            kind: kind, button: b, reason: reason, detail: detail(), suppressed: suppressed))
     }
 
     /// Main thread: a mouse button's release where the pointer has left the picture: at the last
@@ -1148,6 +1188,17 @@ public final class ViewerController: @unchecked Sendable {
         let local = "presents=\(presents) \(g2g) \(blit) \(flip) \(gaps) \(stall)"
             + " occluded=\(occluded ? 1 : 0) paused=\(pausedNow ? 1 : 0) presented_scale_pct=\(lastSentScalePct)"
             + gpuComposite
+        // Input the person made that never left (darko-display Wave 11): this interval's, by reason,
+        // only the non-zero ones — the app's (off the picture), the queue's (a grid left; not
+        // running, below, from the engine's stats) and the fork's (`telemetryExtraFields`).
+        var drops = TelemetryFields()
+        drops.drop("off_picture", offPictureDrops, telemetryPrevOffPicture)
+        telemetryPrevOffPicture = offPictureDrops
+        let leftGrid = leftGridDrops.load(ordering: .relaxed)
+        drops.drop("left_grid", leftGrid, telemetryPrevLeftGrid)
+        telemetryPrevLeftGrid = leftGrid
+        let extraFields = telemetryExtraFields?() ?? ""
+        let mainDrops = drops
         let previous = telemetryPrevStats
         queue.async { [weak self] in
             guard let self else { return }
@@ -1159,10 +1210,16 @@ public final class ViewerController: @unchecked Sendable {
             // How this interval's video frames got their BGRA (native 4:2:0's GPU or vImage
             // conversion, or VideoToolbox's own) and the GPU's waits (§5 "Native 4:2:0 decode").
             let conversion = VideoConversionTelemetry.shared.drain().fields
+            var inputFields = mainDrops
+            // (since the engine began, on the first line: drops before the first HELLO count)
+            inputFields.drop("not_running", stats.inputsDroppedNotRunning, previous?.inputsDroppedNotRunning ?? 0)
+            inputFields.append(extraFields)
+            let input = inputFields.isEmpty ? "" : " " + inputFields.text
             DispatchQueue.main.async {
                 self.telemetryPrevStats = stats
                 SessionLog.shared.write("stats", String(format: "interval_s=%.1f", seconds)
-                    + " \(engineFields) \(local) codec=\(codec) canvas=\(grid) host_offset_ms=\(offset) \(conversion)")
+                    + " \(engineFields) \(local) codec=\(codec) canvas=\(grid) host_offset_ms=\(offset) \(conversion)"
+                    + input)
             }
         }
     }

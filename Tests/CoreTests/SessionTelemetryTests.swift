@@ -23,6 +23,74 @@ import Testing
         #expect(line.contains("records_applied=7") && line.contains("video_frames=120") && line.contains("malformed=0"))
     }
 
+    /// darko-display Wave 11: a log line's fields are only the non-zero ones, in order; a drop is
+    /// `in_drop_<reason>`, a delta only what grew (a counter that went backwards says nothing).
+    @Test func telemetryFieldsKeepOnlyWhatHappened() {
+        var f = TelemetryFields()
+        f.drop("stale", 7, 7)
+        f.delta("two_tick", 3, 5)
+        f.add("vscale", 0)
+        #expect(f.isEmpty && f.text == "")
+        f.drop("stale", 9, 7)
+        f.add("vscale", 75)
+        f.delta("reuse", 4, 1)
+        f.append("")
+        f.append("in_drop_expired=2")
+        #expect(f.text == "in_drop_stale=2 vscale=75 reuse=3 in_drop_expired=2")
+    }
+
+    /// The immediate drop line names a button's down or up, its reason and what the side knows,
+    /// and how many lines were held back; other kinds aren't buttons.
+    @Test func inputDropLineFields() {
+        #expect(InputDropLine.isButton(2) && InputDropLine.isButton(3) && InputDropLine.isButton(0x82))
+        #expect(!InputDropLine.isButton(1) && !InputDropLine.isButton(5) && !InputDropLine.isButton(8))
+        #expect(InputDropLine.fields(kind: 2, button: 0, reason: "expired", detail: "gen=4 token_age_ms=812",
+                                     suppressed: 0) == "kind=down button=0 reason=expired gen=4 token_age_ms=812")
+        #expect(InputDropLine.fields(kind: 0x83, button: 1, reason: "stale", detail: "", suppressed: 3)
+                    == "kind=up button=1 reason=stale suppressed=3")
+    }
+
+    /// At most `linesPerWindow` lines a window; the drops past it write nothing, and the next line
+    /// written carries how many were held back, then the count starts over.
+    @Test func theDropLineIsRateLimited() {
+        var limiter = InputDropLineLimiter()
+        let n = InputDropLineLimiter.linesPerWindow
+        for i in 0..<n { #expect(limiter.admit(nowUS: 1_000_000 + UInt64(i) * 1_000) == 0) }
+        for i in 0..<10 { #expect(limiter.admit(nowUS: 1_100_000 + UInt64(i) * 1_000) == nil, "a flood is held back") }
+        #expect(limiter.suppressed == 10)
+        #expect(limiter.admit(nowUS: 1_000_000 + InputDropLineLimiter.windowUS - 1) == nil, "still the same window")
+        #expect(limiter.admit(nowUS: 1_000_000 + InputDropLineLimiter.windowUS) == 11, "the next window's first line")
+        #expect(limiter.suppressed == 0)
+        #expect(limiter.admit(nowUS: 1_000_000 + InputDropLineLimiter.windowUS + 1) == 0)
+        // A clock that steps back starts a window rather than holding everything back.
+        #expect(limiter.admit(nowUS: 10) == 0)
+    }
+
+    /// The Host's `ab` group: nothing when no feature fired; each fired feature's delta, and the
+    /// states read at the line (the motion scale below full size, relief in force).
+    @Test func featureActivityIsOnlyWhatFired() {
+        let before = HostStats()
+        #expect(HostFeatureActivity.fields(now: before, before: before, motionScalePercent: 100,
+                                           motionReliefActive: false) == "")
+        var now = before
+        now.videoMotionScaleDowns = 2
+        now.idleRegionLosslessTicks = 3
+        now.idleRegionLosslessTiles = 12
+        now.videoFormsDeferred = 1
+        now.videoSessionsReused = 1
+        now.expressBatches = 4
+        now.expressTiles = 37
+        now.videoHeadroomWithheld = 1
+        now.thinLinkDeferredTiles = 120
+        now.videoDrainVotesIgnored = 5
+        #expect(HostFeatureActivity.fields(now: now, before: before, motionScalePercent: 75, motionReliefActive: true)
+                    == "vscale=75 vscale_dn=2 relief=1 idle_ll=3 idle_ll_tiles=12 two_tick=1 reuse=1 express=4"
+                        + " express_tiles=37 burst_bound=1 settle_deferred=120 drain_ignored=5")
+        // The next interval with nothing new: only the states still in force.
+        #expect(HostFeatureActivity.fields(now: now, before: now, motionScalePercent: 75, motionReliefActive: false)
+                    == "vscale=75")
+    }
+
     /// Present gaps count within a run of presents only: a pause longer than
     /// `activeGapUS` is a still screen, not a late frame.
     @Test func presentGapsWithinARunOnly() {

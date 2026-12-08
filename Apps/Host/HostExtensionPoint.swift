@@ -48,6 +48,16 @@ protocol HostSessionExtension: AnyObject, Sendable {
     /// Main thread: what capture shows changed (window, display, virtual
     /// display), coalesced per main-queue turn.
     @MainActor func captureTargetChanged(_ target: HostCaptureTarget)
+    /// encodeQueue, once per status line (every ~2 s while it encodes):
+    /// input the extension dropped since its last answer, by reason, as
+    /// `in_drop_<reason>=N` fields (only the non-zero ones; "" for none).
+    /// darko-display Wave 11.
+    func inputDropFields() -> String
+    /// encodeQueue, once per status line: which of the extension's own A/B
+    /// features fired since its last answer, as `name=value` fields (only
+    /// what fired; "" for none), joined to the line's `ab` group after the
+    /// engine's (`HostFeatureActivity`). darko-display Wave 11.
+    func featureActivityFields() -> String
 }
 
 extension HostSessionExtension {
@@ -57,6 +67,8 @@ extension HostSessionExtension {
     @MainActor func sessionEnded() {}
     @MainActor func allowsAutoScale() -> Bool { true }
     @MainActor func captureTargetChanged(_ target: HostCaptureTarget) {}
+    func inputDropFields() -> String { "" }
+    func featureActivityFields() -> String { "" }
 }
 
 /// What capture shows.

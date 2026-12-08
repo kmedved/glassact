@@ -41,6 +41,21 @@ import GlassActWire
         #expect(host.stats.inputUpdateCount == 0, "nothing followed within the give-up time")
     }
 
+    /// darko-display Wave 11: an engine that isn't running sends no input, plain or prefixed, and
+    /// counts each (`inputsDroppedNotRunning`, the Viewer's `in_drop_not_running`); running, none.
+    @Test func inputBeforeTheEngineRunsCountsAsDropped() {
+        let capture = CaptureTransport()
+        let viewer = ViewerEngine(transport: capture)
+        #expect(viewer.state != .running)
+        #expect(!viewer.sendInput(kind: 2, x: 1, y: 1, a: 1, b: 0))
+        #expect(!viewer.sendInput(kind: 3, x: 1, y: 1, a: 1, b: 0, afterDarkoExtension: 0x21, body: [1]))
+        #expect(viewer.stats.inputsDroppedNotRunning == 2 && capture.sentControl.isEmpty)
+        let (running, _) = makeRunningViewer(width: 256, height: 192)
+        #expect(running.sendInput(kind: 2, x: 1, y: 1, a: 1, b: 0))
+        #expect(running.sendInput(kind: 3, x: 1, y: 1, a: 1, b: 0, afterDarkoExtension: 0x21, body: [1]))
+        #expect(running.stats.inputsDroppedNotRunning == 0)
+    }
+
     /// An input and the Darko extension that prefixes it go out as one
     /// control write (one transport send, so one flush and one packet), the
     /// prefix first; a prefix too big to send leaves the input to go alone.
