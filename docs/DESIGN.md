@@ -1025,7 +1025,17 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   delivered (each stream's own epoch), and rate control as a new encoder's
   (quality level 0, no link cap, the last stream's `DataRateLimits` lifted,
   the default base-bitrate and frame-QP ceilings, no stamp-gap cap, and the
-  average bitrate set again, which resets VT's rate control). Its stamps
+  average bitrate set again, which resets VT's rate control). The lift is
+  synchronous: only once VT took it does the encoder count the limits gone,
+  and if VT refuses, the restart fails and the region gets a new session,
+  which has none. A restarted session codes a frame not forced from the
+  last stream's pictures, so the stream never opens on one: the formation
+  owes its sync frame (`generationSkipSyncOwed`, as a rescale does) until a
+  frame goes to the encoder, so a submit the send gate refuses leaves the
+  next one (a capture's, or `tick`'s) forced; and a restarted stream's first
+  frame that isn't one (an encoder that didn't honour the forced IDR) is a
+  failed delivery, as an empty one is (no START with it, parameter sets or
+  not): a new encoder takes the region at once. Its stamps
   run one frame (16.7 ms) on from the parked stream's last
   (`VideoPTSClock.restart`): the seconds between two regions would
   otherwise be the IDR's budget. A size, scale or chroma

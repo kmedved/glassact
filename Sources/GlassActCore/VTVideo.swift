@@ -587,9 +587,22 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// base-bitrate ceiling, the frame-QP ceiling the session started with, no stamp-gap cap,
     /// stamps one frame on from the last stream's (`restartStampGapUS`) — and the average
     /// bitrate is set again, which resets VT's rate control. The parameter sets go with the new
-    /// stream's first frame again (`config`).
+    /// stream's first frame again (`config`). The last stream's DataRateLimits are lifted first,
+    /// synchronously on `vtQueue`: if VT refuses, no restart (false; the engine makes a new
+    /// session, which has none).
     public func restartStream(onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
         guard canReuseSession, let session else { return false }
+        if dataRateLimitsSet {
+            // The last stream's burst limit, lifted (a new session has none until a cap comes):
+            // marked gone only once VideoToolbox took it, else no restart (a new session instead).
+            nonisolated(unsafe) let s = session
+            let status = dataRateLimitsLiftStatusForTests ?? vtQueue.sync {
+                VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits,
+                                     value: [Self.unboundedDataRateBytes, 1.0] as CFArray)
+            }
+            guard status == noErr else { return false }
+            dataRateLimitsSet = false
+        }
         nextStream()
         self.onFrame = onFrame
         qualityLevel = 0
@@ -597,15 +610,6 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         bitrateCeiling = nil
         baseBitrate = Self.baseBitrate(width: codedWidth, height: codedHeight, ceiling: nil)
         ptsClock.restart(gapUS: Self.restartStampGapUS)
-        if dataRateLimitsSet {
-            // (the last stream's burst limit, lifted: a new session has none until a cap comes)
-            dataRateLimitsSet = false
-            nonisolated(unsafe) let s = session
-            vtQueue.async {
-                VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits,
-                                     value: [Self.unboundedDataRateBytes, 1.0] as CFArray)
-            }
-        }
         if maxFrameQP != maxFrameQPAtStart {
             maxFrameQP = maxFrameQPAtStart
             let qp = maxFrameQPAtStart ?? Self.maxHEVCQP
@@ -621,6 +625,10 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
 
     /// HEVC's largest QP: no ceiling.
     static let maxHEVCQP = 51
+
+    /// Tests: the status a restart's lift of the last stream's DataRateLimits reports in place of
+    /// VideoToolbox's (an injected failure: no restart, `dataRateLimitsSet` still set).
+    var dataRateLimitsLiftStatusForTests: OSStatus?
 
     public func stop() {
         onFrame = nil

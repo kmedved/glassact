@@ -636,6 +636,10 @@ extension HostEngine {
             regionStreamReused = true
             ptsGapCapEncoder = nil  // (the same encoder, its stamp-gap cap reset: applied again)
             stats.videoSessionsReused += 1
+            // A restarted session codes its next frame from the last stream's unless it is forced:
+            // the sync frame is owed until one goes to the encoder (the gate refusing the submit
+            // below, the next serviced capture's or `tick`'s is forced), as after a rescale.
+            generationSkipSyncOwed = true
         }
         regionPixels?.deallocate()
         regionScratch?.deallocate()
@@ -2028,10 +2032,14 @@ extension HostEngine {
         // invalidated by sleep/wake) and the region would freeze for as long
         // as motion lasts — dissolve (lossless repaint) and let a fresh
         // encoder re-form it.
-        guard !data.isEmpty else {
+        // (Wave 10B: a restarted session's stream opens on a sync frame only. Any other first frame
+        // predicts from the last stream's pictures, which the Viewer's new decoder never had,
+        // parameter sets or not: a failed delivery, as an empty one.)
+        guard !data.isEmpty, sync || regionStartSent || !regionStreamReused else {
             if let claimed { returnClaims(claimed) }
             // A restarted session's first frame failed (Wave 10B: it died parked, say a sleep's
-            // `kVTInvalidSessionErr`): a new encoder at once, not 30 empty deliveries.
+            // `kVTInvalidSessionErr`), or came back no sync frame (it didn't honour the forced one):
+            // a new encoder at once, not 30 failed deliveries.
             if regionStreamReused && !regionStartSent && recreateReusedRegionEncoder() { return }
             regionEmptyDeliveries += 1
             if regionEmptyDeliveries >= Self.videoMaxEmptyDeliveries {
@@ -2347,9 +2355,10 @@ extension HostEngine {
         stats.videoSessionsReleased += 1
     }
 
-    /// The live region's restarted session failed its stream's first frame (Wave 10B): a new
-    /// encoder of the same codec, size, scale and chroma, at once, under the same generation (its
-    /// START hasn't gone: the Viewer knows nothing of the stream yet), and the sync frame again —
+    /// The live region's restarted session failed its stream's first frame (Wave 10B: no frame, or
+    /// one that isn't a sync frame): a new encoder of the same codec, size, scale and chroma, at
+    /// once, under the same generation (its START hasn't gone: the Viewer knows nothing of the
+    /// stream yet), and the sync frame again —
     /// now, or (from inside a submit, or the gate refusing it) owed to the next serviced capture
     /// or `tick`. False when none starts: the empty delivery then counts as before.
     func recreateReusedRegionEncoder() -> Bool {

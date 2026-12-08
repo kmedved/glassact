@@ -836,8 +836,9 @@ public final class HostEngine: @unchecked Sendable {
     /// forms on another, or after `videoSessionParkUS` unused.
     var parkedEncoder: ParkedEncoder?
     /// The live region's stream restarted a parked session: until its START goes, an empty
-    /// delivery (`kVTInvalidSessionErr` after a sleep, any error) replaces it with a new encoder at
-    /// once (`recreateReusedRegionEncoder`) instead of counting toward the dissolve.
+    /// delivery (`kVTInvalidSessionErr` after a sleep, any error) or one that isn't a sync frame
+    /// replaces it with a new encoder at once (`recreateReusedRegionEncoder`) instead of counting
+    /// toward the dissolve.
     var regionStreamReused = false
     /// What the live region's encoder was asked for at its formation (or its last rescale): its
     /// motion scale (100: none) and 4:4:4.

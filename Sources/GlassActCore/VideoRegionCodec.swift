@@ -117,11 +117,12 @@ public protocol VideoRegionEncoder: AnyObject {
     /// Default: nothing.
     func parkStream()
     /// A new stream on the parked session, `onFrame` in place of the old: its first frame (the
-    /// engine's `forceSync`) is an IDR with the parameter sets again (`config`), and rate control
-    /// starts over as a new encoder's would: quality level 0, no link cap, the default base-bitrate
-    /// and frame-QP ceilings, no stamp-gap cap, the stamp clock one frame on from the last stream.
-    /// False when it can't (an error since, no session): the engine stops it and makes a new one.
-    /// Default false.
+    /// engine's `forceSync`; a frame not forced may code on from the last stream's pictures, and
+    /// the engine never opens a stream on one) is an IDR with the parameter sets again (`config`),
+    /// and rate control starts over as a new encoder's would: quality level 0, no link cap, the
+    /// default base-bitrate and frame-QP ceilings, no stamp-gap cap, the stamp clock one frame on
+    /// from the last stream. False when it can't (an error since, no session, the last stream's
+    /// burst limit not lifted): the engine stops it and makes a new one. Default false.
     func restartStream(onFrame: @escaping (_ data: [UInt8], _ sync: Bool, _ config: [UInt8]?) -> Void) -> Bool
     func stop()
 }
@@ -233,6 +234,7 @@ public final class MockVideoEncoder: VideoRegionEncoder {
         self.height = height
         self.onFrame = onFrame
         sentFirst = false
+        restartedStream = false
         quant = [UInt8](repeating: 0, count: width * height * 4)
         out = [UInt8](repeating: 0, count: width * height * 4)
         return width > 0 && height > 0
@@ -275,7 +277,11 @@ public final class MockVideoEncoder: VideoRegionEncoder {
             onFrame([], false, nil)
             return
         }
-        let sync = !sentFirst || forceSync
+        // (A restarted stream, as VideoToolbox's session goes on: a sync frame only when forced.)
+        let forced = forceSync && !ignoresNextForceSync
+        ignoresNextForceSync = false
+        if restartedStream && firstAfterRestartForced == nil { firstAfterRestartForced = forced }
+        let sync = !sentFirst && !restartedStream || forced
         let config = sentFirst ? nil : Self.config(codecID: codecID, width: width, height: height)
         sentFirst = true
         onFrame(frame, sync, config)
@@ -286,6 +292,14 @@ public final class MockVideoEncoder: VideoRegionEncoder {
     /// empty delivery, an error counted, as a dead session's would).
     public var reusesSession = false
     public var failsNextEncodes = 0
+    /// Tests: the next encode codes its frame as a delta even if forced (an encoder that didn't
+    /// honour the keyframe request).
+    public var ignoresNextForceSync = false
+    /// The stream is a restarted one (`restartStream`): its frames, the first included, are sync
+    /// frames only when forced (the session codes on from the last stream's pictures), each first
+    /// frame still carrying the parameter sets; and whether that first encode was forced.
+    public private(set) var restartedStream = false
+    public private(set) var firstAfterRestartForced: Bool?
     public private(set) var encodeErrors = 0
     public private(set) var parks = 0, restarts = 0
     /// Stopped, its session gone (as VideoToolbox's `stop` invalidates it): never restarted.
@@ -299,6 +313,8 @@ public final class MockVideoEncoder: VideoRegionEncoder {
         guard canReuseSession else { return false }
         self.onFrame = onFrame
         sentFirst = false // (the parameter sets again, with the new stream's first frame)
+        restartedStream = true
+        firstAfterRestartForced = nil
         restarts += 1
         return true
     }

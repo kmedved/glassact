@@ -4,6 +4,7 @@ import GlassActWire
 @testable import GlassActCore
 import GlassActTestSupport
 import GlassActTransport
+import VideoToolbox
 
 /// darko-display Wave 10B, session reuse (an A/B: `HostEngine.videoSessionReuse`,
 /// `RuntimeToggle.hostVideoSessionReuse`, off by default; §4.6 "Session reuse"): a quiet dissolve
@@ -119,6 +120,120 @@ import GlassActTransport
         #expect(rig.h.host.stats.videoEncoderFailures == failures, "no dissolve")
         #expect(rig.h.viewer.stats.videoStarts == 2 && rig.h.viewer.stats.videoDecodeFailures == 0)
         #expect(rig.h.host.activeVideoRegionCount == 1)
+    }
+
+    /// What the Viewer got: each START's generation, and whether the first frame after it was a sync
+    /// frame (nil: none yet).
+    static func streamOpenings(_ sent: [Data]) -> [(generation: UInt32, firstSync: Bool?)] {
+        var deframer = VideoDeframer()
+        for data in sent { deframer.append(data) }
+        var openings: [(generation: UInt32, firstSync: Bool?)] = []
+        while let event = deframer.next() {
+            guard case let .message(message) = event else { continue }
+            switch message {
+            case let .start(_, generation, _, _, _, _, _, _):
+                openings.append((generation, nil))
+            case let .frame(_, generation, _, sync, _, _, _):
+                if let last = openings.last, last.generation == generation, last.firstSync == nil {
+                    openings[openings.count - 1].firstSync = sync
+                }
+            default:
+                break
+            }
+        }
+        return openings
+    }
+
+    /// The send gate refuses the restarted stream's first (forced) submit: the sync frame stays
+    /// owed, so the next submit is forced too, and the stream the Viewer gets opens on a sync frame
+    /// (a restarted session codes an unforced frame from the last stream's pictures).
+    @Test func aReusedStreamOpensOnASyncFrameWhenTheGateRefusedItsFirst() {
+        let rig = Rig(reuse: true, seed: 10_307)
+        let h = rig.h
+        var sent: [Data] = []
+        let deliver = h.link.b.onVideo
+        h.link.b.onVideo = { data in
+            sent.append(data)
+            deliver(data)
+        }
+        rig.dissolveQuietly()
+        guard let parked = h.host.parkedEncoder?.encoder as? MockVideoEncoder else {
+            Issue.record("setup: parked")
+            return
+        }
+        h.link.heldVideoBacklogBytes = 1 << 30 // the gate refuses every frame
+        let formed = h.host.stats.videoRegionsFormed
+        let skips = h.host.stats.videoBacklogSkips
+        for _ in 0..<8 where h.host.stats.videoRegionsFormed == formed {
+            h.frame.fillRandom(&rig.rng)
+            h.encodeFrame()
+            h.run(untilUS: h.now + 16_000)
+        }
+        #expect(h.host.stats.videoSessionsReused == 1 && h.host.regionEncoder === parked, "setup: restarted")
+        #expect(!h.host.regionStartSent && h.host.stats.videoBacklogSkips > skips, "setup: its first submit refused")
+        #expect(parked.firstAfterRestartForced == nil, "nothing encoded yet")
+        h.link.heldVideoBacklogBytes = 0
+        h.frame.fillRandom(&rig.rng)
+        h.encodeFrame()
+        h.run(untilUS: h.now + 50_000)
+        #expect(parked.firstAfterRestartForced == true, "the stream's first encode was forced")
+        #expect(h.host.regionStartSent)
+        let openings = Self.streamOpenings(sent)
+        #expect(openings.count == 1 && openings.last?.generation == h.host.regionGeneration)
+        #expect(openings.last?.firstSync == true, "the restarted stream opens on a sync frame")
+        #expect(h.host.stats.videoSessionReuseRecreated == 0, "no first frame failed")
+        #expect(h.viewer.stats.videoDecodeFailures == 0)
+    }
+
+    /// An encoder whose restarted stream's first frame comes back no sync frame (it didn't honour the
+    /// forced one), its parameter sets with it: a failed delivery, never a START with it; a new
+    /// encoder takes the region at once, under the same generation, and its sync frame opens the
+    /// stream.
+    @Test func aReusedStreamsFirstFrameThatIsNoSyncFrameIsRefused() {
+        let rig = Rig(reuse: true, seed: 10_308)
+        let h = rig.h
+        var sent: [Data] = []
+        let deliver = h.link.b.onVideo
+        h.link.b.onVideo = { data in
+            sent.append(data)
+            deliver(data)
+        }
+        rig.dissolveQuietly()
+        guard let parked = h.host.parkedEncoder?.encoder as? MockVideoEncoder else {
+            Issue.record("setup: parked")
+            return
+        }
+        parked.ignoresNextForceSync = true
+        rig.formAgain()
+        h.frame.fillRandom(&rig.rng)
+        h.encodeFrame()
+        h.run(untilUS: h.now + 50_000)
+        #expect(h.host.stats.videoSessionsReused == 1, "setup: restarted")
+        #expect(parked.firstAfterRestartForced == false, "setup: its first frame no sync frame")
+        #expect(h.host.stats.videoSessionReuseRecreated == 1 && h.host.regionEncoder !== parked, "a new encoder")
+        #expect(h.host.regionStartSent && h.host.activeVideoRegionCount == 1)
+        let openings = Self.streamOpenings(sent)
+        #expect(openings.count == 1 && openings.last?.generation == h.host.regionGeneration)
+        #expect(openings.last?.firstSync == true, "the stream opens on a sync frame")
+        #expect(h.viewer.stats.videoDecodeFailures == 0)
+    }
+
+    /// VideoToolbox refuses to lift the last stream's DataRateLimits: no restart (the engine makes a
+    /// new session), and the encoder still knows they are set; once the lift takes, it restarts.
+    @Test func aRestartWhoseBurstLimitLiftFailsDoesntRestart() {
+        let queue = DispatchQueue(label: "vt.reuse.lift.test")
+        let encoder = VTHEVCRegionEncoder(callbackQueue: queue)
+        #expect(queue.sync { encoder.start(width: 640, height: 360) { _, _, _ in } })
+        queue.sync { encoder.parkStream() }
+        queue.sync { encoder.setBitrateCap(1_000_000) }
+        #expect(queue.sync { encoder.dataRateLimitsSet }, "setup: the parked stream's limit")
+        encoder.dataRateLimitsLiftStatusForTests = OSStatus(kVTParameterErr)
+        #expect(!queue.sync { encoder.restartStream { _, _, _ in } }, "the lift failed: no restart")
+        #expect(queue.sync { encoder.dataRateLimitsSet }, "still set")
+        encoder.dataRateLimitsLiftStatusForTests = nil
+        #expect(queue.sync { encoder.restartStream { _, _, _ in } })
+        #expect(!queue.sync { encoder.dataRateLimitsSet }, "lifted")
+        queue.sync { encoder.stop() }
     }
 
     /// Unused for `videoSessionParkUS`, the parked encoder goes; a region of another size never

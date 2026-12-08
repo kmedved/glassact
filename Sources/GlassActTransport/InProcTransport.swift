@@ -64,7 +64,10 @@ public final class InProcTransport: GlassActTransport, @unchecked Sendable {
     /// Video not yet in the network: without a bottleneck delivery inside
     /// `advance` is synchronous and nothing ever sits queued; with one, the
     /// host's video waits for room in the bottleneck (`InProcLink.Bottleneck`).
-    public var videoBacklogBytes: Int { isA ? link?.videoSendBufferBytes ?? 0 : 0 }
+    public var videoBacklogBytes: Int {
+        guard isA, let link else { return 0 }
+        return max(link.videoSendBufferBytes, link.heldVideoBacklogBytes)
+    }
     public var onControl: (Data) -> Void = { _ in }
     public var onDatagram: (Data) -> Void = { _ in }
     public var onVideo: (Data) -> Void = { _ in }
@@ -175,6 +178,9 @@ public final class InProcLink: @unchecked Sendable {
     public var silenceAToB = false
     public var silenceBToA = false
     public private(set) var severed = false
+    /// The host's video send buffer reads at least this many bytes (`videoBacklogBytes`): a
+    /// backlog the host's video send gate refuses a frame on, with nothing actually waiting.
+    public var heldVideoBacklogBytes = 0
 
     /// Both transports report `.ready` (the rig's "handshake done").
     public func establish() {
