@@ -13,6 +13,8 @@ let synthCommand = Command(
         .int("seed", "<n>", 0...Int.max, "RNG seed (default 1)"),
         .choice("kind", ["mixed", "noise", "ui", "fullscan", "video", "panel", "spinner", "typing", "desk", "switch", "flick"],
                 "content model (default mixed)"),
+        .int("flick-pause-ms", "<ms>", 1...60_000,
+             "flick: no typing; each 1.5 s scroll is followed by this long still (flick, pause, flick: 90 frames a flick)"),
     ],
     notes: """
       kinds:
@@ -47,7 +49,8 @@ let synthCommand = Command(
                   land 10 a second for 4.5 s (typing's glyph cell and caret each), then
                   2 s still; and again: after the first frame, 135 frames a flick (8.4 s),
                   so --frames 406 is three. Whether the short scroll's motion scale pays
-                  off, and how soon the page is exact at full resolution into the typing
+                  off, and how soon the page is exact at full resolution into the typing.
+                  With --flick-pause-ms: the scrolls only, each followed by that long still
     """,
     run: cmdSynth
 )
@@ -59,6 +62,8 @@ func cmdSynth(_ opts: Options) throws {
     let frames = opts.int("frames", 120)
     let seed = UInt64(opts.int("seed", 1))
     let kind = opts.string("kind") ?? "mixed"
+    let flickPauseUS = opts.has("flick-pause-ms") ? UInt64(opts.int("flick-pause-ms", 0)) * 1_000 : nil
+    guard flickPauseUS == nil || kind == "flick" else { throw BenchError("--flick-pause-ms is for --kind flick") }
     // fullscan = mixed content but no dirty rects recorded: replay full-scans
     // every frame (diff-phase micro-benchmark).
     // video = a fixed centered region fully re-noised every frame — the
@@ -178,7 +183,8 @@ func cmdSynth(_ opts: Options) throws {
     }
 
     if kind == "typing" || kind == "desk" || kind == "switch" || kind == "flick" {
-        let scene = SynthScene(kind: kind, width: width, height: height, frame: frame, rng: rng)
+        let scene = SynthScene(kind: kind, width: width, height: height, frame: frame, rng: rng,
+                               flickPauseUS: flickPauseUS)
         let screenBytes = width * height * 4
         for i in 0..<frames {
             let (rects, stepUS) = scene.next(i)
@@ -223,14 +229,19 @@ final class SynthScene {
     var savedRect = DirtyRect(x: 0, y: 0, width: 0, height: 0)
     var selection = 0, caretOn = false
     // flick: the scroll's step a frame (px), the rows kept painted below the screen (the lines the
-    // scroll brings in), and where the next of those lines starts (rows from the top)
-    static let flickScrollFrames = 90, flickKeys = 45
+    // scroll brings in), and where the next of those lines starts (rows from the top); the keystrokes
+    // after each scroll (none with --flick-pause-ms) and the still before them (or the next scroll)
+    static let flickScrollFrames = 90
+    let flickKeys: Int
+    let flickPauseUS: UInt64
     let flickSteps: [Int]
     let flickBelow: Int
     var flickNextLine = 0
 
-    init(kind: String, width: Int, height: Int, frame: [UInt8], rng: BenchRNG) {
+    init(kind: String, width: Int, height: Int, frame: [UInt8], rng: BenchRNG, flickPauseUS: UInt64? = nil) {
         self.kind = kind
+        flickKeys = flickPauseUS == nil ? 45 : 0
+        self.flickPauseUS = flickPauseUS ?? 500_000
         self.width = width
         self.height = height
         self.frame = frame
@@ -351,7 +362,7 @@ final class SynthScene {
             flickNextLine = rows / 16 * 16
             return ([full], 2_000_000)
         }
-        let k = (i - 1) % (Self.flickScrollFrames + Self.flickKeys)
+        let k = (i - 1) % (Self.flickScrollFrames + flickKeys)
         if k < Self.flickScrollFrames {
             // The page moves up; the lines below the screen come into it, and more are painted
             // below (whole 16 px lines, so the text runs on unbroken).
@@ -362,7 +373,7 @@ final class SynthScene {
                 text(DirtyRect(x: 0, y: flickNextLine, width: width, height: 16))
                 flickNextLine += 16
             }
-            return ([full], k == Self.flickScrollFrames - 1 ? 500_000 : 16_667)
+            return ([full], k == Self.flickScrollFrames - 1 ? flickPauseUS : 16_667)
         }
         let key = k - Self.flickScrollFrames
         var rects: [DirtyRect] = []
@@ -383,7 +394,7 @@ final class SynthScene {
         column += 1
         fill(DirtyRect(x: caretX, y: caretY, width: cellW, height: cellH), 0x30, 0x30, 0x34)
         if key > 0 { rects.append(DirtyRect(x: caretX - cellW, y: caretY, width: 2 * cellW, height: cellH)) }
-        return (rects, key == Self.flickKeys - 1 ? 2_000_000 : 100_000)
+        return (rects, key == flickKeys - 1 ? 2_000_000 : 100_000)
     }
 
     private func switching(_ i: Int) -> ([DirtyRect], UInt64) {

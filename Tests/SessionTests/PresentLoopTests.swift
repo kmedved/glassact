@@ -14,9 +14,10 @@ import Testing
 /// The views' present loop (darko-display Wave 11.5, `PresentLoop`): one present at a time; a
 /// present for a presenter the view replaced (or a view that stopped) still lands, freeing the
 /// next, but isn't shown; `run` hands each landing to the engine queue's side (darko's Picture in
-/// Picture tee) before main hears of it, on the CPU path in the same queue turn and with the GPU
-/// composite when the pass completes; a gated pass lands only once it runs, even with its
-/// presenter dropped; a failed pass lands nothing; and `run` takes no first picture itself.
+/// Picture tee) ahead of any present the view starts after it — on the CPU path in the same queue
+/// turn, before main hears of it; otherwise queued before main is told, so main may run first,
+/// but the view's next present queues behind it; a gated pass lands only once it runs, even with
+/// its presenter dropped; a failed pass lands nothing; and `run` takes no first picture itself.
 @Suite(.serialized) struct PresentLoopTests {
     // MARK: - The view's state
 
@@ -87,6 +88,16 @@ import Testing
         for _ in 0 ..< 400 where !condition() { try? await Task.sleep(for: .milliseconds(5)) }
     }
 
+    /// Once main has had `landings` landings: the log as the engine queue sees it in its next turn,
+    /// where the view's next present would run. A landing that went to the queue's side in a later
+    /// turn than its own (`queue.async`, then main) races main's half, so the order across the two
+    /// queues isn't fixed; what is: that turn comes after the tee.
+    @MainActor static func logAtNextPresent(_ canvas: FakeCanvas, landings: Int, controller: ViewerController,
+                                            log: Log) async -> [String] {
+        await until { canvas.shown.count == landings }
+        return controller.queue.sync { log.all }
+    }
+
     static let onEngineQueue = DispatchSpecificKey<Int>()
 
     /// A controller whose engine has a 128×64 canvas with content applied (so a present has a
@@ -133,7 +144,8 @@ import Testing
     }
 
     /// The GPU composite's ring with no native frames in it: the CPU composite, landed from the
-    /// queue before `present(from:landed:)` returns; the tee still runs on the queue, first.
+    /// queue before `present(from:landed:)` returns; the tee runs on the queue in its next turn,
+    /// ahead of the view's next present (main may hear first).
     @Test @MainActor func theRingsCPUCompositeIsTeedThenLands() async throws {
         let controller = Self.controllerWithContent()
         let presenter = SurfacePresenter(grid: TileGrid(width: 128, height: 64), gpuComposite: true)
@@ -141,8 +153,9 @@ import Testing
         let generation = try #require(Self.begin(canvas))
         Self.run(presenter, engine: controller.engine, controller: controller, log: log, canvas: canvas,
                  generation: generation)
-        await Self.until { log.all.count == 2 }
-        #expect(log.all == ["queued frame=true engine_queue=true", "landed frame=true first=true main=true"])
+        let seen = await Self.logAtNextPresent(canvas, landings: 1, controller: controller, log: log)
+        #expect(seen.contains("queued frame=true engine_queue=true"), "teed ahead of the next present")
+        #expect(log.all.sorted() == ["landed frame=true first=true main=true", "queued frame=true engine_queue=true"])
         #expect(canvas.shown == [true])
         #expect(controller.queue.sync { presenter.compositeStats.cpuPresents } == 1)
     }
@@ -250,9 +263,9 @@ import Testing
     }
 
     /// The view replaces its presenter while a pass runs (an in-session resize): nothing lands
-    /// until the pass does, and then it lands — the tee first, on the queue — freeing the next
-    /// present, though not shown; the presenter the pass held goes after. The next presenter's
-    /// frame shows.
+    /// until the pass does, and then it lands — to the tee on the queue, ahead of the next present,
+    /// and on main — freeing the next present, though not shown; the presenter the pass held goes
+    /// after. The next presenter's frame shows.
     @Test(.enabled(if: PresentLoopTests.gpuComposites, "needs a Metal GPU that shares memory (not a VM's)"))
     @MainActor func aReplacedPresentersPassLandsOnceItRuns() async throws {
         let controller = Self.controllerWithContent()
@@ -275,8 +288,9 @@ import Testing
         #expect(Self.begin(canvas) == nil, "the pass in flight holds the next present back")
         #expect(held != nil, "the pass holds its presenter")
         gate.signaledValue = 1
-        await Self.until { log.all.count == 2 }
-        #expect(log.all == ["queued frame=true engine_queue=true", "landed frame=true first=true main=true"])
+        let seen = await Self.logAtNextPresent(canvas, landings: 1, controller: controller, log: log)
+        #expect(seen.contains("queued frame=true engine_queue=true"), "teed ahead of the next present")
+        #expect(log.all.sorted() == ["landed frame=true first=true main=true", "queued frame=true engine_queue=true"])
         #expect(canvas.shown == [false], "a replaced presenter's frame isn't shown")
         #expect(!canvas.loop.inFlight, "its landing frees the next present")
         await Self.until { held == nil }
@@ -285,8 +299,10 @@ import Testing
         let replacement = SurfacePresenter(grid: grid, gpuComposite: true)
         let next = try #require(Self.begin(canvas))
         Self.run(replacement, engine: engine, controller: controller, log: log, canvas: canvas, generation: next)
-        await Self.until { log.all.count == 4 }
-        #expect(log.all.suffix(2) == ["queued frame=true engine_queue=true", "landed frame=true first=true main=true"])
+        let seenNext = await Self.logAtNextPresent(canvas, landings: 2, controller: controller, log: log)
+        #expect(seenNext.count == 4, "teed ahead of the next present")
+        #expect(log.all.suffix(2).sorted() == ["landed frame=true first=true main=true",
+                                               "queued frame=true engine_queue=true"])
         #expect(canvas.shown == [false, true])
         #expect(controller.queue.sync { replacement.compositeStats.gpuPresents } == 1, "a GPU pass")
         #expect(controller.claimFirstPicture(), "run took no first picture")
@@ -329,8 +345,8 @@ import Testing
         #expect(heldBox == nil, "and the box its tee captured")
     }
 
-    /// A pass that fails: nothing to the tee or the layer (nil to both, in that order), and the
-    /// view's next present may start.
+    /// A pass that fails: nothing to the tee or the layer (nil to both; the tee ahead of the next
+    /// present), and the view's next present may start.
     @Test(.enabled(if: PresentLoopTests.gpuComposites, "needs a Metal GPU that shares memory (not a VM's)"))
     @MainActor func aFailedPassLandsNothing() async throws {
         let controller = Self.controllerWithContent()
@@ -340,8 +356,9 @@ import Testing
         let canvas = FakeCanvas(), log = Log()
         let generation = try #require(Self.begin(canvas))
         Self.run(presenter, engine: engine, controller: controller, log: log, canvas: canvas, generation: generation)
-        await Self.until { log.all.count == 2 }
-        #expect(log.all == ["queued frame=false engine_queue=true", "landed frame=false first=true main=true"])
+        let seen = await Self.logAtNextPresent(canvas, landings: 1, controller: controller, log: log)
+        #expect(seen.contains("queued frame=false engine_queue=true"), "teed ahead of the next present")
+        #expect(log.all.sorted() == ["landed frame=false first=true main=true", "queued frame=false engine_queue=true"])
         #expect(canvas.shown == [false] && !canvas.loop.inFlight)
     }
 }
