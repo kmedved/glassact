@@ -1496,6 +1496,7 @@ extension HostEngine {
                     routedRecordSeq[idx] = routedRegionSeq
                     routedRegionTiles += 1
                     stats.idleRegionLosslessTiles += 1
+                    stats.idleRegionLosslessBytes += Int(routedRecordBytes[idx])
                     continue
                 }
                 if !claimPending[idx] {

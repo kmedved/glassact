@@ -116,9 +116,11 @@ public enum HostFeatureActivity {
         if motionReliefActive { f.add("relief", 1) }
         f.delta("relief_on", s.videoMotionReliefOn, p.videoMotionReliefOn)
         f.delta("relief_off", s.videoMotionReliefOff, p.videoMotionReliefOff)
-        // A small change to an idle region by records (Wave 10B, `idleRegionLossless`): captures, their tiles.
+        // A small change to an idle region by records (Wave 10B, `idleRegionLossless`): captures, their tiles,
+        // and those tiles' records' wire bytes as packed (Wave 11.5).
         f.delta("idle_ll", s.idleRegionLosslessTicks, p.idleRegionLosslessTicks)
         f.delta("idle_ll_tiles", s.idleRegionLosslessTiles, p.idleRegionLosslessTiles)
+        f.delta("idle_ll_bytes", s.idleRegionLosslessBytes, p.idleRegionLosslessBytes)
         // Why a change to an idle region stayed on video (Wave 11's byte bound): over the budget, or motion.
         f.delta("idle_ll_over", s.idleRegionOverBudget, p.idleRegionOverBudget)
         f.delta("idle_ll_motion", s.idleRegionMotionOnVideo, p.idleRegionMotionOnVideo)

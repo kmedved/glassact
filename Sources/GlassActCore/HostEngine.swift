@@ -208,6 +208,10 @@ public struct HostStats: Sendable {
     public var idleRegionLosslessTicks = 0
     public var idleRegionLosslessTiles = 0
     public var idleRegionFramesSaved = 0
+    /// The wire bytes of those tiles' records as packed (Wave 11.5): each fragment's record, its
+    /// header and payload (`DatagramPacker.recordSize`), not the datagram headers they share
+    /// (`routedRecordBytes`). Against `idleRegionLosslessTiles`, what a routed tile really cost.
+    public var idleRegionLosslessBytes = 0
     /// Changes to an idle region within `idleRegionLosslessMaxTiles` that went as a frame anyway
     /// (Wave 11): their records over the byte budget (`idleRegionRecordsFit`), or a second change of
     /// 32 tiles or more within `idleRegionLosslessUS` (motion).
@@ -776,6 +780,10 @@ public final class HostEngine: @unchecked Sendable {
     /// `idleRegionLossless`): lost, its tile is owed a handoff record at once (no frame carried
     /// the change, so the Viewer shows the tile older than the screen, canvas or video).
     var routedRecordSeq = ContiguousArray<UInt32>()
+    /// The record bytes this tick's batch packed for a tile, on a tick that routes a change to an
+    /// idle region (`tickRoutesRegionChange`; written only then, read only for a tile the region's
+    /// diff confirms the batch carried, `idleRegionLosslessBytes`).
+    var routedRecordBytes = ContiguousArray<Int32>()
     /// The tile's content hash, taken once it went still (0 = not yet).
     var stillHash = ContiguousArray<UInt64>()
     /// When a lossless record last handed the tile back (0 = not recently),
@@ -1098,9 +1106,24 @@ public final class HostEngine: @unchecked Sendable {
     /// The records of a change to an idle region must leave within this much of the tile path's
     /// rate (`idleRegionRecordsFit`, Wave 11): about what a cold frame takes to show (live, Studio ↔
     /// Air Wi-Fi: a 48-tile box's p50 was 124 ms by video, 65 ms by records; ~40 ms of the frame's
-    /// is its encode). Past it (a thin link, tiles the governor knows as costly) the frame shows
-    /// first, and its handoff records follow it anyway.
+    /// is its encode). Past it (a thin link, tiles the governor knows as costly; on a constrained
+    /// link, `idleRegionThinLinkTileFloor` a tile at least) the frame shows first, and its handoff
+    /// records follow it anyway.
     static let idleRegionLosslessBudgetUS: UInt64 = 100_000
+    /// On a constrained link the byte bound charges each tile at least this (`idleRegionTileCharge`,
+    /// Wave 11.5; Fable, Sol): right after typing the governor's estimate is what text costs (a few
+    /// hundred bytes a tile), so one noisy capture — a photo popup, a video thumbnail — of up to
+    /// 256 tiles would pass at it and burst many times the 100 ms on a thin link before the
+    /// estimate learned. 2 KB is four times what a tile of text or UI costs by VP8L (381–501 B on
+    /// the `dumptiles` corpora, BENCHMARKS 2026-11-17), under a photo tile's 3.3 KB; a noisy tile
+    /// is RAW, 16 KB. So at 16 Mbit/s a 48-tile click box (96 KB of 200 KB) still goes by records
+    /// and a 150-tile popup (300 KB) is a frame, whatever the typing taught.
+    static let idleRegionThinLinkTileFloor = 2_048
+    /// The governor's rate (or the user's cap) under which the link is constrained: 20 Mbit/s
+    /// (2.5 MB/s, 250 KB in the 100 ms budget: 122 tiles at the floor). At or over it (a LAN, good
+    /// Wi-Fi) the learned estimate stands: the floor would put a 150-tile dialog of UI (300 KB)
+    /// over the budget there, and such a link carries its real ~75 KB in 30 ms.
+    static let idleRegionConstrainedRate = 2_500_000
     /// When a change of `pinnedFormMinTiles` region tiles or more last went by records
     /// (`idleRegionLossless`, engine time; 0: none). Another within `idleRegionLosslessUS` is motion
     /// (a scroll, an animation, a sheet sliding in): video carries it, as a busy region's would.
@@ -1515,6 +1538,7 @@ public final class HostEngine: @unchecked Sendable {
         claimMarks = ContiguousArray(repeating: false, count: grid.count)
         handoffDue = ContiguousArray(repeating: false, count: grid.count)
         routedRecordSeq = ContiguousArray(repeating: 0, count: grid.count)
+        routedRecordBytes = ContiguousArray(repeating: 0, count: grid.count)
         stillHash = ContiguousArray(repeating: 0, count: grid.count)
         recordHandoffUS = ContiguousArray(repeating: 0, count: grid.count)
         handoffBackoffUS = ContiguousArray(repeating: 0, count: grid.count)
@@ -2814,6 +2838,7 @@ public final class HostEngine: @unchecked Sendable {
             var firstDgram = Int32(-1)
             var lastDgram = Int32(-1)
             var offset = 0
+            var recordBytes = 0
             for frag in 0..<fragCnt {
                 let fragLen = min(maxFragPayload, logicalLen - offset)
                 let dgramIdx = packer.append(
@@ -2823,7 +2848,10 @@ public final class HostEngine: @unchecked Sendable {
                 if firstDgram < 0 { firstDgram = dgramIdx }
                 lastDgram = dgramIdx
                 offset += fragLen
+                recordBytes += DatagramPacker.recordSize(payloadLength: fragLen)
             }
+            // (Wave 11.5: what a routed change to an idle region really cost, `idleRegionLosslessBytes`)
+            if tickRoutesRegionChange { routedRecordBytes[idx] = Int32(recordBytes) }
 
             batches[slot].tiles.append(BatchTile(tileIdx: UInt16(idx), hash: hash,
                                                  firstDgram: firstDgram, lastDgram: lastDgram,
@@ -3593,14 +3621,25 @@ public final class HostEngine: @unchecked Sendable {
     }
 
     /// The byte bound on a change to an idle region (Wave 11, `idleRegionLossless`): its records,
-    /// at the governor's per-tile estimate (`admissionEstimate`: what the tile path's records have
-    /// been costing, RAW-sized until it learns; the charge they'll be admitted at), leave within
-    /// `idleRegionLosslessBudgetUS` at the governor's rate (the link's as the governor follows it,
-    /// or the user's cap). A thin link or costly tiles: the frame.
+    /// at `idleRegionTileCharge` each, leave within `idleRegionLosslessBudgetUS` at the governor's
+    /// rate (the link's as the governor follows it, or the user's cap). A thin link or costly
+    /// tiles: the frame.
     func idleRegionRecordsFit(tiles: Int) -> Bool {
-        let budget = governor.rate(rateLimit) * Int(Self.idleRegionLosslessBudgetUS) / 1_000_000
-        return tiles * governor.admissionEstimate <= budget
+        let rate = governor.rate(rateLimit)
+        let budget = rate * Int(Self.idleRegionLosslessBudgetUS) / 1_000_000
+        return tiles * idleRegionTileCharge(rate: rate) <= budget
     }
+
+    /// What `idleRegionRecordsFit` charges a tile at the governor's `rate`: the governor's per-tile
+    /// estimate (`admissionEstimate`: what the tile path's records have been costing, RAW-sized
+    /// until it learns; the charge they'll be admitted at), and on a constrained link (under
+    /// `idleRegionConstrainedRate`) at least `idleRegionThinLinkTileFloor` (Wave 11.5).
+    func idleRegionTileCharge(rate: Int) -> Int {
+        let estimate = governor.admissionEstimate
+        return rate < Self.idleRegionConstrainedRate ? max(estimate, Self.idleRegionThinLinkTileFloor) : estimate
+    }
+    /// `idleRegionTileCharge` at the rate the governor runs at now (tests).
+    var idleRegionTileCharge: Int { idleRegionTileCharge(rate: governor.rate(rateLimit)) }
 
     /// The region's video owns this tile: the lossless path keeps out of it,
     /// unless the tile is still and owed its handoff record.

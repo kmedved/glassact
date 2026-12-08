@@ -1229,7 +1229,18 @@ against 65 ms by records), when:
   (`idleRegionLosslessBudgetUS`) at the governor's rate. About what a cold
   frame takes to show: past it, on a thin link or with tiles the governor
   knows as costly, the frame shows first (`idleRegionOverBudget`), and its
-  handoff records follow it anyway;
+  handoff records follow it anyway. On a constrained link — the governor's
+  rate, or the user's cap, under 20 Mbit/s (`idleRegionConstrainedRate`) —
+  a tile is charged at least 2 KB (`idleRegionThinLinkTileFloor`,
+  `idleRegionTileCharge`; Wave 11.5): right after typing the estimate is
+  what text costs, a few hundred bytes, and one noisy capture (a photo
+  popup, a thumbnail) of up to 256 tiles would pass at it and burst many
+  times the 100 ms of a thin link (RAW, 16 KB a tile) before the estimate
+  learned. 2 KB is four times a VP8L tile of text or UI (381–501 B on the
+  `dumptiles` corpora): at 16 Mbit/s a 48-tile click box (96 KB of 200 KB)
+  still goes by records and a 150-tile popup (300 KB) is a frame; at 20
+  Mbit/s and over (a LAN, good Wi-Fi) the learned estimate stands, so a
+  150-tile dialog of UI goes by records there;
 - a change of 32 tiles or more had no other that large go by records within
   200 ms (`lastLargeIdleRouteUS`: 32 or more tiles the region's diff
   confirmed changed and the records carried, not a damage rect's box). A
@@ -1264,6 +1275,12 @@ carries them to the encoder with its next frame, which doesn't claim them.
 - Counted as a frame of it would be: under 32 tiles quiet, so typing still
   dissolves the region (`regionQuietLimit`, or at once once exact); 32 or
   more, activity.
+- What the records really cost (Wave 11.5, `idleRegionLosslessBytes`, the
+  `ab` group's `idle_ll_bytes`): the pack notes each tile's record bytes on a
+  tick that routes (`routedRecordBytes`: each fragment's record header and
+  payload, `DatagramPacker.recordSize`, not the datagram headers they
+  share), and the region's diff adds them for the tiles it confirms the
+  batch carried, the ones `idleRegionLosslessTiles` counts.
 
 **Settling a still region** (`settleStillRegion`): once the region has had
 no change of ≥ 32 tiles for 1 s, a pass runs from `tick` while no capture
@@ -3342,7 +3359,8 @@ this interval (`HostFeatureActivity`, deltas of their `HostStats` counters
 and two states read at the line, only what fired): `vscale` (the live
 region's motion scale while below 100 %), `vscale_dn`/`vscale_up`, `relief`
 (thin-link relief in force) and `relief_on`/`relief_off`, `idle_ll` /
-`idle_ll_tiles`, `two_tick`, `reuse`, `express` / `express_tiles`,
+`idle_ll_tiles` / `idle_ll_bytes` / `idle_ll_over` / `idle_ll_motion`,
+`two_tick`, `reuse`, `express` / `express_tiles`,
 `burst_bound`, `settle_deferred` / `settle_costly` / `settle_held`,
 `drain_ignored`; then each extension's own
 (`HostSessionExtension.featureActivityFields`). A feature joins the group

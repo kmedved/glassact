@@ -506,6 +506,8 @@ import GlassActCodec
             h.host.governor.rate(h.host.rateLimit) * Int(HostEngine.idleRegionLosslessBudgetUS) / 1_000_000
         }
         var estimate: Int { h.host.governor.admissionEstimate }
+        /// What it charges a tile now: `estimate`, at least the thin-link floor on a constrained link.
+        var charge: Int { h.host.idleRegionTileCharge }
 
         func canvasTileIsExact(_ idx: Int) -> Bool {
             let want = h.frame.tightTile(idx)
@@ -526,7 +528,7 @@ import GlassActCodec
             let s = h.host.stats
             let n = tiles(box).count
             #expect(h.host.activeVideoRegionCount == 1, "setup: the region is live")
-            #expect(n * estimate <= budget, "setup: \(n) UI tiles fit 100 ms of the rate")
+            #expect(n * charge <= budget, "setup: \(n) UI tiles fit 100 ms of the rate")
             paintUI(box, variant: variant)
             h.encodeFrame(dirtyRects: [box])
             #expect(h.host.stats.idleRegionLosslessTicks == s.idleRegionLosslessTicks + 1, comment)
@@ -681,5 +683,91 @@ import GlassActCodec
 
         h.run(untilUS: h.now + 300_000)
         rig.expectRecords(DirtyRect(x: 1280, y: 896, width: 128, height: 64), variant: 9, "a keystroke fits")
+    }
+
+    /// Wave 11.5 (Fable, Sol): on a constrained link (16 Mbit/s: 200 KB in 100 ms), right after
+    /// typing, the governor's estimate is what text costs, and a noisy 150-tile popup would pass at
+    /// it and burst its RAW records (~2.4 MB, 1.2 s of the link); at the thin-link floor (2 KB a
+    /// tile: 300 KB) it's a frame. A keystroke, a click's four tiles and a 48-tile box (96 KB at
+    /// the floor) still go as records, and a keystroke after the popup too.
+    @Test func aThinLinkAfterTypingKeepsANoisyPopupOnVideo() {
+        let rig = Rig(seed: 11_010)
+        let h = rig.h
+        h.host.rateLimit = .megabits(16)
+        #expect(rig.budget == 200_000, "setup: 100 ms of 16 Mbit/s")
+        rig.expectRecords(DirtyRect(x: 1280, y: 896, width: 128, height: 64), variant: 9, "a keystroke")
+        h.run(untilUS: h.now + 50_000)
+        rig.expectRecords(DirtyRect(x: 1152, y: 832, width: 128, height: 128), variant: 9, "a click's four tiles")
+        h.run(untilUS: h.now + 100_000)
+        rig.expectRecords(DirtyRect(x: 320, y: 256, width: 512, height: 384), variant: 8, "48 tiles at the floor fit")
+        h.run(untilUS: h.now + 300_000) // (past the 200 ms motion check)
+
+        let s = h.host.stats
+        let popup = DirtyRect(x: 192, y: 128, width: 960, height: 640) // 150 tiles
+        #expect(150 * rig.estimate <= rig.budget, "setup: at what the typing taught, 150 tiles would pass")
+        #expect(150 * HostEngine.idleRegionThinLinkTileFloor > rig.budget, "setup: at the floor they don't")
+        rig.noise(popup)
+        h.encodeFrame(dirtyRects: [popup])
+        #expect(h.host.stats.idleRegionOverBudget == s.idleRegionOverBudget + 1, "over the floor's budget")
+        #expect(h.host.stats.idleRegionLosslessTicks == s.idleRegionLosslessTicks)
+        #expect(h.host.stats.videoFramesSent == s.videoFramesSent + 1, "a frame")
+        #expect(h.host.stats.tilesSent == s.tilesSent, "no records")
+
+        h.run(untilUS: h.now + 300_000)
+        rig.expectRecords(DirtyRect(x: 1280, y: 896, width: 128, height: 64), variant: 8, "a keystroke still fits")
+    }
+
+    /// The floor is a constrained link's only (under 20 Mbit/s): at 20 Mbit/s (250 KB in 100 ms) a
+    /// 150-tile dialog of UI goes as records at the learned estimate, though the floor would put it
+    /// over (300 KB); at 19 Mbit/s the floor holds, and the same dialog is a frame.
+    @Test func theFloorIsAConstrainedLinksOnly() {
+        let dialog = DirtyRect(x: 192, y: 128, width: 960, height: 640) // 150 tiles
+        let fast = Rig(seed: 11_011)
+        fast.h.host.rateLimit = .megabits(20)
+        #expect(fast.budget == 250_000, "setup: 100 ms of 20 Mbit/s")
+        #expect(150 * HostEngine.idleRegionThinLinkTileFloor > fast.budget, "setup: the floor would put it over")
+        fast.expectRecords(dialog, variant: 8, "20 Mbit/s: the learned estimate stands")
+
+        let thin = Rig(seed: 11_012)
+        let h = thin.h
+        h.host.rateLimit = .megabits(19)
+        let s = h.host.stats
+        #expect(150 * thin.estimate <= thin.budget, "setup: at the learned estimate it would fit")
+        thin.paintUI(dialog, variant: 8)
+        h.encodeFrame(dirtyRects: [dialog])
+        #expect(h.host.stats.idleRegionOverBudget == s.idleRegionOverBudget + 1, "19 Mbit/s: over the floor's budget")
+        #expect(h.host.stats.idleRegionLosslessTicks == s.idleRegionLosslessTicks)
+        #expect(h.host.stats.videoFramesSent == s.videoFramesSent + 1, "a frame")
+        #expect(h.host.stats.tilesSent == s.tilesSent, "no records")
+    }
+
+    /// Wave 11.5: `idleRegionLosslessBytes` (the `ab` group's `idle_ll_bytes`) is what the routed
+    /// records took on the wire: the tick's batch, which carried only them, less its datagram
+    /// headers.
+    @Test func theRoutedBytesAreWhatWasSent() {
+        let rig = Rig(seed: 11_013)
+        let h = rig.h
+        let s = h.host.stats
+        let box = DirtyRect(x: 320, y: 256, width: 512, height: 384) // 48 tiles
+        #expect(h.host.activeVideoRegionCount == 1, "setup: the region is live")
+        rig.paintUI(box, variant: 8)
+        h.encodeFrame(dirtyRects: [box])
+        let n = h.host.stats
+        #expect(n.idleRegionLosslessTiles == s.idleRegionLosslessTiles + 48, "setup: routed")
+        #expect(n.tilesSent == s.tilesSent + 48 && n.expressBatches == s.expressBatches,
+                "setup: one batch, the routed tiles only")
+        let bytes = n.idleRegionLosslessBytes - s.idleRegionLosslessBytes
+        let wire = (n.tileBytesOut - s.tileBytesOut) - (n.datagramsSent - s.datagramsSent) * DatagramHeader.byteSize
+        #expect(bytes > 0 && bytes == wire, "the records' bytes as sent: \(bytes) vs \(wire)")
+        #expect(bytes < 48 * 4_096, "UI, not RAW")
+        let line = HostFeatureActivity.fields(now: n, before: s, motionScalePercent: 100, motionReliefActive: false)
+        #expect(line.contains("idle_ll_tiles=48 idle_ll_bytes=\(bytes)"), "\(line)")
+
+        // Off: nothing routed, nothing counted.
+        let off = Rig(seed: 11_014, on: false)
+        let o = off.h.host.stats
+        off.paintUI(box, variant: 8)
+        off.h.encodeFrame(dirtyRects: [box])
+        #expect(off.h.host.stats.idleRegionLosslessBytes == o.idleRegionLosslessBytes)
     }
 }
