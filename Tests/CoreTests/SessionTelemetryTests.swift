@@ -83,9 +83,13 @@ import Testing
         now.videoHeadroomWithheld = 1
         now.thinLinkDeferredTiles = 120
         now.videoDrainVotesIgnored = 5
+        now.videoMotionOverBudgetWindows = 3
+        now.thinLinkHoldVideoRegions = 1
+        now.thinLinkHoldVideoOn = 1
         #expect(HostFeatureActivity.fields(now: now, before: before, motionScalePercent: 75, motionReliefActive: true)
-                    == "vscale=75 vscale_dn=2 relief=1 idle_ll=3 idle_ll_tiles=12 two_tick=1 reuse=1 express=4"
-                        + " express_tiles=37 burst_bound=1 settle_deferred=120 drain_ignored=5")
+                    == "vscale=75 vscale_dn=2 vscale_fit=3 relief=1 idle_ll=3 idle_ll_tiles=12 two_tick=1 reuse=1"
+                        + " express=4 express_tiles=37 burst_bound=1 settle_deferred=120 hold_video=1 hold_video_on=1"
+                        + " drain_ignored=5")
         // The next interval with nothing new: only the states still in force.
         #expect(HostFeatureActivity.fields(now: now, before: now, motionScalePercent: 75, motionReliefActive: false)
                     == "vscale=75")

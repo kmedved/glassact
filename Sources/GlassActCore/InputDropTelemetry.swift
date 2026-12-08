@@ -110,6 +110,8 @@ public enum HostFeatureActivity {
         if motionScalePercent < 100 { f.add("vscale", motionScalePercent) }
         f.delta("vscale_dn", s.videoMotionScaleDowns, p.videoMotionScaleDowns)
         f.delta("vscale_up", s.videoMotionScaleUps, p.videoMotionScaleUps)
+        // The link-fit rule (Wave 11): motion windows judged over budget against the measured link.
+        f.delta("vscale_fit", s.videoMotionOverBudgetWindows, p.videoMotionOverBudgetWindows)
         // Thin-link motion relief (Wave 10A, `thinLinkMotionRelief`): in force now, and its starts and ends.
         if motionReliefActive { f.add("relief", 1) }
         f.delta("relief_on", s.videoMotionReliefOn, p.videoMotionReliefOn)
@@ -131,6 +133,9 @@ public enum HostFeatureActivity {
         f.delta("settle_deferred", s.thinLinkDeferredTiles, p.thinLinkDeferredTiles)
         f.delta("settle_costly", s.thinLinkCostlyDissolves, p.thinLinkCostlyDissolves)
         f.delta("settle_held", s.thinLinkReformsHeld, p.thinLinkReformsHeld)
+        // The thin-link held settle (Wave 11, `thinLinkHoldVideo`): regions formed under it, and its starts.
+        f.delta("hold_video", s.thinLinkHoldVideoRegions, p.thinLinkHoldVideoRegions)
+        f.delta("hold_video_on", s.thinLinkHoldVideoOn, p.thinLinkHoldVideoOn)
         // Drains of the retained frame whose churn cast no formation vote (Wave 10B).
         f.delta("drain_ignored", s.videoDrainVotesIgnored, p.videoDrainVotesIgnored)
         return f.text
