@@ -4875,10 +4875,11 @@ extension HostController: HostInputPoster {
         return true
     }
 
-    func postKeyRelease(code: Int) {
-        guard let ev = CGEvent(keyboardEventSource: keySource, virtualKey: CGKeyCode(code), keyDown: false) else { return }
+    func postKeyRelease(code: Int) -> Bool {
+        guard let ev = CGEvent(keyboardEventSource: keySource, virtualKey: CGKeyCode(code), keyDown: false) else { return false }
         ev.flags = []
         ev.post(tap: .cghidEventTap)
+        return true
     }
 
     func releasedHeldInput(keys: [Int], mouseButtons: Int, gestureEvents: Int, reason: String) {

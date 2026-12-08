@@ -31,7 +31,7 @@ public protocol HostInputPoster: AnyObject {
     /// when Quartz couldn't make it.
     func postKey(code: Int, down: Bool, repeated: Bool, modifiers: UInt32) -> Bool
     /// A held key let go by `releaseAll`: its up with no flags at all.
-    func postKeyRelease(code: Int)
+    func postKeyRelease(code: Int) -> Bool
     /// Unicode text, typed (TEXT_INPUT).
     func postText(_ text: String)
     /// `releaseAll` let go of `keys` keys, `mouse` buttons and `gesture` trackpad events.
@@ -281,18 +281,30 @@ public final class HostInputInjector: @unchecked Sendable {
             for scroll in gesture.close() where poster.postPhasedScroll(scroll) { gestureEvents += 1 }
             let keys = keysDown.sorted()
             let buttons = mouseButtonsDown
-            keysDown.removeAll()
-            mouseButtonsDown = 0
             guard (!keys.isEmpty || buttons != 0) && mayPost() else {
+                // No Accessibility: nothing can be posted, so forgotten, as before.
+                keysDown.removeAll()
+                mouseButtonsDown = 0
                 if gestureEvents > 0 { poster.releasedHeldInput(keys: [], mouseButtons: 0, gestureEvents: gestureEvents, reason: reason) }
                 return
             }
-            for code in keys { poster.postKeyRelease(code: code) }
-            let at = pointer()
-            for bit in 0..<3 where buttons & (1 << bit) != 0 {
-                _ = poster.postMouse(.up, button: bit, x: at.x, y: at.y, clickState: 0)
+            // Each let go of only once its release posted: one Quartz couldn't make stays held, so
+            // the next cleanup (another releaseAll, the session's end) tries it again rather than
+            // leaving the Mac holding it.
+            var released: [Int] = []
+            for code in keys where poster.postKeyRelease(code: code) {
+                keysDown.remove(code)
+                released.append(code)
             }
-            poster.releasedHeldInput(keys: keys, mouseButtons: buttons, gestureEvents: gestureEvents, reason: reason)
+            let at = pointer()
+            var releasedButtons = 0
+            for bit in 0..<3 where buttons & (1 << bit) != 0
+                && poster.postMouse(.up, button: bit, x: at.x, y: at.y, clickState: 0) {
+                mouseButtonsDown &= ~(1 << bit)
+                releasedButtons |= 1 << bit
+            }
+            poster.releasedHeldInput(keys: released, mouseButtons: releasedButtons, gestureEvents: gestureEvents,
+                                     reason: reason)
         }
     }
 
@@ -364,12 +376,16 @@ public final class HostInputInjector: @unchecked Sendable {
         case 2, 3: // down / up
             let button = b
             let bit = 1 << b
-            if kind == 2 { mouseButtonsDown |= bit } else { mouseButtonsDown &= ~bit }
             // The viewer's click count (0 is read as 1): a double-click is two downs/ups with click
             // state 1 then 2 — stamped 1 every time, apps would see only single clicks.
             let clickState = Int64(max(1, min(a, 32)))
-            if kind == 2 { heldClickState = clickState }
             posted = poster.postMouse(kind == 2 ? .down : .up, button: button, x: gx, y: gy, clickState: clickState)
+            // Held only as the Mac holds it: a press or release Quartz couldn't make changes nothing
+            // (a release that failed stays held, so cleanup still lets go of it).
+            if posted {
+                if kind == 2 { mouseButtonsDown |= bit } else { mouseButtonsDown &= ~bit }
+                if kind == 2 { heldClickState = clickState }
+            }
         case 4, 7: // scroll: 4 = lines (wheel mouse), 7 = points (trackpad)
             posted = poster.postScroll(pixels: kind == 7, wheel1: Int32(truncatingIfNeeded: b),
                                        wheel2: Int32(truncatingIfNeeded: a))
@@ -379,11 +395,17 @@ public final class HostInputInjector: @unchecked Sendable {
         case 5, 6: // key down / up
             // A down for a key already down is the Viewer's key repeat: marked one, as a keyboard's
             // repeats are (and Screen Sharing's), so apps and VMs don't read it as a fresh press.
-            let repeated = kind == 5 && keysDown.contains(cx)
+            let wasHeld = keysDown.contains(cx)
+            let repeated = kind == 5 && wasHeld
+            // (the flags read the held set as it will be once this posts)
             if kind == 5 { keysDown.insert(cx) } else { keysDown.remove(cx) }
             // Each held modifier's side, as a keyboard's events carry it (`KeyModifiers.posted`).
             let flags = KeyModifiers.posted(UInt32(bitPattern: Int32(truncatingIfNeeded: a)), heldKeyCodes: keysDown)
             posted = poster.postKey(code: cx, down: kind == 5, repeated: repeated, modifiers: flags)
+            // Held only as the Mac holds it: a press or release that didn't post leaves the set as it was.
+            if !posted {
+                if wasHeld { keysDown.insert(cx) } else { keysDown.remove(cx) }
+            }
         default:
             posted = true
         }

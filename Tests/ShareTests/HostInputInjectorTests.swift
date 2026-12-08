@@ -21,7 +21,8 @@ import GlassActWire
         /// The Host's policy for a key made view only: nothing, releases included.
         var viewOnly = false
         var holdNextPost = false
-        /// Quartz can't make these (`postMouse`, `postScroll`, `postKey` answer false): "mouse", "scroll", "key".
+        /// Quartz can't make these (`postMouse`, `postScroll`, `postKey`, `postKeyRelease` answer false):
+        /// "mouse", "scroll", "key", "release".
         var failing: Set<String> = []
         /// Every `buttonDropped`, in order.
         var buttonDrops: [String] = []
@@ -70,7 +71,11 @@ import GlassActWire
             record("key \(code) \(down ? "down" : "up")\(repeated ? " repeat" : "") m\(modifiers)")
             return true
         }
-        func postKeyRelease(code: Int) { record("release key \(code)") }
+        func postKeyRelease(code: Int) -> Bool {
+            guard !fails("release") else { return false }
+            record("release key \(code)")
+            return true
+        }
         func postText(_ text: String) { record("text \(text)") }
         func releasedHeldInput(keys: [Int], mouseButtons: Int, gestureEvents: Int, reason: String) {
             record("released \(keys) m\(mouseButtons) g\(gestureEvents) \(reason)")
@@ -336,6 +341,35 @@ import GlassActWire
         queued.drain()
         #expect(queued.drops == .init(stale: 2, refused: 0, postFailed: 0))
         #expect(poster.droppedButtons.last == "down b0 stale 0/1")
+    }
+
+    /// Astra: held as the Mac holds it. A button's or a key's release Quartz couldn't make leaves it
+    /// held, so the session's cleanup still lets go of it; a cleanup whose release fails keeps it
+    /// for the next; a press that didn't post holds nothing.
+    @Test func aReleaseThatDidntPostStaysHeldForCleanup() {
+        let poster = Recorder()
+        let injector = HostInputInjector(queue: nil, poster: poster)
+        injector.input(kind: 2, x: 10, y: 10, a: 1, b: 0, mapping: Self.mapping())
+        injector.input(kind: 5, x: 30, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        #expect(injector.mouseButtonsDown == 1 && injector.keysDown == [30], "setup: both held")
+        poster.lock.withLock { poster.failing = ["mouse", "key"] }
+        injector.input(kind: 3, x: 10, y: 10, a: 1, b: 0, mapping: Self.mapping())
+        injector.input(kind: 6, x: 30, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        #expect(injector.mouseButtonsDown == 1 && injector.keysDown == [30], "the releases failed: still held")
+        // A cleanup that fails again keeps them for the next.
+        poster.lock.withLock { poster.failing = ["mouse", "release"] }
+        injector.releaseAll(reason: "test", mayPost: { true }, pointer: { (5, 5) })
+        #expect(injector.mouseButtonsDown == 1 && injector.keysDown == [30])
+        // The next cleanup lets go of both.
+        poster.lock.withLock { poster.failing = [] }
+        injector.releaseAll(reason: "test", mayPost: { true }, pointer: { (5, 5) })
+        #expect(injector.mouseButtonsDown == 0 && injector.keysDown.isEmpty)
+        #expect(poster.recorded.suffix(3) == ["release key 30", "mouse up b0 5,5 c0", "released [30] m1 g0 test"])
+        // A press that didn't post holds nothing (no release owed for it).
+        poster.lock.withLock { poster.failing = ["mouse", "key"] }
+        injector.input(kind: 2, x: 10, y: 10, a: 1, b: 1, mapping: Self.mapping())
+        injector.input(kind: 5, x: 31, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        #expect(injector.mouseButtonsDown == 0 && injector.keysDown.isEmpty)
     }
 
     /// A display pick's pointer placement drags while a button is held.
