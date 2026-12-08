@@ -138,8 +138,9 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// capacity, skipping over 30 % of the captures for the network; never on a fast link), the
     /// region's video is coded at the largest of 75 / 67 / 50 / 33 % of its size each way that fits
     /// (50 % ≤ 5, 33 % ≤ 1.5 Mbit/s), the Viewer scaling it back up (`WireCaps.videoReducedHEVC`);
-    /// back up as the link allows. Lossless tiles stay at full size. On by default since Wave 11.6
-    /// (live Wi-Fi and 5G Slice 3, approved by the four reviewers).
+    /// back up as the link allows; Wave 12B: a region forming on a link measured at ≤ 5 Mbit/s forms
+    /// at that level (`MotionScaleLadder.formThin`). Lossless tiles stay at full size. On by default
+    /// since Wave 11.6 (live Wi-Fi and 5G Slice 3, approved by the four reviewers).
     public static let hostMotionScaleLadder = RuntimeToggle(defaultsKey: "glassact.host.motionScaleLadder",
                                                             environmentVariable: "GLASSACT_HOST_MOTION_SCALE_LADDER",
                                                             defaultOn: true)

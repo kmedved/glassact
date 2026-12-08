@@ -579,6 +579,16 @@ extension HostEngine {
             || (lastDissolveUS != 0 && Self.elapsedUS(nowUS, since: lastDissolveUS) >= Self.motionLadderResetUS) {
             motionLadder.reset(nowUS: nowUS)
         }
+        // Wave 12B (`MotionScaleLadder.formThin`): on a thin link the Viewer measured (two recent
+        // readings, the ladder's `linkMeasured`), a region forms at the level the capacity allows.
+        // Never on a link not yet measured (a session's first region forms before any reading, its
+        // capacity the startup ramp's cap, on a LAN too), nor a fast one (`motionFitCapacityBps` nil).
+        if motionScaleLadder, reducedHEVCNegotiated, linkEstimate.recentCapacityReadings(nowUS: nowUS) >= 2,
+           let capBps = motionFitCapacityBps(nowUS: nowUS), capBps <= MotionScaleLadder.formThinMaxCapBps,
+           let percent = motionLadder.formThin(capacityBps: capBps, nowUS: nowUS) {
+            stats.videoRegionsFormedThin += 1
+            traceDrag("motion scale formed thin → \(percent) tick=\(videoTickCounter) cap=\(capBps)")
+        }
         // Try negotiated codecs in preference order; a codec whose encoder
         // won't start simply yields to the next.
         regionGeneration &+= 1

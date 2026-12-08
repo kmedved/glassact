@@ -176,6 +176,8 @@ public struct HostStats: Sendable {
     public var videoMotionScaleDowns = 0
     public var videoMotionScaleUps = 0
     public var videoRegionsScaled = 0
+    /// Regions whose formation stepped the ladder down on a thin link (Wave 12B, `formThin`).
+    public var videoRegionsFormedThin = 0
     public var videoMotionRescales = 0
     /// Rescale encoders that started after the region had moved on (dissolved, another
     /// generation or scale): stopped, nothing changed.

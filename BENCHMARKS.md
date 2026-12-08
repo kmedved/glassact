@@ -360,7 +360,9 @@ the numbers and the reasoning.
 | The motion scale: on a link with no room whose measured cap a moving region's HEVC overshoots (frames at 24 fps > 1.3 × cap, > 30 % network skips, a fresh link observation), code it at 67 → 50 % (33 % at ≤ 1.5 Mbit/s) of its size each way, the Viewer scaling it up (caps bit 30 `videoReducedHEVC`; `hostMotionScaleLadder`) | built, off (Wave 10A) | rig, cellular VT rows, ladder alone: frames 3.5–16.5 → 11–149, g2g p50 464–4900 → 171–583 ms, PSNR of shown frames 33–41 → 17–28 dB; typing-4k (3–5 frames a run) mostly unchanged; toggle off byte-identical | [entry](#wave-10a-cellular-motion-scale-thin-link-relief-settle-budget-pacer-burst-the-rigs-cellular-rows-darko-display-fork-2026-12-07) |
 | The motion scale judged on the link's fit, not the room bit (Wave 11): over budget when frames at the captures' rate (24–60 fps) want > 1.3 × the measured capacity (the Viewer's queued-span reading, else the cap) with > 30 % network skips; jump to the largest of 75/67/50/33 % fitting 0.8 × (50 % ≤ 5, 33 % ≤ 1.5 Mbit/s); never on a fast link (no cap, headroom, the ceiling, > 28 Mbit/s); relief on the same gate (`hostMotionScaleLadder`, `hostThinLinkMotionRelief`) | built, off (Wave 11) | rig 5G rows (8/12 Mbit/s, 70–110 ms RTT), VT, ladder + relief on, Wave 10 → 11: the old ladder held 100 % on five of the six 5G rows that changed (the 12 Mbit/s video row stepped before too); now 67 % (50 % on 8 Mbit/s desk); panel frames 25 → 84 / 42 → 138, g2g p50 416 → 190 / 273 → 135 ms, p95 2287 → 300 / 1397 → 223 ms; 15 Mbit/s hotspot/ethernet panel 68–70 → 228–237 frames; LAN rows stay 100 %; spinner-4k (one 1.5 s scroll) g2g p50 worse (the rescale's sync frame); toggles off byte-identical (120/120) | [entry](#wave-11-the-motion-scale-judged-on-the-links-fit-the-thin-link-held-settle-the-rigs-5g-rows-darko-display-fork-2026-12-07) |
 | The motion scale and thin-link motion relief on by default (`hostMotionScaleLadder`, `hostThinLinkMotionRelief`; Wave 11.6) | on by default (Wave 11.6) | live 5G Slice 3, stock → ladder + relief on a like link: presents 3743 → 4029, active g2g p50 112 → 85 ms, p95 358 → 300 ms, present gap p95 70 → 37 ms; no stalls, decode failures or GPU fallbacks in any arm; the four reviewers on live Wi-Fi and 5G | [entry](#wave-116-the-motion-scale-and-thin-link-motion-relief-on-by-default--live-5g-slice-3-darko-display-fork-2026-12-08) |
-| The thin-link held settle (`hostThinLinkHoldVideo`) | built, off (opt-in; Wave 11.6 kept it so) | rig typing exact settle 0.20 → 8.13 s (5G 8 Mbit/s); live 5G C arm 3059–4256 presents, g2g p50 62–122 ms; awaits a matched B/C time to sharp text under 20 Mbit/s | [entry](#wave-116-the-motion-scale-and-thin-link-motion-relief-on-by-default--live-5g-slice-3-darko-display-fork-2026-12-08) |
+| The thin-link held settle (`hostThinLinkHoldVideo`) | built, off (opt-in; Wave 11.6 kept it so, and Wave 12A's matched B/C) | rig typing exact settle 0.20 → 8.13 s (5G 8 Mbit/s); live 5G C arm 3059–4256 presents, g2g p50 62–122 ms; Wave 12A rig, B vs C interleaved on 15/12/8/6 Mbit/s rows: more frames (typing 56 → 154 on 15 Mbit/s) but sharp text after typing or a flick 0.7–1.6 s (7.25 s on the relay proxy) where B is at 50–325 ms in 6 of 8 cells | [entry](#wave-116-the-motion-scale-and-thin-link-motion-relief-on-by-default--live-5g-slice-3-darko-display-fork-2026-12-08), [B/C](#wave-12-flick-pause-flick-at-15-mbits-the-held-settles-matched-bc-regions-formed-thin-on-lte-darko-display-fork-2026-12-08) |
+| A region forming on a link the Viewer read twice lately at ≤ 5 Mbit/s forms at the capacity's level, 50 % (33 % at ≤ 1.5), never above the ladder's (Wave 12B, `MotionScaleLadder.formThin`; part of `hostMotionScaleLadder`) | on by default, with the ladder (Wave 12B) | rig LTE rows, ladder + relief, `1a68760` → 12B interleaved, medians of 4: lte-4m typing frames 4 → 16, g2g p50 4172 → 661 ms, sync frames 6.44 → 2.91 MB, sharp after the last frame 13.8 → 5.4 s; lte-2m typing 2 → 8 frames, g2g p50 8576 → 1440 ms; lte-2m flick 2 → 6, 8670 → 1490; lte-2m's settle 11.0 → 13.0 s (typing), within the runs' 5–18 s spread; one-region rows (panel, desk) untouched; 5G 8/12 Mbit/s, hotspot and LAN control rows never form thin (32/32 runs; steps and scales unchanged); mock/tiles 96/96 line for line | [entry](#wave-12-flick-pause-flick-at-15-mbits-the-held-settles-matched-bc-regions-formed-thin-on-lte-darko-display-fork-2026-12-08) |
+| The ladder at 15 Mbit/s on flick, pause, flick (Fable's question, Wave 12A; `synth --kind flick --flick-pause-ms`) | measured, no change | rig hotspot/ethernet-quic, toggles off → ladder + relief: frames 7–8 → 14–17, g2g p50 2.0–2.7 × lower (hotspot 1 s pause 972 → 484 ms), settle the same or sooner; one-flick spinner still 0 steps | [entry](#wave-12-flick-pause-flick-at-15-mbits-the-held-settles-matched-bc-regions-formed-thin-on-lte-darko-display-fork-2026-12-08) |
 | The motion scale's one-window step over 8 Mbit/s only while the region moves (Wave 11.5, `severeMaxCapBps`, `regionMoving`; part of `hostMotionScaleLadder`) | built, off (Wave 11.5) | rig spinner-4k (one 1.5 s scroll) at 15 Mbit/s, ladder + relief, Wave 11 → 11.5: no step (was 67 %), g2g p50 1000–1069 → 139–181 ms under load, 26–27 ms (= toggles off, = Wave 10) on a quiet machine; 5G 8/12 Mbit/s rows unchanged or better (8 Mbit/s video 25 → 59 frames) | [entry](#wave-115-the-motion-scales-one-window-step-while-the-motion-lasts-a-constrained-links-idle-region-floor-the-rigs-torture-rows-darko-display-fork-2026-12-08) |
 | Two over-budget windows over 8 Mbit/s whatever the motion (Wave 11.5's first try) | measured, not adopted | fixed the spinner, but the 5G 8 Mbit/s panel (capacity read 8.004 Mbit/s) 108 → 70 frames, g2g p95 246 → 659 ms | [entry](#wave-115-the-motion-scales-one-window-step-while-the-motion-lasts-a-constrained-links-idle-region-floor-the-rigs-torture-rows-darko-display-fork-2026-12-08) |
 | The idle-region byte bound charges ≥ 2,048 B a tile on a link under 20 Mbit/s (Wave 11.5; part of `hostIdleRegionLossless`), and `idle_ll_bytes` | built, off (Wave 11.5) | engine rig, 16 Mbit/s after typing (273 B/tile learned): a noisy 150-tile popup ~2.4 MB of RAW records → a frame; a keystroke, a 4-tile click and a 48-tile box still records; unit-tested, not benched | [entry](#wave-115-the-motion-scales-one-window-step-while-the-motion-lasts-a-constrained-links-idle-region-floor-the-rigs-torture-rows-darko-display-fork-2026-12-08) |
@@ -435,6 +437,119 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Wave 12: flick, pause, flick at 15 Mbit/s; the held settle's matched B/C; regions formed thin on LTE (darko-display fork) (2026-12-08)
+
+**The rig** (Wave 12A, `1a68760`): `scripts/bench-cellular-rig.sh` is the `/tmp/darko-wave1` rig (bench-w11.sh /
+bench-w115.sh, lost to a reboot) as a repo script, flag for flag; its output survives under `.build/bench-rig/`
+(git-ignored). Each arm sets every toggle (off: ladder, relief and held settle 0; on/B: 1 1 0; C: 1 1 1), as the
+ladder and relief are on by default since Wave 11.6. Wave 12B adds `<arm>@<tag>`: that arm on another tree's
+`build` (`bin/glassact-bench-<tag>`), interleaved with the rest, so before and after run under the same load in one
+matrix. All rows below: VideoToolbox, 4K synthetic traces, medians of 4 runs (12A: seed 1 twice, seeds 2 and 3; 12B:
+seeds 1 and 2 twice each), 4 at a time on the M5 Max (load 4–10).
+
+**Wave 12A, Fable's question: does the ladder hurt a flick, a pause, a flick at 15 Mbit/s? No.** New traces from
+`synth --kind flick --flick-pause-ms <ms>` (a 1.5 s momentum scroll, that long still, again; 271 frames). Toggles
+off → ladder + relief (the Wave 11.6 defaults), `1a68760`; still periods: the ones that reached exact, p50 / max:
+
+| row | trace | frames | g2g p50 / p95 (ms) | exact after last (ms) | still periods exact (p50 / max ms) | steps |
+|---|---|---|---|---|---|---|
+| hotspot-quic | flickpause1s | 7 → 14 | 972 / 1482 → 484 / 1482 | 1824 → 1536 | 1950 / 1950 → same | 0 → 1–2 |
+| hotspot-quic | flickpause3s | 8 → 17 | 1034 / 1482 → 376 / 1482 | 2750 → 2575 | 2175 / 2775 → 1950 / 2000 | 0 → 1–2 |
+| ethernet-quic | flickpause1s | 8 → 15 | 997 / 1146 → 462 / 1146 | 1824 → 1500 | 1850 / 1850 → same | 0 → 2 |
+| ethernet-quic | flickpause3s | 8 → 16 | 1127 / 1252 → 426 / 1146 | 2400 → 2450 | 1850 / 2400 → 1450 / 1850 | 0 → 2 |
+| hotspot-quic | spinner (one flick) | 7 → 6 | 688 / 1407 → 683 / 1407 | 75 → 49 | – | 0 → 0 |
+| ethernet-quic | spinner (one flick) | 7 → 7 | 104 / 1139 → same | 48 → 48 | – | 0 → 0 |
+
+Twice the frames, g2g p50 2.0–2.7 × lower, the settle the same or sooner (one 50 ms tick later on ethernet 3 s);
+Wave 11.5's one-flick fix holds (no step). No change made.
+
+**Wave 12A, the held settle (`hostThinLinkHoldVideo`), matched B vs C: it stays opt-in.** Ladder + relief (B) against
+B + the held settle (C), interleaved, `1a68760`. Exact after last is the time to sharp text once the trace's motion
+ends:
+
+| row | trace | frames B → C | g2g p50 B → C (ms) | exact after last B → C (ms) |
+|---|---|---|---|---|
+| hotspot-quic (15 Mbit/s) | typing | 56 → 154 | 134 → 96 | 50 → 725 |
+| hotspot-quic | flick | 37 → 119 | 154 → 86 | 50 → 1550 |
+| hotspot-quic | panel | 220 → 211 | 108 → 112 | 1175 → 1175 |
+| cell-12m-5g | typing | 32 → 100 | 170 → 106 | 200 → 725 |
+| cell-12m-5g | flick | 34 → 105 | 185 → 106 | 200 → 1550 |
+| cell-8m-5g | typing | 16 → 58 | 618 → 132 | 1525 → 725 |
+| cell-8m-5g | flick | 28 → 82 | 200 → 120 | 175 → 1525 |
+| derp-6m | typing | 8 → 6 | 952 → 331 | 325 → 7250 |
+| derp-6m | flick | 20 → 29 | 322 → 198 | 1325 → 1200 |
+
+C shows more (soft) frames in 7 of the 9 cells, at a lower g2g p50, and holds them: sharp text 0.7–1.6 s after typing or a flick stops, and
+7.25 s on the relay proxy's typing, where B is at 50–325 ms in 6 of the 8 cells (C is sooner in two: cell-8m typing
+1525 → 725 ms, derp flick 1325 → 1200 ms). The panels (continuous motion) don't differ. Sharp text after the motion
+is what the held settle costs, so it stays opt-in (Compressed keeps its own hold, `regionQuietFloorTicks`).
+
+**Wave 12B, a thin link's regions form thin** (`MotionScaleLadder.formThin`, part of `hostMotionScaleLadder`, on by
+default with it). Wave 12A's LTE rows showed the ladder starved: a 4K region's sync frame at full size is 1.0–1.3 MB,
+~5 s of a 2 Mbit/s link, so each region re-forming on typing or a flick was all sync frames (2–4 frames in 20 s) and
+the ladder never had a window to judge (0 steps on lte-2m typing, flick and panel, lte-4m typing). Now a region that
+forms while the Viewer has read the link at least twice in the last 10 s (the ladder's own `linkMeasured`) at 5
+Mbit/s or less (`motionFitCapacityBps`, nil on a fast link) forms at the deepest level the capacity allows — 50 %,
+33 % at ≤ 1.5 Mbit/s — never above the ladder's, and the step starts the usual dwell. No wire change and no extra
+sync frame. Traced on the LTE rows (a temporary `GLASSACT_DRAG_DEBUG` line, removed): a session's first region forms
+at tick 0 with no reading, the capacity then the startup ramp's 3.0 Mbit/s cap — on a LAN too — so the two readings
+are what keep it at full size; the regions after it form with 7–32 readings at 2.0–4.1 Mbit/s and go to 50 %.
+
+`1a68760` → Wave 12B, ladder + relief on, interleaved in one matrix (toggles off for reference; 4 runs each):
+
+| row | trace | formed thin | frames | g2g p50 / p95 (ms) | sync frames (MB) | exact after last (ms) | scale at end |
+|---|---|---|---|---|---|---|---|
+| lte-4m | typing | 4 of 4 | 4 → 16 (off 4) | 4172 / 5227 → 661 / 5194 | 6.44 → 2.91 | 13800 → 5425 | 100 → 50 % |
+| lte-4m | flick | 4 of 4 | 4 → 4 (off 3) | 3715 / 5212 → 3765 / 5212 | 2.25 → 2.25 | 13500 → 11050 | 50 → 50 % |
+| lte-2m | typing | 4 of 4 | 2 → 8 (off 2) | 8576 / 8576 → 1440 / 8576 | 3.65 → 2.59 | 11000 → 12950 | 100 → 50 % |
+| lte-2m | flick | 4 of 4 | 2 → 6 (off 2) | 8670 / 8682 → 1490 / 8670 | 4.25 → 2.58 | 10775 → 12275 | 100 → 50 % |
+| lte-4m | panel | 0 | 6 → 14 (off 3) | 2383 / 5294 → 2383 / 4667 | 3.10 → 3.10 | 13750 → 12325 | 50 · 50 · 100 · 100 % both |
+| lte-4m | desk | 0 | 22 → 22 (off 12) | 192 / 1569 → 170 / 1761 | 1.57 → 1.54 | 1125 → 1150 | 50 → 50 % |
+| lte-2m | panel | 0 | 2 → 2 (off 2) | 9143 / 9143 → 8923 / 8923 | 3.83 → 3.75 | 3650 → 3650 | 100 → 100 % |
+| lte-2m | desk | 0 | 18 → 12 (off 3) | 190 / 4918 → 536 / 4856 | 1.20 → 1.17 | 2300 → 3000 | 50 → 50 % |
+
+- **Typing on LTE**: 4 × the frames on 4 Mbit/s at a sixth of the latency, the sync frames' bytes 55 % lower and sharp
+  text 8.4 s sooner; on 2 Mbit/s 4 × the frames and g2g p50 8.6 → 1.4 s.
+- **lte-4m flick**: unchanged. Its first region's one window was already far over the link, so the ladder stepped to
+  50 % before (1 down) and the later regions formed at 50 % either way; now `formThin` takes that step instead.
+- **The cost, on 2 Mbit/s**: exact after the last frame 11.0 → 13.0 s (typing) and 10.8 → 12.3 s (flick), medians
+  inside the runs' spread (each arm's runs span 2–18 s); plausibly more motion reaching the Viewer ahead of the
+  settle's repaint on the same 2 Mbit/s (not traced). The shown frames' PSNR is lower where they are coded at 50 %
+  (lte-2m 32.5 → 26.4 dB, lte-4m typing 32.6 → 23.6).
+- **Rows `formThin` doesn't touch** (panel, desk: one region, formed at tick 0 before any reading) run the same code;
+  their spread (lte-2m desk 18 → 12 frames, g2g p50 190 → 536 ms) is VideoToolbox under load, not the change. lte-2m
+  panel still never steps (2 frames in 20 s, one region from the start): open.
+
+**Control rows: `formThin` never acts.** The same design (`1a68760` → 12B, ladder + relief, interleaved, 4 runs
+each): formed thin 0 in all 32 runs of the 5G, hotspot and LAN rows on flick and panel (their capacity reads over 5
+Mbit/s, or none on the LAN); the same steps (5G and hotspot 1–2 downs to 67 %, LAN none), scale at end and regions
+formed scaled; frames and g2g within VideoToolbox's spread:
+
+| row | trace | frames | g2g p50 / p95 (ms) | exact after last (ms) | scale at end |
+|---|---|---|---|---|---|
+| cell-8m-5g | flick | 18 → 18 | 396 / 3067 → 346 / 3067 | 125 → 150 | 67 % |
+| cell-8m-5g | panel | 104 → 100 | 172 / 264 → 166 / 256 | 3825 → 2475 | 67 % |
+| cell-12m-5g | flick | 36 → 33 | 149 / 1398 → 153 / 1405 | 200 → 100 | 67 % |
+| cell-12m-5g | panel | 168 → 168 | 124 / 246 → 125 / 244 | 1350 → 1275 | 67 % |
+| hotspot-quic | flick | 42 → 41 | 150 / 993 → 132 / 1059 | 50 → 75 | 67 % |
+| hotspot-quic | panel | 230 → 234 | 106 / 162 → 114 / 168 | 1175 → 1175 | 67 % |
+| lan-quic-ps | flick | 181 → 181 | 4 / 76 → same | 33 → 33 | 100 % |
+| lan-quic-ps | panel | 880 → 880 | 6 / 6 → same | 375 → 375 | 100 % |
+
+**Deterministic parity.** Mock and tiles, all six rows above × the four traces, toggles off and on, `1a68760` → 12B:
+96/96 pairs line for line, the `cpu host` / `cpu viewer` timing lines and the new `formed thin` field aside (0 in
+every 12B run: the mock offers no reduced stream, and tiles no video).
+
+**The iPhone Viewer's reduced-HEVC path** (Fable: the iPhone advertises the bit and is the main cellular client, and
+no device test covered its decode path). `MotionScaleTests` already decoded VideoToolbox's 50 and 67 % streams through
+`VTRegionDecoder` (BGRA, vImage, Metal), and `GPUCompositeTests` composited 50 % native frames on the GPU against the
+CPU composite through `SurfacePresenter.blit`. New, `PresentLoopTests.aReducedStreamPresentsAtTheRegionsSize`: a real
+VideoToolbox stream at 50 and 67 % through a `ViewerEngine` with `videoReducedHEVC` and the real `VTRegionDecoder`,
+presented by `PresentLoop.run` on both of the iOS canvas's paths: the two-surface blit (iOS's default; VideoToolbox
+scales to the region) and the GPU composite's ring (native frames at the coded size, the scaled kernel on every
+tile). On all four, 3 frames applied, 0 decode failures, 0 fallbacks, and the landed frame at the region's size is
+29.7–29.9 dB from the source (a blank one reads ~10). That is the package's code on macOS. It is not a device run.
 
 ### Wave 11.6: the motion scale and thin-link motion relief on by default — live 5G Slice 3 (darko-display fork) (2026-12-08)
 

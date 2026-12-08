@@ -992,8 +992,8 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   their time's bits, as does a frame after a refused one (the thin-link
   rule above); 24 or 10 fps content keeps its spacing.
 - `MaxAllowedFrameQP = 34` is the quality floor.
-- The motion scale (fork, Wave 10A, §15; `motionScaleLadder`, an A/B, off by
-  default): with the Viewer's caps bit 30 (`videoReducedHEVC`) the session
+- The motion scale (fork, Wave 10A, §15; `motionScaleLadder`, an A/B, on by
+  default since Wave 11.6): with the Viewer's caps bit 30 (`videoReducedHEVC`) the session
   codes `setMotionScale`'s share of the region each way (`codedSize`: even,
   ≥ 64), VT scaling each region-size frame down itself (averaging,
   `PixelTransferProperties`), and the Viewer's `VTRegionDecoder` decodes a
@@ -1036,7 +1036,14 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   a sync frame the gate refuses is owed (`generationSkipSyncOwed`) and sent
   by the next capture, or by `tick` every 250 ms on a still screen. A
   region forms at the level in force; one forming after 10 s without a
-  region, or on a fast link (the LAN guard), starts the ladder over. A generation
+  region, or on a fast link (the LAN guard), starts the ladder over. One
+  forming on a link the Viewer read at least twice lately at 5 Mbit/s or
+  less (Wave 12B, `formThin`) forms at the deepest level that capacity
+  allows (50 %, 33 % at ≤ 1.5), never above the ladder's: a 4K region's
+  sync frame at full size (~1.3 MB) is ~5 s of a 2 Mbit/s link, so on LTE
+  each re-formed region was all sync frames and the ladder never had a
+  window to judge. A session's first region forms before any reading (its
+  capacity is then the startup ramp's cap) and stays at full size. A generation
   skip's encoder keeps the scale. For 6 s after a step (or while its
   encoder starts) the resolution rung's video and link rules start over
   each second (its ACK-delay rule counts on).
@@ -1044,7 +1051,7 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   Compressed mode, instead of halving the capture). Lossless tiles,
   pointer and geometry stay at full size.
 - Thin-link motion relief (fork, Wave 10A; `thinLinkMotionRelief`, an A/B,
-  off by default): once `MotionScaleLadder` judges the live region over
+  on by default since Wave 11.6): once `MotionScaleLadder` judges the live region over
   budget (the link-fit rule above, whatever the room bit), its encoder gets
   a 50 ms stamp-gap cap (frames after skips no longer get the skipped time's
   bits; it wins over room's 70 ms) and a frame-QP ceiling of 38 (40 under

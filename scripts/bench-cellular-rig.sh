@@ -14,7 +14,8 @@
 # run's matrix (env; words are space-separated):
 #   ROWS    rows (default: hotspot-quic cell-12m-5g cell-8m-5g derp-6m lte-4m lte-2m); a -quic suffix is optional
 #   TRACES  traces (default: panel-4k typing-4k desk-4k flick-4k)
-#   ARMS    arms (default: off on); see `rows`
+#   ARMS    arms (default: off on); see `rows`. <arm>@<tag> runs the arm on bin/glassact-bench-<tag>
+#           (a `build` of another tree), interleaved with the rest: before and after under the same load
 #   VIDEO   vt | mock | tiles, or several (default vt)
 #   REPS    runs per cell, s<seed>.r<n> (default: s1.r1 s1.r2: VideoToolbox isn't deterministic)
 #   JOBS    runs at a time (default 4; VideoToolbox rows move with the machine's load, so compare arms
@@ -68,8 +69,8 @@ row_flags() { # row -> replay flags (the rows that only ever ran through the QUI
 
 # --- arms: each names every toggle it depends on ---
 ARM_NAMES="off on C default"
-arm_env() { # arm -> VAR=value words
-    case "$1" in
+arm_env() { # arm[@tag] -> VAR=value words
+    case "${1%@*}" in
         off)     echo "GLASSACT_HOST_MOTION_SCALE_LADDER=0 GLASSACT_HOST_THIN_LINK_MOTION_RELIEF=0 GLASSACT_HOST_THIN_LINK_HOLD_VIDEO=0" ;;
         on|B)    echo "GLASSACT_HOST_MOTION_SCALE_LADDER=1 GLASSACT_HOST_THIN_LINK_MOTION_RELIEF=1 GLASSACT_HOST_THIN_LINK_HOLD_VIDEO=0" ;;
         C)       echo "GLASSACT_HOST_MOTION_SCALE_LADDER=1 GLASSACT_HOST_THIN_LINK_MOTION_RELIEF=1 GLASSACT_HOST_THIN_LINK_HOLD_VIDEO=1" ;;
@@ -78,12 +79,18 @@ arm_env() { # arm -> VAR=value words
     esac
 }
 arm_desc() {
-    case "$1" in
-        off) echo "stock, the toggles off: ladder 0, relief 0, hold-video 0 (pre-Wave 11.6 defaults)" ;;
-        on|B) echo "Wave 11.6 defaults, spelled out: ladder 1, relief 1, hold-video 0" ;;
-        C) echo "B + the thin-link held settle: ladder 1, relief 1, hold-video 1" ;;
-        default) echo "no toggle env: the binary's own defaults" ;;
+    local d=""
+    case "${1%@*}" in
+        off) d="stock, the toggles off: ladder 0, relief 0, hold-video 0 (pre-Wave 11.6 defaults)" ;;
+        on|B) d="Wave 11.6 defaults, spelled out: ladder 1, relief 1, hold-video 0" ;;
+        C) d="B + the thin-link held settle: ladder 1, relief 1, hold-video 1" ;;
+        default) d="no toggle env: the binary's own defaults" ;;
     esac
+    if [[ $1 == *@* ]]; then d="$d; on glassact-bench-${1#*@}"; fi
+    echo "$d"
+}
+arm_bench() { # arm[@tag] -> the glassact-bench it runs on
+    if [[ $1 == *@* ]]; then BENCH="$RIG/bin/glassact-bench-${1#*@}" bench_bin; else bench_bin; fi
 }
 
 # --- traces: name kind frames [synth flags] (3840x2160, seed 1) ---
@@ -149,7 +156,7 @@ cmd_rows() {
 cmd_one() {
     local out=$1 name=$2 arm=$3 bench start rc
     shift 3
-    bench=$(bench_bin)
+    bench=$(arm_bench "$arm")
     start=$(date +%s)
     {
         echo "# arm: $arm ($(arm_desc "$arm")) env: $(arm_env "$arm")"
@@ -183,6 +190,7 @@ cmd_run() {
                     # interleaved: a cell's arms run side by side, under the same load
                     for arm in ${ARMS:-off on}; do
                         arm_env "$arm" >/dev/null
+                        arm_bench "$arm" >/dev/null
                         # (no trailing blank: BSD xargs -L joins such a line to the next)
                         echo "$row.$trace.$video.$arm.$rep $arm --trace $RIG/traces/$trace.scap --mode loop $flags --seed $seed $va $EXTRA" \
                             | sed 's/[[:space:]]*$//' >> "$out/jobs.txt"
@@ -198,7 +206,7 @@ cmd_run() {
         echo "machine: $(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) cores, macOS $(sw_vers -productVersion)"
         echo "load at start: $(sysctl -n vm.loadavg)"
         echo "runs: $(wc -l < "$out/jobs.txt" | tr -d ' '), ${JOBS:-4} at a time; QUIC_EXTRA: $QUIC_EXTRA; EXTRA: ${EXTRA:-(none)}"
-        for arm in ${ARMS:-off on}; do echo "arm $arm: $(arm_desc "$arm") [$(arm_env "$arm")]"; done
+        for arm in ${ARMS:-off on}; do echo "arm $arm: $(arm_desc "$arm") [$(arm_env "$arm")] (md5 $(md5 -q "$(arm_bench "$arm")"))"; done
     } > "$out/meta.txt"
     cat "$out/meta.txt"
     local t0; t0=$(date +%s)
@@ -223,6 +231,7 @@ for f in sorted(glob.glob(os.path.join(out, "runs", "*.txt"))):
     t = open(f, errors="replace").read()
     still = re.search(r"still periods in order \(ms to exact, - not within it\): (.*)", t)
     ms = re.search(r"motion scale: downs (\d+) ups (\d+)\s+rescales (\d+)\s+regions formed scaled (\d+)\s+at end (\d+) %\s+relief on (\d+)", t)
+    thin = re.search(r"formed thin (\d+)", t)  # (Wave 12B; absent from older benches)
     runs.append(dict(
         name=name, row=row, trace=trace, video=video, arm=arm, rep=rep,
         exit=num(r"# exit (\d+)", t, int),
@@ -242,13 +251,14 @@ for f in sorted(glob.glob(os.path.join(out, "runs", "*.txt"))):
         downs=int(ms.group(1)) if ms else None, ups=int(ms.group(2)) if ms else None,
         rescales=int(ms.group(3)) if ms else None, scaled_forms=int(ms.group(4)) if ms else None,
         scale_end=int(ms.group(5)) if ms else None, relief_on=int(ms.group(6)) if ms else None,
+        thin_forms=int(thin.group(1)) if thin else None,
         sync_bytes=(re.search(r"video sync frames (\S+ \S+)", t) or [None, None])[1],
         still=still.group(1).strip() if still else "",
         wall=num(r"# wall (\d+) s", t, int),
     ))
 cols = ["name", "row", "trace", "video", "arm", "rep", "exit", "frames", "shown", "g2g50", "g2g95", "psnr", "ssim",
         "exact_last", "coverage", "forms", "still_exact", "still_p50", "still_max", "settle_worst", "downs", "ups", "rescales",
-        "scaled_forms", "scale_end", "relief_on", "sync_bytes", "still", "wall"]
+        "scaled_forms", "scale_end", "relief_on", "thin_forms", "sync_bytes", "still", "wall"]
 with open(os.path.join(out, "summary.tsv"), "w") as f:
     f.write("\t".join(cols) + "\n")
     for r in runs: f.write("\t".join("" if r[c] is None else str(r[c]) for c in cols) + "\n")
@@ -265,14 +275,14 @@ lines = [open(os.path.join(out, "meta.txt")).read().rstrip() if os.path.exists(o
          "frames applied; g2g: the VT score's glass-to-glass (virtual); exact after last: the canvas exact after the",
          "last frame; on video: the share of screen-time the Viewer showed video (soft) rather than exact tiles;",
          "still: time to exact of each still period in order (ms, - not within it), run by run.", "",
-         "| row | trace | video | arm | n | frames | g2g p50 / p95 (ms) | exact after last (ms) | on video (%) | still periods exact (p50 / max ms) | PSNR (dB) | downs / ups | scale at end | still periods, by run |",
-         "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+         "| row | trace | video | arm | n | frames | g2g p50 / p95 (ms) | exact after last (ms) | on video (%) | still periods exact (p50 / max ms) | PSNR (dB) | downs / ups | formed thin | scale at end | still periods, by run |",
+         "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
 for (row, trace, video, arm), rs in sorted(groups.items()):
     bad = [r["name"] for r in rs if r["exit"] != 0]
     lines.append(f"| {row} | {trace} | {video} | {arm} | {len(rs)}{' (' + str(len(bad)) + ' failed)' if bad else ''} "
                  f"| {med(rs, 'frames')} ({each(rs, 'frames')}) | {med(rs, 'g2g50')} / {med(rs, 'g2g95')} "
                  f"| {med(rs, 'exact_last')} ({each(rs, 'exact_last')}) | {med(rs, 'coverage')} | {each(rs, 'still_exact')} ({med(rs, 'still_p50')} / {med(rs, 'still_max')}) "
-                 f"| {med(rs, 'psnr')} | {each(rs, 'downs')} / {each(rs, 'ups')} | {each(rs, 'scale_end')} % "
+                 f"| {med(rs, 'psnr')} | {each(rs, 'downs')} / {each(rs, 'ups')} | {each(rs, 'thin_forms')} | {each(rs, 'scale_end')} % "
                  f"| {' ‖ '.join(r['still'] or '-' for r in rs)} |")
 open(os.path.join(out, "summary.md"), "w").write("\n".join(lines) + "\n")
 print(f"summary: {out}/summary.md ({len(runs)} runs, {sum(1 for r in runs if r['exit'] != 0)} failed)")

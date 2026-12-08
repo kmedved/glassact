@@ -86,6 +86,8 @@ struct MotionScaleLadder: Sendable {
     static let severeMaxCapBps = 8_000_000
     static let thirdMaxCapBps = 1_500_000
     static let halfMaxCapBps = 5_000_000
+    /// Wave 12B: a region forming on a measured capacity of this or less forms thin (`formThin`).
+    static let formThinMaxCapBps = halfMaxCapBps
     /// A capacity over this is a fast link (LAN, good Wi-Fi): never judged. 4K HEVC motion at the
     /// QP floor wants 30–50 Mbit/s; the rate controller at its ceiling caps 28.9 Mbit/s.
     static let maxCapBps = 28_000_000
@@ -233,6 +235,19 @@ struct MotionScaleLadder: Sendable {
             return step(to: level - 1, nowUS: nowUS)
         }
         return nil
+    }
+
+    /// Wave 12B, a region forming on a thin link the Viewer measured (`formThinMaxCapBps` or less):
+    /// straight to the deepest level the capacity allows (`maxLevel`), not full size. The rig's LTE
+    /// rows: a 100 % 4K region's sync frame (~1.3 MB) is ~5 s of a 2 Mbit/s link, so every frame
+    /// was a sync frame and the ladder never had a window to judge. Only ever down; a step, so the
+    /// dwell starts and the streaks and window start over. Returns the new percent when it stepped.
+    mutating func formThin(capacityBps: Int, nowUS: UInt64) -> Int? {
+        guard capacityBps <= Self.formThinMaxCapBps else { return nil }
+        let target = maxLevel(capacityBps: capacityBps)
+        guard target > level else { return nil }
+        startWindow(nowUS)
+        return step(to: target, nowUS: nowUS)
     }
 
     /// The deepest level this capacity allows: 50 % only on the weakest links, a third only on the

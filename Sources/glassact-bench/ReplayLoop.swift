@@ -736,7 +736,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     re-sharpens \(host.stats.videoRefreshes)
       motion scale: downs \(host.stats.videoMotionScaleDowns) ups \(host.stats.videoMotionScaleUps)  \
     rescales \(host.stats.videoMotionRescales)  regions formed scaled \(host.stats.videoRegionsScaled)  \
-    at end \(host.motionScaleLevelPercent) %  relief on \(host.stats.videoMotionReliefOn) off \(host.stats.videoMotionReliefOff)
+    at end \(host.motionScaleLevelPercent) %  relief on \(host.stats.videoMotionReliefOn) off \(host.stats.videoMotionReliefOff)  \
+    formed thin \(host.stats.videoRegionsFormedThin)
       rate: \(opts.has("limit-mbit") ? "limit \(opts.int("limit-mbit", 25)) Mbit/s" : "auto")  \
     governor \(String(format: "%.3f", Double(host.stats.governorRate) / 1e6)) MB/s at end  \
     tiles deferred \(host.stats.governorDeferredTiles)

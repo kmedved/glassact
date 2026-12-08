@@ -224,6 +224,30 @@ import GlassActWire
         #expect(climbed.map(\.1) == [67, 75, 100], "a level at a time: \(climbed)")
     }
 
+    /// Wave 12B, `formThin`: a region forming on a measured 5 Mbit/s or less goes straight to the
+    /// capacity's deepest level (50 %; a third at 1.5 Mbit/s or less), only ever down, and is a step
+    /// like any other: the climb back waits out the dwell and the clean windows.
+    @Test func formThinGoesToTheCapacitysLevelOnlyDown() {
+        for (capacity, percent) in [(4_000_000, 50), (2_000_000, 50), (MotionScaleLadder.formThinMaxCapBps, 50),
+                                    (1_200_000, 33), (MotionScaleLadder.thirdMaxCapBps, 33)] {
+            var l = MotionScaleLadder()
+            #expect(l.formThin(capacityBps: capacity, nowUS: 1) == percent && l.percent == percent, "\(capacity)")
+        }
+        for capacity in [MotionScaleLadder.formThinMaxCapBps + 1, 8_000_000, 0] {
+            var l = MotionScaleLadder()
+            #expect(l.formThin(capacityBps: capacity, nowUS: 1) == nil && l.percent == 100, "\(capacity)")
+        }
+        var thin = MotionScaleLadder()
+        _ = thin.formThin(capacityBps: 1_200_000, nowUS: 1)
+        #expect(thin.formThin(capacityBps: 4_000_000, nowUS: 2) == nil && thin.percent == 33, "never up")
+        // 2 KB frames at 24 fps on 2 Mbit/s: 67 %'s would fit with room. Up once the dwell is out.
+        var l = MotionScaleLadder()
+        _ = l.formThin(capacityBps: 2_000_000, nowUS: 1)
+        var t: UInt64 = 1
+        let ups = Self.run(&l, from: &t, windows: 12, frames: 24, bytes: 2_000, skips: 0, capacity: 2_000_000)
+        #expect(ups.map(\.1) == [67] && ups[0].0 - 1 >= MotionScaleLadder.upDwellUS, "\(ups)")
+    }
+
     // MARK: - The encoder and decoder
 
     @Test func codedSizes() {
@@ -544,6 +568,57 @@ import GlassActWire
         let before = log.scales.count
         Self.move(h, &rng, ticks: 5)
         #expect(log.scales.count > before && log.scales[before] == 100, "the next region forms at full size: \(log.scales)")
+    }
+
+    /// Wave 12B, forming thin: 1.2 s of whole-screen motion (one window, which can't step 2 or 4
+    /// Mbit/s), still until the region dissolves, then motion until the next region forms.
+    static func formAgain(bytesPerSecond: Int, fullBytes: Int = 30_000, bottleneck: Bool = true,
+                          ladder: Bool = true, viewerOffers: Bool = true) -> (Harness, SizedEncoder.Log) {
+        let log = SizedEncoder.Log()
+        var rng = SplitMix64(seed: 12_02)
+        let h = makeThin(ladder: ladder, relief: false, viewerOffers: viewerOffers, bottleneck: bottleneck,
+                         bytesPerSecond: bytesPerSecond, fullBytes: fullBytes, log: log)
+        move(h, &rng, ticks: 30)
+        for _ in 0..<100 where h.host.activeVideoRegionCount > 0 { h.run(untilUS: h.now + 100_000) }
+        for _ in 0..<100 where h.host.stats.videoRegionsFormed < 2 { move(h, &rng, ticks: 1) }
+        return (h, log)
+    }
+
+    /// The session's first region forms before the Viewer has read the link, at full size; the next
+    /// forms at the capacity's level: 50 % on 2 and 4 Mbit/s, a third on 1.2 (its first region's one
+    /// window, far over the link, stepped it to 75 % on the rate controller's cap alone).
+    @Test(arguments: [(250_000, 50), (500_000, 50), (150_000, 33)])
+    func aRegionFormsThinOnAMeasuredThinLink(_ bytesPerSecond: Int, _ percent: Int) {
+        let (h, log) = Self.formAgain(bytesPerSecond: bytesPerSecond)
+        #expect(log.scales.first == 100 && log.scales.last == percent, "\(log.scales)")
+        #expect(h.host.stats.videoRegionsFormedThin == 1 && h.host.motionScaleLevelPercent == percent)
+    }
+
+    /// Full size without two readings of the link lately (one 2 Mbit/s reading isn't the link
+    /// measured), over 5 Mbit/s (8 Mbit/s, read twice), without a bottleneck (the LAN), without the
+    /// toggle, or without the Viewer's bit.
+    @Test func aRegionFormsFullSizeUnlessTheLinkIsMeasuredThin() {
+        for readings in [1, 2] {
+            let log = SizedEncoder.Log()
+            var rng = SplitMix64(seed: 12_03)
+            let h = Self.makeThin(ladder: true, relief: false, viewerOffers: true, bytesPerSecond: 250_000, log: log)
+            for i in 0...UInt64(readings) {  // queued spans of 2 Mbit/s, a second apart
+                h.host.linkEstimate.noteReceived(bytes: i * 250_000, viewerTUS: i * LinkEstimate.spanUS + 1,
+                                                 nowUS: h.now, queued: true)
+            }
+            #expect(h.host.motionFitCapacityBps(nowUS: h.now) == 2_000_000, "setup: a thin capacity")
+            Self.move(h, &rng, ticks: 5)
+            #expect(log.scales.first == (readings == 2 ? 50 : 100), "\(readings) readings: \(log.scales)")
+        }
+        for (bps, fullBytes, bottleneck, ladder, offers) in [(1_000_000, 70_000, true, true, true),
+                                                             (250_000, 30_000, false, true, true),
+                                                             (250_000, 30_000, true, false, true),
+                                                             (250_000, 30_000, true, true, false)] {
+            let (h, log) = Self.formAgain(bytesPerSecond: bps, fullBytes: fullBytes, bottleneck: bottleneck,
+                                          ladder: ladder, viewerOffers: offers)
+            #expect(log.scales == [100, 100] && h.host.stats.videoRegionsFormedThin == 0,
+                    "\(bps) B/s bottleneck \(bottleneck) ladder \(ladder) offers \(offers): \(log.scales)")
+        }
     }
 
     /// With the motion scale stepped down, the relief's looser ceiling is lifted (50 % and QP 38

@@ -10,6 +10,7 @@ import GlassActTestSupport
 import GlassActTransport
 import GlassActWire
 import Testing
+import VideoToolbox
 
 /// The views' present loop (darko-display Wave 11.5, `PresentLoop`): one present at a time; a
 /// present for a presenter the view replaced (or a view that stopped) still lands, freeing the
@@ -360,5 +361,78 @@ import Testing
         #expect(seen.contains("queued frame=false engine_queue=true"), "teed ahead of the next present")
         #expect(log.all.sorted() == ["landed frame=false first=true main=true", "queued frame=false engine_queue=true"])
         #expect(canvas.shown == [false] && !canvas.loop.inFlight)
+    }
+
+    // MARK: - A reduced HEVC stream (the iPhone Viewer's cellular path)
+
+    /// Wave 12B (Fable: the iPhone Viewer advertises the reduced-HEVC bit): VideoToolbox's HEVC at 50
+    /// and 67 % of its region, through the real decoder and `PresentLoop` on both iOS present paths —
+    /// the two-surface blit (iOS's default) and the GPU composite's ring (native frames, its scaled
+    /// kernel) — lands at the region's size, close to the source, with no decode failure or fallback.
+    @Test(.enabled(if: PresentLoopTests.gpuComposites && VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC),
+                   "needs hardware HEVC and a Metal GPU that shares memory"),
+          arguments: [50, 67], [false, true])
+    @MainActor func aReducedStreamPresentsAtTheRegionsSize(percent: Int, gpuComposite: Bool) async throws {
+        let (width, height) = (320, 192)
+        let source = (0..<width * height).flatMap { i -> [UInt8] in
+            let (x, y) = (i % width, i / width)
+            return [UInt8(x * 255 / width), UInt8(y * 255 / height), UInt8((x + y) / 3), 255]
+        }
+        let encoder = VTHEVCRegionEncoder(callbackQueue: DispatchQueue(label: "test.reduced.present"))
+        encoder.setMotionScale(percent)
+        let stream = Mutex<[([UInt8], Bool, [UInt8]?)]>([])
+        #expect(encoder.start(width: width, height: height) { data, sync, config in
+            stream.withLock { $0.append((data, sync, config)) }
+        })
+        #expect(encoder.codedWidth < width && encoder.codedHeight < height, "setup: a reduced stream")
+        for i in 0..<3 { source.withUnsafeBytes { encoder.encode(bgra: $0, forceSync: i == 0, timeUS: UInt64(i) * 33_333) } }
+        for _ in 0..<1_500 where stream.withLock({ $0.count }) < 3 { try await Task.sleep(for: .milliseconds(10)) }
+        encoder.stop()
+        let frames = stream.withLock { $0 }
+        try #require(frames.count == 3)
+        let engine = ViewerEngine(transport: NullTransport(), videoDecoderFactory: { VTRegionDecoder() },
+                                  extraVideoCaps: WireCaps.videoReducedHEVC, gpuComposite: gpuComposite)
+        let hello = ControlMessage.hello(ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
+                                         tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: 0)
+        engine.handleControl(Data(hello.encoded()), nowUS: 0)
+        engine.handleVideo(Data(VideoMessage.start(region: 0, generation: 1, x: 0, y: 0, width: UInt16(width),
+                                                   height: UInt16(height), codec: VideoCodec.hevc,
+                                                   config: try #require(frames.first?.2)).encoded()), nowUS: 0)
+        for (i, (data, sync, _)) in frames.enumerated() {
+            engine.handleVideo(Data(VideoMessage.frame(region: 0, generation: 1, seq: UInt32(10 + i), sync: sync,
+                                                       captureUS: 0, data: data).encoded()), nowUS: 0)
+        }
+        #expect(engine.stats.videoDecodeFailures == 0 && engine.stats.videoFramesApplied == 3)
+        #expect(engine.gpuCompositeState == (gpuComposite ? .active : .off))
+
+        let controller = Self.controllerWithContent()
+        let grid = TileGrid(width: width, height: height)
+        let presenter = SurfacePresenter(grid: grid, gpuComposite: gpuComposite)
+        let canvas = FakeCanvas(), landed = Mutex<SurfacePresenter.Frame?>(nil)
+        let generation = try #require(Self.begin(canvas))
+        controller.queue.async {
+            PresentLoop.run(presenter, engine: engine, controller: controller) { frame, _ in
+                landed.withLock { $0 = frame }
+                canvas.landed(frame, generation: generation)
+            }
+        }
+        await Self.until { canvas.shown.count == 1 }
+        #expect(canvas.shown == [true])
+        let stats = controller.queue.sync { presenter.compositeStats }
+        #expect(stats.fallbacks == 0 && stats.gpuPresents == (gpuComposite ? 1 : 0)
+                    && stats.scaledTiles == (gpuComposite ? grid.count : 0), "the scaled kernel on the ring: \(stats)")
+        let surface = try #require(landed.withLock { $0 }).surface
+        surface.lock(options: .readOnly, seed: nil)
+        defer { surface.unlock(options: .readOnly, seed: nil) }
+        var se = 0.0, n = 0.0
+        for y in stride(from: 8, to: height - 8, by: 2) {
+            let row = surface.baseAddress.advanced(by: y * surface.bytesPerRow).assumingMemoryBound(to: UInt8.self)
+            for x in stride(from: 8, to: width - 8, by: 2) {
+                for c in 0..<3 { se += pow(Double(row[x * 4 + c]) - Double(source[(y * width + x) * 4 + c]), 2) }
+                n += 3
+            }
+        }
+        let psnr = 10 * log10(255 * 255 / max(se / n, 1e-9))
+        #expect(psnr > 26, "\(percent) % \(gpuComposite ? "GPU ring" : "blit"): \(psnr) dB (blank or garbage reads ~10)")
     }
 }
