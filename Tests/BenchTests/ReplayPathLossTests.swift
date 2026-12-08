@@ -1,11 +1,12 @@
 import Foundation
+import GlassActCore
 import GlassActTransport
 import Testing
 @testable import glassact_bench
 
-/// `glassact-bench replay --loss / --burst-loss / --loss-dir` (PathLoss, GilbertElliott, LossDraws)
-/// and `--uplink-*` (Uplink) on the QUIC model (QUICSenderLink): the rig's Wave 11.5 rows (lossy
-/// LTE, burst loss).
+/// `glassact-bench replay --loss / --burst-loss / --loss-dir` (PathLoss, GilbertElliott, LossDraws),
+/// `--uplink-*` (Uplink) on the QUIC model (QUICSenderLink), and `synth --kind flick`: the rig's
+/// Wave 11.5 rows (lossy LTE, burst loss, a flick scroll into typing).
 @Suite struct ReplayPathLossTests {
     // MARK: The burst-loss chain
 
@@ -211,5 +212,69 @@ import Testing
             }
         }
         #expect(covered > 5)
+    }
+
+    // MARK: synth --kind flick
+
+    @Test func flickScrollsThenTypesOnTheScrolledPage() throws {
+        let (w, h) = (320, 180)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glassact-flick-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("flick.scap")
+        try cmdSynth(Options(["--out", url.path, "--width", "\(w)", "--height", "\(h)", "--frames", "139", "--kind", "flick"],
+                             for: synthCommand))
+        // deterministic
+        let again = dir.appendingPathComponent("again.scap")
+        try cmdSynth(Options(["--out", again.path, "--width", "\(w)", "--height", "\(h)", "--frames", "139", "--kind", "flick"],
+                             for: synthCommand))
+        #expect(try Data(contentsOf: url) == Data(contentsOf: again))
+
+        let reader = try ScapReader(url: url)
+        let bytes = w * h * 4, rowBytes = w * 4
+        let buf = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 64)
+        defer { buf.deallocate() }
+        var rects: [DirtyRect] = []
+        var stamps: [UInt64] = [], allRects: [[DirtyRect]] = []
+        var previous: [UInt8] = []
+        let scene = SynthScene(kind: "flick", width: w, height: h, frame: [], rng: BenchRNG(seed: 1))
+        let steps = scene.flickSteps
+        let full = DirtyRect(x: 0, y: 0, width: w, height: h)
+        while let meta = try reader.readFrame(rects: &rects, into: buf) {
+            let i = stamps.count
+            let frame = [UInt8](buf)
+            #expect(stride(from: 3, to: bytes, by: 4).allSatisfy { frame[$0] == 0xFF }, "frame \(i): every pixel painted")
+            if (1...90).contains(i) {
+                // a scroll frame: the page moved up by its step
+                let s = steps[i - 1]
+                #expect(frame[0..<((h - s) * rowBytes)] == previous[(s * rowBytes)..<bytes], "frame \(i) moves \(s) px")
+                // and its text lines keep their 16 px rhythm (the lines brought in run on unbroken)
+                var inked = Set<Int>()
+                for y in 0..<h where stride(from: y * rowBytes, to: (y + 1) * rowBytes, by: 4).contains(where: { frame[$0] == 0x30 }) {
+                    inked.insert(y % 16)
+                }
+                let phases = (0..<16).filter { p in (0..<6).allSatisfy { !inked.contains((p + $0) % 16) } }
+                #expect(!phases.isEmpty, "frame \(i): text rows at \(inked.sorted())")
+            }
+            stamps.append(meta.timestampUS)
+            allRects.append(rects)
+            previous = frame
+        }
+        #expect(stamps.count == 139)
+        func gap(_ i: Int) -> UInt64 { stamps[i + 1] - stamps[i] }
+        #expect(gap(0) == 2_000_000) // the still page
+        #expect((1...89).allSatisfy { gap($0) == 16_667 }) // the scroll's 1.5 s
+        #expect(gap(90) == 500_000) // still, then typing
+        #expect((91...134).allSatisfy { gap($0) == 100_000 }) // 10 keys a second
+        #expect(gap(135) == 2_000_000) // still, then the next flick
+        #expect(gap(136) == 16_667)
+        #expect(allRects[0] == [full] && (1...90).allSatisfy { allRects[$0] == [full] } && allRects[136] == [full])
+        // the first key opens a line mid-page; each after is its glyph and the caret
+        let cellW = 4, cellH = 8, caretY = h * 3 / 5 / 16 * 16
+        #expect(allRects[91] == [DirtyRect(x: 0, y: caretY, width: min(w, 8 + cellW * 81), height: cellH)])
+        #expect((92...135).allSatisfy { allRects[$0] == [DirtyRect(x: 8 + ($0 - 91) * cellW, y: caretY, width: 2 * cellW, height: cellH)] })
+        // a momentum scroll: fast to slow, about a screen in all
+        #expect(steps.first == 5 && steps.last == 1 && zip(steps, steps.dropFirst()).allSatisfy { $0 >= $1 })
+        #expect(steps.reduce(0, +) > h * 3 / 4)
     }
 }

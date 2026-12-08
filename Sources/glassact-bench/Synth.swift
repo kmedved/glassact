@@ -11,7 +11,7 @@ let synthCommand = Command(
         .int("height", "<px>", 32...16_384, "frame height (default 400)"),
         .int("frames", "<n>", 1...Int.max, "frame count (default 120)"),
         .int("seed", "<n>", 0...Int.max, "RNG seed (default 1)"),
-        .choice("kind", ["mixed", "noise", "ui", "fullscan", "video", "panel", "spinner", "typing", "desk", "switch"],
+        .choice("kind", ["mixed", "noise", "ui", "fullscan", "video", "panel", "spinner", "typing", "desk", "switch", "flick"],
                 "content model (default mixed)"),
     ],
     notes: """
@@ -39,6 +39,15 @@ let synthCommand = Command(
                   onto an idle path) for 3.6 s, then the screen switches to another app's
                   page of text and stays still for 3 s; and again (13 frames per 6.6 s).
                   The still periods' time to exact is the switch's
+        flick     a flick scroll into typing: a still text page for 2 s, then a 1.5 s
+                  momentum scroll (as spinner's, a frame every 16.7 ms, the page moving
+                  up 64 px a frame slowing to 4 — at 2160 px high, scaled to the height —
+                  about a screen in all, new lines coming in from below), still 0.5 s,
+                  then typing on the scrolled page: a line opens mid-page and keystrokes
+                  land 10 a second for 4.5 s (typing's glyph cell and caret each), then
+                  2 s still; and again: after the first frame, 135 frames a flick (8.4 s),
+                  so --frames 406 is three. Whether the short scroll's motion scale pays
+                  off, and how soon the page is exact at full resolution into the typing
     """,
     run: cmdSynth
 )
@@ -168,12 +177,15 @@ func cmdSynth(_ opts: Options) throws {
         return rects
     }
 
-    if kind == "typing" || kind == "desk" || kind == "switch" {
+    if kind == "typing" || kind == "desk" || kind == "switch" || kind == "flick" {
         let scene = SynthScene(kind: kind, width: width, height: height, frame: frame, rng: rng)
+        let screenBytes = width * height * 4
         for i in 0..<frames {
             let (rects, stepUS) = scene.next(i)
             try scene.frame.withUnsafeBytes { raw in
-                try writer.appendFrame(timestampUS: ts, dirtyRects: rects, frame: raw)
+                // (flick's frame has rows below the screen: only the screen goes in)
+                try writer.appendFrame(timestampUS: ts, dirtyRects: rects,
+                                       frame: UnsafeRawBufferPointer(rebasing: raw[0..<screenBytes]))
             }
             ts += stepUS
         }
@@ -194,9 +206,9 @@ func cmdSynth(_ opts: Options) throws {
     print("synth: wrote \(frames) frames (\(width)x\(height), kind \(kind), seed \(seed)) to \(out)")
 }
 
-/// The event-paced kinds (`typing`, `desk`, `switch`): frames come only on change, as a capture delivers
-/// them, each with its own gap to the next.
-private final class SynthScene {
+/// The event-paced kinds (`typing`, `desk`, `switch`, `flick`): frames come only on change, as a capture
+/// delivers them, each with its own gap to the next.
+final class SynthScene {
     let kind: String
     let width: Int, height: Int
     var frame: [UInt8]
@@ -210,6 +222,12 @@ private final class SynthScene {
     var saved: [UInt8] = []
     var savedRect = DirtyRect(x: 0, y: 0, width: 0, height: 0)
     var selection = 0, caretOn = false
+    // flick: the scroll's step a frame (px), the rows kept painted below the screen (the lines the
+    // scroll brings in), and where the next of those lines starts (rows from the top)
+    static let flickScrollFrames = 90, flickKeys = 45
+    let flickSteps: [Int]
+    let flickBelow: Int
+    var flickNextLine = 0
 
     init(kind: String, width: Int, height: Int, frame: [UInt8], rng: BenchRNG) {
         self.kind = kind
@@ -219,6 +237,15 @@ private final class SynthScene {
         self.rng = rng
         cellW = max(4, width / 240) // 16 x 32 px glyphs at 3840
         cellH = 2 * cellW
+        // A momentum scroll: 64 px a frame at 2160 px high slowing to a sixteenth of that, as an
+        // exponential decay over the scroll's frames (scaled to the height, at least 1 px).
+        let fast = max(4, 64 * height / 2160)
+        flickSteps = (0..<Self.flickScrollFrames).map { k in
+            let decay = pow(1.0 / 16, Double(k) / Double(Self.flickScrollFrames - 1))
+            return max(1, Int((Double(fast) * decay).rounded()))
+        }
+        flickBelow = kind == "flick" ? (2 * fast + 15) / 16 * 16 + 16 : 0
+        if flickBelow > 0 { self.frame += [UInt8](repeating: 0, count: flickBelow * width * 4) }
     }
 
     func fill(_ r: DirtyRect, _ b: UInt8, _ g: UInt8, _ red: UInt8) {
@@ -299,6 +326,7 @@ private final class SynthScene {
         switch kind {
         case "typing": typing(i)
         case "switch": switching(i)
+        case "flick": flick(i)
         default: desk(i)
         }
     }
@@ -311,6 +339,51 @@ private final class SynthScene {
         caretY = height - 3 * cellH
         column = 0
         fill(DirtyRect(x: caretX, y: caretY, width: cellW * 80 + cellW, height: cellH), 0xF4, 0xF2, 0xF0)
+    }
+
+    /// `flick`: a still page, a 1.5 s momentum scroll, typing on the scrolled page, still; again.
+    private func flick(_ i: Int) -> ([DirtyRect], UInt64) {
+        let full = DirtyRect(x: 0, y: 0, width: width, height: height)
+        let rows = height + flickBelow
+        if i == 0 {
+            // the page, and its next lines below the screen
+            text(DirtyRect(x: 0, y: 0, width: width, height: rows))
+            flickNextLine = rows / 16 * 16
+            return ([full], 2_000_000)
+        }
+        let k = (i - 1) % (Self.flickScrollFrames + Self.flickKeys)
+        if k < Self.flickScrollFrames {
+            // The page moves up; the lines below the screen come into it, and more are painted
+            // below (whole 16 px lines, so the text runs on unbroken).
+            let step = flickSteps[k]
+            scrollUp(step)
+            flickNextLine -= step
+            while flickNextLine + 16 <= rows {
+                text(DirtyRect(x: 0, y: flickNextLine, width: width, height: 16))
+                flickNextLine += 16
+            }
+            return ([full], k == Self.flickScrollFrames - 1 ? 500_000 : 16_667)
+        }
+        let key = k - Self.flickScrollFrames
+        var rects: [DirtyRect] = []
+        if key == 0 {
+            // a line opens mid-page, the caret at its start
+            caretX = 8
+            caretY = height * 3 / 5 / 16 * 16
+            column = 0
+            let line = DirtyRect(x: 0, y: caretY, width: min(width, caretX + cellW * 81), height: cellH)
+            fill(line, 0xF4, 0xF2, 0xF0)
+            rects.append(line)
+        }
+        // A keystroke: the glyph where the caret was, the caret one cell on (back to the line's
+        // start on a screen too narrow for the 45).
+        if caretX + 2 * cellW > width { caretX = 8 }
+        glyph(caretX, caretY)
+        caretX += cellW
+        column += 1
+        fill(DirtyRect(x: caretX, y: caretY, width: cellW, height: cellH), 0x30, 0x30, 0x34)
+        if key > 0 { rects.append(DirtyRect(x: caretX - cellW, y: caretY, width: 2 * cellW, height: cellH)) }
+        return (rects, key == Self.flickKeys - 1 ? 2_000_000 : 100_000)
     }
 
     private func switching(_ i: Int) -> ([DirtyRect], UInt64) {
