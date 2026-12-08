@@ -24,6 +24,7 @@ let allCommands: [Command] = [
     paceCommand,
     yuvConvertCommand,
     gpuCompositeCommand,
+    encoderColdCommand,
 ]
 
 // MARK: - Errors

@@ -4,6 +4,7 @@ public import CoreVideo
 import GlassActTransport
 import GlassActWire
 import GlassActSync
+import IOSurface
 import VideoToolbox
 
 /// Video regions (§4.6) — hardware HEVC region codec via VideoToolbox
@@ -124,6 +125,16 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// Bench-only: every frame at this QP (min = max allowed frame QP) under
     /// a bitrate that never binds, so bytes measure content, not a target.
     public var pinnedFrameQP: Int?
+    /// Bench-only (`glassact-bench encodercold`, darko-display Wave 11.5): where each frame's time
+    /// goes in `encode` (`VTEncodeStageProbe`). Nil in the product: one check a frame.
+    public var stageProbe: VTEncodeStageProbe?
+    /// Bench-only (`encodercold`): the pixel-buffer pool's `kCVPixelBufferPoolMaximumBufferAgeKey`
+    /// in seconds, applied at `start` (nil: CoreVideo's own, which frees a buffer unused for 1 s).
+    public var poolMaxBufferAge: Double?
+    /// Experiment (`encodercold --expected-fps`): `kVTCompressionPropertyKey_ExpectedFrameRate`,
+    /// applied at `start` (nil: unset, VideoToolbox's "unknown"). A hint for the encoder's set-up,
+    /// not a frame rate.
+    public var expectedFrameRate: Int?
     /// Experiment: kVTCompressionPropertyKey_RealTime (the product: true).
     public var realTime = true
     /// Full-resolution chroma, applied at `start`. Apple silicon's hardware
@@ -280,6 +291,9 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
                              value: 3600 as CFNumber) // IDRs are on-demand, not periodic
+        if let fps = expectedFrameRate {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFNumber)
+        }
         if coded.width != width || coded.height != height {
             // The motion scale: VT scales each region-size frame to the coded size itself (one
             // pixel transfer on its own pipeline); averaging keeps thin text from aliasing.
@@ -311,8 +325,9 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
             kCVPixelBufferHeightKey: height,
             kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
         ]
+        let poolOwnAttrs = poolMaxBufferAge.map { [kCVPixelBufferPoolMaximumBufferAgeKey: $0] as CFDictionary }
         var p: CVPixelBufferPool?
-        guard CVPixelBufferPoolCreate(nil, nil, poolAttrs as CFDictionary, &p) == noErr,
+        guard CVPixelBufferPoolCreate(nil, poolOwnAttrs, poolAttrs as CFDictionary, &p) == noErr,
               let pool = p else {
             teardown()
             return false
@@ -458,11 +473,14 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     public func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
         guard let session, let pool else { return }
         let epoch = streamEpoch
+        let probe = stageProbe
+        probe?.begin()
         var pb: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pb) == noErr, let pixelBuffer = pb else {
             deliverNothing(epoch: epoch)
             return
         }
+        probe?.noteBuffer(pixelBuffer)
         CVPixelBufferLockBaseAddress(pixelBuffer, [])
         let dstStride = CVPixelBufferGetBytesPerRow(pixelBuffer)
         let dst = CVPixelBufferGetBaseAddress(pixelBuffer)!
@@ -472,11 +490,13 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                 .copyMemory(from: bgra.baseAddress!.advanced(by: row * rowBytes), byteCount: rowBytes)
         }
         CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+        probe?.mark(.copied)
 
         let pts = CMTime(value: ptsClock.stamp(captureUS: timeUS), timescale: 1_000_000)
         nonisolated(unsafe) let frame = pixelBuffer
         nonisolated(unsafe) let s = session
         vtQueue.async { [weak self] in
+            probe?.mark(.dequeued)
             let frameProps: CFDictionary? = forceSync
                 ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue!] as CFDictionary
                 : nil
@@ -486,6 +506,7 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                 frameProperties: frameProps,
                 infoFlagsOut: nil
             ) { [weak self] status, _, sampleBuffer in
+                probe?.mark(.output)
                 // VT's own callback thread → hop to the engine queue.
                 guard let self else { return }
                 guard status == noErr, let sampleBuffer else {
@@ -495,6 +516,7 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                 }
                 self.emit(sampleBuffer, epoch: epoch)
             }
+            probe?.mark(.encodeReturned)
             if status != noErr {
                 self?.noteEncodeError()
                 self?.deliverNothing(epoch: epoch)
@@ -688,6 +710,58 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
 
     deinit {
         teardown()
+    }
+}
+
+/// Bench-only (`glassact-bench encodercold`, darko-display Wave 11.5): one frame's way through
+/// `VTHEVCRegionEncoder.encode`, as `CLOCK_UPTIME_RAW` ns stamps (0: not reached). `encode` starts
+/// it over, so it holds the frame handed last: the bench reads it once that frame was delivered,
+/// with no other frame in the encoder. Stamped from the engine's queue, `vtQueue` and VT's output
+/// thread, hence the lock.
+public final class VTEncodeStageProbe: @unchecked Sendable {
+    public enum Stage: Sendable { case copied, dequeued, encodeReturned, output }
+    public struct Stamps: Sendable {
+        /// `encode` was called.
+        public var entered: UInt64 = 0
+        /// The pool gave a pixel buffer.
+        public var buffered: UInt64 = 0
+        /// The frame was copied into it.
+        public var copied: UInt64 = 0
+        /// `vtQueue` ran the encode (after whatever VideoToolbox calls were queued ahead of it).
+        public var dequeued: UInt64 = 0
+        /// `VTCompressionSessionEncodeFrame` returned.
+        public var encodeReturned: UInt64 = 0
+        /// VideoToolbox's output handler ran (the frame is coded).
+        public var output: UInt64 = 0
+        /// The pool buffer's IOSurface: one the bench hasn't seen is a buffer the pool allocated.
+        public var surfaceID: UInt32 = 0
+    }
+    private let state = Mutex(Stamps())
+    public init() {}
+    public var stamps: Stamps { state.withLock { $0 } }
+    static func now() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
+
+    func begin() {
+        let now = Self.now()
+        state.withLock { $0 = Stamps(); $0.entered = now }
+    }
+
+    func noteBuffer(_ buffer: CVPixelBuffer) {
+        let now = Self.now()
+        let id = CVPixelBufferGetIOSurface(buffer).map { IOSurfaceGetID($0.takeUnretainedValue()) } ?? 0
+        state.withLock { $0.buffered = now; $0.surfaceID = id }
+    }
+
+    func mark(_ stage: Stage) {
+        let now = Self.now()
+        state.withLock {
+            switch stage {
+            case .copied: $0.copied = now
+            case .dequeued: $0.dequeued = now
+            case .encodeReturned: $0.encodeReturned = now
+            case .output: $0.output = now
+            }
+        }
     }
 }
 

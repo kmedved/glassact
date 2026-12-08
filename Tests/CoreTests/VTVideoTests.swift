@@ -294,4 +294,41 @@ import GlassActTestSupport
         #expect(encoder.maxFrameQPAccepted)
         encoder.stop()
     }
+
+    /// `glassact-bench encodercold`'s probe (Wave 11.5): each encode stamps its stages in order, the
+    /// pool buffer's IOSurface goes with them, and a pool with its own buffer age still codes.
+    @Test func stageProbeStampsAFramesWayThroughTheEncoder() {
+        let queue = DispatchQueue(label: "test.vt.probe")
+        let encoder = VTHEVCRegionEncoder(callbackQueue: queue)
+        let probe = VTEncodeStageProbe()
+        encoder.stageProbe = probe
+        encoder.poolMaxBufferAge = 30
+        let delivered = Mutex<(at: UInt64, bytes: Int)>((0, 0))
+        let arrived = DispatchSemaphore(value: 0)
+        let started = queue.sync {
+            encoder.start(width: 256, height: 128) { data, _, _ in
+                delivered.withLock { $0 = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW), data.count) }
+                arrived.signal()
+            }
+        }
+        #expect(started, "VT HEVC session must start on Apple Silicon")
+        guard started else { return }
+        let frames = Self.makeFrames(width: 256, height: 128, count: 2)
+        var surfaces: [UInt32] = []
+        for (i, pixels) in frames.enumerated() {
+            queue.sync { pixels.withUnsafeBytes { encoder.encode(bgra: $0, forceSync: i == 0, timeUS: UInt64(i) * 16_667) } }
+            #expect(arrived.wait(timeout: .now() + 5) == .success)
+            let s = probe.stamps
+            let (at, bytes) = delivered.withLock { $0 }
+            #expect(bytes > 0)
+            #expect(s.entered > 0 && s.entered <= s.buffered && s.buffered <= s.copied && s.copied <= s.dequeued,
+                    "the engine's queue's stages, then VideoToolbox's queue")
+            #expect(s.dequeued <= s.encodeReturned && s.dequeued <= s.output && s.output <= at,
+                    "the call, the output handler, then the delivery on the engine's queue")
+            #expect(s.surfaceID != 0)
+            surfaces.append(s.surfaceID)
+        }
+        #expect(surfaces.count == 2)
+        queue.sync { encoder.stop() }
+    }
 }
