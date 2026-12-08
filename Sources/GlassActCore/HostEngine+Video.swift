@@ -449,14 +449,16 @@ extension HostEngine {
     /// just-starting) link's small budget would keep big motion off video,
     /// the cheaper path exactly there.
     func videoPhase(frame: UnsafeRawBufferPointer, bytesPerRow: Int,
-                    dirtyRects: [DirtyRect]?, demandCount: Int, nowUS: UInt64) {
+                    dirtyRects: [DirtyRect]?, demandCount: Int, nowUS: UInt64,
+                    retainedFrameDrain: Bool = false) {
         videoTickCounter += 1
         let churning = !regionActive && demandCount >= Self.pinnedFormMinTiles
             && churningCandidateCount(atLeast: Self.pinnedFormMinTiles)
-        // A capture: its own rects, or motion a full scan found. A full scan that found none (the
-        // 100 ms drain of a retained frame) isn't one: it neither counts nor breaks the thin-link
-        // hold's heavy streak.
-        if dirtyRects != nil || churning { freshCaptureCounter += 1 }
+        // A capture: its own rects, or motion a full scan found. A drain of the retained frame
+        // never is, whatever it finds (a saturated capture hashed only a sample, so its rescan can
+        // find the rest changed: not motion), so it neither counts nor breaks the thin-link hold's
+        // heavy streak.
+        if !retainedFrameDrain && (dirtyRects != nil || churning) { freshCaptureCounter += 1 }
         // A 3-tick guard after a dissolve only prevents same-instant thrash.
         // The trigger is CHURN, not qualification: a dissolve repaint's cold
         // tiles qualify for their whole ACK round trip, and any lost to
@@ -464,7 +466,11 @@ extension HostEngine {
         // re-form the full-screen region from its own repaint on a static
         // screen.
         if churning && videoTickCounter - lastDissolveTick >= Self.videoReformGuardTicks {
-            if twoTickVideoForm && !secondChurnTick(nowUS: nowUS) {
+            if retainedFrameDrain && (twoTickVideoForm || thinReformHoldUntilUS != 0) {
+                // A drain's churn is no motion vote: not a churning capture for two ticks, nor a heavy
+                // one for the hold (Wave 10B review, Astra). Its tiles went out above, as records.
+                stats.videoDrainVotesIgnored += 1
+            } else if twoTickVideoForm && !secondChurnTick(nowUS: nowUS) {
                 // The first capture of churn (Wave 10B): its tiles went out above, as records; a
                 // second in a row forms the region. The thin-link hold looks at this one too (its
                 // heavy streak counts it): a recovery it would allow on its second heavy capture

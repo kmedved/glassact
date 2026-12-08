@@ -194,6 +194,9 @@ public struct HostStats: Sendable {
     /// Two ticks of churn (Wave 10B, `twoTickVideoForm`): ticks whose churn would have formed a
     /// region, put off to the next tick (their tiles went as records).
     public var videoFormsDeferred = 0
+    /// Drains of the retained frame whose churn cast no formation vote (two ticks of churn or a
+    /// thin-link hold in force: `encodeTick`'s `retainedFrameDrain`).
+    public var videoDrainVotesIgnored = 0
     /// Small changes to an idle region (Wave 10B, `idleRegionLossless`): captures that sent theirs by
     /// records, the region tiles those carried, and the frames that saved (no other change, no
     /// forced sync).
@@ -2197,12 +2200,17 @@ public final class HostEngine: @unchecked Sendable {
         return b >= 1024 ? b : nil
     }
 
+    /// `retainedFrameDrain`: the tick re-scans the frame already captured (the app's drain while
+    /// captures are quiet, `dirtyRects` nil), not a new capture. Whatever it finds is no motion: it
+    /// is never a capture for the thin-link hold's heavy streak (`freshCaptureCounter`) and, with two
+    /// ticks of churn or a thin-link hold in force, casts no formation vote (Wave 10B review).
     public func encodeTick(
         frame: UnsafeRawBufferPointer,
         bytesPerRow: Int,
         dirtyRects: [DirtyRect]?,
         captureTimestampUS: UInt64,
-        nowUS: UInt64
+        nowUS: UInt64,
+        retainedFrameDrain: Bool = false
     ) {
         // Encode duty (Auto's headroom bound): this tick's real encode time
         // over the capture interval since the previous tick (`nowUS` — real
@@ -2771,7 +2779,7 @@ public final class HostEngine: @unchecked Sendable {
         // all, only encoder frames on the video stream.
         if videoNegotiated {
             videoPhase(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects,
-                       demandCount: freshDemand, nowUS: nowUS)
+                       demandCount: freshDemand, nowUS: nowUS, retainedFrameDrain: retainedFrameDrain)
         } else {
             // A lossless-only peer keeps the same observations: scroll
             // detection keys on fresh damage (`maybeEmitScroll`).

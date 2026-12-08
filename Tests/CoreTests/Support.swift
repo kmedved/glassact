@@ -94,10 +94,10 @@ struct TestFrame {
         }
     }
 
-    func encode(host: HostEngine, dirtyRects: [DirtyRect]? = nil, nowUS: UInt64) {
+    func encode(host: HostEngine, dirtyRects: [DirtyRect]? = nil, nowUS: UInt64, retainedFrameDrain: Bool = false) {
         bytes.withUnsafeBytes { raw in
             host.encodeTick(frame: raw, bytesPerRow: width * 4, dirtyRects: dirtyRects,
-                            captureTimestampUS: nowUS, nowUS: nowUS)
+                            captureTimestampUS: nowUS, nowUS: nowUS, retainedFrameDrain: retainedFrameDrain)
         }
     }
 

@@ -2829,7 +2829,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
         let frame = UnsafeRawBufferPointer(start: base, count: bytesPerRow * height)
         engine.encodeTick(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: nil,
-                          captureTimestampUS: nowUS, nowUS: nowUS)
+                          captureTimestampUS: nowUS, nowUS: nowUS, retainedFrameDrain: true)
         reportTelemetry(engine, nowUS: nowUS)
     }
 

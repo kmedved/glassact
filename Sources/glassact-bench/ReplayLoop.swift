@@ -514,7 +514,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             drainTicks += 1
             let e0 = DispatchTime.now().uptimeNanoseconds
             lastFrame.withUnsafeBytes { raw in
-                host.encodeTick(frame: raw, bytesPerRow: width * 4, dirtyRects: nil, captureTimestampUS: now, nowUS: now)
+                host.encodeTick(frame: raw, bytesPerRow: width * 4, dirtyRects: nil, captureTimestampUS: now, nowUS: now,
+                                retainedFrameDrain: true)
             }
             timings.hostEncode &+= DispatchTime.now().uptimeNanoseconds &- e0
         }

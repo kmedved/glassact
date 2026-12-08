@@ -688,6 +688,11 @@ side.
   capture forms there, not on a third. Its streak counts captures (a
   capture's own rects, or motion a full scan found), so the 100 ms drain of
   a retained frame between two heavy captures neither counts nor breaks it.
+  The app marks that drain (`encodeTick`'s `retainedFrameDrain`): whatever it
+  finds (a saturated capture hashed only a sample, so its rescan can find the
+  rest changed) is never a capture, and with two ticks or the hold in force
+  casts no formation vote (`videoDrainVotesIgnored`); its tiles go out as
+  records.
   `videoFormsDeferred` counts the first captures.
 - Region edges are trimmed to even dimensions, because HEVC 4:2:0 needs them.
 

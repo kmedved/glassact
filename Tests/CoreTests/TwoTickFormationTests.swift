@@ -199,6 +199,39 @@ import GlassActCodec
         }
     }
 
+    /// Astra: one page change is one capture. Under two open batches a saturated capture hashes only a
+    /// 256-tile sample; once an ACK frees a slot, the drain of the retained frame (a full scan of the
+    /// same frame) finds the unsampled rest changed. Marked as a drain it is no capture and no motion
+    /// vote: the hold stands and nothing forms on the still screen. Unmarked (a plain full scan, as
+    /// before), it would count as the second heavy capture and form.
+    @Test(arguments: [true, false])
+    func aRetainedFrameDrainIsNoSecondCapture(_ marked: Bool) {
+        let rig = Rig(side: 1472, seed: 10_210)
+        rig.host.assumeFastLinkForTests()
+        rig.ackAll()
+        rig.openTwoBatches()
+        rig.host.thinReformHoldUntilUS = rig.now + 10_000_000 // (a costly dissolve's hold, its repaint owed)
+        rig.host.thinBackgroundCount = 1
+        let formed = rig.host.stats.videoRegionsFormed
+        rig.frame.fillRandom(&rig.rng)
+        rig.encode([DirtyRect(x: 0, y: 0, width: 1472, height: 1472)], stepUS: 25_000)
+        #expect(rig.host.stats.videoRegionsFormed == formed && rig.host.stats.thinLinkReformsHeld == 1,
+                "setup: the saturated capture's sample, held")
+        let captures = rig.host.freshCaptureCounter
+        rig.ackAll() // a slot frees
+        rig.frame.encode(host: rig.host, dirtyRects: nil, nowUS: rig.now, retainedFrameDrain: marked)
+        rig.now += 100_000
+        if marked {
+            #expect(rig.host.freshCaptureCounter == captures, "a drain is no capture")
+            #expect(rig.host.stats.videoDrainVotesIgnored == 1)
+            #expect(rig.host.stats.thinLinkHoldsBroken == 0 && rig.host.stats.videoRegionsFormed == formed,
+                    "the still screen stays off video")
+        } else {
+            #expect(rig.host.stats.thinLinkHoldsBroken == 1 && rig.host.stats.videoRegionsFormed == formed + 1,
+                    "unmarked, the rescan was a second heavy capture (the bug)")
+        }
+    }
+
     /// Large fresh churn (over `webpTileLimit` fresh tiles) still forms on its own tick:
     /// 1472 × 1024 is 23 × 16 = 368 tiles.
     @Test func largeFreshChurnStillFormsAtOnce() {
