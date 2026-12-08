@@ -276,6 +276,12 @@ final class VideoGPUSources {
         sampleable = 0
     }
 
+    /// The entries' textures go while `cache` is still alive: stored properties are destroyed in
+    /// declaration order after `deinit`, `cache` before `entries` (Wave 10C-2 review, Carbon).
+    deinit {
+        releaseAll()
+    }
+
     /// Entry `e`'s frame as BGRA at its region's size, on the CPU (vImage: the '420v' converted at
     /// its coded size, chroma repeated over its 2×2 as `NativeYUVConverter`'s, then scaled to the
     /// region), for each tile `wants` names copied into `overlay` (canvas-sized, the grid's
