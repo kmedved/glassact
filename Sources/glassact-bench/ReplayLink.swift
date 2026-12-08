@@ -87,8 +87,26 @@ extension InProcLink: ReplayLink {
 /// - The path after the bottleneck is FIFO: `--latency`'s spread delays a datagram but keeps
 ///   its order (`InProcLink` draws each datagram's latency on its own, which at 15 Mbit/s
 ///   reorders them by several packets and would set off QUIC's 3-packet loss threshold);
-///   `--reorder` still reorders, and `--drop` and `--dup` apply to datagrams as in `InProcLink`.
-///   Streams cross at the mean latency.
+///   `--reorder` still reorders, and `--drop` and `--dup` apply to datagrams as in `InProcLink`:
+///   Host → Viewer datagrams that got through the bottleneck, never a stream packet, an ACK or
+///   the Viewer's control. Streams cross at the mean latency.
+/// - `--loss` / `--burst-loss` (`PathLoss`, ReplayPathLoss.swift): a lossy path. Host → Viewer,
+///   every packet that got through the bottleneck, stream (control, video) and datagram alike,
+///   is lost at the rate given (independent draws, and/or a Gilbert chain's bursts), and the
+///   stack finds and sends again a lost stream packet as it finds the bottleneck's drops (3
+///   packets later, 9/8 RTT, or a PTO); the window doesn't shrink for it (`DeliveryRate`'s loss
+///   response is nothing). Viewer → Host (`--loss-dir`, both by default), the same draws on its
+///   own streams: a lost ACK is covered by the next one that gets through (QUIC's ACK ranges:
+///   it acknowledges everything that had arrived) or, if none comes, by the probes' ACK at the
+///   next PTO; a lost packet of the Viewer's control is sent again when the Viewer's stack finds
+///   it lost — an RTT after a later one of its packets got through (no sooner than 9/8 RTT
+///   after it), else a PTO on (doubling while it keeps being lost) — and the control after it
+///   waits for it (the stream is ordered).
+/// - `--uplink-mbit` / `--uplink-kbit` (`Uplink`): the Viewer → Host direction gets its own
+///   drop-tail bottleneck (`--uplink-buffer-ms`), which ACKs (`Uplink.ackBytesPerPacket`) and
+///   the Viewer's control share, a dropped one handled as a lost one; `--uplink-latency` its
+///   own one-way latency, drawn per packet and kept in order. Without these flags the Viewer's
+///   side crosses as before: no bottleneck, `--latency`'s midpoint.
 /// - `--stall-ms lo-hi` (with `--stall-every-ms lo-hi`): Wi-Fi stalls, both ways at once. What
 ///   would reach either side during one waits for its end and arrives then, in order; nothing is
 ///   lost (a 6 GHz LAN, 2026-12-05: the Host heard nothing from the Viewer for 0.4–1.6 s at a
@@ -103,8 +121,9 @@ extension InProcLink: ReplayLink {
 ///   detection (3 packets later, or 9/8 RTT) and a PTO find.
 ///
 /// Not modeled: QUIC's per-packet overhead, ACK frequency (every packet is acknowledged at
-/// once), the PTO's probe packets themselves, the Viewer's uplink, flow control. Virtual time,
-/// single-threaded, deterministic.
+/// once), the PTO's probe packets themselves, the Host's ACKs of the Viewer's packets, flow
+/// control, rust/quic's aggregation allowance (`DeliveryRate` as ported is the pre-allowance
+/// one). Virtual time, single-threaded, deterministic.
 final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     final class Side: GlassActTransport, @unchecked Sendable {
         weak var link: QUICSenderLink?
@@ -404,7 +423,7 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
         var dropped = false
     }
 
-    private enum EventKind { case arrive, arriveCopy, ack, toHost, pacer, timer }
+    private enum EventKind { case arrive, arriveCopy, ack, toHost, pacer, timer, upResend }
     private struct Event {
         var t: UInt64
         var seq: UInt64
@@ -426,6 +445,10 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     private var stalls: Stalls?
     /// `--link-steps`: the bottleneck's rate over time (nil: `rate` throughout).
     let steps: LinkSteps?
+    /// `--loss` / `--burst-loss` / `--loss-dir` (nil: the path loses nothing of its own).
+    let pathLoss: PathLoss?
+    /// `--uplink-*` (nil: the Viewer → Host direction as before).
+    let uplink: Uplink?
     static let mds = 1452
     static let streamPayload = 1200
     static let maxAckDelayUS: UInt64 = 25_000
@@ -495,6 +518,33 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     private var viewerAwakeUntilUS: UInt64 = 0, viewerWakeUS: UInt64 = 0
     private var hostAwakeUntilUS: UInt64 = 0, hostWakeUS: UInt64 = 0
 
+    // The lossy path and the Viewer → Host direction (`pathLoss`, `uplink`; ReplayPathLoss.swift).
+    /// Each direction's loss draws (nil: that way loses nothing of its own).
+    private var downLoss: LossDraws?, upLoss: LossDraws?
+    /// The Viewer → Host direction goes through `uplinkSend` (else as before: no bottleneck, the
+    /// mean latency, nothing lost).
+    private let uplinkModeled: Bool
+    private var upLatencyRNG: BenchRNG
+    private var upFreeUS: UInt64 = 0
+    /// The Viewer → Host path is FIFO: when its last packet reached the Host's side.
+    private var lastUplinkPathUS: UInt64 = 0
+    /// Packets that reached the Viewer whose ACK the path lost, oldest first: the next ACK that
+    /// gets through carries them (`ackCarry`, by the packet it acknowledges), or a PTO's probes.
+    private var ackLost: [Int] = []
+    private var ackCarry: [Int: [Int]] = [:]
+    /// The Viewer's control messages on the modeled uplink: each one's bytes, packets still to
+    /// get through, when its last packet reached the Host's side, and when it was sent; the next
+    /// to hand the Host (in order).
+    private var upMessages: [Data] = []
+    private var upPacketsLeft: [Int] = [], upArriveUS: [UInt64] = [], upSentUS: [UInt64] = []
+    private var upResentMessage: [Bool] = []
+    private var upNextDeliver = 0
+    /// Control packets the path lost: message, bytes, the attempt that sends it again, when it
+    /// was lost, whether it has been sent again; and those the Viewer's stack hasn't yet seen a
+    /// later packet acknowledged after (oldest first).
+    private var upResends: [(message: Int, bytes: Int, attempt: Int, lostUS: UInt64, done: Bool)] = []
+    private var upAwaitingLater: [Int] = []
+
     // MARK: Statistics
 
     private(set) var droppedDatagrams = 0
@@ -505,7 +555,7 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     private var datagramPacketsSent = 0
     private var streamPacketsSent = 0, streamBytesSent = 0
     private var bottleneckDroppedStreamPackets = 0
-    private var streamPacketsLost = 0, streamRetransmitted = 0, spuriousLosses = 0, ptos = 0
+    private(set) var streamPacketsLost = 0, streamRetransmitted = 0, spuriousLosses = 0, ptos = 0
     private var pacingDroppedDatagrams = 0
     /// What rust/quic would have declared lost (`gq_path_stats`' `lost_packets`).
     private(set) var stackLostPackets = 0
@@ -514,13 +564,31 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     private var oneWayMS: [Int] = []
     private var videoDelayMS: [Int] = []
     private var pendingDatagramArrivals = 0
+    // The lossy path and the uplink (summary only with them).
+    private(set) var pathLostStreamPackets = 0, pathLostDatagrams = 0
+    private(set) var acksSent = 0, acksLost = 0, acksCarried = 0, acksCarriedByPTO = 0
+    private(set) var upControlPackets = 0, upControlLost = 0, upControlResent = 0
+    private(set) var upBottleneckDroppedAcks = 0, upBottleneckDroppedControl = 0
+    private var upQueueUS: [UInt64] = []
+    /// Control messages a resend held up (sent → handed the Host, ms).
+    private var upHeldMessageMS: [Int] = []
 
     init(faults: FaultConfig, bytesPerSecond: Int, bufferBytes: Int, fixedCwnd: Int?,
          hostPowerSave: (minUS: UInt64, maxUS: UInt64)?, stackPaces: Bool = false, stackMaxBurst: Int = 0,
-         stackThinLinkBurst: Bool = false, stalls: Stalls? = nil, steps: LinkSteps? = nil) {
+         stackThinLinkBurst: Bool = false, stalls: Stalls? = nil, steps: LinkSteps? = nil,
+         pathLoss: PathLoss? = nil, uplink: Uplink? = nil) {
         self.faults = faults
         self.stalls = stalls
         self.steps = steps
+        self.pathLoss = pathLoss
+        self.uplink = uplink
+        // (their own streams: the other draws' sequences don't move)
+        if let pathLoss {
+            if pathLoss.losesDown { downLoss = pathLoss.draws(seed: faults.seed, salt: 0x444F_574E_4C4F_5353) }
+            if pathLoss.losesUp { upLoss = pathLoss.draws(seed: faults.seed, salt: 0x5550_4C49_4E4B_4C53) }
+        }
+        uplinkModeled = uplink != nil || upLoss != nil
+        upLatencyRNG = BenchRNG(seed: faults.seed ^ 0x5550_4C41_5445_4E43)
         rate = bytesPerSecond
         self.bufferBytes = bufferBytes
         self.fixedCwnd = fixedCwnd
@@ -589,6 +657,10 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
 
     fileprivate func send(_ kind: Kind, fromHost: Bool, _ data: Data) {
         guard fromHost else {
+            if uplinkModeled {
+                uplinkSendMessage(kind, data)
+                return
+            }
             // The Viewer's control (and anything else it sends) crosses back unthrottled.
             var t = stalled(hostArrival(nowUS &+ meanLatencyUS))
             t = max(t, lastControlToHostUS)
@@ -752,6 +824,17 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
         }
         bottleneckFreeUS = steps.map { $0.finishUS(startUS: max(nowUS, bottleneckFreeUS), bytes: size) }
             ?? max(nowUS, bottleneckFreeUS) &+ UInt64(size) * 1_000_000 / UInt64(rate)
+        // `--loss` / `--burst-loss`: the path past the bottleneck loses it (it took its time there).
+        if downLoss?.lose() == true {
+            if kind == .datagram {
+                pathLostDatagrams += 1
+                datagramPayloads[item] = nil
+            } else {
+                pathLostStreamPackets += 1
+            }
+            packets[pn].dropped = true
+            return
+        }
         if kind != .datagram {
             let t = max(bottleneckFreeUS &+ meanLatencyUS, lastPathArrivalUS)
             lastPathArrivalUS = t
@@ -791,6 +874,106 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     /// `--stall-ms`: what is due at either side during a stall arrives at its end.
     private func stalled(_ t: UInt64) -> UInt64 {
         stalls == nil ? t : stalls!.release(t)
+    }
+
+    // MARK: Viewer → Host (`--uplink-*`, `--loss` that way)
+
+    /// A Viewer → Host packet of `bytes` sent now: when it reaches the Host's side (before its
+    /// radio and any stall), or nil when the uplink's bottleneck drops it or the path loses it.
+    private func uplinkSend(bytes: Int, isAck: Bool) -> UInt64? {
+        var leaveUS = nowUS
+        if let up = uplink, let upRate = up.bytesPerSecond {
+            let backlogUS = upFreeUS > nowUS ? upFreeUS - nowUS : 0
+            upQueueUS.append(backlogUS)
+            guard Int(backlogUS * UInt64(upRate) / 1_000_000) + bytes <= up.bufferBytes else {
+                if isAck { upBottleneckDroppedAcks += 1 } else { upBottleneckDroppedControl += 1 }
+                return nil
+            }
+            upFreeUS = max(nowUS, upFreeUS) &+ UInt64(bytes) * 1_000_000 / UInt64(upRate)
+            leaveUS = upFreeUS
+        }
+        if upLoss?.lose() == true {
+            if isAck { acksLost += 1 } else { upControlLost += 1 }
+            return nil
+        }
+        var latency = meanLatencyUS
+        if let span = uplink?.latencyUS { latency = uniform(&upLatencyRNG, span.lo, span.hi) }
+        let t = max(leaveUS &+ latency, lastUplinkPathUS)
+        lastUplinkPathUS = t
+        return t
+    }
+
+    /// The Viewer's send on the modeled uplink. Control goes in packets of `streamPayload`
+    /// bytes, a lost one sent again (`uplinkControlPacket`), and reaches the Host in order once
+    /// all of it has arrived. Anything else (the Viewer sends none) is one packet, gone if lost.
+    private func uplinkSendMessage(_ kind: Kind, _ data: Data) {
+        guard kind == .control else {
+            guard let path = uplinkSend(bytes: data.count, isAck: false) else { return }
+            var t = stalled(hostArrival(path))
+            t = max(t, lastControlToHostUS)
+            lastControlToHostUS = t
+            schedule(Event(t: t, seq: 0, kind: .toHost, pn: -1, data: data, channel: kind))
+            return
+        }
+        let id = upMessages.count
+        let n = max(1, (data.count + Self.streamPayload - 1) / Self.streamPayload)
+        upMessages.append(data)
+        upPacketsLeft.append(n)
+        upArriveUS.append(0)
+        upSentUS.append(nowUS)
+        upResentMessage.append(false)
+        var left = data.count
+        for _ in 0..<n {
+            let size = min(left, Self.streamPayload)
+            left -= size
+            uplinkControlPacket(message: id, bytes: size, attempt: 0)
+        }
+    }
+
+    /// One packet of the Viewer's control message `message` (sent again: `attempt` > 0).
+    private func uplinkControlPacket(message: Int, bytes: Int, attempt: Int) {
+        upControlPackets += 1
+        if attempt > 0 {
+            upControlResent += 1
+            upResentMessage[message] = true
+        }
+        guard let path = uplinkSend(bytes: bytes, isAck: false) else {
+            // The Viewer's stack sends it again once it finds it lost: a PTO on (doubling while it
+            // keeps being lost) unless a later packet gets through first (below). The Host's view
+            // of the RTT stands for the Viewer's: the same path.
+            upResends.append((message, bytes, attempt + 1, nowUS, false))
+            upAwaitingLater.append(upResends.count - 1)
+            let delay = ptoBaseUS << UInt64(min(attempt, 6))
+            schedule(Event(t: nowUS &+ delay, seq: 0, kind: .upResend, pn: upResends.count - 1, data: nil, channel: .control))
+            return
+        }
+        // A packet after lost ones got through: the Host acknowledges it at once (control), and
+        // its ACK shows the Viewer the gap (its ACK-only packets in between make it 3 packets),
+        // an RTT on, and no sooner than 9/8 RTT after the lost one (RFC 9002's time threshold).
+        if !upAwaitingLater.isEmpty {
+            let srtt = hasRTT ? smoothedRTT : 333_000
+            for r in upAwaitingLater where !upResends[r].done {
+                let found = max(nowUS &+ srtt, upResends[r].lostUS &+ 9 * srtt / 8)
+                schedule(Event(t: found, seq: 0, kind: .upResend, pn: r, data: nil, channel: .control))
+            }
+            upAwaitingLater.removeAll()
+        }
+        upArriveUS[message] = max(upArriveUS[message], path)
+        upPacketsLeft[message] -= 1
+        guard upPacketsLeft[message] == 0 else { return }
+        // In order: a message waits for every one before it (head-of-line).
+        var held = false
+        while upNextDeliver < upMessages.count && upPacketsLeft[upNextDeliver] == 0 {
+            let i = upNextDeliver
+            upNextDeliver += 1
+            var t = stalled(hostArrival(upArriveUS[i]))
+            t = max(t, lastControlToHostUS)
+            lastControlToHostUS = t
+            held = held || upResentMessage[i]
+            if held { upHeldMessageMS.append(Int((t &- upSentUS[i]) / 1000)) }
+            schedule(Event(t: t, seq: 0, kind: .toHost, pn: -1, data: upMessages[i], channel: .control))
+            upMessages[i] = Data()
+        }
     }
 
     // MARK: Power save
@@ -836,7 +1019,24 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     private func handle(_ e: Event) {
         switch e.kind {
         case .arrive, .arriveCopy: arrive(e)
-        case .ack: acked(e.pn)
+        case .ack:
+            // An ACK that got through after lost ones acknowledges what they did too (its
+            // ranges), before its own packet; the RTT is sampled on its own packet.
+            if !ackCarry.isEmpty, let carried = ackCarry.removeValue(forKey: e.pn) {
+                var newly = false
+                for pn in carried { newly = acked(pn, sampleRTT: false, finish: false) || newly }
+                newly = acked(e.pn, finish: false) || newly
+                if newly { finishAck() }
+            } else {
+                acked(e.pn)
+            }
+        case .upResend:
+            // (the earlier of its PTO and a later packet's ACK; the other finds it sent)
+            guard !upResends[e.pn].done else { break }
+            upResends[e.pn].done = true
+            upAwaitingLater.removeAll { $0 == e.pn }
+            let r = upResends[e.pn]
+            uplinkControlPacket(message: r.message, bytes: r.bytes, attempt: r.attempt)
         case .toHost:
             switch e.channel {
             case .control: host.onControl(e.data!)
@@ -874,7 +1074,21 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
                 deliverInOrder(p.kind)
             }
         }
-        var t = stalled(hostArrival(nowUS &+ meanLatencyUS))
+        var up = nowUS &+ meanLatencyUS
+        if uplinkModeled {
+            acksSent += 1
+            guard let t = uplinkSend(bytes: Uplink.ackBytesPerPacket, isAck: true) else {
+                ackLost.append(e.pn) // (the next ACK through acknowledges it too)
+                return
+            }
+            up = t
+            if !ackLost.isEmpty {
+                acksCarried += ackLost.count
+                ackCarry[e.pn] = ackLost
+                ackLost.removeAll()
+            }
+        }
+        var t = stalled(hostArrival(up))
         t = max(t, lastAckToHostUS)
         lastAckToHostUS = t
         schedule(Event(t: t, seq: 0, kind: .ack, pn: e.pn, data: nil, channel: p.kind))
@@ -925,14 +1139,18 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
         }
     }
 
-    private func acked(_ pn: Int) {
+    /// `sampleRTT` false: acknowledged by a later packet's ACK (its RTT would include the lost
+    /// ACK's wait); `finish` false: more of the same ACK follows (loss detection and sending wait
+    /// for its end, `finishAck`). True if it newly acknowledged the packet.
+    @discardableResult
+    private func acked(_ pn: Int, sampleRTT: Bool = true, finish: Bool = true) -> Bool {
         let p = packets[pn]
         if p.kind == .control || (p.kind == .video && p.epoch == videoEpoch) {
             (p.kind == .control ? control : video).chunkAcked[p.item] = true
         }
         guard p.state == 0 else {
             if p.state == 2 { spuriousLosses += 1 }
-            return
+            return false
         }
         packets[pn].state = 1
         inFlight -= p.size
@@ -942,7 +1160,7 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
         if fixedCwnd == nil { maxCwnd = max(maxCwnd, cc.cwnd) }
         if largestAcked.map({ pn > $0 }) ?? true {
             largestAcked = pn
-            updateRTT(nowUS &- p.sentUS)
+            if sampleRTT { updateRTT(nowUS &- p.sentUS) }
         }
         firstSentUS = p.sentUS
         let sendElapsed = p.sentUS &- p.firstSentUS
@@ -952,6 +1170,12 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
             cc.onRateSample(bps: Int(UInt64(delivered - p.delivered) * 1_000_000 / interval), minRTTUS: minRTT,
                             appLimited: !p.cwndLimited, delivered: delivered, priorDelivered: p.delivered)
         }
+        if finish { finishAck() }
+        return true
+    }
+
+    /// The end of an ACK that newly acknowledged something.
+    private func finishAck() {
         ptoCount = 0
         detectLost()
         pump()
@@ -1007,8 +1231,13 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
         }
     }
 
+    /// The PTO before backoff: srtt + max(4 rttvar, 1 ms) + max_ack_delay (333 ms before an RTT).
+    private var ptoBaseUS: UInt64 {
+        (hasRTT ? smoothedRTT + max(4 * rttVar, 1000) : 333_000) + Self.maxAckDelayUS
+    }
+
     private var ptoUS: UInt64 {
-        let base = (hasRTT ? smoothedRTT + max(4 * rttVar, 1000) : 333_000) + Self.maxAckDelayUS
+        let base = ptoBaseUS
         return min(base << UInt64(min(ptoCount, 16)), max(base, 500_000))
     }
 
@@ -1035,6 +1264,15 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
             // 1 s stall freed the window every PTO and the model sent ~2 windows into each stall
             // (the pre-Wave 3 model; its spurious losses).
             ptos += 1
+            // The probes' ACK also acknowledges what arrived but whose ACKs the path lost
+            // (`--loss` Viewer → Host, when no later ACK got through): at once too.
+            var carried = false
+            if !ackLost.isEmpty {
+                acksCarriedByPTO += ackLost.count
+                for pn in ackLost { carried = acked(pn, sampleRTT: false, finish: false) || carried }
+                ackLost.removeAll()
+                if carried { detectLost() }
+            }
             let cutoff = nowUS &- ptoUS
             var i = firstOutstanding
             while i < packets.count && packets[i].sentUS <= cutoff {
@@ -1044,7 +1282,7 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
                 }
                 i += 1
             }
-            ptoCount += 1
+            ptoCount = carried ? 0 : ptoCount + 1
             lastAckElicitingUS = nowUS // (the probes went now: the next PTO counts from them)
         }
         pump()
@@ -1115,5 +1353,42 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
             + (stalls.map { "\n  path " + $0.summary } ?? "")
             + (steps.map { "\n  " + $0.summary } ?? "")
             + (thinBurstLog.map { "\n" + $0.summary(nowUS: nowUS) } ?? "")
+            + pathSummary
+    }
+
+    /// `--loss` / `--burst-loss` and `--uplink-*`: what the path lost and the Viewer → Host
+    /// direction ("" without them).
+    private var pathSummary: String {
+        func pct(_ xs: [Int], _ p: Double) -> String {
+            guard !xs.isEmpty else { return "-" }
+            let s = xs.sorted()
+            return "\(s[min(s.count - 1, Int(Double(s.count) * p))])"
+        }
+        var s = ""
+        if let pathLoss {
+            s += "\n  path loss (" + pathLoss.summary + "):"
+            if let d = downLoss {
+                s += " host → viewer " + d.summary(of: "packets past the bottleneck")
+                    + ": \(pathLostStreamPackets) stream, \(pathLostDatagrams) datagram"
+            }
+            if let u = upLoss {
+                s += (downLoss == nil ? " " : "  ") + "viewer → host " + u.summary(of: "packets")
+                    + ": ACKs \(acksLost) of \(acksSent), control packets \(upControlLost) of \(upControlPackets)"
+            }
+        }
+        guard uplinkModeled else { return s }
+        s += "\n  viewer → host: "
+        if let up = uplink, let upRate = up.bytesPerSecond {
+            let q = upQueueUS.map { Int($0 / 1000) }
+            s += String(format: "%.2f Mbit/s, buffer ", Double(upRate) * 8 / 1e6) + formatBytes(up.bufferBytes)
+                + ", queue (ms) p95 \(pct(q, 0.95)) max \(pct(q, 1)), dropped \(upBottleneckDroppedAcks) ACKs \(upBottleneckDroppedControl) control packets"
+        } else {
+            s += "no bottleneck"
+        }
+        s += uplink?.latencyUS.map { ", one-way \($0.lo / 1000)-\($0.hi / 1000) ms" } ?? ", one-way \(meanLatencyUS / 1000) ms (--latency's midpoint)"
+        s += "  ACKs lost and acknowledged by a later ACK \(acksCarried), by a PTO's probes \(acksCarriedByPTO)"
+            + "  control packets sent again \(upControlResent), messages held up \(upHeldMessageMS.count)"
+            + (upHeldMessageMS.isEmpty ? "" : " (sent → handed the host, ms: p50 \(pct(upHeldMessageMS, 0.5)) max \(pct(upHeldMessageMS, 1)))")
+        return s
     }
 }

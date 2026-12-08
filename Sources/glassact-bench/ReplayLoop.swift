@@ -46,6 +46,21 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         // with --stall-ms)
         let steps = try opts.string("link-steps").map { try LinkSteps($0, baseBytesPerSecond: rate) }
         let blackouts = steps.flatMap { $0.blackoutsUS.isEmpty ? nil : QUICSenderLink.Stalls(windowsUS: $0.blackoutsUS) }
+        // --loss / --burst-loss / --loss-dir and --uplink-*: the lossy path and the Viewer → Host
+        // direction (ReplayPathLoss.swift); nil without them, the model as before.
+        let pathLoss = try PathLoss.make(loss: opts.string("loss"), burst: opts.string("burst-loss"),
+                                         direction: opts.string("loss-dir"))
+        var uplink: Uplink?
+        if opts.has("uplink-mbit") || opts.has("uplink-kbit") || opts.has("uplink-latency") {
+            var up = Uplink()
+            if opts.has("uplink-mbit") || opts.has("uplink-kbit") {
+                let upRate = opts.has("uplink-kbit") ? opts.int("uplink-kbit", 1000) * 1000 / 8 : opts.int("uplink-mbit", 1) * 1_000_000 / 8
+                up.bytesPerSecond = upRate
+                up.bufferBytes = upRate * opts.int("uplink-buffer-ms", bufferMS) / 1000
+            }
+            up.latencyUS = opts.span("uplink-latency").map { Uplink.Span(lo: UInt64($0.lo) * 1000, hi: UInt64($0.hi) * 1000) }
+            uplink = up
+        }
         link = QUICSenderLink(faults: faults, bytesPerSecond: rate, bufferBytes: rate * bufferMS / 1000,
                               fixedCwnd: opts.has("quic-cwnd-kb") ? opts.int("quic-cwnd-kb", 128) * 1024 : nil,
                               hostPowerSave: hostWake.map { (UInt64($0.lo) * 1000, UInt64($0.hi) * 1000) },
@@ -58,7 +73,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                                       lengthUS: (UInt64(stall.lo) * 1000, UInt64(stall.hi) * 1000),
                                       gapUS: (UInt64(every.lo) * 1000, UInt64(every.hi) * 1000), seed: faults.seed)
                               } ?? blackouts,
-                              steps: steps)
+                              steps: steps, pathLoss: pathLoss, uplink: uplink)
     } else {
         let inProc = InProcLink(faults: faults)
         if hasLink {
@@ -434,7 +449,14 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
 
     host.start(nowUS: 0)
     drive(untilUS: 300_000)
+    // A long or lossy path (a 150 ms relay with power save, --uplink-latency, a HELLO --loss lost
+    // and sent again a PTO on) may need longer: up to 5 s, 50 ms at a time. (A run done by 300 ms
+    // runs as it always did.)
+    while !(host.state == .running && viewer.state == .running) && link.nowUS < 5_000_000 {
+        drive(untilUS: link.nowUS + 50_000)
+    }
     guard host.state == .running && viewer.state == .running else { throw BenchError("handshake failed") }
+    if link.nowUS > 300_000 { print("  handshake: \(link.nowUS / 1000) ms (past the usual 300)") }
     if opts.has("prefer-smoothness") {
         // The Viewer's Prefer Smooth Motion: QUALITY preference 2, over the
         // link, before the first region forms.

@@ -11,7 +11,12 @@ private let loopOnlyFlags = ["drop", "dup", "reorder", "latency", "seed", "video
                              "no-check-pictures", "fault-reset-untold", "decoder", "chroma", "score-rgb-every",
                              "power-save", "power-save-idle-ms", "pause-at", "pause-s", "repeat",
                              "quic-sender", "quic-cwnd-kb", "power-save-host", "quic-pacer", "quic-pace-burst-kb", "quic-pace-burst-adaptive", "link-kbit", "no-app-drain",
-                             "stall-ms", "stall-every-ms", "link-steps", "inputs"]
+                             "stall-ms", "stall-every-ms", "link-steps", "inputs",
+                             "loss", "burst-loss", "loss-dir", "uplink-mbit", "uplink-kbit", "uplink-buffer-ms", "uplink-latency"]
+
+/// The flags that need `--quic-sender` (its model alone has them).
+private let quicSenderOnlyFlags = ["quic-cwnd-kb", "power-save-host", "quic-pacer", "stall-ms", "link-steps",
+                                   "loss", "burst-loss", "uplink-mbit", "uplink-kbit", "uplink-latency"]
 
 let replayCommand = Command(
     name: "replay",
@@ -19,9 +24,9 @@ let replayCommand = Command(
     flags: [
         .trace,
         .choice("mode", ["encode", "loop"], "encode-only or full loop (default encode)"),
-        .int("drop", "<pct>", 0...100, "loop: datagram drop % (default 0)"),
-        .int("dup", "<pct>", 0...100, "loop: datagram duplicate % (default 0)"),
-        .int("reorder", "<pct>", 0...100, "loop: datagram reorder % (default 0)"),
+        .int("drop", "<pct>", 0...100, "loop: datagram drop % — Host → Viewer tile datagrams only (with a bottleneck, those that got through it), never a stream packet (control, video), an ACK or the Viewer's control; on --quic-sender the stack declares them lost and doesn't send them again (RFC 9221). A lossy path: --loss (default 0)"),
+        .int("dup", "<pct>", 0...100, "loop: datagram duplicate % — Host → Viewer datagrams as --drop's, delivered twice (default 0)"),
+        .int("reorder", "<pct>", 0...100, "loop: datagram reorder % — Host → Viewer datagrams as --drop's, each delayed 0-30 ms more (default 0)"),
         .span("latency", "<lo-hi>", "loop: one-way latency range in ms, e.g. 20-80 (default 0-0)"),
         .int("seed", "<n>", 0...Int.max, "loop: fault RNG seed (default 1)"),
         .int("link-mbit", "<n>", 1...10_000, "loop: a thin link — everything the host sends shares one n Mbit/s bottleneck (default none)"),
@@ -40,6 +45,13 @@ let replayCommand = Command(
         .span("stall-ms", "<lo-hi>", "loop, --quic-sender: Wi-Fi stalls of lo-hi ms, both ways at once — what would reach either side meanwhile waits for the stall's end and arrives then, in order, nothing lost (a 6 GHz LAN's 0.4–1.6 s silences)"),
         .span("stall-every-ms", "<lo-hi>", "loop, --stall-ms: lo-hi ms from one stall's end to the next one's start, the first that far into the session (default 1500-6000)"),
         .string("link-steps", "<Mbit@s,…>", "loop, --quic-sender: the bottleneck's rate steps over virtual time, e.g. 5@0,3@8,1.5@16,5@24 (Mbit/s from that second on, the last holding; --link-mbit's before the first; its buffer stays --link-buffer-ms at --link-mbit, in bytes). 0 is a blackout until the next non-zero entry (zeros in a row are one), as a --stall-ms stall: nothing gets through either way, nothing is lost; the seconds must rise"),
+        .string("loss", "<pct>", "loop, --quic-sender: a lossy path, pct % (e.g. 1 or 0.5, at most 50) of packets lost at random past the bottleneck — Host → Viewer every packet that got through it, stream (control, video) and datagram alike, the stack finding and sending again a lost stream packet as rust/quic does (3 packets later, 9/8 RTT, or a PTO; the window doesn't shrink); Viewer → Host (--loss-dir) its ACKs (the next ACK through covers a lost one, or a PTO's probes) and control (a lost packet sent again an RTT after a later one got through, else a PTO on; what follows waits for it). Its own seeded draws each way: --drop's, --dup's and --reorder's don't move"),
+        .string("burst-loss", "<pct>[@<len>]", "loop, --quic-sender: burst loss on the same packets as --loss (with both, a packet either loses is lost): a Gilbert chain (Gilbert–Elliott, nothing lost in Good, everything in Bad, a step a packet) losing pct % in the long run, in bursts of mean len packets (geometric; default 4), e.g. 3@4; its own seeded chain each way"),
+        .choice("loss-dir", ["both", "down", "up"], "loop, --loss/--burst-loss: which way the path loses — both (default), down (Host → Viewer only) or up (Viewer → Host only)"),
+        .int("uplink-mbit", "<n>", 1...10_000, "loop, --quic-sender: the Viewer → Host direction's own bottleneck, n Mbit/s (an LTE uplink; default none, that way unthrottled): ACKs (\(Uplink.ackBytesPerPacket) B a packet: rust/quic's ~64 B ACK every 2nd) and the Viewer's control share it, drop-tail (a dropped one handled as a lost one, as --loss's)"),
+        .int("uplink-kbit", "<n>", 64...10_000_000, "loop, --quic-sender: --uplink-mbit in kbit/s"),
+        .int("uplink-buffer-ms", "<n>", 1...60_000, "loop, --uplink-mbit/--uplink-kbit: the uplink bottleneck's buffer, as time at its rate (default --link-buffer-ms's)"),
+        .span("uplink-latency", "<lo-hi>", "loop, --quic-sender: Viewer → Host one-way latency in ms, each packet's drawn lo-hi and kept in order (default --latency's midpoint, fixed; --latency stays the Host → Viewer way's)"),
         .int("pause-at", "<s>", 0...86_400, "loop: the Viewer's window hides at this second of the trace (PAUSE_HINT, §4.10), for --pause-s, then shows again"),
         .int("pause-s", "<n>", 1...86_400, "loop, --pause-at: how long the Viewer stays paused, virtual seconds (default 120)"),
         .int("repeat", "<n>", 1...100, "loop: play the trace n times over, end to end, as one longer session (default 1)"),
@@ -94,6 +106,13 @@ let replayCommand = Command(
         glassact-bench replay --trace t.scap --mode loop --video mock --link-mbit 2 --latency 75-100 --drop 1
       standard golden run:
         glassact-bench replay --trace t.scap --mode loop --drop 5 --dup 1 --reorder 10 --latency 20-80 --golden
+      a lossy LTE path (QUIC model): 4 Mbit/s down, 1 Mbit/s up, 1 % random and 3 % burst loss:
+        glassact-bench replay --trace t.scap --mode loop --video mock --quic-sender --link-mbit 4 \\
+          --link-buffer-ms 250 --latency 40-75 --uplink-mbit 1 --uplink-latency 50-90 --loss 1 --burst-loss 3@4
+      what each loss flag drops: --drop (--dup, --reorder) Host → Viewer datagrams only, both
+        links; --loss / --burst-loss (--quic-sender) every packet past the bottleneck, streams
+        too, and (--loss-dir) the Viewer's ACKs and control; a full bottleneck drops what doesn't
+        fit (--link-buffer-ms; --uplink-buffer-ms the other way)
     """,
     validate: { opts in
         guard opts.string("mode") != "loop" else {
@@ -106,8 +125,22 @@ let replayCommand = Command(
             if opts.has("link-mbit") && opts.has("link-kbit") {
                 throw UsageError(message: "--link-mbit or --link-kbit, not both", command: opts.command)
             }
-            if let flag = ["quic-cwnd-kb", "power-save-host", "quic-pacer", "stall-ms", "link-steps"].first(where: { opts.has($0) }), !opts.has("quic-sender") {
+            if let flag = quicSenderOnlyFlags.first(where: { opts.has($0) }), !opts.has("quic-sender") {
                 throw UsageError(message: "--\(flag) only applies with --quic-sender", command: opts.command)
+            }
+            if opts.has("loss-dir") && !opts.has("loss") && !opts.has("burst-loss") {
+                throw UsageError(message: "--loss-dir only applies with --loss or --burst-loss", command: opts.command)
+            }
+            if opts.has("uplink-mbit") && opts.has("uplink-kbit") {
+                throw UsageError(message: "--uplink-mbit or --uplink-kbit, not both", command: opts.command)
+            }
+            if opts.has("uplink-buffer-ms") && !opts.has("uplink-mbit") && !opts.has("uplink-kbit") {
+                throw UsageError(message: "--uplink-buffer-ms only applies with --uplink-mbit or --uplink-kbit", command: opts.command)
+            }
+            do {
+                _ = try PathLoss.make(loss: opts.string("loss"), burst: opts.string("burst-loss"), direction: opts.string("loss-dir"))
+            } catch {
+                throw UsageError(message: String(describing: error), command: opts.command)
             }
             if let flag = ["quic-pace-burst-kb", "quic-pace-burst-adaptive"].first(where: { opts.has($0) }),
                !opts.has("quic-pacer") {

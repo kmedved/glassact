@@ -1,0 +1,215 @@
+import Foundation
+import GlassActTransport
+import Testing
+@testable import glassact_bench
+
+/// `glassact-bench replay --loss / --burst-loss / --loss-dir` (PathLoss, GilbertElliott, LossDraws)
+/// and `--uplink-*` (Uplink) on the QUIC model (QUICSenderLink): the rig's Wave 11.5 rows (lossy
+/// LTE, burst loss).
+@Suite struct ReplayPathLossTests {
+    // MARK: The burst-loss chain
+
+    /// Over many packets the chain loses its rate, in runs of its mean length.
+    @Test(arguments: [(30_000, 4.0, UInt64(7)), (10_000, 1.5, 11), (30_000, 1.0, 3), (50_000, 12.0, 21)])
+    func burstLossHasItsRateAndMeanBurstLength(ppm: Int, length: Double, seed: UInt64) {
+        var chain = GilbertElliott(lossPPM: ppm, meanBurstLength: length, seed: seed)
+        let n = 4_000_000
+        var lost = 0, runs = 0, last = false
+        for _ in 0..<n {
+            let l = chain.lose()
+            if l {
+                lost += 1
+                if !last { runs += 1 }
+            }
+            last = l
+        }
+        let rate = Double(lost) / Double(n), p = Double(ppm) / 1e6
+        #expect(abs(rate - p) < p * 0.04, "rate \(rate) for \(p)")
+        let mean = Double(lost) / Double(runs)
+        #expect(abs(mean - length) < length * 0.04, "mean burst \(mean) for \(length)")
+        if length == 1 { #expect(mean == 1) } // (r = 1: a burst is one packet, never two in a row)
+    }
+
+    /// The same seed loses the same packets; another seed, others.
+    @Test func burstLossIsDeterministic() {
+        func pattern(_ seed: UInt64) -> [Bool] {
+            var chain = GilbertElliott(lossPPM: 30_000, meanBurstLength: 4, seed: seed)
+            return (0..<200_000).map { _ in chain.lose() }
+        }
+        let a = pattern(42)
+        #expect(a == pattern(42))
+        #expect(a != pattern(43))
+        #expect(a.contains(true) && a.contains(false))
+        // pinned: the first losses of seed 42, so a change to the chain shows here
+        #expect(Array(a.indices.filter { a[$0] }.prefix(8)) == Self.firstLossesSeed42)
+    }
+
+    /// `firstLossesSeed42`: the chain at 3 % in bursts of 4, seed 42 (pinned by the test above).
+    static let firstLossesSeed42 = [171, 172, 173, 174, 215, 216, 315, 316]
+
+    @Test func randomLossHasItsRateAndBothDrawsCombine() {
+        var random = LossDraws(randomPPM: 10_000, burstPPM: 0, burstMeanLength: 4, seed: 5)
+        for _ in 0..<2_000_000 { _ = random.lose() }
+        #expect(abs(Double(random.lost) / Double(random.packets) - 0.01) < 0.0005)
+        #expect(Double(random.lost) / Double(random.runs) < 1.02) // (independent: runs of ~1)
+        var both = LossDraws(randomPPM: 10_000, burstPPM: 30_000, burstMeanLength: 4, seed: 5)
+        for _ in 0..<2_000_000 { _ = both.lose() }
+        // 1 − (1 − 1 %)(1 − 3 %) = 3.97 %
+        #expect(abs(Double(both.lost) / Double(both.packets) - 0.0397) < 0.002)
+        #expect(both.summary(of: "packets") == "lost \(both.lost) of 2000000 packets ("
+            + String(format: "%.2f %%; %d runs, mean %.1f)", 100 * Double(both.lost) / 2e6, both.runs, Double(both.lost) / Double(both.runs)))
+    }
+
+    // MARK: The flags
+
+    @Test func lossFlagsParse() throws {
+        #expect(try PathLoss.make(loss: nil, burst: nil, direction: nil) == nil)
+        let one = try #require(try PathLoss.make(loss: "1", burst: nil, direction: nil))
+        #expect(one.randomPPM == 10_000 && one.burstPPM == 0 && one.direction == .both)
+        #expect(one.losesDown && one.losesUp)
+        #expect(one.summary == "--loss 1 % · both ways")
+        #expect(try PathLoss.make(loss: "0.25", burst: nil, direction: "down")?.randomPPM == 2_500)
+        let burst = try #require(try PathLoss.make(loss: nil, burst: "3", direction: "up"))
+        #expect(burst.randomPPM == 0 && burst.burstPPM == 30_000 && burst.burstMeanLength == 4)
+        #expect(!burst.losesDown && burst.losesUp)
+        #expect(burst.summary == "--burst-loss 3 % in bursts of mean 4 · viewer → host only")
+        let both = try #require(try PathLoss.make(loss: "1", burst: "3@2.5", direction: nil))
+        #expect(both.burstMeanLength == 2.5)
+        #expect(both.summary == "--loss 1 % · --burst-loss 3 % in bursts of mean 2.5 · both ways")
+        #expect(try PathLoss.make(loss: nil, burst: "50@1", direction: nil)?.burstPPM == 500_000)
+    }
+
+    @Test(arguments: [("0", nil), ("-1", nil), ("51", nil), ("x", nil), ("", nil), ("nan", nil), ("0.00001", nil),
+                      (nil, "3@0.5"), (nil, "3@"), (nil, "@4"), (nil, "3@4@5"), (nil, "3@x"), (nil, "0@4"), (nil, "60@4")] as [(String?, String?)])
+    func malformedLossIsRefused(loss: String?, burst: String?) {
+        #expect(throws: BenchError.self) { try PathLoss.make(loss: loss, burst: burst, direction: nil) }
+    }
+
+    @Test func theFlagsAreCheckedWithTheCommandLine() throws {
+        let base = ["--trace", "t.scap", "--mode", "loop", "--link-mbit", "4"]
+        _ = try Options(base + ["--quic-sender", "--loss", "1", "--burst-loss", "3@4", "--loss-dir", "down",
+                                "--uplink-mbit", "1", "--uplink-buffer-ms", "200", "--uplink-latency", "50-90"], for: replayCommand)
+        _ = try Options(base + ["--quic-sender", "--uplink-kbit", "512"], for: replayCommand)
+        _ = try Options(base + ["--quic-sender", "--burst-loss", "3"], for: replayCommand)
+        _ = try Options(base + ["--quic-sender", "--uplink-latency", "60-60"], for: replayCommand)
+        // only with --quic-sender
+        for flags in [["--loss", "1"], ["--burst-loss", "3"], ["--uplink-mbit", "1"], ["--uplink-kbit", "500"],
+                      ["--uplink-latency", "50-90"]] {
+            #expect(throws: UsageError.self) { try Options(base + flags, for: replayCommand) }
+        }
+        for flags in [["--loss-dir", "up"], ["--uplink-buffer-ms", "100"], ["--uplink-mbit", "1", "--uplink-kbit", "500"],
+                      ["--loss", "0"], ["--loss", "51"], ["--loss", "x"], ["--burst-loss", "3@0.5"], ["--burst-loss", "3@4@5"],
+                      ["--loss", "1", "--loss-dir", "sideways"]] {
+            #expect(throws: UsageError.self) { try Options(base + ["--quic-sender"] + flags, for: replayCommand) }
+        }
+        // and loop only
+        #expect(throws: UsageError.self) { try Options(["--trace", "t.scap", "--loss", "1"], for: replayCommand) }
+        #expect(throws: UsageError.self) { try Options(["--trace", "t.scap", "--uplink-mbit", "1"], for: replayCommand) }
+    }
+
+    // MARK: The QUIC model on a lossy path
+
+    static func payload(_ count: Int, _ tag: Int) -> Data {
+        Data((0..<count).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ tag &* 7) })
+    }
+
+    /// One session's sends both ways over a lossy path with a thin uplink: what each side got, and
+    /// the link.
+    static func lossyRun(seed: UInt64, loss: PathLoss?, uplink: Uplink?)
+        -> (sentControl: [Data], sentVideo: Data, sentUp: [Data], gotControl: [Data], gotVideo: Data, gotUp: [Data], link: QUICSenderLink) {
+        var faults = FaultConfig()
+        faults.seed = seed
+        faults.latencyMinUS = 20_000
+        faults.latencyMaxUS = 30_000
+        // 4 Mbit/s, a 250 ms buffer
+        let link = QUICSenderLink(faults: faults, bytesPerSecond: 500_000, bufferBytes: 125_000, fixedCwnd: nil,
+                                  hostPowerSave: nil, pathLoss: loss, uplink: uplink)
+        final class Got {
+            var control: [Data] = [], video = Data(), up: [Data] = []
+        }
+        let got = Got()
+        link.setHandlers(hostControl: { got.up.append($0) }, viewerControl: { got.control.append($0) },
+                         viewerDatagram: { _ in }, viewerVideo: { got.video.append($0) })
+        var sentControl: [Data] = [], sentVideo = Data(), sentUp: [Data] = []
+        for i in 0..<200 {
+            link.advance(toUS: UInt64(i) * 30_000)
+            if i % 4 == 0 {
+                let c = payload(300, i)
+                sentControl.append(c)
+                link.hostTransport.sendControl(c)
+            }
+            let v = payload(20_000, i) // (more than the link carries: it queues and drops)
+            sentVideo.append(v)
+            link.hostTransport.sendVideo(v)
+            let u = payload(i == 100 ? 3_000 : 100, i) // (one message of 3 packets)
+            sentUp.append(u)
+            link.viewerTransport.sendControl(u)
+        }
+        link.advance(toUS: 60_000_000)
+        return (sentControl, sentVideo, sentUp, got.control, got.video, got.up, link)
+    }
+
+    /// Stream packets the path lost are found and sent again, lost ACKs are covered by later ones,
+    /// and lost control from the Viewer is sent again: everything arrives, in order, and nothing is
+    /// left in flight.
+    @Test func aLossyPathDeliversEverythingInOrder() throws {
+        let loss = try #require(try PathLoss.make(loss: "2", burst: "3@4", direction: nil))
+        let uplink = Uplink(bytesPerSecond: 125_000, bufferBytes: 125_000 / 20, latencyUS: .init(lo: 30_000, hi: 50_000))
+        let r = Self.lossyRun(seed: 5, loss: loss, uplink: uplink)
+        #expect(r.gotControl == r.sentControl)
+        #expect(r.gotVideo == r.sentVideo)
+        #expect(r.gotUp == r.sentUp)
+        let link = r.link
+        #expect(link.pathLostStreamPackets > 20)
+        #expect(link.streamRetransmitted >= link.pathLostStreamPackets)
+        #expect(link.acksLost > 20 && link.acksCarried + link.acksCarriedByPTO >= link.acksLost)
+        #expect(link.upControlLost > 0)
+        #expect(link.upControlResent == link.upControlLost + link.upBottleneckDroppedControl)
+        #expect(link.stackWindow?.bytesInFlight == 0)
+        let summary = try #require(link.modelSummary)
+        #expect(summary.contains("\n  path loss (--loss 2 % · --burst-loss 3 % in bursts of mean 4 · both ways): host → viewer lost "))
+        #expect(summary.contains("\n  viewer → host: 1.00 Mbit/s, buffer 6.1 KB, queue (ms) p95 "))
+        #expect(!summary.contains("link: ")) // (the rig's summarizer reads the bottleneck's "link:" line)
+        // deterministic: the same seed, the same session
+        #expect(Self.lossyRun(seed: 5, loss: loss, uplink: uplink).link.modelSummary == summary)
+    }
+
+    /// Down only: the Viewer's side crosses as without the flags (no uplink lines, nothing lost
+    /// that way), and the Host's lost stream packets are still sent again.
+    @Test func lossDownOnlyLeavesTheViewersSideAlone() throws {
+        let loss = try #require(try PathLoss.make(loss: "2", burst: nil, direction: "down"))
+        let r = Self.lossyRun(seed: 2, loss: loss, uplink: nil)
+        #expect(r.gotVideo == r.sentVideo && r.gotControl == r.sentControl && r.gotUp == r.sentUp)
+        #expect(r.link.pathLostStreamPackets > 0 && r.link.acksSent == 0 && r.link.upControlPackets == 0)
+        let summary = try #require(r.link.modelSummary)
+        #expect(summary.contains("path loss (--loss 2 % · host → viewer only): host → viewer lost "))
+        #expect(!summary.contains("viewer → host"))
+    }
+
+    /// The last packet's ACK lost with nothing after it: the PTO's probes acknowledge it.
+    @Test func aLostLastACKIsCoveredByThePTO() throws {
+        let loss = try #require(try PathLoss.make(loss: "50", burst: nil, direction: "up"))
+        var covered = 0
+        for seed in UInt64(1)...40 {
+            var faults = FaultConfig()
+            faults.seed = seed
+            faults.latencyMinUS = 20_000
+            faults.latencyMaxUS = 20_000
+            let link = QUICSenderLink(faults: faults, bytesPerSecond: 500_000, bufferBytes: 125_000, fixedCwnd: nil,
+                                      hostPowerSave: nil, pathLoss: loss)
+            final class Got { var control: [Data] = [] }
+            let got = Got()
+            link.setHandlers(hostControl: { _ in }, viewerControl: { got.control.append($0) },
+                             viewerDatagram: { _ in }, viewerVideo: { _ in })
+            link.hostTransport.sendControl(Self.payload(200, 1))
+            link.advance(toUS: 10_000_000)
+            #expect(got.control == [Self.payload(200, 1)])
+            #expect(link.stackWindow?.bytesInFlight == 0)
+            if link.acksLost == 1 {
+                #expect(link.acksCarriedByPTO == 1 && link.ptos >= 1)
+                covered += 1
+            }
+        }
+        #expect(covered > 5)
+    }
+}
