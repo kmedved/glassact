@@ -392,6 +392,27 @@ import GlassActTestSupport
         #expect(hosts.pin(host: "studio.local", port: 4433) == .none)
         #expect(hosts.fingerprint(host: "2001:db8:0:0:0:0:0:89", port: 4433) == a)
         #expect(hosts.all.map(\.key) == ["2001:db8::89:4433", "mac.local:4433"])
+        let dir = url.deletingLastPathComponent()
+        let leftovers = try fm.contentsOfDirectory(atPath: dir.path).filter { $0.hasPrefix(".\(url.lastPathComponent).") }
+        #expect(leftovers.isEmpty, "no temporary file left behind")
+    }
+
+    /// A save replaces the pin file with one made 0600 from the start: an older file of a wider mode
+    /// is replaced, not chmodded after the fact, and nothing temporary stays.
+    @Test func knownHostsSaveAFileOnlyTheOwnerReads() throws {
+        let fm = FileManager.default
+        let url = fm.temporaryDirectory.appendingPathComponent("glassact-known-\(UInt64.random(in: 0...UInt64.max))")
+        defer { try? fm.removeItem(at: url) }
+        let a = String(repeating: "ab", count: 32)
+        try Data("mac.local:4433 \(a)\n".utf8).write(to: url)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+        let hosts = KnownHosts(url: url)
+        try hosts.remember(host: "studio.local", port: 4433, fingerprint: a)
+        #expect(try fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int == 0o600)
+        #expect(KnownHosts(url: url).all.map(\.key) == ["mac.local:4433", "studio.local:4433"])
+        let leftovers = try fm.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)
+            .filter { $0.hasPrefix(".\(url.lastPathComponent).") }
+        #expect(leftovers.isEmpty)
     }
 
     /// Trust on first use: no pin → the dial succeeds and reports the key the

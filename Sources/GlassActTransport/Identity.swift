@@ -601,10 +601,40 @@ public final class KnownHosts: Sendable {
     /// the file in the order they took the lock and none writes back a copy older than another's.
     /// Each mutation writes its new map first and takes it into memory only once the file has it: a
     /// write that fails leaves both as they were (darko-display Wave 10B-2 sign-off).
+    ///
+    /// The new file is a sibling created 0600 (never wider), written whole, then renamed over the
+    /// pin file: the rename is the last step that can fail, so a save that throws leaves the file
+    /// exactly as it was, and no temporary file behind (darko-display Wave 10B-2 sign-off: the file
+    /// was replaced first and its mode set after, so a failed chmod left the new key on disk while
+    /// memory kept the old one).
     private func persist(_ map: [String: String]) throws {
-        let text = map.keys.sorted().map { "\($0) \(map[$0]!)\n" }.joined()
-        try Data(text.utf8).write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let bytes = Array(map.keys.sorted().map { "\($0) \(map[$0]!)\n" }.joined().utf8)
+        let temp = url.deletingLastPathComponent()
+            .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp").path
+        let fd = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw Self.posixError() }
+        var failure: Int32 = 0
+        bytes.withUnsafeBytes { buf in
+            var offset = 0
+            while offset < buf.count {
+                let n = write(fd, buf.baseAddress! + offset, buf.count - offset)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    failure = errno
+                    return
+                }
+                offset += n
+            }
+        }
+        if close(fd) != 0, failure == 0 { failure = errno }
+        if failure == 0, Darwin.rename(temp, url.path) != 0 { failure = errno }
+        guard failure != 0 else { return }
+        unlink(temp)
+        throw Self.posixError(failure)
+    }
+
+    private static func posixError(_ code: Int32 = errno) -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
     }
 }
 
