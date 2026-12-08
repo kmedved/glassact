@@ -390,7 +390,7 @@ import VideoToolbox
         encoder.stop()
         let frames = stream.withLock { $0 }
         try #require(frames.count == 3)
-        let engine = ViewerEngine(transport: NullTransport(), videoDecoderFactory: { VTRegionDecoder() },
+        let engine = ViewerEngine(transport: NullTransport(), videoDecoderFactory: { VTRegionDecoder(nativeYUV: gpuComposite) },
                                   extraVideoCaps: WireCaps.videoReducedHEVC, gpuComposite: gpuComposite)
         let hello = ControlMessage.hello(ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
                                          tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: 0)

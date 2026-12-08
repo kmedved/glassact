@@ -1044,9 +1044,10 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   each re-formed region was all sync frames and the ladder never had a
   window to judge. A session's first region forms before any reading (its
   capacity is then the startup ramp's cap) and stays at full size. A generation
-  skip's encoder keeps the scale. For 6 s after a step (or while its
-  encoder starts) the resolution rung's video and link rules start over
-  each second (its ACK-delay rule counts on).
+  skip's encoder keeps the scale. For 6 s after a live region's rescale
+  step (`lastMotionStepUS`; a region that forms thin isn't one), or while
+  that step's encoder starts, the resolution rung's video and link rules
+  start over each second (its ACK-delay rule counts on).
   An app may set a ceiling (`motionScaleCeilingPercent`: darko-display's
   Compressed mode, instead of halving the capture). Lossless tiles,
   pointer and geometry stay at full size.
