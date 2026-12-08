@@ -978,14 +978,24 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   stream whose parameter sets are smaller than its region either way (block
   padding only ever makes them larger) at the region's size
   (`scalesToRegion`, as for reduced AV1). The level comes
-  from `MotionScaleLadder`: on a link with no room and a measured cap of at
-  most 12 Mbit/s, when the encoder's frames at 24 fps want over 1.3 × the
-  cap and the gate skips over 30 % of the captures for the network, 100 →
-  67 → 50 % (33 % at ≤ 1.5 Mbit/s), with a 3 s dwell, and only on a window
-  with a fresh observation of the link (a backlogged video window's drain or
-  a receiver-reported queued span; never a queue-delay cut alone); back up
-  only once the frames go out with few skips for 5 windows and (without
-  room) the next level's would fit under 0.7 × the cap (8 s dwell). A new
+  from `MotionScaleLadder`, judged on whether the motion fits the link it
+  measured, not on the room bit (Wave 11: a 5G link at 7–12 Mbit/s always
+  has room while 4K motion wants 30–50). The capacity
+  (`motionFitCapacityBps`) is the Viewer's recent queued-span reading of the
+  link, else the rate controller's cap; none on a fast link (the LAN guard:
+  no cap, the headroom unlock in force, the controller at its ceiling, or
+  over 28 Mbit/s), which never steps down. When the encoder's frames at the
+  captures' own rate (24–60 fps) want over 1.3 × the capacity and the gate
+  skips over 30 % of the captures for the network, two such windows (one
+  far over) step down — straight to the largest of 75 → 67 → 50 → 33 %
+  whose frames would fit 0.8 × the capacity when the Viewer measured the
+  link, else one level — with a 3 s dwell; 50 % only at ≤ 5 Mbit/s, 33 % at
+  ≤ 1.5, so 5G stops at 67 %; and only on a window with a fresh observation
+  of the link (a backlogged video window's drain or a receiver-reported
+  queued span; never a queue-delay cut alone). Back up one level only once
+  the frames go out with few skips for 5 windows and the next level's would
+  fit under 0.75 × the capacity (on a fast link, few skips alone), 8 s
+  after the last change. A new
   level is a new encoder in place (`rescaleRegion`, as a codec upgrade: a
   new generation's START and a sync frame, no STOP, nothing repainted),
   started off the engine's queue (`startAsync`) while the old one serves,
@@ -993,7 +1003,7 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   a sync frame the gate refuses is owed (`generationSkipSyncOwed`) and sent
   by the next capture, or by `tick` every 250 ms on a still screen. A
   region forms at the level in force; one forming after 10 s without a
-  region, or on a link with room, starts the ladder over. A generation
+  region, or on a fast link (the LAN guard), starts the ladder over. A generation
   skip's encoder keeps the scale. For 6 s after a step (or while its
   encoder starts) the resolution rung's video and link rules start over
   each second (its ACK-delay rule counts on).
@@ -1002,12 +1012,20 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   pointer and geometry stay at full size.
 - Thin-link motion relief (fork, Wave 10A; `thinLinkMotionRelief`, an A/B,
   off by default): once `MotionScaleLadder` judges the live region over
-  budget on a link with no room, its encoder gets a 50 ms stamp-gap cap
-  (frames after skips no longer get the skipped time's bits) and a frame-QP
-  ceiling of 38 (40 under prefer smooth motion; not on a region the motion
-  scale has stepped down, which would soften it twice), held while the
-  motion lasts and lifted once the region has been still 1 s, dissolves,
-  or the link has room.
+  budget (the link-fit rule above, whatever the room bit), its encoder gets
+  a 50 ms stamp-gap cap (frames after skips no longer get the skipped time's
+  bits; it wins over room's 70 ms) and a frame-QP ceiling of 38 (40 under
+  prefer smooth motion; not on a region the motion scale has stepped down,
+  which would soften it twice), held while the motion lasts and lifted once
+  the region has been still 1 s, dissolves, or the link reads fast (the LAN
+  guard).
+- The thin-link held settle (fork, Wave 11; `thinLinkHoldVideo`, an A/B, off
+  by default): while the link's measured capacity (a drain the rate
+  controller read, never the startup ramp's cap) is under 20 Mbit/s, a
+  region's quiet limit has a floor of 215 ticks (~5 s by the wall-time rule,
+  darko-display Compressed's `holdVideo`), raised on a live region when it
+  comes into force and never lowered under one: its lossless settle waits
+  past the motion, in any mode.
 - Bitrate is set by `VideoRateController` (§4.9). Quality levels 0–3 step it
   by about 0.66× each. The base (before the level and the link cap) is
   ~0.2 bpp at 60 fps, at most 36 Mbit/s (`setBitrateCeiling`: 80 Mbit/s

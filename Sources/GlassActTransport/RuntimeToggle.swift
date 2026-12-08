@@ -165,6 +165,13 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// holds off a re-formation for `HostEngine.thinLinkReformHoldUS`. Off by default until benched.
     public static let hostThinLinkSettleBudget = RuntimeToggle(defaultsKey: "glassact.host.thinLinkSettleBudget",
                                                                environmentVariable: "GLASSACT_HOST_THIN_LINK_SETTLE_BUDGET")
+    /// Wave 11: Compressed's held settle (`regionQuietFloorTicks`: a live region kept ~5 s past its
+    /// motion before the lossless settle) in any mode, on a link whose measured capacity is under
+    /// `HostEngine.thinLinkHoldVideoMaxBps` (`HostEngine.thinLinkHoldVideo`). Live, Compressed on 5G
+    /// ran with no Host stalls or governor cuts; this isolates that part of it from the motion scale.
+    /// Off by default until the live A/B.
+    public static let hostThinLinkHoldVideo = RuntimeToggle(defaultsKey: "glassact.host.thinLinkHoldVideo",
+                                                            environmentVariable: "GLASSACT_HOST_THIN_LINK_HOLD_VIDEO")
     /// Wave 10B, Wi-Fi typing over video: with no link cap HEVC still bounds its bursts (100 ms
     /// `DataRateLimits` of 1.5 × the target), and the LAN headroom unlock's 80 Mbit/s and frame-QP
     /// 27 go only to a region where at least half the screen changes, sustained
@@ -271,7 +278,7 @@ public struct RuntimeToggle: Sendable, Equatable {
         hostGatewayKeepAwake, wifiVideoServiceType, probedPMTU1452, hostHotTileFastCodec, hostLosslessScrollLease,
         wifiTightPacerBurst, thinLinkPacerBurst, hostForwardOWDQueueControl, hostForwardOWDTelemetry, hostVideoHEVC444,
         hostLANHeadroomUnlock, hostVideoGenerationSkip, hostFastFocusSettle, fastColdConnect, hostMotionScaleLadder,
-        hostThinLinkMotionRelief, hostThinLinkSettleBudget,
+        hostThinLinkMotionRelief, hostThinLinkSettleBudget, hostThinLinkHoldVideo,
         hostVideoBurstBound, hostVideoSessionReuse, hostTwoTickVideoForm, hostIdleRegionLossless, hostInputInjectionQueue, hostExpressTileSlot,
     ]
 

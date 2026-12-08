@@ -194,6 +194,11 @@ public struct HostStats: Sendable {
     /// Two ticks of churn (Wave 10B, `twoTickVideoForm`): ticks whose churn would have formed a
     /// region, put off to the next tick (their tiles went as records).
     public var videoFormsDeferred = 0
+    /// Motion-scale windows judged over budget by the link-fit rule (Wave 11), session-long.
+    public var videoMotionOverBudgetWindows = 0
+    /// Times the thin-link held settle came into force (`thinLinkHoldVideo`), and regions formed under it.
+    public var thinLinkHoldVideoOn = 0
+    public var thinLinkHoldVideoRegions = 0
     /// Drains of the retained frame whose churn cast no formation vote (two ticks of churn or a
     /// thin-link hold in force: `encodeTick`'s `retainedFrameDrain`).
     public var videoDrainVotesIgnored = 0
@@ -614,6 +619,16 @@ public final class HostEngine: @unchecked Sendable {
     /// stamp-gap cap and a looser frame-QP ceiling (`motionReliefActive`), until the motion stops
     /// or the link has room. Off: nothing changes.
     public var thinLinkMotionRelief = RuntimeToggle.hostThinLinkMotionRelief.isOn
+    /// Compressed's held settle on a thinner link (Wave 11, an A/B: `RuntimeToggle.hostThinLinkHoldVideo`,
+    /// off by default): while the link's measured capacity (`motionFitCapacityBps`) is under
+    /// `thinLinkHoldVideoMaxBps`, a region's quiet limit has the floor `thinLinkHoldVideoFloorTicks`
+    /// (as `regionQuietFloorTicks`), so its lossless settle waits ~5 s past the motion.
+    public var thinLinkHoldVideo = RuntimeToggle.hostThinLinkHoldVideo.isOn
+    static let thinLinkHoldVideoMaxBps = 20_000_000
+    /// Compressed's `holdVideoQuietFloorTicks` (darko-display): ~5 s by the wall-time rule.
+    static let thinLinkHoldVideoFloorTicks = 215
+    /// `thinLinkHoldVideo` in force now (`updateThinLinkHoldVideo`).
+    var thinLinkHoldVideoActive = false
     /// The motion budget's judgement and the scale's level (`MotionScaleLadder`), session-long.
     var motionLadder = MotionScaleLadder()
     /// The ladder's level, percent each way (the next region forms at it; 100: full size).
@@ -1571,7 +1586,9 @@ public final class HostEngine: @unchecked Sendable {
     }
     /// `regionQuietFloorTicks`, bounded (an hour at 20 fps) so the wall-time
     /// scaling can't overflow.
-    var regionQuietFloor: Int { min(max(regionQuietFloorTicks ?? 0, 0), 72_000) }
+    var regionQuietFloor: Int {
+        max(min(max(regionQuietFloorTicks ?? 0, 0), 72_000), thinLinkHoldVideoActive ? Self.thinLinkHoldVideoFloorTicks : 0)
+    }
 
     // MARK: - Control plane
 
@@ -3198,8 +3215,10 @@ public final class HostEngine: @unchecked Sendable {
             ptsGapCapEncoder = nil
             return
         }
-        let want: UInt64? = linkRoom.hasRoom ? Self.videoPTSGapCapUS
-            : motionReliefActive ? Self.motionReliefPTSGapCapUS : nil
+        // Relief first (Wave 11: relief no longer waits for a link with no room, and its 50 ms cap is
+        // the tighter one), then room's 70 ms.
+        let want: UInt64? = motionReliefActive ? Self.motionReliefPTSGapCapUS
+            : linkRoom.hasRoom ? Self.videoPTSGapCapUS : nil
         let id = ObjectIdentifier(encoder)
         guard id != ptsGapCapEncoder || want != ptsGapCapApplied else { return }
         encoder.setPTSGapCap(want)

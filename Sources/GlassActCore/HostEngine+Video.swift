@@ -568,11 +568,14 @@ extension HostEngine {
         // saves a lossless repaint); a re-form after a real calm resets it.
         let quickReform = videoTickCounter - lastDissolveTick <= Self.videoReformWindowTicks
             && lastDissolveUS != 0 && Self.elapsedUS(nowUS, since: lastDissolveUS) <= Self.videoReformWindowUS
+        updateThinLinkHoldVideo(nowUS: nowUS)
+        if thinLinkHoldVideoActive { stats.thinLinkHoldVideoRegions += 1 }
         regionQuietLimit = max(quickReform ? Self.videoQuietTicksMax : Self.videoQuietTicksLimit, regionQuietFloor)
-        // The motion scale (Wave 10A): a region after a long while without one, or on a link that
-        // has room now, starts the ladder over at full size (the link it stepped down on may be
-        // long gone).
-        if motionLadder.percent < 100, linkRoomConfirmed(nowUS: nowUS)
+        // The motion scale (Wave 10A): a region after a long while without one, or on a fast link now
+        // (Wave 11: the LAN guard, `motionFitCapacityBps` nil, not the room bit, which a 5G link has
+        // while its motion still doesn't fit), starts the ladder over at full size (the link it
+        // stepped down on may be long gone).
+        if motionLadder.percent < 100, motionFitCapacityBps(nowUS: nowUS) == nil
             || (lastDissolveUS != 0 && Self.elapsedUS(nowUS, since: lastDissolveUS) >= Self.motionLadderResetUS) {
             motionLadder.reset(nowUS: nowUS)
         }
@@ -1788,10 +1791,36 @@ extension HostEngine {
 
     /// The link has room (`linkRoom`) and no fresh reading says otherwise: the bit stands until 3 s
     /// of thin readings clear it, so a brief 6 Mbit/s blip alone mustn't undo the motion scale.
-    func linkRoomConfirmed(nowUS: UInt64) -> Bool {
-        guard linkRoom.hasRoom else { return false }
-        let fresh = linkEstimate.recentCapacityBytesPerSecond(nowUS: nowUS)
-        return fresh == 0 || fresh * 8 >= LinkRoomPolicy.thinBitsPerSecond
+    /// The capacity a moving region's video is judged against (Wave 11, `MotionScaleLadder`), in
+    /// bit/s: the link's recent queued capacity (`LinkEstimate`, what the Viewer measured the link
+    /// carry while it queued), else the rate controller's cap. Not the lower of the two: the cap is
+    /// the controller's target, backed off under the very congestion that makes motion over budget,
+    /// and judged against it a 3 Mbit/s link's region jumped to a third and climbed back to 50 %.
+    /// Nil on a fast link (the LAN guard): no cap at all (uncapped, the startup ramp's ceiling
+    /// passed), the LAN headroom unlock in force, the controller at its ceiling, or a capacity over
+    /// `MotionScaleLadder.maxCapBps`. RTT and the path's kind play no part.
+    func motionFitCapacityBps(nowUS: UInt64) -> Int? {
+        guard let cap = videoRate.bitrateCap, !videoRate.headroom,
+              videoRate.rate < VideoRateController.maxRate * 95 / 100 else { return nil }
+        let link = linkEstimate.recentCapacityBytesPerSecond(nowUS: nowUS) * 8
+        // The link itself measured fast (a LAN's queued span), whatever the controller's cap is now.
+        guard link <= MotionScaleLadder.maxCapBps else { return nil }
+        let capacity = link > 0 ? link : cap
+        return capacity > 0 && capacity <= MotionScaleLadder.maxCapBps ? capacity : nil
+    }
+
+    /// `thinLinkHoldVideo` follows the link (formation and each submitted frame): in force while the
+    /// measured capacity is under `thinLinkHoldVideoMaxBps` — measured: a drain the rate controller
+    /// read, never the startup ramp's cap, so a LAN's first region isn't held — coming into force,
+    /// it raises a live region's quiet limit to the floor (never lowered under a live region).
+    func updateThinLinkHoldVideo(nowUS: UInt64) {
+        let want = thinLinkHoldVideo && videoRate.rate > 0
+            && (motionFitCapacityBps(nowUS: nowUS).map { $0 < Self.thinLinkHoldVideoMaxBps } ?? false)
+        guard want != thinLinkHoldVideoActive else { return }
+        thinLinkHoldVideoActive = want
+        guard want else { return }
+        stats.thinLinkHoldVideoOn += 1
+        if regionActive { regionQuietLimit = max(regionQuietLimit, regionQuietFloor) }
     }
 
     /// Thin-link motion relief in force (`thinLinkMotionRelief`).
@@ -1822,11 +1851,14 @@ extension HostEngine {
     func evaluateMotionBudget(nowUS: UInt64) {
         let steps = motionScaleLadder && reducedHEVCNegotiated
         let before = motionLadder.percent
-        let moved = motionLadder.evaluate(nowUS: nowUS, capBps: videoRate.bitrateCap, measured: videoRate.rate > 0,
-                                          hasRoom: linkRoom.hasRoom,
+        let moved = motionLadder.evaluate(nowUS: nowUS, capacityBps: motionFitCapacityBps(nowUS: nowUS),
+                                          measured: videoRate.rate > 0,
+                                          linkMeasured: linkEstimate.recentCapacityBytesPerSecond(nowUS: nowUS) > 0,
                                           evidence: videoRate.linkMeasurements &+ linkEstimate.queuedSamples,
                                           steps: steps)
+        stats.videoMotionOverBudgetWindows = motionLadder.overBudgetWindows
         updateMotionRelief(nowUS: nowUS)
+        updateThinLinkHoldVideo(nowUS: nowUS)
         guard let percent = moved else { return }
         if percent < before { stats.videoMotionScaleDowns += 1 } else { stats.videoMotionScaleUps += 1 }
         traceDrag("motion scale \(before) → \(percent) tick=\(videoTickCounter) cap=\(videoRate.bitrateCap ?? 0)")
@@ -1835,15 +1867,16 @@ extension HostEngine {
         rescaleRegion(nowUS: nowUS)
     }
 
-    /// The relief (`thinLinkMotionRelief`): in force once the region is judged over budget on a link
-    /// with no room, and held while the motion lasts (lifting it the moment the frames fit would
-    /// put them straight back over); ended once the region has been still `motionReliefStillUS`,
-    /// dissolves, or the link has room. Each change re-applies the frame-QP ceiling and the
-    /// stamp-gap cap to the live encoder.
+    /// The relief (`thinLinkMotionRelief`): in force once the region is judged over budget (the
+    /// link-fit rule, Wave 11: whatever the room bit says), and held while the motion lasts (lifting
+    /// it the moment the frames fit would put them straight back over); ended once the region has
+    /// been still `motionReliefStillUS`, dissolves, or the link reads fast (the LAN guard,
+    /// `motionFitCapacityBps` nil). Each change re-applies the frame-QP ceiling and the stamp-gap
+    /// cap to the live encoder.
     func updateMotionRelief(nowUS: UInt64) {
         guard thinLinkMotionRelief || motionReliefActive else { return }
         let moving = regionActive && Self.elapsedUS(nowUS, since: regionLastChangeUS) < Self.motionReliefStillUS
-        let want = thinLinkMotionRelief && moving && !linkRoom.hasRoom
+        let want = thinLinkMotionRelief && moving && motionFitCapacityBps(nowUS: nowUS) != nil
             && (motionReliefActive || motionLadder.overBudget)
         setMotionRelief(want, nowUS: nowUS)
     }

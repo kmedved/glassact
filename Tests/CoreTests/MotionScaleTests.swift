@@ -15,9 +15,10 @@ import GlassActWire
     // MARK: - The ladder (a value type)
 
     /// One second of motion: `frames` delivered of `bytes` each, `skips` captures the gate skipped.
-    /// `fresh`: the window saw a new observation of the link (the evidence counter moved).
+    /// `capacity`: the link's measured capacity (nil: a fast link). `fresh`: the window saw a new
+    /// observation of the link (the evidence counter moved).
     static func window(_ l: inout MotionScaleLadder, at t: UInt64, frames: Int, bytes: Int, skips: Int,
-                       cap: Int?, measured: Bool = true, hasRoom: Bool = false, fresh: Bool = true,
+                       capacity: Int?, measured: Bool = true, linkMeasured: Bool = true, fresh: Bool = true,
                        steps: Bool = true) -> Int? {
         for _ in 0..<frames {
             l.noteSubmitted()
@@ -25,116 +26,129 @@ import GlassActWire
         }
         for _ in 0..<skips { l.noteNetworkSkip() }
         // (A distinct reading each fresh window; a run without fresh ones reads the same 0 throughout.)
-        return l.evaluate(nowUS: t, capBps: cap, measured: measured, hasRoom: hasRoom, evidence: fresh ? Int(t) : 0,
-                          steps: steps)
+        return l.evaluate(nowUS: t, capacityBps: capacity, measured: measured, linkMeasured: linkMeasured,
+                          evidence: fresh ? Int(t) : 0, steps: steps)
     }
 
-    /// The hotspot's numbers: 25 KB frames at 15 a second with 15 skipped, on a 3 Mbit/s cap (24 fps
-    /// would want 4.8 Mbit/s): two over-budget windows step down to 67 %, the dwell holds the next
-    /// step 3 s, then 50 %; a third only on a cap of 1.5 Mbit/s or less.
-    @Test func overBudgetStepsDownWithDwellAndAThirdOnlyOnTheThinnest() {
-        var l = MotionScaleLadder()
-        #expect(l.evaluate(nowUS: 1, capBps: 3_000_000, measured: true, hasRoom: false) == nil, "the first window starts")
-        var t: UInt64 = 1
+    static func run(_ l: inout MotionScaleLadder, from t: inout UInt64, windows: Int, frames: Int, bytes: Int,
+                    skips: Int, capacity: Int?, measured: Bool = true, linkMeasured: Bool = true, fresh: Bool = true,
+                    steps: Bool = true) -> [(UInt64, Int)] {
         var moves: [(UInt64, Int)] = []
-        for _ in 0..<12 {
+        for _ in 0..<windows {
             t += MotionScaleLadder.windowUS
-            if let p = Self.window(&l, at: t, frames: 15, bytes: 25_000, skips: 15, cap: 3_000_000) { moves.append((t, p)) }
+            if let p = window(&l, at: t, frames: frames, bytes: bytes, skips: skips, capacity: capacity,
+                              measured: measured, linkMeasured: linkMeasured, fresh: fresh, steps: steps) {
+                moves.append((t, p))
+            }
         }
-        #expect(moves.map(\.1) == [67, 50], "two steps, never a third at 3 Mbit/s: \(moves)")
-        #expect(moves[0].0 == 1 + 2 * MotionScaleLadder.windowUS, "after two over-budget windows")
-        #expect(moves[1].0 - moves[0].0 >= MotionScaleLadder.dwellUS, "the dwell between steps")
-        #expect(l.overBudget)
-
-        var thin = MotionScaleLadder()
-        _ = thin.evaluate(nowUS: 1, capBps: 1_000_000, measured: true, hasRoom: false)
-        var levels: [Int] = []
-        t = 1
-        for _ in 0..<20 {
-            t += MotionScaleLadder.windowUS
-            if let p = Self.window(&thin, at: t, frames: 10, bytes: 20_000, skips: 20, cap: 1_000_000) { levels.append(p) }
-        }
-        #expect(levels == [67, 50, 33], "a third at 1 Mbit/s: \(levels)")
+        return moves
     }
 
-    /// Never on a fast link, the startup ramp's cap, a link with room, too few skips, or `steps` false
-    /// (which still judges `overBudget`, for the relief).
+    /// Wave 11, the live case: 5G, 10 Mbit/s measured, 4K motion at 30 captures a second (20 coded, 10
+    /// skipped) of 60 KB frames: 14.4 Mbit/s, over 1.3 × the link. Two over-budget windows jump
+    /// straight to the largest level that fits 80 % of the link: 67 % (75 % would still want 8.1);
+    /// 5G never goes under 67 %. A lighter overload (52 KB: 12.5 Mbit/s against 9 Mbit/s) stops at 75 %.
+    @Test func overBudgetJumpsToTheLargestLevelThatFits() {
+        var l = MotionScaleLadder()
+        _ = l.evaluate(nowUS: 1, capacityBps: 10_000_000, measured: true)
+        var t: UInt64 = 1
+        let moves = Self.run(&l, from: &t, windows: 12, frames: 20, bytes: 60_000, skips: 10, capacity: 10_000_000)
+        #expect(moves.map(\.1) == [67], "one jump, to 67 %, never under it on 5G: \(moves)")
+        #expect(moves.first?.0 == 1 + 2 * MotionScaleLadder.windowUS, "after two over-budget windows")
+        #expect(l.overBudget && l.overBudgetWindows >= 2)
+        #expect(l.maxLevel(capacityBps: 10_000_000) == 2, "5G's floor: 67 %")
+
+        var light = MotionScaleLadder()
+        _ = light.evaluate(nowUS: 1, capacityBps: 9_000_000, measured: true)
+        t = 1
+        #expect(Self.run(&light, from: &t, windows: 3, frames: 20, bytes: 52_000, skips: 10,
+                         capacity: 9_000_000).map(\.1) == [75], "75 % first when it fits")
+        // With only the rate controller's cap (no Viewer measurement of the link yet), one level a dwell.
+        var capOnly = MotionScaleLadder()
+        _ = capOnly.evaluate(nowUS: 1, capacityBps: 10_000_000, measured: true, linkMeasured: false)
+        t = 1
+        let single = Self.run(&capOnly, from: &t, windows: 12, frames: 20, bytes: 60_000, skips: 10,
+                              capacity: 10_000_000, linkMeasured: false)
+        #expect(single.map(\.1) == [75, 67], "one level a dwell on the cap alone: \(single)")
+        #expect(single.count == 2 && single[1].0 - single[0].0 >= MotionScaleLadder.dwellUS)
+    }
+
+    /// The thin links keep the deeper levels: 3 Mbit/s goes down to 50 %, 1 Mbit/s to a third, each
+    /// in one jump; the frame rate judged is the captures' (60 a second: a 60 fps bottleneck isn't
+    /// hidden by the 24 fps floor).
+    @Test func thinLinksKeepTheDeeperLevels() {
+        var hotspot = MotionScaleLadder()
+        _ = hotspot.evaluate(nowUS: 1, capacityBps: 3_000_000, measured: true)
+        var t: UInt64 = 1
+        #expect(Self.run(&hotspot, from: &t, windows: 12, frames: 15, bytes: 25_000, skips: 15,
+                         capacity: 3_000_000).map(\.1) == [50], "3 Mbit/s: straight to 50 %")
+        var thin = MotionScaleLadder()
+        _ = thin.evaluate(nowUS: 1, capacityBps: 1_000_000, measured: true)
+        t = 1
+        #expect(Self.run(&thin, from: &t, windows: 12, frames: 10, bytes: 20_000, skips: 20,
+                         capacity: 1_000_000).map(\.1) == [33], "1 Mbit/s: a third")
+        // 60 captures a second of 9 KB frames, 25 skipped: 4.3 Mbit/s at 60 fps, over 1.3 × 3 Mbit/s;
+        // judged at 24 fps it would be 1.7 and fit.
+        var sixty = MotionScaleLadder()
+        _ = sixty.evaluate(nowUS: 1, capacityBps: 3_000_000, measured: true)
+        t = 1
+        #expect(!Self.run(&sixty, from: &t, windows: 4, frames: 35, bytes: 9_000, skips: 25,
+                          capacity: 3_000_000).isEmpty, "the captures' own rate")
+    }
+
+    /// Never on a fast link (the LAN guard: no capacity, or over `maxCapBps`), the startup ramp's
+    /// cap, too few skips, no fresh observation of the link, or `steps` false (which still judges
+    /// `overBudget`, for the relief). The room bit is no input at all.
     @Test func noStepWithoutEvidence() {
-        func run(cap: Int?, measured: Bool = true, hasRoom: Bool = false, skips: Int = 15, fresh: Bool = true,
+        func run(capacity: Int?, measured: Bool = true, skips: Int = 15, fresh: Bool = true,
                  steps: Bool = true) -> (moves: Int, over: Bool) {
             var l = MotionScaleLadder()
-            _ = l.evaluate(nowUS: 1, capBps: cap, measured: measured, hasRoom: hasRoom, steps: steps)
-            var moves = 0
+            _ = l.evaluate(nowUS: 1, capacityBps: capacity, measured: measured, steps: steps)
             var t: UInt64 = 1
-            for _ in 0..<10 {
-                t += MotionScaleLadder.windowUS
-                if Self.window(&l, at: t, frames: 15, bytes: 120_000, skips: skips, cap: cap, measured: measured,
-                               hasRoom: hasRoom, fresh: fresh, steps: steps) != nil { moves += 1 }
-            }
-            return (moves, l.overBudget)
+            let moves = Self.run(&l, from: &t, windows: 10, frames: 15, bytes: 120_000, skips: skips,
+                                 capacity: capacity, measured: measured, fresh: fresh, steps: steps)
+            return (moves.count, l.overBudget)
         }
-        #expect(run(cap: 3_000_000).moves == 2, "setup: the thin link steps")
-        #expect(run(cap: 20_000_000).moves == 0, "a fast link never steps (cap over 12 Mbit/s)")
-        #expect(run(cap: nil).moves == 0, "uncapped")
-        #expect(run(cap: 3_000_000, measured: false).moves == 0, "the startup ramp's cap")
-        #expect(run(cap: 3_000_000, hasRoom: true).moves == 0, "a link with room")
-        #expect(run(cap: 3_000_000, skips: 2).moves == 0, "the gate keeps up")
-        #expect(run(cap: 3_000_000, fresh: false).moves == 0, "no fresh observation of the link (a queue-delay cut alone)")
-        let judged = run(cap: 3_000_000, steps: false)
+        #expect(run(capacity: 3_000_000).moves == 1, "setup: the thin link steps")
+        #expect(run(capacity: 20_000_000).moves == 1, "a 20 Mbit/s WAN link is judged too (Wave 11)")
+        #expect(run(capacity: 40_000_000).moves == 0, "over maxCapBps: a fast link")
+        #expect(run(capacity: nil).moves == 0, "the LAN guard (uncapped, headroom, the ceiling)")
+        #expect(run(capacity: 3_000_000, measured: false).moves == 0, "the startup ramp's cap")
+        #expect(run(capacity: 3_000_000, skips: 2).moves == 0, "the gate keeps up")
+        #expect(run(capacity: 3_000_000, fresh: false).moves == 0, "no fresh observation of the link")
+        let judged = run(capacity: 3_000_000, steps: false)
         #expect(judged.moves == 0 && judged.over, "steps off: judged over budget, the level stays")
     }
 
-    /// Back up: once a lower level's frames fit with room to spare (the next level's would still fit
-    /// under 70 % of the cap) for 5 windows, at least 8 s after the last step; or once the link has
-    /// room. A level whose frames fit only there never climbs (no oscillation).
+    /// Back up one level at a time, only once the next level's frames are predicted to fit 75 % of
+    /// the link, after 5 clean windows and 8 s from the last change: a level whose frames fit only
+    /// there never climbs, so 5G doesn't oscillate 75 ↔ 100. A fast link climbs on clean windows.
     @Test func stepsUpOnlyWithHeadroomAndNeverOscillates() {
         var l = MotionScaleLadder()
-        _ = l.evaluate(nowUS: 1, capBps: 3_000_000, measured: true, hasRoom: false)
+        _ = l.evaluate(nowUS: 1, capacityBps: 10_000_000, measured: true)
         var t: UInt64 = 1
-        for _ in 0..<3 {
-            t += MotionScaleLadder.windowUS
-            _ = Self.window(&l, at: t, frames: 15, bytes: 25_000, skips: 15, cap: 3_000_000)
-        }
-        #expect(l.percent == 67, "setup: one step down")
-        // At 67 % the frames are 11 KB: 2.1 Mbit/s at 24 fps, under the cap, but the full size's
-        // 25 KB would be 4.8: never back up.
-        var ups = 0
-        for _ in 0..<30 {
-            t += MotionScaleLadder.windowUS
-            if Self.window(&l, at: t, frames: 24, bytes: 11_000, skips: 0, cap: 3_000_000) != nil { ups += 1 }
-        }
-        #expect(ups == 0 && l.percent == 67, "fits only at this level: it stays")
-        // The link grew: the full size's frames now fit under 70 % of the cap.
-        var moved: [UInt64] = []
+        _ = Self.run(&l, from: &t, windows: 3, frames: 20, bytes: 60_000, skips: 10, capacity: 10_000_000)
+        #expect(l.percent == 67, "setup: down to 67 %")
+        // At 67 % the frames are 27 KB: 6.5 Mbit/s at 30 fps, fitting 10, but 75 %'s would want 8.1,
+        // over 75 % of the link: it stays.
+        #expect(Self.run(&l, from: &t, windows: 30, frames: 30, bytes: 27_000, skips: 0,
+                         capacity: 10_000_000).isEmpty && l.percent == 67, "fits only at this level: it stays")
+        // The link grew to 20 Mbit/s: 75 % then 100 %, a level at a time, each after its dwell.
         let from = t
-        for _ in 0..<12 {
-            t += MotionScaleLadder.windowUS
-            if Self.window(&l, at: t, frames: 24, bytes: 11_000, skips: 0, cap: 10_000_000) != nil { moved.append(t) }
-        }
-        #expect(l.percent == 100 && moved.count == 1, "back to full size once")
-        #expect(moved[0] - from >= UInt64(MotionScaleLadder.upCleanWindows) * MotionScaleLadder.windowUS)
+        let ups = Self.run(&l, from: &t, windows: 40, frames: 30, bytes: 27_000, skips: 0, capacity: 20_000_000)
+        #expect(ups.map(\.1) == [75, 100], "\(ups)")
+        #expect(ups[0].0 - from >= UInt64(MotionScaleLadder.upCleanWindows) * MotionScaleLadder.windowUS)
+        #expect(ups[1].0 - ups[0].0 >= MotionScaleLadder.upDwellUS)
 
-        var room = MotionScaleLadder()
-        _ = room.evaluate(nowUS: 1, capBps: 3_000_000, measured: true, hasRoom: false)
+        var lan = MotionScaleLadder()
+        _ = lan.evaluate(nowUS: 1, capacityBps: 3_000_000, measured: true)
         t = 1
-        for _ in 0..<3 {
-            t += MotionScaleLadder.windowUS
-            _ = Self.window(&room, at: t, frames: 15, bytes: 25_000, skips: 15, cap: 3_000_000)
-        }
-        #expect(room.percent == 67)
-        // Room, but the gate still skips (a blip, not headroom): no step up.
-        var roomMoves = 0
-        for _ in 0..<12 {
-            t += MotionScaleLadder.windowUS
-            if Self.window(&room, at: t, frames: 12, bytes: 11_000, skips: 12, cap: 3_000_000, hasRoom: true) != nil { roomMoves += 1 }
-        }
-        #expect(room.percent == 67 && roomMoves == 0, "room while skips go on: it stays")
-        // Room, and the frames go out without skips: up after five clean windows.
-        for _ in 0..<12 {
-            t += MotionScaleLadder.windowUS
-            if Self.window(&room, at: t, frames: 24, bytes: 11_000, skips: 0, cap: 3_000_000, hasRoom: true) != nil { roomMoves += 1 }
-        }
-        #expect(room.percent == 100 && roomMoves == 1, "room and clean windows: up after the dwell")
+        _ = Self.run(&lan, from: &t, windows: 3, frames: 15, bytes: 25_000, skips: 15, capacity: 3_000_000)
+        #expect(lan.percent == 50)
+        // A fast link now (nil), but the gate still skips: no climb; clean windows: up.
+        #expect(Self.run(&lan, from: &t, windows: 12, frames: 12, bytes: 11_000, skips: 12, capacity: nil).isEmpty)
+        let climbed = Self.run(&lan, from: &t, windows: 30, frames: 24, bytes: 11_000, skips: 0, capacity: nil)
+        #expect(climbed.map(\.1) == [67, 75, 100], "a level at a time: \(climbed)")
     }
 
     // MARK: - The encoder and decoder
@@ -316,16 +330,20 @@ import GlassActWire
 
     /// The thin-link rig: a 1024 × 512 screen on HEVC-id `SizedEncoder`s, over a 3 Mbit/s bottleneck.
     static func makeThin(ladder: Bool, relief: Bool, viewerOffers: Bool, bottleneck: Bool = true,
-                         ceiling: Int? = nil, log: SizedEncoder.Log) -> Harness {
+                         ceiling: Int? = nil, bytesPerSecond: Int = 375_000, fullBytes: Int = 30_000,
+                         log: SizedEncoder.Log) -> Harness {
         let caps = WireCaps.videoHEVC | (viewerOffers ? WireCaps.videoReducedHEVC : 0)
         let h = Harness(width: 1024, height: 512, video: true, hostCodecs: [VideoCodec.hevc],
-                        encoderFactory: { _ in SizedEncoder(log: log, fullBytes: 30_000) },
+                        encoderFactory: { _ in SizedEncoder(log: log, fullBytes: fullBytes) },
                         viewerDecoders: ViewerVideoDecoders(caps: caps) { _ in FlatDecoder() },
                         sendClock: true)
         h.host.motionScaleLadder = ladder
         h.host.thinLinkMotionRelief = relief
         h.host.motionScaleCeilingPercent = ceiling
-        if bottleneck { h.link.bottleneck = InProcLink.Bottleneck(bytesPerSecond: 375_000, bufferBytes: 120_000) }
+        if bottleneck {
+            h.link.bottleneck = InProcLink.Bottleneck(bytesPerSecond: bytesPerSecond,
+                                                      bufferBytes: max(120_000, bytesPerSecond / 4))
+        }
         return h
     }
 
@@ -535,10 +553,58 @@ import GlassActWire
                 "downs \(h.host.stats.videoMotionScaleDowns) rescales \(h.host.stats.videoMotionRescales)")
         #expect(log.scales.first == 100 && log.scales.dropFirst().allSatisfy { $0 < 100 }, "\(log.scales)")
         #expect(h.host.regionMotionScalePercent < 100)
-        #expect(h.host.stats.videoMotionScaleUps == 0, "no oscillation")
+        #expect(h.host.stats.videoMotionScaleUps == 0, "no oscillation: \(log.scales)")
         // The motion stops: the region settles to the exact canvas as ever.
         #expect(h.settle(maxSimMS: 120_000))
         #expect(h.canvasMatchesFrame())
+    }
+
+    /// Wave 11, the live 5G case: an 8 Mbit/s link has room (it delivers over 6 Mbit/s), so the Wave
+    /// 10A ladder never judged it, while the motion wants 14 Mbit/s. Judged on the fit, it steps down,
+    /// to a level that fits, and stays.
+    @Test func aLinkWithRoomWhoseMotionDoesntFitStepsDown() {
+        let log = SizedEncoder.Log()
+        var rng = SplitMix64(seed: 11_01)
+        let h = Self.makeThin(ladder: true, relief: false, viewerOffers: true, bytesPerSecond: 1_000_000,
+                              fullBytes: 70_000, log: log)
+        var roomSeen = false
+        for _ in 0..<14 {
+            Self.move(h, &rng, ticks: 25)
+            roomSeen = roomSeen || h.host.linkRoom.hasRoom
+        }
+        #expect(roomSeen, "setup: the link has room (as 5G did live)")
+        #expect(h.host.stats.videoMotionScaleDowns >= 1 && h.host.regionMotionScalePercent < 100, "\(log.scales)")
+        #expect(h.host.regionMotionScalePercent >= 67, "5G's floor: \(log.scales)")
+        #expect(h.host.stats.videoMotionScaleUps == 0, "no oscillation: \(log.scales)")
+        #expect(h.host.stats.videoMotionOverBudgetWindows >= 1, "judged over budget (one severe window steps)")
+    }
+
+    /// Wave 11, `thinLinkHoldVideo`: on a measured link under 20 Mbit/s a region waits ~5 s past its
+    /// motion before the lossless settle (Compressed's held settle, in any mode); without it, or on a
+    /// fast link, the region settles as before.
+    @Test func theHeldSettleWaitsOnAThinLinkOnly() {
+        func stillToDissolveUS(hold: Bool, bottleneck: Bool) -> (us: UInt64, on: Int) {
+            let log = SizedEncoder.Log()
+            var rng = SplitMix64(seed: 11_02)
+            let h = Self.makeThin(ladder: false, relief: false, viewerOffers: true, bottleneck: bottleneck, log: log)
+            h.host.thinLinkHoldVideo = hold
+            Self.move(h, &rng, ticks: 25 * 6)
+            #expect(h.host.activeVideoRegionCount == 1, "setup: a live region")
+            let still = h.now
+            var waited: UInt64 = 0
+            while h.host.activeVideoRegionCount == 1 && waited < 20_000_000 {
+                h.run(untilUS: h.now + 100_000)
+                h.host.tick(nowUS: h.now)
+                waited = h.now - still
+            }
+            return (waited, h.host.stats.thinLinkHoldVideoOn)
+        }
+        let held = stillToDissolveUS(hold: true, bottleneck: true)
+        let plain = stillToDissolveUS(hold: false, bottleneck: true)
+        let lan = stillToDissolveUS(hold: true, bottleneck: false)
+        #expect(held.on >= 1 && plain.on == 0 && lan.on == 0, "in force on the thin link only")
+        #expect(held.us >= 4_500_000, "held ~5 s past the motion: \(held.us / 1000) ms")
+        #expect(plain.us < held.us && lan.us < held.us, "plain \(plain.us / 1000) ms, LAN \(lan.us / 1000) ms")
     }
 
     /// Off, without the Viewer's bit (even with an app's ceiling: an older Viewer would show a reduced
