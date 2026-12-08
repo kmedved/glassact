@@ -1666,8 +1666,13 @@ is the lower of this and the stack's share, below):
     goes only to a region with large sustained motion (`largeMotion`): the
     share of the region's tiles a serviced capture changed, over the
     captures that changed it, time-weighted over 500 ms
-    (`noteRegionMotion`; a capture after a longer pause decides alone), on
-    at a half, off under 35 %. A full-screen scroll keeps it; a video
+    (`noteRegionMotion`), on at a half once two large changes (each at
+    least half the region) come within 500 ms of each other, off under
+    35 %. One redraw, after a pause or not, never unlocks it; no changing
+    capture for 500 ms expires the evidence (`expireRegionMotion`, also as
+    a submit or a formation applies the unlock), so motion after a pause
+    earns it again and a new region's sync frame or a still region's
+    resharpen never codes under a stale one. A full-screen scroll keeps it; a video
     playing in a window under typing (P4) keeps the normal ceilings, which
     spiked the Wi-Fi radio's queue live. The rate controller's own unlock
     (its 80 Mbit/s estimate ceiling) is unchanged; `videoHeadroomWithheld`

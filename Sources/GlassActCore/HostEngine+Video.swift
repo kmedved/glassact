@@ -607,6 +607,9 @@ extension HostEngine {
             }
         }
         guard let (encoder, startedCodec) = started else { return }
+        // (Wave 10B, `videoBurstBound`: stale motion evidence gone before the new encoder starts
+        // under the unlock's ceilings, `beginRegionStream`)
+        if videoBurstBound { applyVideoHeadroom() }
         // (one session kept at a time: a region on another frees the parked one)
         if !reused, parkedEncoder != nil { releaseParkedEncoder() }
         regionRequestedScale = scale
@@ -1923,7 +1926,9 @@ extension HostEngine {
     /// region formed later starts under it (`beginRegionStream`). Off (`lanHeadroomUnlock`
     /// false) the unlock never holds, and this does nothing.
     func applyVideoHeadroom() {
-        // (Wave 10B, `videoBurstBound`: only for large sustained motion)
+        // (Wave 10B, `videoBurstBound`: only for large sustained motion, its evidence gone after a
+        // still window: a new region's sync frame or a resharpen of a still one never has it)
+        if videoBurstBound { expireRegionMotion(nowUS: lastEncodeNowUS) }
         let on = videoRate.headroom && (!videoBurstBound || largeMotion)
         if videoBurstBound {
             let withheld = videoRate.headroom && !largeMotion
@@ -1940,10 +1945,14 @@ extension HostEngine {
     }
 
     /// A serviced capture changed `changedTiles` of the region's tiles (Wave 10B, `videoBurstBound`):
-    /// the motion share, time-weighted (a capture after a long pause counts at most a whole
-    /// window, so it alone decides), and large motion with its hysteresis. The next submit applies
-    /// it (`applyVideoHeadroom`).
+    /// the motion share, time-weighted (a capture after a still window starts it over: the
+    /// evidence before it expired, `expireRegionMotion`), and large motion with its hysteresis —
+    /// on only with the share at `largeMotionOnShare` and this capture the second large change
+    /// (≥ `largeMotionOnShare` of the region) within `largeMotionWindowUS` of the last, so one
+    /// redraw after a pause never unlocks the headroom. The next submit applies it
+    /// (`applyVideoHeadroom`).
     func noteRegionMotion(changedTiles: Int, nowUS: UInt64) {
+        expireRegionMotion(nowUS: nowUS)
         let (c0, r0, c1, r1) = regionTileBox
         let tiles = max(1, (c1 - c0 + 1) * (r1 - r0 + 1))
         let sample = Double(min(changedTiles, tiles)) / Double(tiles)
@@ -1951,8 +1960,24 @@ extension HostEngine {
         let alpha = min(1.0, Double(dt) / Double(Self.largeMotionWindowUS))
         regionMotionShare += alpha * (sample - regionMotionShare)
         regionMotionShareAtUS = max(nowUS, 1)
+        let large = sample >= Self.largeMotionOnShare
+        let sustained = large && regionLargeChangeUS != 0
+            && Self.elapsedUS(nowUS, since: regionLargeChangeUS) <= Self.largeMotionWindowUS
+        if large { regionLargeChangeUS = max(nowUS, 1) }
         largeMotion = largeMotion ? regionMotionShare >= Self.largeMotionOffShare
-            : regionMotionShare >= Self.largeMotionOnShare
+            : regionMotionShare >= Self.largeMotionOnShare && sustained
+    }
+
+    /// No changing capture for longer than `largeMotionWindowUS` (Wave 10B, `videoBurstBound`): the
+    /// motion evidence expires — the share, the last large change and large motion itself — so
+    /// motion after a pause, or a region formed later, earns the headroom again.
+    func expireRegionMotion(nowUS: UInt64) {
+        guard regionMotionShareAtUS != 0,
+              Self.elapsedUS(nowUS, since: regionMotionShareAtUS) > Self.largeMotionWindowUS else { return }
+        regionMotionShare = 0
+        regionMotionShareAtUS = 0
+        regionLargeChangeUS = 0
+        largeMotion = false
     }
 
     /// Bandwidth pressure ends a LAN headroom unlock at once (`VideoRateController.noteHeadroomPressure`):

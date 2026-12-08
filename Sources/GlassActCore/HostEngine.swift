@@ -517,11 +517,14 @@ public final class HostEngine: @unchecked Sendable {
     /// (`VTHEVCRegionEncoder.boundsUncappedBursts`, read from the same toggle). Off: nothing changes.
     public var videoBurstBound = RuntimeToggle.hostVideoBurstBound.isOn
     /// The share of the region's tiles a serviced capture changed, over the captures that changed
-    /// it, time-weighted over `largeMotionWindowUS` (`noteRegionMotion`); and large motion, on at
-    /// `largeMotionOnShare`, off under `largeMotionOffShare`. Kept across regions: a scroll
-    /// resumed after a pause, or a re-formed region, keeps it.
+    /// it, time-weighted over `largeMotionWindowUS` (`noteRegionMotion`); the last capture that
+    /// changed at least `largeMotionOnShare` of them (a large change); and large motion, on at
+    /// `largeMotionOnShare` on the second large change within the window, off under
+    /// `largeMotionOffShare`. Kept across regions while motion goes on (a region re-formed
+    /// mid-scroll keeps it); a still window expires it all (`expireRegionMotion`).
     var regionMotionShare = 0.0
     var regionMotionShareAtUS: UInt64 = 0
+    var regionLargeChangeUS: UInt64 = 0
     var largeMotion = false
     /// The unlock held while small motion kept its encoder side off (counted once a stretch).
     var headroomWithheld = false

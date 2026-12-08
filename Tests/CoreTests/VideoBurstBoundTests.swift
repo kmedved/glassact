@@ -32,14 +32,19 @@ import GlassActTransport
         encoder.stop()
     }
 
-    /// The share: time-weighted over half a second, on at a half, off under 35 %.
+    /// The share: time-weighted over half a second, on at a half with two large changes within
+    /// it (one redraw, after a pause or not, never unlocks), off under 35 %; a still window
+    /// expires the evidence.
     @Test func largeMotionFollowsTheShareWithHysteresis() {
         let (host, _) = makeRunningHost(width: 640, height: 640) // 100 tiles
         host.regionTileBox = (0, 0, 9, 9)
         host.videoBurstBound = true
         var now: UInt64 = 1_000_000
-        host.noteRegionMotion(changedTiles: 100, nowUS: now) // the first sample decides
-        #expect(host.largeMotion && host.regionMotionShare == 1.0)
+        host.noteRegionMotion(changedTiles: 100, nowUS: now)
+        #expect(!host.largeMotion && host.regionMotionShare == 1.0, "one large change isn't sustained motion")
+        now += 16_667
+        host.noteRegionMotion(changedTiles: 100, nowUS: now)
+        #expect(host.largeMotion, "the second within the window is")
         for _ in 0..<60 { // a quarter of the screen at 60 fps: a second
             now += 16_667
             host.noteRegionMotion(changedTiles: 25, nowUS: now)
@@ -50,12 +55,72 @@ import GlassActTransport
             host.noteRegionMotion(changedTiles: 45, nowUS: now)
         }
         #expect(!host.largeMotion, "45 % isn't a half")
-        now += 2_000_000 // a pause, then a full-screen scroll's first capture
+        now += 2_000_000 // a pause, then a full-screen redraw
         host.noteRegionMotion(changedTiles: 100, nowUS: now)
-        #expect(host.largeMotion, "after a pause the first capture alone decides")
+        #expect(!host.largeMotion, "one redraw after a pause doesn't unlock")
+        now += 16_667
+        host.noteRegionMotion(changedTiles: 100, nowUS: now)
+        #expect(host.largeMotion, "a scroll's second capture does")
         now += 16_667
         host.noteRegionMotion(changedTiles: 40, nowUS: now)
         #expect(host.largeMotion, "hysteresis: 40 % keeps it")
+        host.expireRegionMotion(nowUS: now + HostEngine.largeMotionWindowUS)
+        #expect(host.largeMotion, "within the window: kept")
+        host.expireRegionMotion(nowUS: now + HostEngine.largeMotionWindowUS + 1)
+        #expect(!host.largeMotion && host.regionMotionShare == 0 && host.regionLargeChangeUS == 0,
+                "still past the window: the evidence expired")
+    }
+
+    /// An encoder that notes the ceilings each forced (sync) frame was coded under.
+    final class SyncCeilings: VideoRegionEncoder {
+        let inner = MockVideoEncoder(codecID: MockVideoEncoder.mockCodecID)
+        var ceiling: Int?, qp: Int?
+        var syncs: [(ceiling: Int?, qp: Int?)] = []
+        var codecID: UInt8 { inner.codecID }
+        func start(width: Int, height: Int, onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
+            (ceiling, qp) = (nil, nil) // (a new session: the defaults)
+            return inner.start(width: width, height: height, onFrame: onFrame)
+        }
+        func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
+            if forceSync { syncs.append((ceiling, qp)) }
+            inner.encode(bgra: bgra, forceSync: forceSync, timeUS: timeUS)
+        }
+        func setBitrateCeiling(_ bitsPerSecond: Int?) { ceiling = bitsPerSecond }
+        func setMaxFrameQP(_ qp: Int?) { self.qp = qp }
+        func stop() { inner.stop() }
+    }
+
+    /// The unlock earned by a whole-screen scroll doesn't outlive a still screen: the region
+    /// dissolves, and the next region's sync frame codes under the normal ceilings, the rate
+    /// controller's unlock still holding.
+    @Test func aNewRegionsSyncFrameDoesntInheritAStaleUnlock() {
+        var rng = SplitMix64(seed: 10_603)
+        let encoder = SyncCeilings()
+        let h = Harness(width: 512, height: 256, video: true, encoderFactory: { _ in encoder })
+        h.host.lanHeadroomUnlock = true
+        h.host.videoBurstBound = true
+        func whole() {
+            h.frame.fillRandom(&rng)
+            h.encodeFrame()
+            h.run(untilUS: h.now + 125_000)
+        }
+        whole()
+        var frames = 0
+        while h.host.stats.videoHeadroomOn == 0 && frames < 7 * 8 {
+            whole()
+            frames += 1
+        }
+        #expect(h.host.stats.videoHeadroomOn == 1 && h.host.largeMotion, "setup: unlocked by large motion")
+        h.run(untilUS: h.now + 3_000_000)
+        #expect(h.host.activeVideoRegionCount == 0, "setup: the still region dissolved")
+        let formed = h.host.stats.videoRegionsFormed
+        encoder.syncs.removeAll()
+        for _ in 0..<6 where h.host.stats.videoRegionsFormed == formed { whole() } // (past the re-form guard)
+        #expect(h.host.stats.videoRegionsFormed == formed + 1, "setup: a new region")
+        #expect(h.host.videoRate.headroom, "setup: the rate controller's unlock still holds")
+        #expect(!h.host.largeMotion && !h.host.headroomApplied)
+        #expect(encoder.syncs.first?.ceiling == nil && encoder.syncs.first?.qp == nil,
+                "its sync frame under the normal ceilings: \(encoder.syncs)")
     }
 
     /// Through the engine (the LAN headroom test's rig): whole-screen motion unlocks the encoder's
