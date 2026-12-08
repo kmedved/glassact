@@ -8,14 +8,30 @@ import GlassActWire
 /// mapping the engine's queue had then, with the held keys, buttons and trackpad gesture kept on
 /// that queue; inline (the toggle off) as before, on the caller's.
 @Suite struct HostInputInjectorTests {
-    /// Records every post, optionally slowly (the window server busy).
+    /// Records every post, optionally slowly (the window server busy), or holding one post until
+    /// let go (`holdNextPost`: the window server stuck, the injector's queue filling behind it).
     final class Recorder: HostInputPoster, @unchecked Sendable {
         let lock = NSLock()
         var posts: [String] = []
         var delayUS: UInt32 = 0
         var denyKinds: Set<Int> = []
         var postingThreads: Set<String> = []
+        /// The display's scale as measured now (nil: the mapping's fallback).
+        var measuredScale: Double?
+        /// The Host's policy for a key made view only: nothing, releases included.
+        var viewOnly = false
+        var holdNextPost = false
+        let held = DispatchSemaphore(value: 0)
+        let letGo = DispatchSemaphore(value: 0)
         private func record(_ s: String) {
+            let hold = lock.withLock { () -> Bool in
+                defer { holdNextPost = false }
+                return holdNextPost
+            }
+            if hold {
+                held.signal()
+                letGo.wait()
+            }
             if delayUS > 0 { usleep(delayUS) }
             lock.withLock {
                 posts.append(s)
@@ -24,9 +40,12 @@ import GlassActWire
         }
         var recorded: [String] { lock.withLock { posts } }
         func admit(rawKind: UInt8, kind: Int, x: Int, y: Int, a: Int, b: Int, release: Bool, gestureEnd: Bool) -> Bool {
-            !denyKinds.contains(kind) || release
+            lock.withLock { !viewOnly && (!denyKinds.contains(kind) || release) }
         }
-        func scale(for mapping: HostInputInjector.Mapping) -> Double { mapping.fallbackScale }
+        func admitText(_ text: String) -> Bool { lock.withLock { !viewOnly } }
+        func scale(for mapping: HostInputInjector.Mapping) -> Double {
+            lock.withLock { measuredScale } ?? mapping.fallbackScale
+        }
         func postMouse(_ event: HostInputInjector.MouseEvent, button: Int, x: Double, y: Double, clickState: Int64) {
             record("mouse \(event) b\(button) \(Int(x)),\(Int(y)) c\(clickState)")
         }
@@ -126,6 +145,7 @@ import GlassActWire
         injector.input(kind: 2, x: 0, y: 0, a: 1, b: 2, mapping: Self.mapping())
         let began = PhasedScroll(dx: 0, dy: -3, phase: .began, momentum: .none)
         injector.input(kind: 8, x: 0, y: 0, a: Int(began.a), b: Int(began.b), mapping: Self.mapping())
+        injector.drain() // (posted: input still waiting when the session ends posts nothing but releases)
         injector.releaseAll(reason: "session ended", mayPost: { true }, pointer: { (7, 9) })
         injector.drain()
         #expect(Array(poster.recorded.suffix(5)) == [
@@ -142,6 +162,114 @@ import GlassActWire
         other.input(kind: 5, x: 3, y: 0, a: 0, b: 0, mapping: Self.mapping())
         other.releaseAll(reason: "x", mayPost: { false }, pointer: { (0, 0) })
         #expect(quiet.recorded == ["key 3 down m0"] && other.keysDown.isEmpty, "no Accessibility: forgotten, not posted")
+    }
+
+    /// The first post is stuck (the window server busy) while the engine's queue goes on: a click
+    /// arrives, then a drag, then the display's scale changes and its picture moves (a resize), then
+    /// the up. Each posts at its arrival's whole transform: the drag at the old scale though the
+    /// display measures the new one when it posts, the up at the new mapping and scale.
+    @Test func aResizeBehindAStuckPostMovesOnlyWhatCameAfterIt() {
+        let poster = Recorder()
+        let injector = HostInputInjector(queue: DispatchQueue(label: "test.input.resize"), poster: poster)
+        poster.holdNextPost = true
+        injector.input(kind: 2, x: 100, y: 100, a: 1, b: 0, mapping: Self.mapping())  // down, stuck posting
+        poster.held.wait()
+        injector.input(kind: 1, x: 300, y: 100, a: 0, b: 0, mapping: Self.mapping())  // drag, waiting
+        poster.lock.withLock { poster.measuredScale = 1 }                              // the resize
+        injector.input(kind: 3, x: 300, y: 100, a: 1, b: 0, mapping: Self.mapping(x: 500, width: 1000))
+        poster.letGo.signal()
+        injector.drain()
+        #expect(poster.recorded == [
+            "mouse down b0 50,50 c1",
+            "mouse dragged b0 150,50 c1", // (its arrival's scale, 2)
+            "mouse up b0 800,100 c1",     // (500 + 300 at 1 pixel a point)
+        ])
+    }
+
+    /// The input lease's generation changes (`invalidate`) while a post is stuck: what waited
+    /// behind it posts nothing — a key down, a click, typed text, a pointer placement — except the
+    /// release of what the session holds; the lease's release asked after it lets go of nothing
+    /// more (the dropped key down was never pressed).
+    @Test func anInvalidationDropsWhatWaitedButNotItsReleases() {
+        let poster = Recorder()
+        let injector = HostInputInjector(queue: DispatchQueue(label: "test.input.invalidate"), poster: poster)
+        poster.holdNextPost = true
+        injector.input(kind: 5, x: 12, y: 0, a: 0, b: 0, mapping: Self.mapping()) // stuck posting
+        poster.held.wait()
+        injector.input(kind: 5, x: 13, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        injector.input(kind: 2, x: 10, y: 10, a: 1, b: 0, mapping: Self.mapping())
+        injector.text("late")
+        injector.placePointer(x: 1, y: 1, mayPost: { true })
+        injector.input(kind: 6, x: 12, y: 0, a: 0, b: 0, mapping: Self.mapping()) // releases the held key
+        injector.invalidate()
+        injector.syntheticRelease(kind: 6, x: 13, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        injector.input(kind: 5, x: 14, y: 0, a: 0, b: 0, mapping: Self.mapping()) // the new generation's
+        poster.letGo.signal()
+        injector.drain()
+        #expect(poster.recorded == ["key 12 down m0", "key 12 up m0", "key 14 down m0"])
+        #expect(injector.staleDropped == 4)
+        #expect(injector.keysDown == [14] && injector.mouseButtonsDown == 0)
+    }
+
+    /// Made view only while a post is stuck: typed text and input that waited post nothing, the
+    /// release of everything lets go of what was pressed, and text or input after it is refused in
+    /// its turn (the policy is asked right before each post, not when it arrived).
+    @Test func aViewOnlySwitchPostsNothingThatWaitedAndLetsGo() {
+        let poster = Recorder()
+        let injector = HostInputInjector(queue: DispatchQueue(label: "test.input.viewonly"), poster: poster)
+        poster.holdNextPost = true
+        injector.input(kind: 5, x: 12, y: 0, a: 0, b: 0, mapping: Self.mapping()) // stuck posting
+        poster.held.wait()
+        injector.text("secret")
+        injector.input(kind: 5, x: 14, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        poster.lock.withLock { poster.viewOnly = true } // (main: the policy changes at once)
+        injector.text("after the switch")              // (arrived before the release of everything)
+        injector.releaseAll(reason: "made view only", mayPost: { true }, pointer: { (0, 0) })
+        injector.text("later")
+        injector.input(kind: 5, x: 15, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        poster.letGo.signal()
+        injector.drain()
+        #expect(poster.recorded == ["key 12 down m0", "release key 12", "released [12] m0 g0 made view only"])
+        #expect(injector.keysDown.isEmpty)
+    }
+
+    /// A session ends while a post is stuck and a new one begins: the old session's drag and text
+    /// post nothing, its release of everything lets go of the button, and the new session's input
+    /// posts after it.
+    @Test func aReconnectDropsTheLastSessionsWaitingInput() {
+        let poster = Recorder()
+        let injector = HostInputInjector(queue: DispatchQueue(label: "test.input.reconnect"), poster: poster)
+        poster.holdNextPost = true
+        injector.input(kind: 2, x: 100, y: 100, a: 1, b: 0, mapping: Self.mapping()) // stuck posting
+        poster.held.wait()
+        injector.input(kind: 1, x: 300, y: 100, a: 0, b: 0, mapping: Self.mapping())
+        injector.text("old")
+        injector.releaseAll(reason: "session ended", mayPost: { true }, pointer: { (7, 9) })
+        injector.input(kind: 5, x: 20, y: 0, a: 0, b: 0, mapping: Self.mapping()) // the new session's
+        poster.letGo.signal()
+        injector.drain()
+        #expect(poster.recorded == [
+            "mouse down b0 50,50 c1",
+            "mouse up b0 7,9 c0",
+            "released [] m1 g0 session ended",
+            "key 20 down m0",
+        ])
+        #expect(injector.staleDropped == 2 && injector.keysDown == [20] && injector.mouseButtonsDown == 0)
+    }
+
+    /// A button index past 2 posts as the left button (as ever) and is held as the left: the
+    /// release of everything lets go of it.
+    @Test func aButtonPastTwoIsHeldAsTheLeftItPosts() {
+        let poster = Recorder()
+        let injector = HostInputInjector(queue: nil, poster: poster)
+        injector.input(kind: 2, x: 10, y: 10, a: 1, b: 5, mapping: Self.mapping())
+        #expect(poster.recorded == ["mouse down b0 5,5 c1"] && injector.mouseButtonsDown == 1)
+        injector.releaseAll(reason: "session ended", mayPost: { true }, pointer: { (3, 4) })
+        #expect(poster.recorded.suffix(2) == ["mouse up b0 3,4 c0", "released [] m1 g0 session ended"])
+        #expect(injector.mouseButtonsDown == 0)
+        injector.input(kind: 2, x: 10, y: 10, a: 1, b: -3, mapping: Self.mapping())
+        injector.input(kind: 3, x: 10, y: 10, a: 1, b: 9, mapping: Self.mapping())
+        #expect(poster.recorded.suffix(2) == ["mouse down b0 5,5 c1", "mouse up b0 5,5 c1"] && injector.mouseButtonsDown == 0)
     }
 
     /// A display pick's pointer placement drags while a button is held.

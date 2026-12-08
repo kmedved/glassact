@@ -3237,11 +3237,30 @@ engine still parses INPUT on `encodeQueue` (the handshake gate, §13, and
 `onFilterInput`/`onFilterInputAt`, darko-display's input lease, keep their
 arrival order there); each input carries the mapping `encodeQueue` had when
 it arrived (`Mapping`: the picture's origin and size, one window or a
-display), so a resize or a display pick before it in the control stream moves
-it and none after it does, and the display is measured on the injector's
-queue. A slow post (the window server busy) then holds no encode tick, and a
-tick (an encoder starting, VP8L) holds no post. `HostInputInjectorTests`
-drive it with a recording poster.
+display) and the display's scale measured then (`HostInputPoster.scale`,
+asked on `encodeQueue` for pointer input), its whole transform, so a resize
+or a display pick before it in the control stream moves it and none after it
+does. A slow post (the window server busy) then holds no encode tick, and a
+tick (an encoder starting, VP8L) holds no post.
+- Fencing: each step carries the generation it arrived in. The release of
+  everything (a session's end, a key made view only) and `invalidate`
+  (`HostControls.invalidateQueuedInput`: darko-display's input lease starting
+  a new generation, before its releases) start a new one at once: steps from
+  before that haven't run post nothing in their turn (`staleDropped`) except
+  a release of what the session holds (an up, a key up, a gesture's end, a
+  synthetic release), which still goes, in order, so nothing is left down;
+  the release of everything runs after them. A reconnect's input never posts
+  the last session's.
+- Policy is asked in each step's turn, right before it posts: INPUT through
+  `admit`, TEXT_INPUT through `admitText` (agent control and its audit), so
+  a key made view only, or a session that ended, types and clicks nothing
+  that waited.
+- A down's or up's button index posts as 1 right, 2 other, anything else
+  left, and is held as the button it posted (bits 0–2), so the release of
+  everything lets go of it. The audit's one-denial-a-second throttle is
+  locked (denials come from the injector's queue and the engine's).
+`HostInputInjectorTests` drive it with a recording poster, one post held
+stuck across a resize, an invalidation, a view-only switch and a reconnect.
 
 **Engine knobs** (Host, engine queue, set per engine — a rebuilt engine
 starts with upstream's defaults, so the app re-applies them, below):
@@ -3437,6 +3456,10 @@ conforms):
   every input asked before it.) darko-display's input lease releases the
   session's held keys and buttons once, at the last accepted pointer
   position, when a lease generation expires.
+- `invalidateQueuedInput()` (encodeQueue): the input lease started a new
+  generation; input the Host queued and hasn't posted yet posts nothing but
+  its releases of what the session holds (§15 "Input injection",
+  fencing). darko-display calls it before the generation's releases.
 - `attachRemotePath(_:)` (main): hands an ICE path to the listener's server
   as `.remotePinnedOnly` (§13: approved non-agent keys, `glassact-2` only, no
   prompt, no sign-in); the server owns it from there. Without a server it's

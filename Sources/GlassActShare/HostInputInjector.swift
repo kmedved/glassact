@@ -4,13 +4,20 @@ import GlassActCore
 
 /// What the Host's input injection asks of the Mac (`HostInputInjector`): the Host app posts
 /// through Quartz (`CGEvent.post(tap: .cghidEventTap)`); tests record. Called on the injector's
-/// queue (or, inline, on the caller's), one at a time, in the order the inputs arrived.
+/// queue (or, inline, on the caller's), one at a time, in the order the inputs arrived — all but
+/// `scale(for:)`, which the caller's queue asks as an input arrives.
 public protocol HostInputPoster: AnyObject {
     /// Whether this input may go to the Mac (the Host's agent policy, its audit, Accessibility,
-    /// the locked-screen note). `release`: it lets go of a key, button or trackpad gesture this
-    /// session holds; `gestureEnd`: a phased scroll that only ends the open gesture.
+    /// the locked-screen note), asked in its turn, right before it posts: a key made view only
+    /// since it arrived posts nothing. `release`: it lets go of a key, button (`b` 0–2) or
+    /// trackpad gesture this session holds; `gestureEnd`: a phased scroll that only ends the open
+    /// gesture.
     func admit(rawKind: UInt8, kind: Int, x: Int, y: Int, a: Int, b: Int, release: Bool, gestureEnd: Bool) -> Bool
-    /// Canvas pixels per display point for `mapping` (the Host measures the shared display now).
+    /// Whether typed text (TEXT_INPUT) may go to the Mac (the agent policy and its audit), asked in
+    /// its turn, right before `postText`, as `admit` is.
+    func admitText(_ text: String) -> Bool
+    /// Canvas pixels per display point for `mapping` (the Host measures the shared display), asked
+    /// on the caller's queue as a pointer input arrives: its whole transform is the arrival's.
     func scale(for mapping: HostInputInjector.Mapping) -> Double
     /// A mouse event at a global point. `button`: 0 left, 1 right, 2 other; `clickState` 0: none set.
     func postMouse(_ event: HostInputInjector.MouseEvent, button: Int, x: Double, y: Double, clickState: Int64)
@@ -34,12 +41,22 @@ public protocol HostInputPoster: AnyObject {
 /// (`RuntimeToggle.hostInputInjectionQueue`) or inline on the caller's (the engine's queue: the toggle
 /// off, as before). Each call is one step, run after every step asked before it: inputs, typed text,
 /// a synthetic release, a release of everything and a pointer placement stay in the order they
-/// arrived, and each lands at the mapping the engine's queue had when it arrived, so a resize or a
-/// display pick before an input in the control stream moves the input too, and none after it does.
-/// A slow post (the window server busy) then never holds an encode tick, nor a tick a post.
+/// arrived, and each lands at the transform the engine's queue had when it arrived (the mapping and
+/// the display's scale, measured then), so a resize or a display pick before an input in the
+/// control stream moves the input too, and none after it does. A slow post (the window server busy)
+/// then never holds an encode tick, nor a tick a post.
+///
+/// Fencing: each step carries the generation it arrived in. `releaseAll` (a session's end, a key
+/// made view only) and `invalidate` (an input lease's new generation) start a new one at once, on
+/// the caller's queue: steps from before that haven't run yet post nothing when their turn comes —
+/// except a release of what this session holds (an up, a key up, a gesture's end, a synthetic
+/// release), which still goes, in order, so nothing stays down — and the release of everything
+/// runs after them. Policy is asked in each step's turn too (`HostInputPoster.admit`, `admitText`):
+/// a key made view only since an input arrived posts nothing.
 ///
 /// Confinement: `@unchecked Sendable`, every held-state field touched only by steps, which run one at
-/// a time on `queue` (or on the caller's queue inline, which must then be serial: the engine's).
+/// a time on `queue` (or on the caller's queue inline, which must then be serial: the engine's); the
+/// generation under `fenceLock`.
 public final class HostInputInjector: @unchecked Sendable {
     /// Where an input lands: the shared picture as the engine's queue knew it when the input arrived.
     public struct Mapping: Sendable, Equatable {
@@ -64,6 +81,14 @@ public final class HostInputInjector: @unchecked Sendable {
         case moved, down, up, dragged
     }
 
+    /// An input as it arrived (caller's queue): the generation it arrived in, its mapping, and the
+    /// display's scale measured then.
+    struct Arrival: Sendable {
+        let generation: UInt64
+        let mapping: Mapping
+        let scale: Double
+    }
+
     /// The queue the steps run on; nil: inline, on the caller's.
     public let queue: DispatchQueue?
     /// Weak: the Host's poster is the controller that owns this injector.
@@ -78,11 +103,48 @@ public final class HostInputInjector: @unchecked Sendable {
     public private(set) var heldClickState: Int64 = 1
     /// The trackpad gesture this session's phased scrolls left open.
     public private(set) var gesture = ScrollGestureState()
+    /// Steps a fence made stale that posted nothing (inputs, text, pointer placements).
+    public private(set) var staleDropped = 0
+
+    /// The current generation (`releaseAll`, `invalidate`): set on the caller's queue, read by steps.
+    private let fenceLock = NSLock()
+    private var fenceGeneration: UInt64 = 0
 
     /// `queue` nil: every step runs inline on the caller's (serial) queue.
     public init(queue: DispatchQueue?, poster: any HostInputPoster) {
         self.queue = queue
         self.poster = poster
+    }
+
+    private var generation: UInt64 { fenceLock.withLock { fenceGeneration } }
+
+    /// A new generation, at once: every step asked before now that hasn't run posts nothing but
+    /// its releases of what this session holds. Caller's queue.
+    private func fence() {
+        fenceLock.withLock { fenceGeneration &+= 1 }
+    }
+
+    /// The input lease's generation changed (darko-display: a display or window switch, an engine
+    /// rebuild, a wake, a blackout; `HostControls.invalidateQueuedInput`): input asked before now
+    /// and not yet posted is dropped in its turn, but a release of what this session holds, and
+    /// the lease's releases asked after this, go in order. Caller's queue.
+    public func invalidate() {
+        fence()
+    }
+
+    /// An input arriving now (caller's queue): its generation, and its transform — pointer input
+    /// (kinds 1–3) gets the display's scale measured now; the rest place nothing.
+    private func arrival(kind rawKind: Int, mapping: Mapping) -> Arrival {
+        let kind = rawKind & Int(InputFlags.kindMask)
+        let scale = (1...3).contains(kind) ? poster?.scale(for: mapping) ?? mapping.fallbackScale : mapping.fallbackScale
+        return Arrival(generation: generation, mapping: mapping, scale: scale)
+    }
+
+    /// The button an INPUT's `b` means (kinds 2 and 3, a down or up): 1 right, 2 other, anything
+    /// else left — as it posts, and as it is held (`mouseButtonsDown`, bits 0–2), so `releaseAll`
+    /// lets go of whatever a down pressed.
+    static func button(_ b: Int) -> Int {
+        b == 1 ? 1 : b == 2 ? 2 : 0
     }
 
     private func step(_ work: @escaping @Sendable () -> Void) {
@@ -96,33 +158,48 @@ public final class HostInputInjector: @unchecked Sendable {
 
     /// The Viewer's INPUT (§3.5): `kind` with its flags, canvas `x`/`y` (a key's code in `x`).
     public func input(kind rawKind: Int, x: Int, y: Int, a: Int, b: Int, mapping: Mapping) {
-        step { [self] in post(rawKind: rawKind, x: x, y: y, a: a, b: b, mapping: mapping) }
+        let arrival = arrival(kind: rawKind, mapping: mapping)
+        step { [self] in post(rawKind: rawKind, x: x, y: y, a: a, b: b, arrival: arrival) }
     }
 
-    /// TEXT_INPUT, typed.
+    /// TEXT_INPUT, typed, if in its turn its generation stands and the poster admits it.
     public func text(_ text: String) {
-        step { [self] in poster?.postText(text) }
+        let arrived = generation
+        step { [self] in
+            guard let poster else { return }
+            guard arrived == generation else {
+                staleDropped += 1
+                return
+            }
+            guard poster.admitText(text) else { return }
+            poster.postText(text)
+        }
     }
 
     /// A release this session's input lease makes (darko-display, `HostControls.injectSyntheticRelease`):
     /// posted only if, when its turn comes, this session holds what it releases (a key, kind 6; a
     /// button, kind 3; the open trackpad gesture's end, kind 8); anything else is nothing.
+    /// A release is never stale: it goes whatever fence came since.
     public func syntheticRelease(kind: UInt8, x: Int32, y: Int32, a: Int32, b: Int32, mapping: Mapping) {
+        let k = kind & InputFlags.kindMask
+        let arrival = arrival(kind: Int(k), mapping: mapping)
         step { [self] in
-            let k = kind & InputFlags.kindMask
             let held = (k == 3 && (0...2).contains(b) && mouseButtonsDown & (1 << Int(b)) != 0)
                 || (k == 6 && keysDown.contains(Int(x)))
                 || (k == 8 && gesture.ends(PhasedScroll(a: a, b: b)))
             guard held else { return }
-            post(rawKind: Int(k), x: Int(x), y: Int(y), a: Int(a), b: Int(b), mapping: mapping)
+            post(rawKind: Int(k), x: Int(x), y: Int(y), a: Int(a), b: Int(b), arrival: arrival)
         }
     }
 
-    /// The session ended, or its key was made view only: lets go of every key and button it
-    /// holds (at the pointer's position, `at`) and ends its open trackpad gesture.
-    /// `mayPost` false (no Accessibility): forgets them without posting, as before.
+    /// The session ended, or its key was made view only: a new generation at once (input asked
+    /// before now and not yet posted posts nothing but its releases), then, after every step asked
+    /// before it, lets go of every key and button it holds (at the pointer's position, `at`) and
+    /// ends its open trackpad gesture. `mayPost` false (no Accessibility): forgets them without
+    /// posting, as before.
     public func releaseAll(reason: String, mayPost: @escaping @Sendable () -> Bool,
                            pointer: @escaping @Sendable () -> (x: Double, y: Double)) {
+        fence()
         step { [self] in
             guard let poster else { return }
             var gestureEvents = 0
@@ -145,10 +222,16 @@ public final class HostInputInjector: @unchecked Sendable {
     }
 
     /// Puts the pointer at a global point after a display pick: a drag if this session holds a
-    /// button (so a drag can carry a window to the other display), else a move.
+    /// button (so a drag can carry a window to the other display), else a move. Nothing if a fence
+    /// came since.
     public func placePointer(x: Double, y: Double, mayPost: @escaping @Sendable () -> Bool) {
+        let arrived = generation
         step { [self] in
             guard let poster else { return }
+            guard arrived == generation else {
+                staleDropped += 1
+                return
+            }
             guard mayPost() else { return }
             if mouseButtonsDown != 0 {
                 poster.postMouse(.dragged, button: heldButton, x: x, y: y, clickState: heldClickState)
@@ -163,11 +246,14 @@ public final class HostInputInjector: @unchecked Sendable {
         mouseButtonsDown & 0b010 != 0 ? 1 : mouseButtonsDown & 0b100 != 0 ? 2 : 0
     }
 
-    /// One input, decided and posted (a step).
-    private func post(rawKind: Int, x canvasX: Int, y canvasY: Int, a: Int, b: Int, mapping: Mapping) {
+    /// One input, decided and posted (a step), at its arrival's transform. Stale (a fence came
+    /// since it arrived), only a release of what this session holds goes.
+    private func post(rawKind: Int, x canvasX: Int, y canvasY: Int, a: Int, b rawB: Int, arrival: Arrival) {
         guard let poster else { return }
         let raw = UInt8(truncatingIfNeeded: rawKind)
         let kind = Int(raw & InputFlags.kindMask)
+        // (a down's or up's button, 0–2 as it posts and is held; other kinds' `b` is their own)
+        let b = kind == 2 || kind == 3 ? Self.button(rawB) : rawB
         // Releasing what this session holds always goes through, except for a key that may only
         // watch (the poster's policy). A trackpad gesture's end with no delta (Wave 8.1) lets go
         // of a gesture this session holds open, as an up does a button.
@@ -175,9 +261,13 @@ public final class HostInputInjector: @unchecked Sendable {
         let gestureEnd = kind == 8 && gesture.ends(phased)
         let release = (kind == 3 && mouseButtonsDown & (1 << b) != 0)
             || (kind == 6 && keysDown.contains(canvasX)) || gestureEnd
+        guard release || arrival.generation == generation else {
+            staleDropped += 1
+            return
+        }
         guard poster.admit(rawKind: raw, kind: kind, x: canvasX, y: canvasY, a: a, b: b,
                            release: release, gestureEnd: gestureEnd) else { return }
-        let scale = poster.scale(for: mapping)
+        let mapping = arrival.mapping, scale = arrival.scale
         // (sharing a display, the pointer stays on it: a drag past the picture's edge doesn't
         // land on a neighbouring screen the viewer can't see)
         let (cx, cy) = mapping.singleWindow ? (canvasX, canvasY)
@@ -192,7 +282,7 @@ public final class HostInputInjector: @unchecked Sendable {
                 poster.postMouse(.moved, button: 0, x: gx, y: gy, clickState: 0)
             }
         case 2, 3: // down / up
-            let button = b == 1 ? 1 : (b == 2 ? 2 : 0)
+            let button = b
             let bit = 1 << b
             if kind == 2 { mouseButtonsDown |= bit } else { mouseButtonsDown &= ~bit }
             // The viewer's click count (0 is read as 1): a double-click is two downs/ups with click

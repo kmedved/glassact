@@ -105,6 +105,12 @@ protocol HostControls: AnyObject, Sendable {
     /// kind, or what the session doesn't hold) is a no-op, so nothing the
     /// person here holds is lifted.
     func injectSyntheticRelease(kind: UInt8, x: Int32, y: Int32, a: Int32, b: Int32)
+    /// encodeQueue: the session's input generation changed (an input lease's new generation: a
+    /// display or window switch, an engine rebuild, a wake, a blackout). Input already asked to
+    /// post (`HostInputInjector`) and not posted yet posts nothing when its turn comes, except a
+    /// release of what this session holds; releases asked after this (`injectSyntheticRelease`)
+    /// go in order after it.
+    func invalidateQueuedInput()
 
     // Remote paths (DESIGN §6.10, §13).
 

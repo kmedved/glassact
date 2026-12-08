@@ -3404,13 +3404,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             DispatchQueue.main.async { self.applyInboundClipboard(format, data) }
         }
         engine.onTextInput = { [weak self] text in
-            guard let self else { return }
-            if let denial = self.agentAccess.admit(agentInput: true) {
-                self.agentAudit.denied("typing", denial.reason)
-                return
-            }
-            self.agentAudit.log("\(self.agentTag) typed \(text.count) characters")
-            self.inputInjector.text(text)
+            // (admitted in its turn, right before it types: `admitText`)
+            self?.inputInjector.text(text)
         }
         engine.onAgentState = { [weak self, weak engine] active, rawLabel in
             guard let self else { return }
@@ -4536,6 +4531,11 @@ extension HostController: HostControls {
         inputInjector.syntheticRelease(kind: kind, x: x, y: y, a: a, b: b, mapping: inputMapping)
     }
 
+    func invalidateQueuedInput() {
+        dispatchPrecondition(condition: .onQueue(encodeQueue))
+        inputInjector.invalidate()
+    }
+
     // MARK: Remote paths (DESIGN §6.10, §13)
 
     @MainActor func attachRemotePath(_ path: any PacketTransport) {
@@ -4769,8 +4769,20 @@ extension HostController: HostInputPoster {
         return true
     }
 
+    /// TEXT_INPUT in its turn (an agent's, always): refused for a key that may only watch, a
+    /// session that ended, or agent control off or paused, as when it arrived; audited.
+    func admitText(_ text: String) -> Bool {
+        if let denial = agentAccess.admit(agentInput: true) {
+            agentAudit.denied("typing", denial.reason)
+            return false
+        }
+        agentAudit.log("\(agentTag) typed \(text.count) characters")
+        return true
+    }
+
     /// Canvas pixels per display point (`mappingScale` for `mapping`): a full display's measured
-    /// from its current size, so a refused display-mode switch can't put clicks off.
+    /// from its current size, so a refused display-mode switch can't put clicks off. Asked on
+    /// `encodeQueue` as a pointer input arrives (its whole transform is the arrival's).
     func scale(for mapping: HostInputInjector.Mapping) -> Double {
         guard !mapping.singleWindow, mapping.width > 0 else { return mapping.fallbackScale }
         var display = CGMainDisplayID()

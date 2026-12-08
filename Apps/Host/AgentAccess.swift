@@ -233,6 +233,9 @@ final class AgentAudit: @unchecked Sendable {
     private let url: URL
     private let queue = DispatchQueue(label: "glassact.host.agent-audit")
     private let formatter = ISO8601DateFormatter()
+    /// The last denial line's time, under `denialLock`: input is decided on the injector's queue
+    /// (`HostInputInjector`), typing and the clipboard on the engine's.
+    private let denialLock = NSLock()
     private var lastDenial = Date.distantPast
 
     init(directory: URL) {
@@ -263,9 +266,12 @@ final class AgentAudit: @unchecked Sendable {
     /// At most one denial line a second (an agent retrying shouldn't flood it).
     func denied(_ what: String, _ reason: String) {
         let now = Date()
-        guard now.timeIntervalSince(lastDenial) >= 1 else { return }
-        lastDenial = now
-        log("denied \(what): \(reason)")
+        let logs = denialLock.withLock { () -> Bool in
+            guard now.timeIntervalSince(lastDenial) >= 1 else { return false }
+            lastDenial = now
+            return true
+        }
+        if logs { log("denied \(what): \(reason)") }
     }
 }
 
