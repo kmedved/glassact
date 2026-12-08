@@ -672,6 +672,49 @@ import GlassActTestSupport
         #expect(held == nil, "the presenter goes once its pass has landed")
     }
 
+    /// The engine goes too while a pass it fed runs (a session torn down mid-pass): the pass's frames
+    /// keep the sources they came from (their textures' `CVMetalTextureCache`) until it completes,
+    /// and the presenter, let go of on Metal's completion queue, releases the textures before the
+    /// cache. It crashed in the full suite: textures released into a cache already freed.
+    @Test(.enabled(if: GPUCompositeTests.gpuComposites, "needs a Metal GPU that shares memory (not a VM's)"))
+    func aPassOutlivesItsEngine() throws {
+        let (width, height) = (256, 192)
+        let frames = FrameBank()
+        frames.buffers[1] = Self.yuvFrame(width: width, height: height, seed: 3, chroma: .smooth)
+        var engine: ViewerEngine? = ViewerEngine(transport: CaptureTransport(),
+                                                 videoDecoderFactory: { SyntheticDecoder(frames: frames) },
+                                                 gpuComposite: true)
+        let hello = ControlMessage.hello(ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
+                                         tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: 0)
+        engine!.handleControl(Data(hello.encoded()), nowUS: 0)
+        engine!.handleVideo(Data(VideoMessage.start(region: 0, generation: 1, x: 0, y: 0, width: UInt16(width),
+                                                    height: UInt16(height), codec: VideoCodec.hevc,
+                                                    config: []).encoded()), nowUS: 0)
+        engine!.handleVideo(Data(VideoMessage.frame(region: 0, generation: 1, seq: 10, sync: true, captureUS: 0,
+                                                    data: [1]).encoded()), nowUS: 0)
+        #expect(engine!.gpuCompositeState == .active)
+        weak let sources = engine!.gpuSourcesForTesting
+        #expect(sources != nil, "setup: the engine's native-frame sources")
+        let kernel = try #require(MetalCompositeKernel.loadNow())
+        let gate = try #require(kernel.device.makeSharedEvent())
+        var presenter: SurfacePresenter? = SurfacePresenter(grid: TileGrid(width: width, height: height), gpuComposite: true)
+        weak let held = presenter
+        presenter!.passGate = (gate, 1)
+        let landing = DispatchSemaphore(value: 0)
+        let started = presenter!.present(from: engine!) { _ in landing.signal() }
+        #expect(started)
+        // The view lets go of the presenter and the session of its engine, the pass still to run.
+        presenter = nil
+        engine = nil
+        frames.buffers[1] = nil
+        #expect(held != nil && sources != nil, "the pass holds the presenter, and the presenter the sources")
+        gate.signaledValue = 1
+        #expect(landing.wait(timeout: .now() + 5) == .success, "the frame landed")
+        let deadline = Date().addingTimeInterval(2)
+        while held != nil || sources != nil, Date() < deadline { Thread.sleep(forTimeInterval: 0.005) }
+        #expect(held == nil && sources == nil, "both go once the pass has landed, the textures first")
+    }
+
     // MARK: - Fallback
 
     /// A GPU pass that fails: its frame isn't shown (nil), and the next present composites on the

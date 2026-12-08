@@ -118,6 +118,11 @@ public final class SurfacePresenter: @unchecked Sendable {
     /// decode into a buffer the GPU still reads).
     private var passFrames = ContiguousArray<VideoGPUSources.Entry>(repeating: .init(), count: VideoGPUSources.capacity)
     private var passHoldsFrames = false
+    /// The sources `passFrames` came from, held with them: their planes are textures of its
+    /// `CVMetalTextureCache`, which has to outlive them. A presenter a pass keeps (below) may
+    /// outlive the engine that made the frames; the textures released into a cache already gone
+    /// crashed (Wave 10C-2 review fix, found by the full suite).
+    private var passSources: VideoGPUSources?
     /// The pass's completion handler, made once. A pass with it attached holds the presenter (one
     /// retain at commit, released by `passCompleted`): a view that replaces its presenter while a
     /// pass runs (an in-session resize) still gets the frame's landing, and the frames the pass
@@ -372,8 +377,7 @@ public final class SurfacePresenter: @unchecked Sendable {
         guard let eg = engine.grid, eg.width == grid.width, eg.height == grid.height,
               !inFlight.load(ordering: .sequentiallyConsistent) else { return .nothing }
         if passHoldsFrames {
-            for e in 0..<passFrames.count { passFrames[e] = .init() }
-            passHoldsFrames = false
+            releasePassFrames()
         }
         if gpuFailed.load(ordering: .sequentiallyConsistent), !failureHandled {
             // The last pass failed (its frame wasn't shown): the CPU composite from here on,
@@ -563,6 +567,7 @@ public final class SurfacePresenter: @unchecked Sendable {
             let count = entryCounts[e]
             defer { first += count }
             passFrames[e] = sources.entries[e]
+            if passSources !== sources { passSources = sources }
             passHoldsFrames = true
             let entry = sources.entries[e]
             // (never skipped: `withCompositeSources` names only entries the pass can sample)
@@ -640,6 +645,20 @@ public final class SurfacePresenter: @unchecked Sendable {
     /// Metal's completion thread: the frame to its caller (nil when the pass failed; the next
     /// present falls back), the presenter free for the next, and the pass's hold on it let go
     /// (the last reference, if the view replaced it: it goes once this returns, its frames with it).
+    /// Lets go of the last pass's frames (`passSources` stays until other sources replace it, or
+    /// the presenter goes: no reference churn a present).
+    private func releasePassFrames() {
+        for e in 0..<passFrames.count { passFrames[e] = .init() }
+        passHoldsFrames = false
+    }
+
+    deinit {
+        // In this order whatever thread the last reference goes on (a pass's completion, Metal's
+        // queue): the textures before the cache they came from.
+        releasePassFrames()
+        passSources = nil
+    }
+
     private func passCompleted(_ commands: any MTLCommandBuffer) {
         defer { Unmanaged.passUnretained(self).release() }
         let ok = commands.status == .completed && !gpuFaults.contains(.gpu)
