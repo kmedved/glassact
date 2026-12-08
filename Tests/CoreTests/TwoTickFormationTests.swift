@@ -565,6 +565,24 @@ import GlassActCodec
         rig.expectRecords(DirtyRect(x: 256, y: 192, width: 960, height: 640), variant: 9, "a second click later")
     }
 
+    /// Sol: the 200 ms motion check starts from what the records carried, not a damage rect's box:
+    /// a coarse rect over 150 tiles with two changed in it doesn't start it, so a real 150-tile dialog
+    /// 50 ms later still goes as records.
+    @Test func aCoarseRectWithFewChangesIsNoMotion() {
+        let rig = Rig(seed: 11_009)
+        let h = rig.h
+        let s = h.host.stats
+        let before = h.host.lastLargeIdleRouteUS
+        rig.paintUI(DirtyRect(x: 192, y: 128, width: 128, height: 64), variant: 8) // two tiles change
+        h.encodeFrame(dirtyRects: [DirtyRect(x: 192, y: 128, width: 960, height: 640)])
+        #expect(h.host.stats.idleRegionLosslessTicks == s.idleRegionLosslessTicks + 1, "setup: routed")
+        #expect(h.host.stats.idleRegionLosslessTiles == s.idleRegionLosslessTiles + 2, "two changed tiles as records")
+        #expect(h.host.lastLargeIdleRouteUS == before, "no large change went: no motion window")
+        h.run(untilUS: h.now + 50_000)
+        rig.expectRecords(DirtyRect(x: 256, y: 192, width: 960, height: 640), variant: 9, "a dialog right after: records")
+        #expect(h.host.lastLargeIdleRouteUS != before, "150 changed tiles did start it")
+    }
+
     /// Off: the click box is a frame, as before the toggle.
     @Test func offTheClickBoxIsAFrame() {
         let rig = Rig(seed: 11_008, on: false)

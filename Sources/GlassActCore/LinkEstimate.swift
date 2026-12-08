@@ -116,6 +116,18 @@ struct LinkEstimate {
     func recentCapacityBytesPerSecond(nowUS: UInt64) -> Int {
         maxRate(nowUS: nowUS, window: Self.shortWindowUS, queuedOnly: true)
     }
+    /// The most the link delivered over any span in the last `longWindowUS` (queued or not),
+    /// bytes/s: a lower bound on what it carries. Wave 11's LAN guard: home Wi-Fi's queued
+    /// readings under-read it in a stall (live: 13.5, then 8.6 Mbit/s against 50 delivered).
+    func deliveredPeakBytesPerSecond(nowUS: UInt64) -> Int {
+        maxRate(nowUS: nowUS, window: Self.longWindowUS, queuedOnly: false)
+    }
+    /// Capacity readings (queued spans) in the last `shortWindowUS`.
+    func recentCapacityReadings(nowUS: UInt64) -> Int {
+        var n = 0
+        for s in samples where s.queued && s.atUS != 0 && nowUS &- s.atUS <= Self.shortWindowUS { n += 1 }
+        return n
+    }
     /// The newest capacity reading (queued span) in the last ~60 s, whatever
     /// the ones before it read; 0 with none. A link that stepped down reads
     /// here as it is now, where `capacityBytesPerSecond` keeps the minute's peak.

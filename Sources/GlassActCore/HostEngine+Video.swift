@@ -986,6 +986,12 @@ extension HostEngine {
                 regionQuietTicks = 0
                 regionLastChangeUS = nowUS
             }
+            // The 200 ms motion check (`idleRegionChangeTiles`) counts what this tick's records
+            // carried: 32 or more changed tiles the diff confirmed, not a damage rect's coarse box
+            // (Wave 11 review, Sol).
+            if tickRoutesRegionChange && routedRegionTiles >= Self.pinnedFormMinTiles {
+                lastLargeIdleRouteUS = max(nowUS, 1)
+            }
             if tickRoutesRegionChange && routedRegionTiles == changedTiles && !forced {
                 // (Wave 10B, `idleRegionLossless`: every change went as this tick's records, which
                 // the next frame's change map carries to the encoder; no frame now)
@@ -1792,29 +1798,50 @@ extension HostEngine {
     /// The link has room (`linkRoom`) and no fresh reading says otherwise: the bit stands until 3 s
     /// of thin readings clear it, so a brief 6 Mbit/s blip alone mustn't undo the motion scale.
     /// The capacity a moving region's video is judged against (Wave 11, `MotionScaleLadder`), in
-    /// bit/s: the link's recent queued capacity (`LinkEstimate`, what the Viewer measured the link
-    /// carry while it queued), else the rate controller's cap. Not the lower of the two: the cap is
-    /// the controller's target, backed off under the very congestion that makes motion over budget,
-    /// and judged against it a 3 Mbit/s link's region jumped to a third and climbed back to 50 %.
-    /// Nil on a fast link (the LAN guard): no cap at all (uncapped, the startup ramp's ceiling
-    /// passed), the LAN headroom unlock in force, the controller at its ceiling, or a capacity over
-    /// `MotionScaleLadder.maxCapBps`. RTT and the path's kind play no part.
+    /// bit/s (`motionFitCapacity`), from the rate controller and the Viewer's readings now.
     func motionFitCapacityBps(nowUS: UInt64) -> Int? {
-        guard let cap = videoRate.bitrateCap, !videoRate.headroom,
-              videoRate.rate < VideoRateController.maxRate * 95 / 100 else { return nil }
-        let link = linkEstimate.recentCapacityBytesPerSecond(nowUS: nowUS) * 8
-        // The link itself measured fast (a LAN's queued span), whatever the controller's cap is now.
-        guard link <= MotionScaleLadder.maxCapBps else { return nil }
+        Self.motionFitCapacity(cap: videoRate.bitrateCap, headroom: videoRate.headroom, rate: videoRate.rate,
+                               deliveredPeakBps: linkEstimate.deliveredPeakBytesPerSecond(nowUS: nowUS) * 8,
+                               recentQueuedBps: linkEstimate.recentCapacityBytesPerSecond(nowUS: nowUS) * 8,
+                               deliveredBps: linkEstimate.deliveredBytesPerSecond(nowUS: nowUS) * 8)
+    }
+
+    /// The capacity the motion is judged against, bit/s: the higher of the Viewer's recent queued
+    /// reading and what it saw delivered (a queued reading under-reads a link in a stall: it never
+    /// beats a higher delivered rate), else the rate controller's cap. Not the cap when the Viewer
+    /// read the link: the cap is the controller's target, backed off under the very congestion that
+    /// makes motion over budget (a 3 Mbit/s link's region jumped to a third and climbed back).
+    /// Nil on a fast link (the LAN guard): no cap at all (uncapped, the startup ramp's ceiling
+    /// passed), the LAN headroom unlock in force, the controller at its ceiling, a delivery over
+    /// `MotionScaleLadder.maxCapBps` at any time in the last minute (Fable, live home Wi-Fi: queued
+    /// readings of 13.5 then 8.6 Mbit/s 20 s apart while it delivered 50), or a capacity over it.
+    /// RTT and the path's kind play no part.
+    static func motionFitCapacity(cap: Int?, headroom: Bool, rate: Int, deliveredPeakBps: Int,
+                                  recentQueuedBps: Int, deliveredBps: Int) -> Int? {
+        guard let cap, !headroom, rate < VideoRateController.maxRate * 95 / 100,
+              deliveredPeakBps <= MotionScaleLadder.maxCapBps else { return nil }
+        let link = max(recentQueuedBps, deliveredBps)
         let capacity = link > 0 ? link : cap
         return capacity > 0 && capacity <= MotionScaleLadder.maxCapBps ? capacity : nil
     }
 
+    /// Evidence that the link itself was measured lately, for the held settle (Astra, Sol): a
+    /// receiver's capacity reading in the last `LinkEstimate.shortWindowUS`, or a backlogged window's
+    /// drain as recent. A backoff on the queue's delay alone (Wi-Fi jitter) sets the controller's
+    /// rate with neither, and holds nothing.
+    func linkMeasuredLately(nowUS: UInt64) -> Bool {
+        linkEstimate.recentCapacityReadings(nowUS: nowUS) > 0
+            || (videoRate.lastLinkMeasurementUS != 0
+                && Self.elapsedUS(nowUS, since: videoRate.lastLinkMeasurementUS) <= LinkEstimate.shortWindowUS)
+    }
+
     /// `thinLinkHoldVideo` follows the link (formation and each submitted frame): in force while the
-    /// measured capacity is under `thinLinkHoldVideoMaxBps` — measured: a drain the rate controller
-    /// read, never the startup ramp's cap, so a LAN's first region isn't held — coming into force,
-    /// it raises a live region's quiet limit to the floor (never lowered under a live region).
+    /// measured capacity is under `thinLinkHoldVideoMaxBps` — measured: the link itself lately
+    /// (`linkMeasuredLately`), never the startup ramp's cap or a delay-only backoff, so a LAN's first
+    /// region or a Wi-Fi jitter isn't held — coming into force, it raises a live region's quiet
+    /// limit to the floor (never lowered under a live region).
     func updateThinLinkHoldVideo(nowUS: UInt64) {
-        let want = thinLinkHoldVideo && videoRate.rate > 0
+        let want = thinLinkHoldVideo && linkMeasuredLately(nowUS: nowUS)
             && (motionFitCapacityBps(nowUS: nowUS).map { $0 < Self.thinLinkHoldVideoMaxBps } ?? false)
         guard want != thinLinkHoldVideoActive else { return }
         thinLinkHoldVideoActive = want
@@ -1831,7 +1858,14 @@ extension HostEngine {
     var effectiveMotionScalePercent: Int {
         guard reducedHEVCNegotiated else { return 100 }
         let ladder = motionScaleLadder ? motionLadder.percent : 100
-        return min(ladder, max(VTHEVCRegionEncoder.minMotionScale, motionScaleCeilingPercent ?? 100))
+        return min(ladder, motionScaleCeilingPercentApplied)
+    }
+    /// The app's ceiling as it applies (`motionScaleCeilingPercent`, at least the encoder's
+    /// smallest scale; 100 without one): the ladder judges and steps the scale the frames were
+    /// actually coded at, under it (Wave 11, Astra: Compressed's 75 % ceiling with the ladder at
+    /// 100 % made a step to 75 % a no-op that burned the dwell).
+    var motionScaleCeilingPercentApplied: Int {
+        max(VTHEVCRegionEncoder.minMotionScale, motionScaleCeilingPercent ?? 100)
     }
     /// Whether a motion-scale ceiling (`motionScaleCeilingPercent`) takes effect here: the Viewer's
     /// bit, and HEVC the codec regions form on now (Glass Act's AV1 and libaom code reduced frames
@@ -1853,7 +1887,8 @@ extension HostEngine {
         let before = motionLadder.percent
         let moved = motionLadder.evaluate(nowUS: nowUS, capacityBps: motionFitCapacityBps(nowUS: nowUS),
                                           measured: videoRate.rate > 0,
-                                          linkMeasured: linkEstimate.recentCapacityBytesPerSecond(nowUS: nowUS) > 0,
+                                          linkMeasured: linkEstimate.recentCapacityReadings(nowUS: nowUS) >= 2,
+                                          ceilingPercent: motionScaleCeilingPercentApplied,
                                           evidence: videoRate.linkMeasurements &+ linkEstimate.queuedSamples,
                                           steps: steps)
         stats.videoMotionOverBudgetWindows = motionLadder.overBudgetWindows

@@ -103,6 +103,13 @@ struct MotionScaleLadder: Sendable {
     mutating func noteSubmitted() { submits += 1 }
     /// The send gate skipped a capture for the network.
     mutating func noteNetworkSkip() { networkSkips += 1 }
+    /// Tests: `count` frames to the encoder and back, `bytes` each.
+    mutating func noteSubmittedFrames(_ count: Int, bytes: Int) {
+        for _ in 0..<count {
+            noteSubmitted()
+            noteFrame(bytes: bytes)
+        }
+    }
     /// A delivered frame that wasn't a sync frame (a keyframe's size says nothing of motion).
     mutating func noteFrame(bytes count: Int) {
         frames += 1
@@ -126,11 +133,15 @@ struct MotionScaleLadder: Sendable {
     /// (bit/s; nil: a fast link, never over budget); `measured`: the cap is from a measured drain,
     /// not the startup ramp; `linkMeasured`: the capacity is the Viewer's measurement of the link,
     /// not only the rate controller's cap (backed off under congestion, early in a session far
-    /// below the link) — a step down jumps levels only on that, else it goes one level; `steps`:
+    /// below the link) — a step down jumps levels only on that, else it goes one level;
+    /// `ceilingPercent`: the app's ceiling, so the frames are coded at `min(percent, ceilingPercent)`
+    /// (`effectivePercent`): demand is judged at that scale, a step down goes below it and a step up
+    /// only where it raises it, so every step changes the pixels and starts the dwell (Wave 11,
+    /// Astra: Compressed's 75 % with the ladder at 100 % made a step to 75 % a no-op); `steps`:
     /// the ladder may move (false: only `overBudget` is judged, the level stays at full size).
     /// Returns the new level's percent when it changed.
     mutating func evaluate(nowUS: UInt64, capacityBps: Int?, measured: Bool, linkMeasured: Bool = true,
-                           evidence: Int = 0, steps: Bool = true) -> Int? {
+                           ceilingPercent: Int = 100, evidence: Int = 0, steps: Bool = true) -> Int? {
         if windowStartUS == 0 {
             startWindow(nowUS)
             lastEvidence = evidence
@@ -154,11 +165,15 @@ struct MotionScaleLadder: Sendable {
         let skipShare = Double(networkSkips) / Double(captures)
         let lowSkips = frames >= Self.minFrames && skipShare < Self.cleanSkipShareMax
         let capacity = Double(capacityBps ?? 0)
+        let effective = min(percent, ceilingPercent)
+        // The next level up as it would code (under the ceiling): nil when a step up changes nothing.
+        let nextUp: Int? = level > 0 && min(Self.levels[level - 1], ceilingPercent) > effective
+            ? min(Self.levels[level - 1], ceilingPercent) : nil
         if fast {
             // A fast link: never over budget; clean once the frames go out without skips.
             overBudget = false
             overStreak = 0
-            cleanStreak = lowSkips ? cleanStreak + 1 : 0
+            cleanStreak = lowSkips && nextUp != nil ? cleanStreak + 1 : 0
         } else {
             guard lastBytesPerFrame > 0 else {
                 cleanStreak = 0
@@ -178,20 +193,26 @@ struct MotionScaleLadder: Sendable {
                 cleanStreak = 0
             } else {
                 overStreak = 0
-                let next = level > 0 ? Self.levels[level - 1] : percent
-                let nextDemand = demand * Self.area(next) / Self.area(percent)
-                cleanStreak = lowSkips && nextDemand <= Self.upHeadroom * capacity ? cleanStreak + 1 : 0
+                let nextDemand = nextUp.map { demand * Self.area($0) / Self.area(effective) }
+                cleanStreak = lowSkips && nextDemand.map { $0 <= Self.upHeadroom * capacity } == true
+                    ? cleanStreak + 1 : 0
             }
         }
         guard steps else { return nil }
         let deepest = maxLevel(capacityBps: capacityBps)
-        if overStreak >= Self.downWindows, level < deepest,
+        // The first level that codes fewer pixels than now (under the ceiling, the ladder may sit
+        // above what is coded).
+        var below = level + 1
+        while below < Self.levels.count, Self.levels[below] >= effective { below += 1 }
+        if overStreak >= Self.downWindows, below <= deepest,
            lastChangeUS == 0 || nowUS &- lastChangeUS >= Self.dwellUS {
-            let target = linkMeasured ? fitLevel(demandBps: lastDemandBps, capacityBps: capacity, deepest: deepest)
-                : level + 1
+            let target = linkMeasured
+                ? fitLevel(from: below, effective: effective, demandBps: lastDemandBps, capacityBps: capacity,
+                           deepest: deepest)
+                : below
             return step(to: target, nowUS: nowUS)
         }
-        if level > 0, cleanStreak >= Self.upCleanWindows, nowUS &- lastChangeUS >= Self.upDwellUS {
+        if nextUp != nil, cleanStreak >= Self.upCleanWindows, nowUS &- lastChangeUS >= Self.upDwellUS {
             return step(to: level - 1, nowUS: nowUS)
         }
         return nil
@@ -206,11 +227,12 @@ struct MotionScaleLadder: Sendable {
         return Self.levels.count - 3
     }
 
-    /// The level a step down goes to: the largest (from the next one down) whose frames, at the
-    /// demand measured at this level, would fit `fitTarget` × the capacity; else the deepest.
-    func fitLevel(demandBps: Double, capacityBps: Double, deepest: Int) -> Int {
-        let here = Self.area(percent)
-        var candidate = min(level + 1, deepest)
+    /// The level a step down goes to: the largest from `from` (the first coding fewer pixels than
+    /// `effective`, the scale the demand was measured at) whose frames would fit `fitTarget` × the
+    /// capacity; else the deepest.
+    func fitLevel(from: Int, effective: Int, demandBps: Double, capacityBps: Double, deepest: Int) -> Int {
+        let here = Self.area(effective)
+        var candidate = min(from, deepest)
         while candidate < deepest, demandBps * Self.area(Self.levels[candidate]) / here > Self.fitTarget * capacityBps {
             candidate += 1
         }

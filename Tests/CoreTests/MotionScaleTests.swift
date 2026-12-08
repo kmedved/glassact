@@ -96,7 +96,38 @@ import GlassActWire
                           capacity: 3_000_000).isEmpty, "the captures' own rate")
     }
 
-    /// Never on a fast link (the LAN guard: no capacity, or over `maxCapBps`), the startup ramp's
+    /// Astra: under an app's ceiling (Compressed's 75 %) with the ladder at 100 %, a step goes below
+    /// what is coded — never to 75 %, a no-op that would burn the dwell — judged on the frames as
+    /// coded; back up only to where the ceiling lets it (75 %), not a step to 100 % that changes
+    /// nothing.
+    @Test func underACeilingEveryStepChangesThePixels() {
+        var l = MotionScaleLadder()
+        _ = l.evaluate(nowUS: 1, capacityBps: 9_000_000, measured: true, ceilingPercent: 75)
+        var t: UInt64 = 1
+        // 52 KB frames as coded at 75 %: 12.5 Mbit/s at 30 fps, over 1.3 × 9. Judged as if coded at
+        // 100 %, 75 % would seem to fit 0.8 × 9 (7.0 Mbit/s) and the step would change nothing.
+        var moves: [(UInt64, Int)] = []
+        for _ in 0..<12 {
+            t += MotionScaleLadder.windowUS
+            l.noteSubmittedFrames(20, bytes: 52_000)
+            for _ in 0..<10 { l.noteNetworkSkip() }
+            if let p = l.evaluate(nowUS: t, capacityBps: 9_000_000, measured: true, ceilingPercent: 75,
+                                  evidence: Int(t)) { moves.append((t, p)) }
+        }
+        #expect(moves.map(\.1) == [67], "straight below the ceiling's 75 %: \(moves)")
+        // Fitting with room at 67 %: up to 75 % (the ceiling), then nothing more.
+        var ups: [Int] = []
+        for _ in 0..<40 {
+            t += MotionScaleLadder.windowUS
+            l.noteSubmittedFrames(30, bytes: 10_000)
+            if let p = l.evaluate(nowUS: t, capacityBps: 20_000_000, measured: true, ceilingPercent: 75,
+                                  evidence: Int(t)) { ups.append(p) }
+        }
+        #expect(ups == [75], "up to the ceiling only: \(ups)")
+        #expect(min(l.percent, 75) == 75)
+    }
+
+    /// Never on a fast link (the LAN guard: no capacity, or over `maxCapBps`), the startup ramp's    /// Never on a fast link (the LAN guard: no capacity, or over `maxCapBps`), the startup ramp's
     /// cap, too few skips, no fresh observation of the link, or `steps` false (which still judges
     /// `overBudget`, for the relief). The room bit is no input at all.
     @Test func noStepWithoutEvidence() {
@@ -607,7 +638,82 @@ import GlassActWire
         #expect(plain.us < held.us && lan.us < held.us, "plain \(plain.us / 1000) ms, LAN \(lan.us / 1000) ms")
     }
 
-    /// Off, without the Viewer's bit (even with an app's ceiling: an older Viewer would show a reduced
+    /// Fable: the LAN guard reads the link's best in the last minute. Live home Wi-Fi's queued
+    /// readings fell to 13.5, then 8.6 Mbit/s in a stall while it had delivered 50: fast all the
+    /// same (nil), so never judged; a link that delivered no more than 28 Mbit/s is judged on the
+    /// higher of its queued reading and its delivery, never under a lower queued one.
+    @Test func theLANGuardReadsTheMinutesBestDelivery() {
+        let fast = HostEngine.motionFitCapacity(cap: 20_000_000, headroom: false, rate: 2_500_000,
+                                                deliveredPeakBps: 50_330_000, recentQueuedBps: 8_610_000,
+                                                deliveredBps: 9_000_000)
+        #expect(fast == nil, "delivered 50 Mbit/s within the minute: a fast link, whatever it reads now")
+        let fiveG = HostEngine.motionFitCapacity(cap: 9_000_000, headroom: false, rate: 1_300_000,
+                                                 deliveredPeakBps: 12_000_000, recentQueuedBps: 8_000_000,
+                                                 deliveredBps: 10_500_000)
+        #expect(fiveG == 10_500_000, "the delivery beats a lower queued reading")
+        #expect(HostEngine.motionFitCapacity(cap: 9_000_000, headroom: false, rate: 1_300_000,
+                                             deliveredPeakBps: 0, recentQueuedBps: 0, deliveredBps: 0) == 9_000_000,
+                "no reading: the cap")
+        #expect(HostEngine.motionFitCapacity(cap: nil, headroom: false, rate: 0, deliveredPeakBps: 0,
+                                             recentQueuedBps: 0, deliveredBps: 0) == nil, "uncapped")
+        #expect(HostEngine.motionFitCapacity(cap: 9_000_000, headroom: true, rate: 1_300_000, deliveredPeakBps: 0,
+                                             recentQueuedBps: 0, deliveredBps: 0) == nil, "the headroom unlock")
+
+        // The estimate itself: a 50 Mbit/s second, then queued readings at 13.5 Mbit/s 20 s on.
+        var e = LinkEstimate()
+        var bytes: UInt64 = 0
+        var t: UInt64 = 1_000_000
+        func report(_ add: UInt64, queued: Bool) {
+            bytes += add
+            e.noteReceived(bytes: bytes, viewerTUS: t, nowUS: t, queued: queued)
+            t += 1_000_000
+        }
+        report(0, queued: false)
+        report(6_290_000, queued: false) // 50.3 Mbit/s delivered
+        t += 20_000_000
+        for _ in 0..<4 { report(1_687_000, queued: true) } // 13.5 Mbit/s queued
+        #expect(e.deliveredPeakBytesPerSecond(nowUS: t) * 8 > MotionScaleLadder.maxCapBps)
+        #expect(e.recentCapacityReadings(nowUS: t) >= 2)
+        #expect(HostEngine.motionFitCapacity(cap: 20_000_000, headroom: false, rate: 2_500_000,
+                                             deliveredPeakBps: e.deliveredPeakBytesPerSecond(nowUS: t) * 8,
+                                             recentQueuedBps: e.recentCapacityBytesPerSecond(nowUS: t) * 8,
+                                             deliveredBps: e.deliveredBytesPerSecond(nowUS: t) * 8) == nil,
+                "the LAN in a stall stays at full size")
+        // A minute on, the 50 Mbit/s second is gone: the link is judged on what it reads.
+        t += 61_000_000
+        #expect(e.deliveredPeakBytesPerSecond(nowUS: t) == 0)
+    }
+
+    /// Astra, Sol: the held settle needs the link itself measured lately — a receiver's capacity
+    /// reading or a backlogged window's drain. A backoff on the queue's delay alone (Wi-Fi jitter:
+    /// no backlog, a 200 ms queue) sets the rate controller's rate with neither: nothing held.
+    @Test func aDelayOnlyBackoffHoldsNothing() {
+        let h = Harness(width: 256, height: 256, video: true)
+        h.host.thinLinkHoldVideo = true
+        var c = VideoRateController()
+        var now: UInt64 = 1_000_000
+        for _ in 0..<120 {
+            now += 16_667
+            c.noteHanded(450)
+            _ = c.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 200_000)
+        }
+        #expect(c.rate > 0 && c.lastLinkMeasurementUS == 0, "setup: a delay-only backoff, no drain measured")
+        h.host.videoRate = c
+        h.host.updateThinLinkHoldVideo(nowUS: now)
+        #expect(!h.host.thinLinkHoldVideoActive && h.host.stats.thinLinkHoldVideoOn == 0, "Wi-Fi jitter holds nothing")
+        // A backlogged window measures the drain: now it holds (the capacity is the cap, under 20 Mbit/s).
+        for _ in 0..<120 {
+            now += 16_667
+            c.noteHanded(20_000)
+            _ = c.observe(nowUS: now, backlogBytes: 400_000, networkQueueUS: 10_000)
+        }
+        #expect(c.lastLinkMeasurementUS != 0, "setup: a drain measured")
+        h.host.videoRate = c
+        h.host.updateThinLinkHoldVideo(nowUS: now)
+        #expect(h.host.thinLinkHoldVideoActive, "a measured link under 20 Mbit/s: held")
+    }
+
+    /// Off, without the Viewer's bit (even with an app's ceiling: an older Viewer would show a reduced    /// Off, without the Viewer's bit (even with an app's ceiling: an older Viewer would show a reduced
     /// stream at its coded size), or on a link without a bottleneck: every region at full size.
     @Test func neverWithoutTheToggleTheViewersBitOrAThinLink() {
         for (ladder, offers, bottleneck) in [(false, true, true), (true, false, true), (true, true, false)] {

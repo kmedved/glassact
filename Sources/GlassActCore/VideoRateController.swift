@@ -121,6 +121,10 @@ public struct VideoRateController: Sendable {
     public private(set) var linkMeasurements = 0
     /// The last backlogged window's drain, bytes/s.
     public private(set) var lastLinkDrain = 0
+    /// When the last backlogged window measured the drain (uptime µs; 0: never). A backoff on the
+    /// queue's delay alone sets `rate` without one (Wave 11: the held settle needs this or a
+    /// receiver's capacity reading, not a Wi-Fi jitter's delay-only cut).
+    public private(set) var lastLinkMeasurementUS: UInt64 = 0
     /// Backlogged windows that drained under `stallDrainBytes` (not counted
     /// as link measurements).
     public private(set) var stalledWindows = 0
@@ -420,6 +424,7 @@ public struct VideoRateController: Sendable {
         } else if backlogged {
             linkMeasurements += 1
             lastLinkDrain = sample
+            lastLinkMeasurementUS = max(nowUS, 1)
             cleanProbeWindows = 0
             rate = rate == 0 ? sample : (rate * 3 + sample) / 4
             if old == 0 { tokens = 0 }

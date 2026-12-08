@@ -3469,7 +3469,8 @@ public final class HostEngine: @unchecked Sendable {
         if route {
             tickRoutesRegionChange = true
             stats.idleRegionLosslessTicks += 1
-            if routed >= Self.pinnedFormMinTiles { lastLargeIdleRouteUS = max(lastEncodeNowUS, 1) }
+            // (the 200 ms motion check starts from the tiles the records carried, once the region's
+            // diff confirms them: `serviceRegion`, not this damage's box)
         }
         for t in missedDirtyTiles {
             let idx = Int(t)

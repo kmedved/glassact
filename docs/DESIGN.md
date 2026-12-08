@@ -981,15 +981,21 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   from `MotionScaleLadder`, judged on whether the motion fits the link it
   measured, not on the room bit (Wave 11: a 5G link at 7–12 Mbit/s always
   has room while 4K motion wants 30–50). The capacity
-  (`motionFitCapacityBps`) is the Viewer's recent queued-span reading of the
-  link, else the rate controller's cap; none on a fast link (the LAN guard:
-  no cap, the headroom unlock in force, the controller at its ceiling, or
-  over 28 Mbit/s), which never steps down. When the encoder's frames at the
+  (`motionFitCapacity`) is the higher of the Viewer's recent queued-span
+  reading and what it saw delivered (a queued reading under-reads a link in
+  a stall), else the rate controller's cap; none on a fast link (the LAN
+  guard: no cap, the headroom unlock in force, the controller at its
+  ceiling, a delivery over 28 Mbit/s at any time in the last minute — live
+  home Wi-Fi read 13.5 then 8.6 Mbit/s queued while it had delivered 50 —
+  or a capacity over 28 Mbit/s), which never steps down. When the encoder's frames at the
   captures' own rate (24–60 fps) want over 1.3 × the capacity and the gate
   skips over 30 % of the captures for the network, two such windows (one
   far over) step down — straight to the largest of 75 → 67 → 50 → 33 %
-  whose frames would fit 0.8 × the capacity when the Viewer measured the
-  link, else one level — with a 3 s dwell; 50 % only at ≤ 5 Mbit/s, 33 % at
+  whose frames would fit 0.8 × the capacity when the Viewer read the link
+  at least twice lately, else one level — with a 3 s dwell. Under an app's
+  ceiling (`motionScaleCeilingPercent`) the frames are coded at the lower
+  of the two: demand is judged at that scale, a step down goes below it and
+  a step up only where it raises it, so every step changes the pixels; 50 % only at ≤ 5 Mbit/s, 33 % at
   ≤ 1.5, so 5G stops at 67 %; and only on a window with a fresh observation
   of the link (a backlogged video window's drain or a receiver-reported
   queued span; never a queue-delay cut alone). Back up one level only once
@@ -1020,8 +1026,10 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   the region has been still 1 s, dissolves, or the link reads fast (the LAN
   guard).
 - The thin-link held settle (fork, Wave 11; `thinLinkHoldVideo`, an A/B, off
-  by default): while the link's measured capacity (a drain the rate
-  controller read, never the startup ramp's cap) is under 20 Mbit/s, a
+  by default): while the link's measured capacity is under 20 Mbit/s —
+  measured lately: a receiver's capacity reading or a backlogged window's
+  drain in the last 10 s, never the startup ramp's cap or a backoff on the
+  queue's delay alone (Wi-Fi jitter) — a
   region's quiet limit has a floor of 215 ticks (~5 s by the wall-time rule,
   darko-display Compressed's `holdVideo`), raised on a live region when it
   comes into force and never lowered under one: its lossless settle waits
@@ -1219,7 +1227,9 @@ against 65 ms by records), when:
   knows as costly, the frame shows first (`idleRegionOverBudget`), and its
   handoff records follow it anyway;
 - a change of 32 tiles or more had no other that large go by records within
-  200 ms (`lastLargeIdleRouteUS`). A second is motion — a scroll, an
+  200 ms (`lastLargeIdleRouteUS`: 32 or more tiles the region's diff
+  confirmed changed and the records carried, not a damage rect's box). A
+  second is motion — a scroll, an
   animation, a sheet sliding in — and goes as a frame, as a busy region's
   would (`idleRegionMotionOnVideo`); smaller changes (typing, a caret, a
   spinner) aren't counted.
