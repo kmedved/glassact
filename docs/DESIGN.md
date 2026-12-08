@@ -981,9 +981,10 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   from `MotionScaleLadder`, judged on whether the motion fits the link it
   measured, not on the room bit (Wave 11: a 5G link at 7–12 Mbit/s always
   has room while 4K motion wants 30–50). The capacity
-  (`motionFitCapacity`) is the higher of the Viewer's recent queued-span
-  reading and what it saw delivered (a queued reading under-reads a link in
-  a stall), else the rate controller's cap; none on a fast link (the LAN
+  (`motionFitCapacity`) is the Viewer's recent queued-span reading, else
+  the rate controller's cap (its measured drain); what the Viewer saw
+  delivered only ever raises it (a queued reading under-reads a link in a
+  stall; a quiet desktop's trickle isn't the link); none on a fast link (the LAN
   guard: no cap, the headroom unlock in force, the controller at its
   ceiling, a delivery over 28 Mbit/s at any time in the last minute — live
   home Wi-Fi read 13.5 then 8.6 Mbit/s queued while it had delivered 50 —
@@ -3382,6 +3383,15 @@ tick (an encoder starting, VP8L) holds no post.
   left, and is held as the button it posted (bits 0–2), so the release of
   everything lets go of it. The audit's one-denial-a-second throttle is
   locked (denials come from the injector's queue and the engine's).
+- Held as the Mac holds it (Wave 11): a press or release changes the held
+  state only once Quartz posted it, so a release that didn't post stays
+  held; the release of everything keeps whatever it couldn't let go of for
+  the next cleanup. A release that didn't post is also retried, three times
+  at most (50, 150 and 400 ms on, on the steps' queue, or `encodeQueue`
+  inline), for the very press it was for: each held press has a token, and a
+  newer press of the same key or button, or a cleanup that let go of it,
+  cancels the retry (darko-display's input lease already forgot the press,
+  so nothing else would let go of it while the session goes on).
 `HostInputInjectorTests` drive it with a recording poster, one post held
 stuck across a resize, an invalidation, a view-only switch and a reconnect.
 

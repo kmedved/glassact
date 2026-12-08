@@ -215,7 +215,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// `RuntimeToggle.hostInputInjectionQueue` (read at launch), in arrival order, each at the
     /// mapping `encodeQueue` had when it arrived (`inputMapping`); without it inline on
     /// `encodeQueue`, as before. Called from `encodeQueue` only.
-    private lazy var inputInjector = HostInputInjector(queue: inputQueue, poster: self)
+    private lazy var inputInjector = HostInputInjector(queue: inputQueue, retryQueue: encodeQueue, poster: self)
     /// The injector's own queue (nil: inline on `encodeQueue`), fixed at launch.
     private let inputQueue: DispatchQueue? = RuntimeToggle.hostInputInjectionQueue.isOn
         ? DispatchQueue(label: "glassact.host.input", qos: .userInteractive) : nil

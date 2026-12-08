@@ -167,9 +167,81 @@ public final class HostInputInjector: @unchecked Sendable {
     private var dropCounts = Drops()
 
     /// `queue` nil: every step runs inline on the caller's (serial) queue.
-    public init(queue: DispatchQueue?, poster: any HostInputPoster) {
+    /// `retryQueue`: where a failed release's retries run when there is no `queue` (inline: the
+    /// caller's queue, which owns the held state — the Host's `encodeQueue`); nil and no `queue`:
+    /// no retries (unless `retryScheduler` is set).
+    public init(queue: DispatchQueue?, retryQueue: DispatchQueue? = nil, poster: any HostInputPoster) {
         self.queue = queue
+        self.retryQueue = retryQueue
         self.poster = poster
+    }
+
+    // MARK: A release that didn't post (Wave 11 review, Astra)
+
+    /// The queue a failed release's retries run on: the steps' own, else `retryQueue`.
+    private let retryQueue: DispatchQueue?
+    /// When each retry of a release that didn't post runs, after the failure (three at most): the
+    /// press is still the Mac's, and the Viewer's lease already forgot it, so nothing else would
+    /// let go of it while the session goes on.
+    static let releaseRetryDelaysUS: [UInt64] = [50_000, 150_000, 400_000]
+    /// Tests: runs `work` after `delayUS` (on the test's terms) in place of the retry queue.
+    public var retryScheduler: (@Sendable (_ delayUS: UInt64, _ work: @escaping @Sendable () -> Void) -> Void)?
+    /// Each held press's token (steps only): a retry lets go only of the very press it was for, so a
+    /// newer press of the same key or button, a cleanup that let go of it, or the injector going
+    /// cancels it.
+    private var pressCounter: UInt64 = 0
+    private var buttonPressTokens: [UInt64] = [0, 0, 0]
+    private var keyPressTokens: [Int: UInt64] = [:]
+    /// Retries of releases that didn't post: run, and those that then posted.
+    public private(set) var releaseRetries = 0
+    public private(set) var releaseRetriesPosted = 0
+
+    private struct PendingRelease: Sendable {
+        enum Target: Sendable { case button(Int), key(Int) }
+        let target: Target
+        let token: UInt64
+        let attempt: Int
+        let x: Double, y: Double
+    }
+
+    private func scheduleReleaseRetry(_ r: PendingRelease) {
+        guard r.attempt < Self.releaseRetryDelaysUS.count else { return }
+        let delay = Self.releaseRetryDelaysUS[r.attempt]
+        let work: @Sendable () -> Void = { [weak self] in self?.retryRelease(r) }
+        if let retryScheduler {
+            retryScheduler(delay, work)
+        } else if let q = queue ?? retryQueue {
+            q.asyncAfter(deadline: .now() + .microseconds(Int(delay)), execute: work)
+        }
+    }
+
+    /// A retry, on the steps' queue: posts the release only while that same press is still held.
+    private func retryRelease(_ r: PendingRelease) {
+        guard let poster else { return }
+        let posted: Bool
+        switch r.target {
+        case .button(let b):
+            guard (0...2).contains(b), mouseButtonsDown & (1 << b) != 0, buttonPressTokens[b] == r.token else { return }
+            releaseRetries += 1
+            posted = poster.postMouse(.up, button: b, x: r.x, y: r.y, clickState: heldClickState)
+            if posted {
+                mouseButtonsDown &= ~(1 << b)
+                buttonPressTokens[b] = 0
+            }
+        case .key(let code):
+            guard keysDown.contains(code), keyPressTokens[code] == r.token else { return }
+            releaseRetries += 1
+            posted = poster.postKeyRelease(code: code)
+            if posted {
+                keysDown.remove(code)
+                keyPressTokens[code] = nil
+            }
+        }
+        if posted {
+            releaseRetriesPosted += 1
+        } else {
+            scheduleReleaseRetry(PendingRelease(target: r.target, token: r.token, attempt: r.attempt + 1, x: r.x, y: r.y))
+        }
     }
 
     private var generation: UInt64 { fenceLock.withLock { fenceGeneration } }
@@ -285,6 +357,8 @@ public final class HostInputInjector: @unchecked Sendable {
                 // No Accessibility: nothing can be posted, so forgotten, as before.
                 keysDown.removeAll()
                 mouseButtonsDown = 0
+                keyPressTokens.removeAll()
+                buttonPressTokens = [0, 0, 0]
                 if gestureEvents > 0 { poster.releasedHeldInput(keys: [], mouseButtons: 0, gestureEvents: gestureEvents, reason: reason) }
                 return
             }
@@ -294,6 +368,7 @@ public final class HostInputInjector: @unchecked Sendable {
             var released: [Int] = []
             for code in keys where poster.postKeyRelease(code: code) {
                 keysDown.remove(code)
+                keyPressTokens[code] = nil
                 released.append(code)
             }
             let at = pointer()
@@ -301,6 +376,7 @@ public final class HostInputInjector: @unchecked Sendable {
             for bit in 0..<3 where buttons & (1 << bit) != 0
                 && poster.postMouse(.up, button: bit, x: at.x, y: at.y, clickState: 0) {
                 mouseButtonsDown &= ~(1 << bit)
+                buttonPressTokens[bit] = 0
                 releasedButtons |= 1 << bit
             }
             poster.releasedHeldInput(keys: released, mouseButtons: releasedButtons, gestureEvents: gestureEvents,
@@ -381,10 +457,20 @@ public final class HostInputInjector: @unchecked Sendable {
             let clickState = Int64(max(1, min(a, 32)))
             posted = poster.postMouse(kind == 2 ? .down : .up, button: button, x: gx, y: gy, clickState: clickState)
             // Held only as the Mac holds it: a press or release Quartz couldn't make changes nothing
-            // (a release that failed stays held, so cleanup still lets go of it).
+            // (a release that failed stays held, so cleanup still lets go of it, and it's retried).
             if posted {
-                if kind == 2 { mouseButtonsDown |= bit } else { mouseButtonsDown &= ~bit }
-                if kind == 2 { heldClickState = clickState }
+                if kind == 2 {
+                    mouseButtonsDown |= bit
+                    heldClickState = clickState
+                    pressCounter &+= 1
+                    if (0...2).contains(b) { buttonPressTokens[b] = pressCounter }
+                } else {
+                    mouseButtonsDown &= ~bit
+                    if (0...2).contains(b) { buttonPressTokens[b] = 0 }
+                }
+            } else if kind == 3, (0...2).contains(b), mouseButtonsDown & bit != 0 {
+                scheduleReleaseRetry(PendingRelease(target: .button(b), token: buttonPressTokens[b], attempt: 0,
+                                                    x: gx, y: gy))
             }
         case 4, 7: // scroll: 4 = lines (wheel mouse), 7 = points (trackpad)
             posted = poster.postScroll(pixels: kind == 7, wheel1: Int32(truncatingIfNeeded: b),
@@ -402,9 +488,20 @@ public final class HostInputInjector: @unchecked Sendable {
             // Each held modifier's side, as a keyboard's events carry it (`KeyModifiers.posted`).
             let flags = KeyModifiers.posted(UInt32(bitPattern: Int32(truncatingIfNeeded: a)), heldKeyCodes: keysDown)
             posted = poster.postKey(code: cx, down: kind == 5, repeated: repeated, modifiers: flags)
-            // Held only as the Mac holds it: a press or release that didn't post leaves the set as it was.
-            if !posted {
+            // Held only as the Mac holds it: a press or release that didn't post leaves the set as it
+            // was (a release that didn't post is retried).
+            if posted {
+                if kind == 5, !repeated {
+                    pressCounter &+= 1
+                    keyPressTokens[cx] = pressCounter
+                } else if kind == 6 {
+                    keyPressTokens[cx] = nil
+                }
+            } else {
                 if wasHeld { keysDown.insert(cx) } else { keysDown.remove(cx) }
+                if kind == 6, wasHeld, let token = keyPressTokens[cx] {
+                    scheduleReleaseRetry(PendingRelease(target: .key(cx), token: token, attempt: 0, x: 0, y: 0))
+                }
             }
         default:
             posted = true

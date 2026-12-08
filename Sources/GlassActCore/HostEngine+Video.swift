@@ -1806,10 +1806,10 @@ extension HostEngine {
                                deliveredBps: linkEstimate.deliveredBytesPerSecond(nowUS: nowUS) * 8)
     }
 
-    /// The capacity the motion is judged against, bit/s: the higher of the Viewer's recent queued
-    /// reading and what it saw delivered (a queued reading under-reads a link in a stall: it never
-    /// beats a higher delivered rate), else the rate controller's cap. Not the cap when the Viewer
-    /// read the link: the cap is the controller's target, backed off under the very congestion that
+    /// The capacity the motion is judged against, bit/s: the Viewer's recent queued reading, else
+    /// the rate controller's cap; what it saw delivered only raises that (a queued reading
+    /// under-reads a link in a stall, a quiet desktop's delivery isn't the link). Not the cap when
+    /// the Viewer read the link: the cap is the controller's target, backed off under the very congestion that
     /// makes motion over budget (a 3 Mbit/s link's region jumped to a third and climbed back).
     /// Nil on a fast link (the LAN guard): no cap at all (uncapped, the startup ramp's ceiling
     /// passed), the LAN headroom unlock in force, the controller at its ceiling, a delivery over
@@ -1820,8 +1820,9 @@ extension HostEngine {
                                   recentQueuedBps: Int, deliveredBps: Int) -> Int? {
         guard let cap, !headroom, rate < VideoRateController.maxRate * 95 / 100,
               deliveredPeakBps <= MotionScaleLadder.maxCapBps else { return nil }
-        let link = max(recentQueuedBps, deliveredBps)
-        let capacity = link > 0 ? link : cap
+        // The Viewer's queued reading, else the controller's cap (its measured drain); unqueued
+        // delivery only ever raises it (Astra: a quiet desktop's 0.5 Mbit/s isn't the link).
+        let capacity = max(recentQueuedBps > 0 ? recentQueuedBps : cap, deliveredBps)
         return capacity > 0 && capacity <= MotionScaleLadder.maxCapBps ? capacity : nil
     }
 

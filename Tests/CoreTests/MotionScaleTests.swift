@@ -654,6 +654,11 @@ import GlassActWire
         #expect(HostEngine.motionFitCapacity(cap: 9_000_000, headroom: false, rate: 1_300_000,
                                              deliveredPeakBps: 0, recentQueuedBps: 0, deliveredBps: 0) == 9_000_000,
                 "no reading: the cap")
+        // Astra: a quiet desktop's unqueued 0.5 Mbit/s under a 24 Mbit/s cap with a measured drain is
+        // not the link: the cap stands (delivery only ever raises it).
+        #expect(HostEngine.motionFitCapacity(cap: 24_000_000, headroom: false, rate: 3_500_000,
+                                             deliveredPeakBps: 500_000, recentQueuedBps: 0,
+                                             deliveredBps: 500_000) == 24_000_000, "a quiet desktop: the cap")
         #expect(HostEngine.motionFitCapacity(cap: nil, headroom: false, rate: 0, deliveredPeakBps: 0,
                                              recentQueuedBps: 0, deliveredBps: 0) == nil, "uncapped")
         #expect(HostEngine.motionFitCapacity(cap: 9_000_000, headroom: true, rate: 1_300_000, deliveredPeakBps: 0,
