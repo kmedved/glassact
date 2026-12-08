@@ -96,6 +96,39 @@ import GlassActWire
                           capacity: 3_000_000).isEmpty, "the captures' own rate")
     }
 
+    /// Wave 11.5: one window far over the link (`severeFactor`) steps at once only on a capacity of
+    /// `severeMaxCapBps` or less. The rig's spinner-4k at 15 Mbit/s: one 1.5 s scroll gave one
+    /// gate-starved window, 14–22 × the link, judged after the scroll stopped, and the step's sync
+    /// frame went out over a still page (glass to glass p50 26 → 1000 ms). Over 8 Mbit/s it takes
+    /// two such windows in a row (a light one between starts over); at 8 or less, one.
+    @Test func oneFarOverWindowStepsOnlyAThinLink() {
+        // 3 frames of 1 MB and 100 skips in a second: 480 Mbit/s at 60 fps, far over any of these.
+        func heavy(_ l: inout MotionScaleLadder, _ t: inout UInt64, _ capacity: Int) -> Int? {
+            t += MotionScaleLadder.windowUS
+            return Self.window(&l, at: t, frames: 3, bytes: 1_000_000, skips: 100, capacity: capacity)
+        }
+        func light(_ l: inout MotionScaleLadder, _ t: inout UInt64, _ capacity: Int) -> Int? {
+            t += MotionScaleLadder.windowUS
+            return Self.window(&l, at: t, frames: 10, bytes: 4_000, skips: 0, capacity: capacity)
+        }
+        for capacity in [6_000_000, MotionScaleLadder.severeMaxCapBps] {
+            var l = MotionScaleLadder()
+            _ = l.evaluate(nowUS: 1, capacityBps: capacity, measured: true)
+            var t: UInt64 = 1
+            #expect(heavy(&l, &t, capacity) != nil, "\(capacity) bit/s: one far-over window steps")
+        }
+        for capacity in [MotionScaleLadder.severeMaxCapBps + 1, 15_000_000, 20_000_000] {
+            var l = MotionScaleLadder()
+            _ = l.evaluate(nowUS: 1, capacityBps: capacity, measured: true)
+            var t: UInt64 = 1
+            #expect(heavy(&l, &t, capacity) == nil, "\(capacity) bit/s: one burst's window doesn't step")
+            #expect(l.overBudget, "judged over budget all the same (the relief's gate)")
+            #expect(light(&l, &t, capacity) == nil)
+            #expect(heavy(&l, &t, capacity) == nil, "a light window between starts the count over")
+            #expect(heavy(&l, &t, capacity) == 67, "\(capacity) bit/s: two in a row step, to the fit (5G's floor)")
+        }
+    }
+
     /// Astra: under an app's ceiling (Compressed's 75 %) with the ladder at 100 %, a step goes below
     /// what is coded — never to 75 %, a no-op that would burn the dwell — judged on the frames as
     /// coded; back up only to where the ceiling lets it (75 %), not a step to 100 % that changes
@@ -303,6 +336,9 @@ import GlassActWire
             /// Starts answer only when the test says (`pendingStarts`), as VideoToolbox's do later.
             var deferStarts = false
             var pendingStarts: [() -> Void] = []
+            /// Each frame's bytes at full size from now on, in place of `fullBytes` (a change of content:
+            /// a spinner's frames over a still page are small).
+            var fullBytes: Int?
         }
         let log: Log
         let fullBytes: Int
@@ -324,7 +360,7 @@ import GlassActWire
         }
         func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
             let sync = !sent || forceSync
-            let n = max(64, fullBytes * scale * scale / 10_000) * (sync ? 3 : 1)
+            let n = max(64, (log.fullBytes ?? fullBytes) * scale * scale / 10_000) * (sync ? 3 : 1)
             let config: [UInt8]? = sent ? nil : [UInt8(scale), 1, 2, 3]
             sent = true
             onFrame?([UInt8](repeating: 0x5A, count: n), sync, config)
@@ -608,6 +644,36 @@ import GlassActWire
         #expect(h.host.regionMotionScalePercent >= 67, "5G's floor: \(log.scales)")
         #expect(h.host.stats.videoMotionScaleUps == 0, "no oscillation: \(log.scales)")
         #expect(h.host.stats.videoMotionOverBudgetWindows >= 1, "judged over budget (one severe window steps)")
+    }
+
+    /// Wave 11.5, the rig's spinner-4k through the engine: 1.5 s of whole-screen motion whose frames
+    /// want 8 × a 15 Mbit/s link, then only a spinner (a 64 × 64 corner, 10 times a second, small
+    /// frames). The burst's one far-over window no longer steps the region (a step's sync frame over
+    /// a page that has stopped); the same motion lasting steps it, and on 6 Mbit/s (frames 8 × that
+    /// link) the burst alone still does.
+    @Test func oneShortBurstStepsOnlyAThinLink() {
+        func run(bytesPerSecond: Int, fullBytes: Int, burstTicks: Int) -> (downs: Int, over: Int, scales: [Int]) {
+            let log = SizedEncoder.Log()
+            var rng = SplitMix64(seed: 11_51)
+            let h = Self.makeThin(ladder: true, relief: true, viewerOffers: true, bytesPerSecond: bytesPerSecond,
+                                  fullBytes: fullBytes, log: log)
+            Self.move(h, &rng, ticks: burstTicks)
+            log.fullBytes = 2_000
+            for _ in 0..<60 {
+                h.frame.fillRect(x: 0, y: 0, w: 64, h: 64, &rng)
+                h.encodeFrame(dirtyRects: [DirtyRect(x: 0, y: 0, width: 64, height: 64)])
+                h.run(untilUS: h.now + 100_000)
+            }
+            return (h.host.stats.videoMotionScaleDowns, h.host.stats.videoMotionOverBudgetWindows, log.scales)
+        }
+        // 600 KB frames at 25 captures a second: 120 Mbit/s against 15; 240 KB: 48 against 6.
+        let burst = run(bytesPerSecond: 1_875_000, fullBytes: 600_000, burstTicks: 38)
+        #expect(burst.over >= 1, "setup: the burst is judged over budget: \(burst)")
+        #expect(burst.downs == 0 && burst.scales == [100], "15 Mbit/s: one burst doesn't step: \(burst)")
+        let lasting = run(bytesPerSecond: 1_875_000, fullBytes: 600_000, burstTicks: 250)
+        #expect(lasting.downs >= 1, "15 Mbit/s: motion that lasts steps: \(lasting)")
+        let thin = run(bytesPerSecond: 750_000, fullBytes: 240_000, burstTicks: 38)
+        #expect(thin.downs >= 1, "6 Mbit/s: one far-over window steps: \(thin)")
     }
 
     /// Wave 11, `thinLinkHoldVideo`: on a measured link under 20 Mbit/s a region waits ~5 s past its

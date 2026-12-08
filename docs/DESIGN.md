@@ -991,7 +991,10 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   or a capacity over 28 Mbit/s), which never steps down. When the encoder's frames at the
   captures' own rate (24–60 fps) want over 1.3 × the capacity and the gate
   skips over 30 % of the captures for the network, two such windows (one
-  far over) step down — straight to the largest of 75 → 67 → 50 → 33 %
+  over 4 × the capacity when that is 8 Mbit/s or less; Wave 11.5: over it,
+  one short burst — a 1.5 s scroll's one gate-starved window, judged after
+  the scroll stopped — doesn't repay the step's sync frame) step down —
+  straight to the largest of 75 → 67 → 50 → 33 %
   whose frames would fit 0.8 × the capacity when the Viewer read the link
   at least twice lately, else one level — with a 3 s dwell. Under an app's
   ceiling (`motionScaleCeilingPercent`) the frames are coded at the lower
