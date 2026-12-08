@@ -218,21 +218,39 @@ import VideoToolbox
         #expect(h.viewer.stats.videoDecodeFailures == 0)
     }
 
-    /// VideoToolbox refuses to lift the last stream's DataRateLimits: no restart (the engine makes a
-    /// new session), and the encoder still knows they are set; once the lift takes, it restarts.
-    @Test func aRestartWhoseBurstLimitLiftFailsDoesntRestart() {
+    /// The parked stream's DataRateLimits are lifted on VideoToolbox's queue as it parks, never
+    /// waited for (Astra: a stalled session would wedge the encode queue): a lift not answered yet,
+    /// or one VideoToolbox refused, means no restart (the engine makes a new session) with the
+    /// limit still known to be set; once a lift took, the stream restarts.
+    @Test func aRestartNeverWaitsForTheBurstLimitLift() {
         let queue = DispatchQueue(label: "vt.reuse.lift.test")
         let encoder = VTHEVCRegionEncoder(callbackQueue: queue)
         #expect(queue.sync { encoder.start(width: 640, height: 360) { _, _, _ in } })
-        queue.sync { encoder.parkStream() }
         queue.sync { encoder.setBitrateCap(1_000_000) }
-        #expect(queue.sync { encoder.dataRateLimitsSet }, "setup: the parked stream's limit")
+        #expect(queue.sync { encoder.dataRateLimitsSet }, "setup: the stream's limit")
+        // VideoToolbox stalls: the lift waits behind it, and the restart doesn't.
+        let gate = DispatchSemaphore(value: 0)
+        encoder.holdVTQueueForTests(gate)
+        queue.sync { encoder.parkStream() }
+        let start = DispatchTime.now().uptimeNanoseconds
+        #expect(!queue.sync { encoder.restartStream { _, _, _ in } }, "not lifted yet: no restart")
+        #expect(DispatchTime.now().uptimeNanoseconds - start < 100_000_000, "and no wait for it")
+        gate.signal()
+        encoder.drainVTQueueForTests()
+        #expect(queue.sync { encoder.restartStream { _, _, _ in } }, "lifted: it restarts")
+        #expect(!queue.sync { encoder.dataRateLimitsSet }, "lifted")
+        // VideoToolbox refuses the next lift.
+        queue.sync { encoder.setBitrateCap(500_000) }
         encoder.dataRateLimitsLiftStatusForTests = OSStatus(kVTParameterErr)
+        queue.sync { encoder.parkStream() }
+        encoder.drainVTQueueForTests()
         #expect(!queue.sync { encoder.restartStream { _, _, _ in } }, "the lift failed: no restart")
         #expect(queue.sync { encoder.dataRateLimitsSet }, "still set")
+        // A new limit while parked is lifted again.
         encoder.dataRateLimitsLiftStatusForTests = nil
+        queue.sync { encoder.setBitrateCap(300_000) }
+        encoder.drainVTQueueForTests()
         #expect(queue.sync { encoder.restartStream { _, _, _ in } })
-        #expect(!queue.sync { encoder.dataRateLimitsSet }, "lifted")
         queue.sync { encoder.stop() }
     }
 
@@ -298,6 +316,7 @@ import VideoToolbox
         #expect(queue.sync { encoder.canReuseSession })
         queue.sync { encoder.setBitrateCap(1_000_000) } // (the parked stream's limit: a cap under the base)
         #expect(queue.sync { encoder.dataRateLimitsSet })
+        encoder.drainVTQueueForTests() // its lift, asked for as it parked, has run (ticks pass first)
         let restarted = queue.sync { encoder.restartStream { _, sync, config in
             got.lock.withLock { got.second.append((sync, config != nil)) }
         } }

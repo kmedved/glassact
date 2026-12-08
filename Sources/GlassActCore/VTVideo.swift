@@ -47,6 +47,18 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     private var appliedCapped = false
     /// The session has DataRateLimits set (a restarted stream with none lifts them: Wave 10B).
     private(set) var dataRateLimitsSet = false
+    /// The lift of a parked stream's DataRateLimits (Wave 10B review): asked for on `vtQueue` as the
+    /// stream parks, or as a parked stream gets a limit again, and never waited for. `epoch` names
+    /// the latest ask (any later limit makes the last answer stale); `restartStream` reuses the
+    /// session only once that ask's lift took, else the engine makes a new session. The encode
+    /// queue never blocks on VideoToolbox for it.
+    private struct LimitLift {
+        var epoch: UInt64 = 0
+        var lifted = false
+    }
+    private let limitLift = Mutex(LimitLift())
+    /// The stream is parked (`parkStream` until `restartStream`).
+    private var parked = false
     /// DataRateLimits that never bind (bytes over 1 s): what a restarted stream with no limit of its
     /// own sets in place of the last stream's (VideoToolbox has no way to clear the property).
     static let unboundedDataRateBytes = 1e12
@@ -410,6 +422,30 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                                      value: [limits.bytes, limits.seconds] as CFArray)
             }
         }
+        // A new limit makes an earlier lift's answer stale; parked, it's lifted again (after it:
+        // `vtQueue` is serial).
+        if limits != nil && !vbv {
+            if parked { requestLimitLift() } else { limitLift.withLock { $0.epoch &+= 1; $0.lifted = false } }
+        }
+    }
+
+    /// Lifts the session's DataRateLimits on `vtQueue`, recording whether VideoToolbox took it
+    /// (`limitLift`); the caller doesn't wait.
+    private func requestLimitLift() {
+        guard let session else { return }
+        nonisolated(unsafe) let s = session
+        let injected = dataRateLimitsLiftStatusForTests
+        let lift = limitLift
+        let epoch = lift.withLock { state -> UInt64 in
+            state.epoch &+= 1
+            state.lifted = false
+            return state.epoch
+        }
+        vtQueue.async {
+            let status = injected ?? VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits,
+                                                          value: [Self.unboundedDataRateBytes, 1.0] as CFArray)
+            lift.withLock { if $0.epoch == epoch { $0.lifted = status == noErr } }
+        }
     }
 
     /// Stamped with the capture time. VT's rate control spends the average
@@ -571,6 +607,8 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     public func parkStream() {
         onFrame = nil
         nextStream()
+        parked = true
+        if dataRateLimitsSet { requestLimitLift() }
     }
 
     private func nextStream() {
@@ -587,22 +625,18 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// base-bitrate ceiling, the frame-QP ceiling the session started with, no stamp-gap cap,
     /// stamps one frame on from the last stream's (`restartStampGapUS`) — and the average
     /// bitrate is set again, which resets VT's rate control. The parameter sets go with the new
-    /// stream's first frame again (`config`). The last stream's DataRateLimits are lifted first,
-    /// synchronously on `vtQueue`: if VT refuses, no restart (false; the engine makes a new
-    /// session, which has none).
+    /// stream's first frame again (`config`). The last stream's DataRateLimits must already be
+    /// lifted (`limitLift`, asked for as it parked): not yet, or VT refused, and there is no restart
+    /// (false; the engine makes a new session, which has none). Nothing here waits on `vtQueue`.
     public func restartStream(onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
         guard canReuseSession, let session else { return false }
         if dataRateLimitsSet {
-            // The last stream's burst limit, lifted (a new session has none until a cap comes):
-            // marked gone only once VideoToolbox took it, else no restart (a new session instead).
-            nonisolated(unsafe) let s = session
-            let status = dataRateLimitsLiftStatusForTests ?? vtQueue.sync {
-                VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits,
-                                     value: [Self.unboundedDataRateBytes, 1.0] as CFArray)
-            }
-            guard status == noErr else { return false }
+            // The last stream's burst limit (a new session has none until a cap comes): gone only
+            // once VideoToolbox took its lift, else a new session instead.
+            guard parked, limitLift.withLock({ $0.lifted }) else { return false }
             dataRateLimitsSet = false
         }
+        parked = false
         nextStream()
         self.onFrame = onFrame
         qualityLevel = 0
@@ -626,9 +660,14 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// HEVC's largest QP: no ceiling.
     static let maxHEVCQP = 51
 
-    /// Tests: the status a restart's lift of the last stream's DataRateLimits reports in place of
+    /// Tests: the status a parked stream's lift of its DataRateLimits reports in place of
     /// VideoToolbox's (an injected failure: no restart, `dataRateLimitsSet` still set).
     var dataRateLimitsLiftStatusForTests: OSStatus?
+
+    /// Tests: returns once everything queued on `vtQueue` so far has run.
+    func drainVTQueueForTests() { vtQueue.sync {} }
+    /// Tests: holds `vtQueue` until `gate` is signalled (a VideoToolbox call that stalls).
+    func holdVTQueueForTests(_ gate: DispatchSemaphore) { vtQueue.async { gate.wait() } }
 
     public func stop() {
         onFrame = nil
