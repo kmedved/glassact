@@ -457,6 +457,51 @@ import GlassActWire
         #expect(poster.recorded.count == afterCleanup && injector.releaseRetries == 0, "nothing left to release")
     }
 
+    /// Astra: a key pressed again while its failed release is still being retried is a fresh press,
+    /// not a repeat — a new token, so the old press's retry can't let go of the new one.
+    @Test func aKeyPressedAgainAfterAFailedReleaseIsAFreshPress() {
+        let poster = Recorder()
+        let injector = HostInputInjector(queue: nil, poster: poster)
+        let scheduled = Scheduled()
+        injector.retryScheduler = { delay, work in scheduled.add(delay, work) }
+        injector.input(kind: 5, x: 30, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        poster.lock.withLock { poster.failing = ["key"] }
+        injector.input(kind: 6, x: 30, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        #expect(injector.keysDown == [30] && scheduled.waiting == 1, "setup: the up didn't post, a retry waits")
+        poster.lock.withLock { poster.failing = [] }
+        injector.input(kind: 5, x: 30, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        let pressed = poster.recorded.last ?? ""
+        #expect(pressed.hasPrefix("key 30 down") && !pressed.contains("repeat"), "a fresh press: \(pressed)")
+        let posts = poster.recorded.count
+        scheduled.runNext() // the old press's retry
+        #expect(poster.recorded.count == posts && injector.keysDown == [30] && injector.releaseRetries == 0,
+                "the new press stays held")
+        injector.input(kind: 6, x: 30, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        #expect(injector.keysDown.isEmpty && poster.recorded.last?.hasPrefix("key 30 up") == true)
+    }
+
+    /// Astra: the release of everything retries what it couldn't let go of, as a step's release
+    /// does — once a press: another cleanup while the retry waits adds none.
+    @Test func theReleaseOfEverythingRetriesWhatDidntPost() {
+        let poster = Recorder()
+        let injector = HostInputInjector(queue: nil, poster: poster)
+        let scheduled = Scheduled()
+        injector.retryScheduler = { delay, work in scheduled.add(delay, work) }
+        injector.input(kind: 2, x: 10, y: 10, a: 1, b: 0, mapping: Self.mapping())
+        injector.input(kind: 5, x: 31, y: 0, a: 0, b: 0, mapping: Self.mapping())
+        poster.lock.withLock { poster.failing = ["mouse", "release"] }
+        injector.releaseAll(reason: "test", mayPost: { true }, pointer: { (5, 5) })
+        #expect(injector.mouseButtonsDown == 1 && injector.keysDown == [31] && scheduled.waiting == 2,
+                "both held, both retried")
+        injector.releaseAll(reason: "test", mayPost: { true }, pointer: { (5, 5) })
+        #expect(scheduled.waiting == 2, "no second retry for the same presses")
+        poster.lock.withLock { poster.failing = [] }
+        scheduled.runNext()
+        scheduled.runNext()
+        #expect(injector.mouseButtonsDown == 0 && injector.keysDown.isEmpty && injector.releaseRetriesPosted == 2)
+        #expect(scheduled.waiting == 0)
+    }
+
     /// A display pick's pointer placement drags while a button is held.
     @Test func placingThePointerDragsWhileHeld() {
         let poster = Recorder()

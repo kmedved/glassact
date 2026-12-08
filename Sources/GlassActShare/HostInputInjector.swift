@@ -192,6 +192,10 @@ public final class HostInputInjector: @unchecked Sendable {
     private var pressCounter: UInt64 = 0
     private var buttonPressTokens: [UInt64] = [0, 0, 0]
     private var keyPressTokens: [Int: UInt64] = [:]
+    /// The press each key's or button's release retry is for (steps only; 0 / absent: none): one
+    /// press has one retry at a time, and a newer press or a cleanup that let go of it cancels it.
+    private var buttonRetryPending: [UInt64] = [0, 0, 0]
+    private var keyRetryPending: [Int: UInt64] = [:]
     /// Retries of releases that didn't post: run, and those that then posted.
     public private(set) var releaseRetries = 0
     public private(set) var releaseRetriesPosted = 0
@@ -204,24 +208,62 @@ public final class HostInputInjector: @unchecked Sendable {
         let x: Double, y: Double
     }
 
+    /// A release of `target`'s press `token` didn't post (a step's, or the release of everything):
+    /// retried, unless a retry for that very press is already pending.
+    private func startReleaseRetry(_ target: PendingRelease.Target, token: UInt64, x: Double, y: Double) {
+        guard token != 0 else { return }
+        switch target {
+        case .button(let b):
+            guard (0...2).contains(b), buttonRetryPending[b] != token else { return }
+            buttonRetryPending[b] = token
+        case .key(let code):
+            guard keyRetryPending[code] != token else { return }
+            keyRetryPending[code] = token
+        }
+        scheduleReleaseRetry(PendingRelease(target: target, token: token, attempt: 0, x: x, y: y))
+    }
+
+    private func retryPending(_ target: PendingRelease.Target) -> UInt64 {
+        switch target {
+        case .button(let b): (0...2).contains(b) ? buttonRetryPending[b] : 0
+        case .key(let code): keyRetryPending[code] ?? 0
+        }
+    }
+
+    private func clearRetry(_ target: PendingRelease.Target) {
+        switch target {
+        case .button(let b): if (0...2).contains(b) { buttonRetryPending[b] = 0 }
+        case .key(let code): keyRetryPending[code] = nil
+        }
+    }
+
     private func scheduleReleaseRetry(_ r: PendingRelease) {
-        guard r.attempt < Self.releaseRetryDelaysUS.count else { return }
+        guard r.attempt < Self.releaseRetryDelaysUS.count else {
+            clearRetry(r.target)  // spent: the session's cleanup still has it
+            return
+        }
         let delay = Self.releaseRetryDelaysUS[r.attempt]
         let work: @Sendable () -> Void = { [weak self] in self?.retryRelease(r) }
         if let retryScheduler {
             retryScheduler(delay, work)
         } else if let q = queue ?? retryQueue {
             q.asyncAfter(deadline: .now() + .microseconds(Int(delay)), execute: work)
+        } else {
+            clearRetry(r.target)
         }
     }
 
-    /// A retry, on the steps' queue: posts the release only while that same press is still held.
+    /// A retry, on the steps' queue: posts the release only while it is still pending for that very
+    /// press, and the press is still held.
     private func retryRelease(_ r: PendingRelease) {
-        guard let poster else { return }
+        guard let poster, retryPending(r.target) == r.token else { return }  // cancelled
         let posted: Bool
         switch r.target {
         case .button(let b):
-            guard (0...2).contains(b), mouseButtonsDown & (1 << b) != 0, buttonPressTokens[b] == r.token else { return }
+            guard mouseButtonsDown & (1 << b) != 0, buttonPressTokens[b] == r.token else {
+                clearRetry(r.target)
+                return
+            }
             releaseRetries += 1
             posted = poster.postMouse(.up, button: b, x: r.x, y: r.y, clickState: heldClickState)
             if posted {
@@ -229,7 +271,10 @@ public final class HostInputInjector: @unchecked Sendable {
                 buttonPressTokens[b] = 0
             }
         case .key(let code):
-            guard keysDown.contains(code), keyPressTokens[code] == r.token else { return }
+            guard keysDown.contains(code), keyPressTokens[code] == r.token else {
+                clearRetry(r.target)
+                return
+            }
             releaseRetries += 1
             posted = poster.postKeyRelease(code: code)
             if posted {
@@ -239,6 +284,7 @@ public final class HostInputInjector: @unchecked Sendable {
         }
         if posted {
             releaseRetriesPosted += 1
+            clearRetry(r.target)
         } else {
             scheduleReleaseRetry(PendingRelease(target: r.target, token: r.token, attempt: r.attempt + 1, x: r.x, y: r.y))
         }
@@ -359,25 +405,37 @@ public final class HostInputInjector: @unchecked Sendable {
                 mouseButtonsDown = 0
                 keyPressTokens.removeAll()
                 buttonPressTokens = [0, 0, 0]
+                keyRetryPending.removeAll()
+                buttonRetryPending = [0, 0, 0]
                 if gestureEvents > 0 { poster.releasedHeldInput(keys: [], mouseButtons: 0, gestureEvents: gestureEvents, reason: reason) }
                 return
             }
             // Each let go of only once its release posted: one Quartz couldn't make stays held, so
             // the next cleanup (another releaseAll, the session's end) tries it again rather than
             // leaving the Mac holding it.
+            // One that didn't post is also retried for its press, as a step's release is.
             var released: [Int] = []
-            for code in keys where poster.postKeyRelease(code: code) {
-                keysDown.remove(code)
-                keyPressTokens[code] = nil
-                released.append(code)
+            for code in keys {
+                if poster.postKeyRelease(code: code) {
+                    keysDown.remove(code)
+                    keyPressTokens[code] = nil
+                    keyRetryPending[code] = nil
+                    released.append(code)
+                } else {
+                    startReleaseRetry(.key(code), token: keyPressTokens[code] ?? 0, x: 0, y: 0)
+                }
             }
             let at = pointer()
             var releasedButtons = 0
-            for bit in 0..<3 where buttons & (1 << bit) != 0
-                && poster.postMouse(.up, button: bit, x: at.x, y: at.y, clickState: 0) {
-                mouseButtonsDown &= ~(1 << bit)
-                buttonPressTokens[bit] = 0
-                releasedButtons |= 1 << bit
+            for bit in 0..<3 where buttons & (1 << bit) != 0 {
+                if poster.postMouse(.up, button: bit, x: at.x, y: at.y, clickState: 0) {
+                    mouseButtonsDown &= ~(1 << bit)
+                    buttonPressTokens[bit] = 0
+                    buttonRetryPending[bit] = 0
+                    releasedButtons |= 1 << bit
+                } else {
+                    startReleaseRetry(.button(bit), token: buttonPressTokens[bit], x: at.x, y: at.y)
+                }
             }
             poster.releasedHeldInput(keys: released, mouseButtons: releasedButtons, gestureEvents: gestureEvents,
                                      reason: reason)
@@ -463,14 +521,14 @@ public final class HostInputInjector: @unchecked Sendable {
                     mouseButtonsDown |= bit
                     heldClickState = clickState
                     pressCounter &+= 1
-                    if (0...2).contains(b) { buttonPressTokens[b] = pressCounter }
+                    // A fresh press: its token is new, so an older press's retry is cancelled.
+                    if (0...2).contains(b) { buttonPressTokens[b] = pressCounter; buttonRetryPending[b] = 0 }
                 } else {
                     mouseButtonsDown &= ~bit
-                    if (0...2).contains(b) { buttonPressTokens[b] = 0 }
+                    if (0...2).contains(b) { buttonPressTokens[b] = 0; buttonRetryPending[b] = 0 }
                 }
             } else if kind == 3, (0...2).contains(b), mouseButtonsDown & bit != 0 {
-                scheduleReleaseRetry(PendingRelease(target: .button(b), token: buttonPressTokens[b], attempt: 0,
-                                                    x: gx, y: gy))
+                startReleaseRetry(.button(b), token: buttonPressTokens[b], x: gx, y: gy)
             }
         case 4, 7: // scroll: 4 = lines (wheel mouse), 7 = points (trackpad)
             posted = poster.postScroll(pixels: kind == 7, wheel1: Int32(truncatingIfNeeded: b),
@@ -482,7 +540,9 @@ public final class HostInputInjector: @unchecked Sendable {
             // A down for a key already down is the Viewer's key repeat: marked one, as a keyboard's
             // repeats are (and Screen Sharing's), so apps and VMs don't read it as a fresh press.
             let wasHeld = keysDown.contains(cx)
-            let repeated = kind == 5 && wasHeld
+            // A down while the key's release is still being retried (its up didn't post) is a fresh
+            // press, not a repeat: the Viewer let go of it and pressed it again (Astra).
+            let repeated = kind == 5 && wasHeld && keyRetryPending[cx] == nil
             // (the flags read the held set as it will be once this posts)
             if kind == 5 { keysDown.insert(cx) } else { keysDown.remove(cx) }
             // Each held modifier's side, as a keyboard's events carry it (`KeyModifiers.posted`).
@@ -492,15 +552,18 @@ public final class HostInputInjector: @unchecked Sendable {
             // was (a release that didn't post is retried).
             if posted {
                 if kind == 5, !repeated {
+                    // A fresh press: a new token, so an older press's pending retry is cancelled.
                     pressCounter &+= 1
                     keyPressTokens[cx] = pressCounter
+                    keyRetryPending[cx] = nil
                 } else if kind == 6 {
                     keyPressTokens[cx] = nil
+                    keyRetryPending[cx] = nil
                 }
             } else {
                 if wasHeld { keysDown.insert(cx) } else { keysDown.remove(cx) }
-                if kind == 6, wasHeld, let token = keyPressTokens[cx] {
-                    scheduleReleaseRetry(PendingRelease(target: .key(cx), token: token, attempt: 0, x: 0, y: 0))
+                if kind == 6, wasHeld {
+                    startReleaseRetry(.key(cx), token: keyPressTokens[cx] ?? 0, x: 0, y: 0)
                 }
             }
         default:

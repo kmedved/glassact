@@ -3391,7 +3391,10 @@ tick (an encoder starting, VP8L) holds no post.
   inline), for the very press it was for: each held press has a token, and a
   newer press of the same key or button, or a cleanup that let go of it,
   cancels the retry (darko-display's input lease already forgot the press,
-  so nothing else would let go of it while the session goes on).
+  so nothing else would let go of it while the session goes on). One retry
+  a press: the release of everything retries what it couldn't let go of
+  too, unless that press's retry already waits; a key pressed again while
+  its release is retried is a fresh press (a new token), not a repeat.
 `HostInputInjectorTests` drive it with a recording poster, one post held
 stuck across a resize, an invalidation, a view-only switch and a reconnect.
 
