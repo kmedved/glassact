@@ -31,8 +31,8 @@
 ///   `maxCapBps`, which the engine decides) is never over budget, whatever a moment's skips say; a
 ///   ping spike on quiet Wi-Fi moves nothing. RTT and the path's kind play no part.
 /// - **Step down** after `downWindows` over-budget windows in a row (one, when the frames want over
-///   `severeFactor` × a capacity of `severeMaxCapBps` or less), at least `dwellUS` after the last
-///   change, straight to the
+///   `severeFactor` × the capacity — over `severeMaxCapBps`, only while the motion lasts), at least
+///   `dwellUS` after the last change, straight to the
 ///   largest level whose frames would fit `fitTarget` × the capacity (`fitLevel`), not one level a
 ///   dwell, when the Viewer measured the link (one level a dwell on the rate controller's cap
 ///   alone). 50 % only on a capacity of `halfMaxCapBps` or less, a third only on `thirdMaxCapBps`
@@ -71,17 +71,18 @@ struct MotionScaleLadder: Sendable {
     /// `maxWindowUS`, and is judged on what it has (or the last window's frame size).
     static let minFrames = 3
     static let maxWindowUS: UInt64 = 4_000_000
-    /// What the encoder made over this × the capacity is over budget in one window — on a capacity of
-    /// `severeMaxCapBps` or less only.
+    /// What the encoder made over this × the capacity is over budget in one window (over
+    /// `severeMaxCapBps`, only while the motion lasts).
     static let severeFactor = 4.0
-    /// The one-window step's ceiling (Wave 11.5). Over it, a step down takes two over-budget windows
-    /// whatever the overshoot: a step's new generation costs a sync frame, which one short burst of
-    /// motion doesn't repay. The rig's 15 Mbit/s rows (Wave 11): one 1.5 s full-page scroll
-    /// (spinner-4k) gave one gate-starved window — 3 frames of 0.8–1.3 MB, closed 2.7–3.3 s in, after
-    /// the scroll had stopped, its demand 14–22 × the link — and the step's 1.06 MB sync frame
-    /// (0.6 s of the link) went out over a still page: glass to glass p50 26 → 1000 ms. A motion that
-    /// lasts gives a second window within 1–2.6 s (the 5G rows, 8 and 12 Mbit/s); a thin link's frame
-    /// is seconds of the link and steps at once.
+    /// Wave 11.5: over this capacity the one-window step needs the motion still going at the
+    /// judgement (`evaluate`'s `moving`); a window judged after it stopped takes a second one. A
+    /// step's new generation costs a sync frame, which a burst already over doesn't repay. The rig's
+    /// 15 Mbit/s rows (Wave 11): one 1.5 s full-page scroll (spinner-4k) gave one gate-starved
+    /// window — 3 frames of 0.8–1.3 MB, closed 2.7–3.3 s in, 1.5 s after the scroll had stopped, its
+    /// demand 14–22 × the link — and the step's 1.06 MB sync frame (0.6 s of the link) went out over
+    /// a still page: glass to glass p50 26 → 1000 ms. Requiring two windows whatever the motion
+    /// cost the 5G 8 Mbit/s panel (continuous motion, its first window far over while moving) 38 of
+    /// its 108 frames. At this or less, one far-over window steps (a frame is seconds of the link).
     static let severeMaxCapBps = 8_000_000
     static let thirdMaxCapBps = 1_500_000
     static let halfMaxCapBps = 5_000_000
@@ -145,6 +146,8 @@ struct MotionScaleLadder: Sendable {
     /// not the startup ramp; `linkMeasured`: the capacity is the Viewer's measurement of the link,
     /// not only the rate controller's cap (backed off under congestion, early in a session far
     /// below the link) — a step down jumps levels only on that, else it goes one level;
+    /// `moving`: the region is moving now (a large change in the last second, the relief's test),
+    /// for the one-window step over `severeMaxCapBps`;
     /// `ceilingPercent`: the app's ceiling, so the frames are coded at `min(percent, ceilingPercent)`
     /// (`effectivePercent`): demand is judged at that scale, a step down goes below it and a step up
     /// only where it raises it, so every step changes the pixels and starts the dwell (Wave 11,
@@ -152,7 +155,8 @@ struct MotionScaleLadder: Sendable {
     /// the ladder may move (false: only `overBudget` is judged, the level stays at full size).
     /// Returns the new level's percent when it changed.
     mutating func evaluate(nowUS: UInt64, capacityBps: Int?, measured: Bool, linkMeasured: Bool = true,
-                           ceilingPercent: Int = 100, evidence: Int = 0, steps: Bool = true) -> Int? {
+                           moving: Bool = true, ceilingPercent: Int = 100, evidence: Int = 0,
+                           steps: Bool = true) -> Int? {
         if windowStartUS == 0 {
             startWindow(nowUS)
             lastEvidence = evidence
@@ -198,9 +202,10 @@ struct MotionScaleLadder: Sendable {
             lastDemandBps = demand
             if overBudget {
                 overBudgetWindows += 1
-                // Far over on a thin link (a frame worth seconds of the link): one window is evidence
-                // enough. Faster, two (`severeMaxCapBps`).
-                let severe = demand > Self.severeFactor * capacity && capacity <= Double(Self.severeMaxCapBps)
+                // Far over (a frame worth seconds of the link): one window is evidence enough — on a
+                // faster link only while the motion lasts (`severeMaxCapBps`).
+                let severe = demand > Self.severeFactor * capacity
+                    && (moving || capacity <= Double(Self.severeMaxCapBps))
                 overStreak = severe ? max(overStreak + 1, Self.downWindows) : overStreak + 1
                 cleanStreak = 0
             } else {

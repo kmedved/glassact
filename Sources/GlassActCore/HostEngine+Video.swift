@@ -1890,6 +1890,7 @@ extension HostEngine {
         let moved = motionLadder.evaluate(nowUS: nowUS, capacityBps: motionFitCapacityBps(nowUS: nowUS),
                                           measured: videoRate.rate > 0,
                                           linkMeasured: linkEstimate.recentCapacityReadings(nowUS: nowUS) >= 2,
+                                          moving: regionMoving(nowUS: nowUS),
                                           ceilingPercent: motionScaleCeilingPercentApplied,
                                           evidence: videoRate.linkMeasurements &+ linkEstimate.queuedSamples,
                                           steps: steps)
@@ -1912,10 +1913,16 @@ extension HostEngine {
     /// cap to the live encoder.
     func updateMotionRelief(nowUS: UInt64) {
         guard thinLinkMotionRelief || motionReliefActive else { return }
-        let moving = regionActive && Self.elapsedUS(nowUS, since: regionLastChangeUS) < Self.motionReliefStillUS
-        let want = thinLinkMotionRelief && moving && motionFitCapacityBps(nowUS: nowUS) != nil
+        let want = thinLinkMotionRelief && regionMoving(nowUS: nowUS) && motionFitCapacityBps(nowUS: nowUS) != nil
             && (motionReliefActive || motionLadder.overBudget)
         setMotionRelief(want, nowUS: nowUS)
+    }
+
+    /// The live region is moving: a change of `pinnedFormMinTiles` tiles or more (not a caret or a
+    /// spinner) in the last `motionReliefStillUS` — the relief's test, and the ladder's for its
+    /// one-window step on a faster link (Wave 11.5).
+    func regionMoving(nowUS: UInt64) -> Bool {
+        regionActive && Self.elapsedUS(nowUS, since: regionLastChangeUS) < Self.motionReliefStillUS
     }
 
     func setMotionRelief(_ on: Bool, nowUS: UInt64) {

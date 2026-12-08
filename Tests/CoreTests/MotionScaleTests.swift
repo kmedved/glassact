@@ -18,8 +18,8 @@ import GlassActWire
     /// `capacity`: the link's measured capacity (nil: a fast link). `fresh`: the window saw a new
     /// observation of the link (the evidence counter moved).
     static func window(_ l: inout MotionScaleLadder, at t: UInt64, frames: Int, bytes: Int, skips: Int,
-                       capacity: Int?, measured: Bool = true, linkMeasured: Bool = true, fresh: Bool = true,
-                       steps: Bool = true) -> Int? {
+                       capacity: Int?, measured: Bool = true, linkMeasured: Bool = true, moving: Bool = true,
+                       fresh: Bool = true, steps: Bool = true) -> Int? {
         for _ in 0..<frames {
             l.noteSubmitted()
             l.noteFrame(bytes: bytes)
@@ -27,7 +27,7 @@ import GlassActWire
         for _ in 0..<skips { l.noteNetworkSkip() }
         // (A distinct reading each fresh window; a run without fresh ones reads the same 0 throughout.)
         return l.evaluate(nowUS: t, capacityBps: capacity, measured: measured, linkMeasured: linkMeasured,
-                          evidence: fresh ? Int(t) : 0, steps: steps)
+                          moving: moving, evidence: fresh ? Int(t) : 0, steps: steps)
     }
 
     static func run(_ l: inout MotionScaleLadder, from t: inout UInt64, windows: Int, frames: Int, bytes: Int,
@@ -96,36 +96,45 @@ import GlassActWire
                           capacity: 3_000_000).isEmpty, "the captures' own rate")
     }
 
-    /// Wave 11.5: one window far over the link (`severeFactor`) steps at once only on a capacity of
-    /// `severeMaxCapBps` or less. The rig's spinner-4k at 15 Mbit/s: one 1.5 s scroll gave one
-    /// gate-starved window, 14–22 × the link, judged after the scroll stopped, and the step's sync
-    /// frame went out over a still page (glass to glass p50 26 → 1000 ms). Over 8 Mbit/s it takes
-    /// two such windows in a row (a light one between starts over); at 8 or less, one.
-    @Test func oneFarOverWindowStepsOnlyAThinLink() {
+    /// Wave 11.5: one window far over the link (`severeFactor`) steps at once on a capacity of
+    /// `severeMaxCapBps` or less, and over it only while the motion lasts (`moving`). The rig's
+    /// spinner-4k at 15 Mbit/s: one 1.5 s scroll gave one gate-starved window, 14–22 × the link,
+    /// judged after the scroll stopped, and the step's sync frame went out over a still page (glass
+    /// to glass p50 26 → 1000 ms). Judged after the motion, over 8 Mbit/s it takes two such windows
+    /// in a row (a light one between starts over).
+    @Test func oneFarOverWindowStepsOnlyAThinLinkOrWhileMoving() {
         // 3 frames of 1 MB and 100 skips in a second: 480 Mbit/s at 60 fps, far over any of these.
-        func heavy(_ l: inout MotionScaleLadder, _ t: inout UInt64, _ capacity: Int) -> Int? {
+        func heavy(_ l: inout MotionScaleLadder, _ t: inout UInt64, _ capacity: Int, moving: Bool) -> Int? {
             t += MotionScaleLadder.windowUS
-            return Self.window(&l, at: t, frames: 3, bytes: 1_000_000, skips: 100, capacity: capacity)
+            return Self.window(&l, at: t, frames: 3, bytes: 1_000_000, skips: 100, capacity: capacity,
+                               moving: moving)
         }
         func light(_ l: inout MotionScaleLadder, _ t: inout UInt64, _ capacity: Int) -> Int? {
             t += MotionScaleLadder.windowUS
-            return Self.window(&l, at: t, frames: 10, bytes: 4_000, skips: 0, capacity: capacity)
+            return Self.window(&l, at: t, frames: 10, bytes: 4_000, skips: 0, capacity: capacity, moving: false)
+        }
+        func fresh(_ capacity: Int) -> (MotionScaleLadder, UInt64) {
+            var l = MotionScaleLadder()
+            _ = l.evaluate(nowUS: 1, capacityBps: capacity, measured: true)
+            return (l, 1)
         }
         for capacity in [6_000_000, MotionScaleLadder.severeMaxCapBps] {
-            var l = MotionScaleLadder()
-            _ = l.evaluate(nowUS: 1, capacityBps: capacity, measured: true)
-            var t: UInt64 = 1
-            #expect(heavy(&l, &t, capacity) != nil, "\(capacity) bit/s: one far-over window steps")
+            var (l, t) = fresh(capacity)
+            #expect(heavy(&l, &t, capacity, moving: false) != nil,
+                    "\(capacity) bit/s: one far-over window steps, the motion over or not")
         }
         for capacity in [MotionScaleLadder.severeMaxCapBps + 1, 15_000_000, 20_000_000] {
-            var l = MotionScaleLadder()
-            _ = l.evaluate(nowUS: 1, capacityBps: capacity, measured: true)
-            var t: UInt64 = 1
-            #expect(heavy(&l, &t, capacity) == nil, "\(capacity) bit/s: one burst's window doesn't step")
+            var (l, t) = fresh(capacity)
+            #expect(heavy(&l, &t, capacity, moving: true) == 67,
+                    "\(capacity) bit/s: one far-over window steps while the motion lasts")
+            (l, t) = fresh(capacity)
+            #expect(heavy(&l, &t, capacity, moving: false) == nil,
+                    "\(capacity) bit/s: one window judged after the motion doesn't step")
             #expect(l.overBudget, "judged over budget all the same (the relief's gate)")
             #expect(light(&l, &t, capacity) == nil)
-            #expect(heavy(&l, &t, capacity) == nil, "a light window between starts the count over")
-            #expect(heavy(&l, &t, capacity) == 67, "\(capacity) bit/s: two in a row step, to the fit (5G's floor)")
+            #expect(heavy(&l, &t, capacity, moving: false) == nil, "a light window between starts the count over")
+            #expect(heavy(&l, &t, capacity, moving: false) == 67,
+                    "\(capacity) bit/s: two in a row step, to the fit (5G's floor)")
         }
     }
 
@@ -647,32 +656,34 @@ import GlassActWire
     }
 
     /// Wave 11.5, the rig's spinner-4k through the engine: 1.5 s of whole-screen motion whose frames
-    /// want 8 × a 15 Mbit/s link, then only a spinner (a 64 × 64 corner, 10 times a second, small
-    /// frames). The burst's one far-over window no longer steps the region (a step's sync frame over
-    /// a page that has stopped); the same motion lasting steps it, and on 6 Mbit/s (frames 8 × that
-    /// link) the burst alone still does.
-    @Test func oneShortBurstStepsOnlyAThinLink() {
+    /// want 16 × a 15 Mbit/s link, then only a spinner (a 64 × 64 corner, 10 times a second; its
+    /// frames big for a second — the gate-starved stream catching up on the scroll, as VideoToolbox's
+    /// did — then small). The gate starves the burst, so its one far-over window is judged after the
+    /// motion stopped, and no longer steps the region (a step's sync frame over a page that has
+    /// stopped). The same motion lasting steps it, judged while it moves; on 6 Mbit/s the burst
+    /// alone still steps.
+    @Test func oneShortBurstStepsOnlyAThinLinkOrWhileMoving() {
         func run(bytesPerSecond: Int, fullBytes: Int, burstTicks: Int) -> (downs: Int, over: Int, scales: [Int]) {
             let log = SizedEncoder.Log()
             var rng = SplitMix64(seed: 11_51)
             let h = Self.makeThin(ladder: true, relief: true, viewerOffers: true, bytesPerSecond: bytesPerSecond,
                                   fullBytes: fullBytes, log: log)
             Self.move(h, &rng, ticks: burstTicks)
-            log.fullBytes = 2_000
-            for _ in 0..<60 {
+            for i in 0..<60 {
+                if i == 10 { log.fullBytes = 2_000 }
                 h.frame.fillRect(x: 0, y: 0, w: 64, h: 64, &rng)
                 h.encodeFrame(dirtyRects: [DirtyRect(x: 0, y: 0, width: 64, height: 64)])
                 h.run(untilUS: h.now + 100_000)
             }
             return (h.host.stats.videoMotionScaleDowns, h.host.stats.videoMotionOverBudgetWindows, log.scales)
         }
-        // 600 KB frames at 25 captures a second: 120 Mbit/s against 15; 240 KB: 48 against 6.
-        let burst = run(bytesPerSecond: 1_875_000, fullBytes: 600_000, burstTicks: 38)
+        // 1.2 MB frames at 25 captures a second: 240 Mbit/s against 15; 480 KB: 96 against 6.
+        let burst = run(bytesPerSecond: 1_875_000, fullBytes: 1_200_000, burstTicks: 38)
         #expect(burst.over >= 1, "setup: the burst is judged over budget: \(burst)")
         #expect(burst.downs == 0 && burst.scales == [100], "15 Mbit/s: one burst doesn't step: \(burst)")
-        let lasting = run(bytesPerSecond: 1_875_000, fullBytes: 600_000, burstTicks: 250)
+        let lasting = run(bytesPerSecond: 1_875_000, fullBytes: 1_200_000, burstTicks: 250)
         #expect(lasting.downs >= 1, "15 Mbit/s: motion that lasts steps: \(lasting)")
-        let thin = run(bytesPerSecond: 750_000, fullBytes: 240_000, burstTicks: 38)
+        let thin = run(bytesPerSecond: 750_000, fullBytes: 480_000, burstTicks: 38)
         #expect(thin.downs >= 1, "6 Mbit/s: one far-over window steps: \(thin)")
     }
 
