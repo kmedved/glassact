@@ -214,6 +214,57 @@ import Testing
         #expect(covered > 5)
     }
 
+    /// A link whose uplink (Viewer → Host) loses every packet (Wave 11.5 review, Astra).
+    static func deadUplink(_ seed: UInt64, uplink: Uplink? = nil, ppm: Int = 1_000_000)
+        -> (link: QUICSenderLink, up: () -> [Data]) {
+        var faults = FaultConfig()
+        faults.seed = seed
+        faults.latencyMinUS = 20_000
+        faults.latencyMaxUS = 20_000
+        let loss = PathLoss(randomPPM: ppm, burstPPM: 0, burstMeanLength: 4, direction: .up)
+        let link = QUICSenderLink(faults: faults, bytesPerSecond: 500_000, bufferBytes: 125_000, fixedCwnd: nil,
+                                  hostPowerSave: nil, pathLoss: loss, uplink: uplink)
+        final class Got { var up: [Data] = [] }
+        let got = Got()
+        link.setHandlers(hostControl: { got.up.append($0) }, viewerControl: { _ in }, viewerDatagram: { _ in },
+                         viewerVideo: { _ in })
+        return (link, { got.up })
+    }
+
+    /// Astra: a PTO's probes acknowledge what arrived only if their own ACK gets back. With every
+    /// Viewer → Host packet lost, the packet stays in flight, PTO after PTO.
+    @Test func aPTOCreditsNothingItsACKDidntBringBack() throws {
+        let (link, _) = Self.deadUplink(1)
+        link.hostTransport.sendControl(Self.payload(200, 1))
+        link.advance(toUS: 10_000_000)
+        #expect(link.acksLost >= 3 && link.ptos >= 3, "lost \(link.acksLost), PTOs \(link.ptos)")
+        #expect(link.acksCarriedByPTO == 0)
+        #expect((link.stackWindow?.bytesInFlight ?? 0) > 0, "still owed its ACK")
+    }
+
+    /// Astra: the Viewer's control lost over and over is sent again backed off up to max(500 ms,
+    /// the PTO), as rust/quic's application-space PTO (not 64 × it); and a lost packet found by a
+    /// later one's ACK is found once that packet has crossed a congested uplink and its ACK come
+    /// back, not an RTT after it was sent.
+    @Test func theViewersLostControlIsSentAgainOnTime() throws {
+        let (dead, _) = Self.deadUplink(2)
+        dead.viewerTransport.sendControl(Self.payload(100, 1))
+        dead.advance(toUS: 10_000_000)
+        // first at 358 ms (333 ms + max_ack_delay before an RTT), then every 500 ms
+        #expect((19...21).contains(dead.upControlPackets), "\(dead.upControlPackets) tries in 10 s")
+
+        // 10 KB/s up: a 24 KB message's packets queue for seconds; 30 % of them lost.
+        let (link, up) = Self.deadUplink(3, uplink: Uplink(bytesPerSecond: 10_000, bufferBytes: 100_000,
+                                                          latencyUS: .init(lo: 20_000, hi: 20_000)),
+                                         ppm: 300_000)
+        let message = Self.payload(24_000, 2)
+        link.viewerTransport.sendControl(message)
+        link.advance(toUS: 60_000_000)
+        #expect(up() == [message])
+        #expect(link.upGapFound.contains { $0.laterAtHostUS > 1_000_000 }, "setup: a gap found behind the queue")
+        #expect(link.upGapFound.allSatisfy { $0.resendUS > $0.laterAtHostUS }, "found once the later packet arrived")
+    }
+
     // MARK: synth --kind flick
 
     @Test func flickScrollsThenTypesOnTheScrolledPage() throws {

@@ -692,6 +692,9 @@ public final class SurfacePresenter: @unchecked Sendable {
         defer { Unmanaged.passUnretained(self).release() }
         let ok = commands.status == .completed && !gpuFaults.contains(.gpu)
         let done = pending
+        // Let go of the landing (Wave 11.5 review, Sol): a closure kept here past the pass holds
+        // whatever it captured, and darko's iOS canvas tees into a box that owns this presenter.
+        pending = Pending()
         var frame: Frame?
         if ok, let surface = done.surface {
             frame = Frame(surface: surface, captureTimestampsUS: done.captureTimestampsUS, blitUS: done.blitUS,

@@ -236,7 +236,7 @@ final class SynthScene {
         self.frame = frame
         self.rng = rng
         cellW = max(4, width / 240) // 16 x 32 px glyphs at 3840
-        cellH = 2 * cellW
+        cellH = min(2 * cellW, height) // (a glyph never taller than the frame: 8192 x 64)
         // A momentum scroll: 64 px a frame at 2160 px high slowing to a sixteenth of that, as an
         // exponential decay over the scroll's frames (scaled to the height, at least 1 px).
         let fast = max(4, 64 * height / 2160)
@@ -369,7 +369,7 @@ final class SynthScene {
         if key == 0 {
             // a line opens mid-page, the caret at its start
             caretX = 8
-            caretY = height * 3 / 5 / 16 * 16
+            caretY = min(height * 3 / 5 / 16 * 16, height - cellH)
             column = 0
             let line = DirtyRect(x: 0, y: caretY, width: min(width, caretX + cellW * 81), height: cellH)
             fill(line, 0xF4, 0xF2, 0xF0)

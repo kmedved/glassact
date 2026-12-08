@@ -423,7 +423,7 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
         var dropped = false
     }
 
-    private enum EventKind { case arrive, arriveCopy, ack, toHost, pacer, timer, upResend }
+    private enum EventKind { case arrive, arriveCopy, ack, toHost, pacer, timer, upResend, probeAck }
     private struct Event {
         var t: UInt64
         var seq: UInt64
@@ -532,6 +532,8 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     /// gets through carries them (`ackCarry`, by the packet it acknowledges), or a PTO's probes.
     private var ackLost: [Int] = []
     private var ackCarry: [Int: [Int]] = [:]
+    /// What a PTO's probes' ACK carries back (by its `.probeAck` event): `ackLost` as the PTO found it.
+    private var probeAcks: [[Int]] = []
     /// The Viewer's control messages on the modeled uplink: each one's bytes, packets still to
     /// get through, when its last packet reached the Host's side, and when it was sent; the next
     /// to hand the Host (in order).
@@ -544,6 +546,9 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     /// later packet acknowledged after (oldest first).
     private var upResends: [(message: Int, bytes: Int, attempt: Int, lostUS: UInt64, done: Bool)] = []
     private var upAwaitingLater: [Int] = []
+    /// Tests: each gap-found resend, when it was scheduled for and when the later packet that showed
+    /// the gap reached the Host.
+    private(set) var upGapFound: [(resendUS: UInt64, laterAtHostUS: UInt64)] = []
 
     // MARK: Statistics
 
@@ -943,17 +948,22 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
             // of the RTT stands for the Viewer's: the same path.
             upResends.append((message, bytes, attempt + 1, nowUS, false))
             upAwaitingLater.append(upResends.count - 1)
-            let delay = ptoBaseUS << UInt64(min(attempt, 6))
+            // (backed off up to max(500 ms, the PTO), as rust/quic's application-space PTO:
+            // `recovery.rs`, MAX_APP_PTO_US)
+            let delay = min(ptoBaseUS << UInt64(min(attempt, 16)), max(ptoBaseUS, 500_000))
             schedule(Event(t: nowUS &+ delay, seq: 0, kind: .upResend, pn: upResends.count - 1, data: nil, channel: .control))
             return
         }
-        // A packet after lost ones got through: the Host acknowledges it at once (control), and
-        // its ACK shows the Viewer the gap (its ACK-only packets in between make it 3 packets),
-        // an RTT on, and no sooner than 9/8 RTT after the lost one (RFC 9002's time threshold).
+        // A packet after lost ones got through: the Host acknowledges it at once (control) as it
+        // arrives (behind the uplink's queue), and its ACK shows the Viewer the gap (its ACK-only
+        // packets in between make it 3 packets) half an RTT later, and no sooner than 9/8 RTT after
+        // the lost one (RFC 9002's time threshold).
         if !upAwaitingLater.isEmpty {
             let srtt = hasRTT ? smoothedRTT : 333_000
+            let atHost = stalled(hostArrival(path))
             for r in upAwaitingLater where !upResends[r].done {
-                let found = max(nowUS &+ srtt, upResends[r].lostUS &+ 9 * srtt / 8)
+                let found = max(atHost &+ srtt / 2, upResends[r].lostUS &+ 9 * srtt / 8)
+                upGapFound.append((found, atHost))
                 schedule(Event(t: found, seq: 0, kind: .upResend, pn: r, data: nil, channel: .control))
             }
             upAwaitingLater.removeAll()
@@ -1037,6 +1047,14 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
             upAwaitingLater.removeAll { $0 == e.pn }
             let r = upResends[e.pn]
             uplinkControlPacket(message: r.message, bytes: r.bytes, attempt: r.attempt)
+        case .probeAck:
+            // A PTO's probes' ACK got back: what arrived but whose ACKs the path lost.
+            let carried = probeAcks[e.pn]
+            probeAcks[e.pn] = []
+            acksCarriedByPTO += carried.count
+            var newly = false
+            for pn in carried { newly = acked(pn, sampleRTT: false, finish: false) || newly }
+            if newly { finishAck() }
         case .toHost:
             switch e.channel {
             case .control: host.onControl(e.data!)
@@ -1265,13 +1283,19 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
             // (the pre-Wave 3 model; its spurious losses).
             ptos += 1
             // The probes' ACK also acknowledges what arrived but whose ACKs the path lost
-            // (`--loss` Viewer → Host, when no later ACK got through): at once too.
-            var carried = false
+            // (`--loss` Viewer → Host, when no later ACK got through) — once it gets back through
+            // the same uplink (`.probeAck`); lost or dropped too, they stay owed and the next PTO
+            // tries again. (The probes' way down isn't modeled: their ACK leaves now.)
             if !ackLost.isEmpty {
-                acksCarriedByPTO += ackLost.count
-                for pn in ackLost { carried = acked(pn, sampleRTT: false, finish: false) || carried }
-                ackLost.removeAll()
-                if carried { detectLost() }
+                acksSent += 1
+                if let path = uplinkSend(bytes: Uplink.ackBytesPerPacket, isAck: true) {
+                    probeAcks.append(ackLost)
+                    ackLost.removeAll()
+                    var t = stalled(hostArrival(path))
+                    t = max(t, lastAckToHostUS)
+                    lastAckToHostUS = t
+                    schedule(Event(t: t, seq: 0, kind: .probeAck, pn: probeAcks.count - 1, data: nil, channel: .control))
+                }
             }
             let cutoff = nowUS &- ptoUS
             var i = firstOutstanding
@@ -1282,7 +1306,7 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
                 }
                 i += 1
             }
-            ptoCount = carried ? 0 : ptoCount + 1
+            ptoCount += 1
             lastAckElicitingUS = nowUS // (the probes went now: the next PTO counts from them)
         }
         pump()

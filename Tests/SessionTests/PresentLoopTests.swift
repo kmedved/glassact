@@ -292,6 +292,43 @@ import Testing
         #expect(controller.claimFirstPicture(), "run took no first picture")
     }
 
+    /// Wave 11.5 review (Sol): a pass's completion lets go of its landing closures. darko's iOS
+    /// canvas tees each landing into a box that owns the presenter (`PiPQueueBox`): kept past the
+    /// pass, the closure held the box and the box the presenter, so the ring and its textures
+    /// outlived the session.
+    @Test(.enabled(if: PresentLoopTests.gpuComposites, "needs a Metal GPU that shares memory (not a VM's)"))
+    @MainActor func aLandedPassLetsGoOfWhatItsClosuresHold() async throws {
+        final class Box: @unchecked Sendable {
+            var presenter: SurfacePresenter?
+            var teed = 0
+        }
+        let controller = Self.controllerWithContent()
+        let engine = Self.nativeEngine()
+        let canvas = FakeCanvas(), log = Log()
+        weak var heldPresenter: SurfacePresenter?
+        weak var heldBox: Box?
+        do {
+            let box = Box()
+            let presenter = SurfacePresenter(grid: TileGrid(width: 256, height: 192), gpuComposite: true)
+            box.presenter = presenter
+            (heldPresenter, heldBox) = (presenter, box)
+            let generation = try #require(Self.begin(canvas))
+            controller.queue.async {
+                PresentLoop.run(presenter, engine: engine, controller: controller, queued: { _ in box.teed += 1 },
+                                landed: { frame, _ in
+                                    log.add("landed frame=\(frame != nil)")
+                                    canvas.landed(frame, generation: generation)
+                                })
+            }
+            await Self.until { log.all.count == 1 }
+            #expect(log.all == ["landed frame=true"])
+            #expect(controller.queue.sync { (presenter.compositeStats.gpuPresents, box.teed) } == (1, 1), "a GPU pass, teed")
+        }
+        await Self.until { heldPresenter == nil && heldBox == nil }
+        #expect(heldPresenter == nil, "the presenter goes with the view's last reference")
+        #expect(heldBox == nil, "and the box its tee captured")
+    }
+
     /// A pass that fails: nothing to the tee or the layer (nil to both, in that order), and the
     /// view's next present may start.
     @Test(.enabled(if: PresentLoopTests.gpuComposites, "needs a Metal GPU that shares memory (not a VM's)"))

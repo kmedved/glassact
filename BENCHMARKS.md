@@ -507,31 +507,37 @@ tiles/mock runs and 8 extra rows, old bench vs new; every old synth kind's trace
   uplink of 1 / 0.5 Mbit/s (`--uplink-latency 50-100 --uplink-buffer-ms 600`), both radios dozing.
 - `g5-12m-loss1` / `g5-12m-burst3`: cell-12m-5g-quic + `--loss 1` / `--burst-loss 3@4` (measured
   1.04–1.08 % / 2.7–3.3 % in bursts of mean 3.8–4.0).
-- `derp-6m-quic`: `--link-mbit 6 --link-buffer-ms 300 --latency 72-78` (a DERP relay, 150 ms RTT).
+- `derp-6m-quic`: `--link-mbit 6 --link-buffer-ms 300 --latency 72-78`: a relay-latency proxy (shaped 6 Mbit/s,
+  150 ms RTT), not a live DERP relay (no TCP framing: a relay's loss shows as stalls).
 - flick-4k on those and on hotspot-quic, both 5G rows and lan-quic-ps.
 
 Toggles off → ladder + relief, the final tree (`b670477`), VT, medians of two runs at seed 1 (one on
 LAN), 4 at a time (load 3–12). Mock and tiles rows are identical between the arms (the mock offers no
-reduced stream; 106/106 tiles runs line for line):
+reduced stream; 106/106 tiles runs line for line). The LTE and loss rows are from the model with the
+review's recovery fixes (Wave 11.5 review, Astra: a PTO's probes acknowledge lost ACKs only once their
+own ACK crosses the uplink; the Viewer's lost control is sent again backed off to max(500 ms, the PTO),
+as rust/quic, and found missing once the later packet has crossed the uplink and its ACK come back),
+re-run alike (load 3–8); the other rows have no uplink model and don't change with it. `*`: one of the
+two runs never settled exact.
 
 | row | trace | frames | g2g p50 / p95 (ms) | exact after last (ms) | scale at end |
 |---|---|---|---|---|---|
-| lte-4m | panel | 5 → 21 | 2607 / 5336 → 188 / 3899 | 11200 → 14900 | 50 % |
+| lte-4m | panel | 3 → 25 | 4479 / 5152 → 194 / 3899 | 8700 → 12000 | 50 % |
 | lte-4m | typing | 2 → 2 | 5161 / 5161 → same | 14950 → 14950 | 100 % (no step) |
-| lte-4m | desk | 12 → 18 | 1064 / 3299 → 290 / 3299 | 2350 → 1125 | 50 % |
-| lte-4m | flick | 2 → 3 | 4642 / 5336 → same | 6950 → 8850 | 50 % |
-| lte-2m | panel | 1 → 1 | 9143 → 9143 | 2225 → 2250 | 100 % (no step) |
-| lte-2m | typing | 2 → 3 | 8447 / 8860 → 7664 / 8489 | 9025 → 8900 | 100 % (no step) |
-| lte-2m | desk | 4 → 6 | 4154 / 4793 → 793 / 4793 | 1675 → 4275 | 33 / 50 % |
-| lte-2m | flick | 3 → 3 | 6988 / 8582 → 7785 / 8594 | 15950 → 15125 | 100 % (no step) |
-| g5-12m-loss1 | panel | 42 → 158 | 426 / 1502 → 240 / 414 | 10100 → 2800 | 67 % |
-| g5-12m-loss1 | typing | 13 → 35 | 860 / 2926 → 234 / 1502 | 6850 → 2725 | 67 % |
-| g5-12m-loss1 | desk | 18 → 24 | 224 / 1776 → 156 / 733 | 2425 → 1350 | 75 % |
-| g5-12m-loss1 | flick | 9 → 38 | 1318 / 3000 → 258 / 1171 | 3750 → 4950 | 67 % |
-| g5-12m-burst3 | panel | 40 → 160 | 476 / 1938 → 280 / 525 | 8675 → 6225 | 67 % |
-| g5-12m-burst3 | typing | 14 → 34 | 796 / 2878 → 352 / 1437 | 13800 → 2275 | 67 % |
-| g5-12m-burst3 | desk | 26 → 36 | 228 / 998 → 127 / 956 | 4725 → 3475 | 67 % |
-| g5-12m-burst3 | flick | 10 → 32 | 1398 / 3013 → 258 / 1620 | 9450 → 650 | 67 % |
+| lte-4m | desk | 12 → 26 | 318 / 3444 → 198 / 2002 | 1600* → 1575 | 50 % |
+| lte-4m | flick | 3 → 4 | 3765 / 5153 → same | 13750 → 17550 | 50 % |
+| lte-2m | panel | 1 → 1 | 9143 / 9143 → same | 2225 → 2225 | 100 % (no step) |
+| lte-2m | typing | 3 → 3 | 8076 / 8749 → 7664 / 8489 | 9425 → 8900 | 100 % (no step) |
+| lte-2m | desk | 4 → 11 | 4154 / 4793 → 499 / 4793 | 1675 → 4150 | 50 % |
+| lte-2m | flick | 3 → 3 | 7785 / 8594 → same | 15125 → 15125 | 100 % (no step) |
+| g5-12m-loss1 | panel | 42 → 162 | 426 / 1502 → 208 / 398 | 10350 → 2250 | 67 % |
+| g5-12m-loss1 | typing | 8 → 30 | 1385 / 2786 → 316 / 1604 | 5450 → 875 | 67 % |
+| g5-12m-loss1 | desk | 22 → 27 | 173 / 934 → 163 / 938 | 1600 → 1725 | 67 % |
+| g5-12m-loss1 | flick | 8 → 28 | 1402 / 3000 → 288 / 1525 | 200 → 7900 | 67 % |
+| g5-12m-burst3 | panel | 40 → 158 | 481 / 1938 → 252 / 528 | 8325 → 2775 | 67 % |
+| g5-12m-burst3 | typing | 8 → 30 | 1435 / 2878 → 231 / 1437 | 14700 → 175 | 67 % |
+| g5-12m-burst3 | desk | 30 → 36 | 208 / 1372 → 121 / 700 | 1725 → 1750 | 67 % |
+| g5-12m-burst3 | flick | 10 → 38 | 1442 / 2992 → 167 / 1620 | 7550 → 3700 | 67 % |
 | derp-6m | panel | 4 → 32 | 3350 / 4018 → 228 / 2674 | 4625 → 9850 | 67 % |
 | derp-6m | typing | 5 → 10 | 2841 / 4002 → 1855 / 4002 | 5825 → 5275 | 67 % |
 | derp-6m | desk | 12 → 26 | 383 / 2807 → 191 / 1192 | 1575 → 1125 | 67 % |
@@ -546,16 +552,17 @@ video 11 → 62, typing 7 → 22; 12 Mbit/s panel 43 → 163, typing 9 → 34, v
 spinner identical (no step); LAN rows at 100 % (lan-quic-stall typing 140 → 149 frames, VideoToolbox's
 noise: nothing acted).
 
-- **A flick into typing pays off from 6 Mbit/s up**: 3–5 × the frames, g2g p50 down 4–8 ×, settling as
-  before or sooner except on 1 % loss (3.75 → 4.95 s) and the relay (150 → 250 ms).
+- **A flick into typing pays off from 6 Mbit/s up**: 3–5 × the frames, g2g p50 down 4–9 ×, settling as
+  before or sooner except on 1 % loss (0.2 → 7.9 s) and the relay (150 → 250 ms).
 - **LTE 2 Mbit/s barely moves; at 4 Mbit/s typing never steps and the flick's step comes too late to
-  show** (2 → 3 frames). A 4K region's sync frame is ~1.9 MB, 7.6 s of 2 Mbit/s: the gate skips every
+  show** (3 → 4 frames). A 4K region's sync frame is ~1.9 MB, 7.6 s of 2 Mbit/s: the gate skips every
   capture behind it and the ladder, which sizes only non-sync frames, has no frame to judge before the
   motion ends. Next: judge a region's first sync frame against the measured link (or form scaled on a
   link measured that thin).
 - **The price is the settle on the thinnest rows**: exact after the last frame later on lte-4m panel
-  (11.2 → 14.9 s) and flick (7.0 → 8.9 s), derp panel (4.6 → 9.9 s), lte-2m desk (1.7 → 4.3 s); more
-  frames delivered means the repaint starts later. On the 5G-with-loss rows it mostly comes sooner.
+  (8.7 → 12.0 s) and flick (13.8 → 17.6 s), derp panel (4.6 → 9.9 s), lte-2m desk (1.7 → 4.2 s); more
+  frames delivered means the repaint starts later. On the 5G-with-loss rows it comes sooner on panel
+  and typing, about the same on desk, later on the 1 % flick.
 
 ### The HEVC encoder's first frame after idle: VideoToolbox reads its budget and its pace from the stamps; stamps after an idle spell (darko-display fork, Wave 11.5, A/B off) (2026-12-08)
 
