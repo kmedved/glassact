@@ -789,7 +789,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     // (Wave 10B's other counters, when they moved)
     let w10b = host.stats
     print("  wave 10B: forms deferred \(w10b.videoFormsDeferred) · idle-region records \(w10b.idleRegionLosslessTicks) ticks "
-          + "\(w10b.idleRegionLosslessTiles) tiles, frames saved \(w10b.idleRegionFramesSaved) · sessions parked \(w10b.videoSessionsParked) "
+          + "\(w10b.idleRegionLosslessTiles) tiles, frames saved \(w10b.idleRegionFramesSaved) "
+          + "(on video: over budget \(w10b.idleRegionOverBudget), motion \(w10b.idleRegionMotionOnVideo)) · sessions parked \(w10b.videoSessionsParked) "
           + "reused \(w10b.videoSessionsReused) recreated \(w10b.videoSessionReuseRecreated) released \(w10b.videoSessionsReleased) · "
           + "headroom withheld \(w10b.videoHeadroomWithheld) on \(w10b.videoHeadroomOn) off \(w10b.videoHeadroomOff) · "
           + "send-busy skips \(w10b.sendBusySkips)")

@@ -248,10 +248,11 @@ import GlassActCodec
 }
 
 /// darko-display Wave 10B, small changes to an idle region (an A/B: `HostEngine.idleRegionLossless`,
-/// `RuntimeToggle.hostIdleRegionLossless`, off by default; §4.6): a capture touching fewer than 32
-/// tiles of a live region no frame went to for 200 ms sends them as that tick's records, and no
-/// frame. The Viewer shows them exactly at once (no video over them: INV-3, INV-8), and the
-/// region's next frame, which carries them to the encoder, doesn't claim them.
+/// `RuntimeToggle.hostIdleRegionLossless`, off by default; §4.6): a capture touching a few tiles of
+/// a live region no frame went to for 200 ms sends them as that tick's records, and no frame
+/// (Wave 11's byte bound on how many: `IdleRegionByteBoundTests`). The Viewer shows them exactly
+/// at once (no video over them: INV-3, INV-8), and the region's next frame, which carries them to
+/// the encoder, doesn't claim them.
 @Suite struct IdleRegionLosslessTests {
     /// A live region (whole-screen motion, then still), its handoff slow (no fast settle), over
     /// the in-process link.
@@ -401,7 +402,8 @@ import GlassActCodec
         #expect(rig.h.host.stats.idleRegionLosslessTicks == 0)
     }
 
-    /// Not idle (a frame went within 200 ms), or not small (32 tiles or more): a frame, as before.
+    /// Not idle (a frame went within 200 ms), or not small (32 noisy tiles, at a RAW-sized estimate,
+    /// are over 100 ms of the governor's starting rate): a frame, as before.
     @Test func aBusyRegionOrALargeChangeStaysOnVideo() {
         let rig = Rig(on: true, seed: 10_213)
         let h = rig.h
@@ -416,8 +418,250 @@ import GlassActCodec
 
         h.run(untilUS: h.now + 300_000)
         h.frame.fillRect(x: 0, y: 0, w: 512, h: 256, &rig.rng)
+        #expect(32 * h.host.governor.admissionEstimate
+                > h.host.governor.rate(h.host.rateLimit) * Int(HostEngine.idleRegionLosslessBudgetUS) / 1_000_000,
+                "setup: 32 RAW-sized tiles are over the budget")
+        let over = h.host.stats.idleRegionOverBudget
         h.encodeFrame(dirtyRects: [DirtyRect(x: 0, y: 0, width: 512, height: 256)]) // 32 tiles
-        #expect(h.host.stats.idleRegionLosslessTicks == 0, "32 tiles is a region's motion")
+        #expect(h.host.stats.idleRegionLosslessTicks == 0, "32 noisy tiles are over the budget")
+        #expect(h.host.stats.idleRegionOverBudget == over + 1)
         #expect(h.host.stats.videoFramesSent == frames + 2)
+    }
+}
+
+/// darko-display Wave 11, the byte-bounded change to an idle region (`HostEngine.idleRegionLossless`;
+/// §4.6): a change of up to 256 tiles whose records, at the governor's per-tile estimate, leave
+/// within 100 ms of its rate goes as that tick's records and no frame — a menu, a popup, a click
+/// box; one over the budget (costly tiles, a thin link) or over the ceiling, and a second large
+/// one within 200 ms (motion), stays on video. Explicit dirty rects throughout.
+@Suite struct IdleRegionByteBoundTests {
+    /// 1536 × 1024 (24 × 16 tiles) of ordinary UI — flat panels and text strokes — over the
+    /// in-process link: settled, the governor's per-tile estimate learned from UI records (typing),
+    /// then a full-screen region formed by UI motion and left still for 300 ms.
+    final class Rig {
+        static let width = 1536, height = 1024
+        let h = Harness(width: Rig.width, height: Rig.height, video: true, fastLink: true)
+        var rng: SplitMix64
+        let grid = TileGrid(width: Rig.width, height: Rig.height)
+
+        /// `costlyTiles`: what the tile path learns from is noise (photos, video in a page), each
+        /// record RAW-sized, not text.
+        init(seed: UInt64, costlyTiles: Bool = false, on: Bool = true) {
+            rng = SplitMix64(seed: seed)
+            h.host.idleRegionLossless = on
+            h.host.fastFocusSettle = false
+            paintUI(DirtyRect(x: 0, y: 0, width: Self.width, height: Self.height), variant: 0)
+            _ = h.settle() // (setup only: the cold start's region dissolves, its repaint goes by records)
+            // Typing: one tile a tick, each its own batch, so the estimate learns what records cost.
+            for i in 0..<40 {
+                let key = DirtyRect(x: 64 * (i % 24), y: 64 * (15 - i / 24), width: 64, height: 64)
+                if costlyTiles { noise(key) } else { paintUI(key, variant: 1 + i % 2) }
+                h.encodeFrame(dirtyRects: [key])
+                h.run(untilUS: h.now + 20_000)
+            }
+            // Whole-screen UI motion forms the region; then still.
+            let all = DirtyRect(x: 0, y: 0, width: Self.width, height: Self.height)
+            for v in 3..<7 {
+                paintUI(all, variant: v)
+                h.encodeFrame(dirtyRects: [all])
+                h.run(untilUS: h.now + 16_000)
+            }
+            h.run(untilUS: h.now + 300_000) // no frame to the encoder for 300 ms
+        }
+
+        /// Flat panels and dark text strokes, their colours and lines by `variant`, the page
+        /// scrolled `dy` rows up: LZBITMAP / VP8L territory, as a menu, a dialog or a page of text is.
+        func paintUI(_ r: DirtyRect, variant: Int, dy: Int = 0) {
+            let w = Self.width
+            for row in r.y..<min(r.y + r.height, Self.height) {
+                let y = row + dy
+                for x in r.x..<min(r.x + r.width, w) {
+                    let i = (row * w + x) * 4
+                    let panel = UInt8(truncatingIfNeeded: ((x / 96) + (y / 80) + variant) % 3 * 60 + 40 + variant * 7)
+                    let ink = ((y + variant * 3) % 14 < 2 && ((x + variant) / 5) % 3 != 0)
+                        || ((x + variant * 5) % 23 == 0 && (y + variant * 3) % 14 < 9)
+                    h.frame.bytes[i] = ink ? 20 : panel
+                    h.frame.bytes[i + 1] = ink ? 20 : panel &+ 30
+                    h.frame.bytes[i + 2] = ink ? 20 : panel &+ 60
+                    h.frame.bytes[i + 3] = 255
+                }
+            }
+        }
+
+        func noise(_ r: DirtyRect) {
+            h.frame.fillRect(x: r.x, y: r.y, w: r.width, h: r.height, &rng)
+        }
+
+        /// The tiles `r` covers.
+        func tiles(_ r: DirtyRect) -> [Int] {
+            var out: [Int] = []
+            for row in r.y / 64...(r.y + r.height - 1) / 64 {
+                for col in r.x / 64...(r.x + r.width - 1) / 64 { out.append(row * grid.cols + col) }
+            }
+            return out
+        }
+
+        /// What `idleRegionRecordsFit` allows now: the governor's rate × 100 ms, its per-tile charge.
+        var budget: Int {
+            h.host.governor.rate(h.host.rateLimit) * Int(HostEngine.idleRegionLosslessBudgetUS) / 1_000_000
+        }
+        var estimate: Int { h.host.governor.admissionEstimate }
+
+        func canvasTileIsExact(_ idx: Int) -> Bool {
+            let want = h.frame.tightTile(idx)
+            let (x, y, tw, th) = grid.rect(of: idx)
+            var got = [UInt8](repeating: 0, count: tw * th * 4)
+            h.viewer.withCanvas { canvas in
+                got.withUnsafeMutableBytes { dst in
+                    _ = TileOps.extract(src: canvas, bytesPerRow: Self.width * 4, x: x, y: y, tw: tw, th: th, into: dst)
+                }
+            }
+            return got == want
+        }
+
+        /// `box` (UI) goes as this tick's records, all of it, and no frame: the Viewer shows it
+        /// exactly at once, no video over it (INV-3, INV-8), and the rest of the region still on
+        /// video.
+        func expectRecords(_ box: DirtyRect, variant: Int, _ comment: Comment) {
+            let s = h.host.stats
+            let n = tiles(box).count
+            #expect(h.host.activeVideoRegionCount == 1, "setup: the region is live")
+            #expect(n * estimate <= budget, "setup: \(n) UI tiles fit 100 ms of the rate")
+            paintUI(box, variant: variant)
+            h.encodeFrame(dirtyRects: [box])
+            #expect(h.host.stats.idleRegionLosslessTicks == s.idleRegionLosslessTicks + 1, comment)
+            #expect(h.host.stats.idleRegionLosslessTiles == s.idleRegionLosslessTiles + n, "every tile a record")
+            #expect(h.host.stats.idleRegionFramesSaved == s.idleRegionFramesSaved + 1)
+            #expect(h.host.stats.videoFramesSent == s.videoFramesSent, "no frame from the idle encoder")
+            h.run(untilUS: h.now + 30_000)
+            for idx in tiles(box) {
+                #expect(!h.viewer.tileShowsVideo(idx) && canvasTileIsExact(idx), "tile \(idx): the exact record")
+            }
+            let outside = (0..<grid.count).first { !tiles(box).contains($0) } ?? 0
+            #expect(h.viewer.tileShowsVideo(outside), "the rest of the region still shows its video")
+        }
+    }
+
+    /// A 512 × 384 click box (48 tiles; Wave 10B's cap was 32): records, no frame — 100 ms after a
+    /// keystroke too (a small change is no motion).
+    @Test func aClickBoxGoesAsRecords() {
+        let rig = Rig(seed: 11_001)
+        rig.expectRecords(DirtyRect(x: 1280, y: 896, width: 128, height: 64), variant: 9, "a keystroke")
+        rig.h.run(untilUS: rig.h.now + 100_000)
+        rig.expectRecords(DirtyRect(x: 320, y: 256, width: 512, height: 384), variant: 8, "48 tiles: records")
+        rig.h.run(untilUS: rig.h.now + 4_000_000)
+        #expect(rig.h.settle())
+        #expect(rig.h.canvasMatchesFrame(), "exact once settled")
+    }
+
+    /// A dialog of ordinary UI, 960 × 640 (150 tiles): records, no frame; a keystroke 50 ms later
+    /// too (only a second large change is motion), and a second dialog a second later.
+    @Test func aDialogOfOrdinaryUIGoesAsRecords() {
+        let rig = Rig(seed: 11_002)
+        rig.expectRecords(DirtyRect(x: 192, y: 128, width: 960, height: 640), variant: 8, "150 tiles: records")
+        rig.h.run(untilUS: rig.h.now + 50_000)
+        rig.expectRecords(DirtyRect(x: 1280, y: 896, width: 128, height: 64), variant: 9, "a keystroke after it")
+        rig.h.run(untilUS: rig.h.now + 1_000_000)
+        rig.expectRecords(DirtyRect(x: 256, y: 192, width: 960, height: 640), variant: 9, "a second click later")
+    }
+
+    /// Off: the click box is a frame, as before the toggle.
+    @Test func offTheClickBoxIsAFrame() {
+        let rig = Rig(seed: 11_008, on: false)
+        let h = rig.h
+        let s = h.host.stats
+        #expect(h.host.activeVideoRegionCount == 1, "setup: the region is live")
+        let box = DirtyRect(x: 320, y: 256, width: 512, height: 384)
+        rig.paintUI(box, variant: 8)
+        h.encodeFrame(dirtyRects: [box])
+        #expect(h.host.stats.videoFramesSent == s.videoFramesSent + 1)
+        #expect(h.host.stats.tilesSent == s.tilesSent)
+        #expect(h.host.stats.idleRegionLosslessTicks == 0 && h.host.stats.idleRegionOverBudget == 0
+                && h.host.stats.idleRegionMotionOnVideo == 0)
+    }
+
+    /// The ceiling: 256 tiles (1024 × 1024) go as records; 257 (one tile more, in a second rect)
+    /// are a frame, the budget notwithstanding.
+    @Test func theCeilingIs256Tiles() {
+        let rig = Rig(seed: 11_003)
+        rig.expectRecords(DirtyRect(x: 0, y: 0, width: 1024, height: 1024), variant: 8, "256 tiles: records")
+
+        let other = Rig(seed: 11_004)
+        let h = other.h
+        let s = h.host.stats
+        let box = DirtyRect(x: 0, y: 0, width: 1024, height: 1024)
+        let one = DirtyRect(x: 1088, y: 0, width: 64, height: 64)
+        #expect(257 * other.estimate <= other.budget, "setup: within the budget")
+        other.paintUI(box, variant: 8)
+        other.paintUI(one, variant: 8)
+        h.encodeFrame(dirtyRects: [box, one])
+        #expect(h.host.stats.idleRegionLosslessTicks == s.idleRegionLosslessTicks, "257 tiles: a frame")
+        #expect(h.host.stats.videoFramesSent == s.videoFramesSent + 1)
+        #expect(h.host.stats.tilesSent == s.tilesSent, "no records")
+    }
+
+    /// Motion within the ceiling — an animation (noise), a scroll (a page of UI moving up 16 rows a
+    /// capture) — over 150 tiles: its first capture went by records (the region was idle), the second and on
+    /// are frames, and video shows there.
+    @Test(arguments: [false, true])
+    func motionStaysOnVideo(_ scroll: Bool) {
+        let rig = Rig(seed: 11_005)
+        let h = rig.h
+        let s = h.host.stats
+        let area = DirtyRect(x: 192, y: 128, width: 960, height: 640)
+        for step in 0..<6 {
+            if scroll { rig.paintUI(area, variant: 0, dy: 16 * (step + 1)) } else { rig.noise(area) }
+            h.encodeFrame(dirtyRects: [area])
+            h.run(untilUS: h.now + 16_000)
+        }
+        #expect(h.host.stats.idleRegionLosslessTicks == s.idleRegionLosslessTicks + 1, "the first capture only")
+        #expect(h.host.stats.idleRegionMotionOnVideo == s.idleRegionMotionOnVideo + 1, "the second: motion")
+        #expect(h.host.stats.videoFramesSent >= s.videoFramesSent + 5, "frames from the second on")
+        h.run(untilUS: h.now + 30_000)
+        for idx in rig.tiles(area) { #expect(h.viewer.tileShowsVideo(idx), "tile \(idx): video carries the motion") }
+        h.run(untilUS: h.now + 4_000_000)
+        #expect(h.settle())
+        #expect(h.canvasMatchesFrame(), "exact once settled")
+    }
+
+    /// The tile path's records have been costly (noise: RAW-sized): a 150-tile change is over the
+    /// budget and a frame; a keystroke still goes as records.
+    @Test func aChangeOverTheBudgetStaysOnVideo() {
+        let rig = Rig(seed: 11_006, costlyTiles: true)
+        let h = rig.h
+        let s = h.host.stats
+        let box = DirtyRect(x: 192, y: 128, width: 960, height: 640)
+        #expect(h.host.activeVideoRegionCount == 1, "setup: the region is live")
+        #expect(150 * rig.estimate > rig.budget, "setup: 150 costly tiles are over 100 ms of the rate")
+        rig.paintUI(box, variant: 8)
+        h.encodeFrame(dirtyRects: [box])
+        #expect(h.host.stats.idleRegionOverBudget == s.idleRegionOverBudget + 1, "over the budget")
+        #expect(h.host.stats.idleRegionLosslessTicks == s.idleRegionLosslessTicks)
+        #expect(h.host.stats.videoFramesSent == s.videoFramesSent + 1, "a frame")
+        #expect(h.host.stats.tilesSent == s.tilesSent, "no records")
+
+        h.run(untilUS: h.now + 300_000)
+        rig.expectRecords(DirtyRect(x: 1280, y: 896, width: 128, height: 64), variant: 9, "a keystroke fits")
+    }
+
+    /// A thin link (a 0.5 Mbit/s cap: 6.25 KB in 100 ms): the 48-tile box is a frame however cheap
+    /// its tiles, a keystroke still records.
+    @Test func aThinLinkKeepsTheClickBoxOnVideo() {
+        let rig = Rig(seed: 11_007)
+        let h = rig.h
+        h.host.rateLimit = .capped(bytesPerSecond: 62_500)
+        let s = h.host.stats
+        let box = DirtyRect(x: 320, y: 256, width: 512, height: 384)
+        #expect(rig.budget == 6_250, "setup: 100 ms of the cap")
+        #expect(48 * rig.estimate > rig.budget, "setup: 48 tiles, even at the 256-byte floor, are over it")
+        rig.paintUI(box, variant: 8)
+        h.encodeFrame(dirtyRects: [box])
+        #expect(h.host.stats.idleRegionOverBudget == s.idleRegionOverBudget + 1, "over the thin link's budget")
+        #expect(h.host.stats.idleRegionLosslessTicks == s.idleRegionLosslessTicks)
+        #expect(h.host.stats.videoFramesSent == s.videoFramesSent + 1, "a frame")
+        #expect(h.host.stats.tilesSent == s.tilesSent, "no records")
+
+        h.run(untilUS: h.now + 300_000)
+        rig.expectRecords(DirtyRect(x: 1280, y: 896, width: 128, height: 64), variant: 9, "a keystroke fits")
     }
 }

@@ -1200,14 +1200,34 @@ latency only while the encoder is behind.
   (2.1 s, or 6.3 s; held, the one the hold replaced): the dissolve would
   have repainted the tile by then.
 
-**Small changes to an idle region** (fork, Wave 10B; `idleRegionLossless`,
-`RuntimeToggle.hostIdleRegionLossless`, an A/B, off by default). A capture
-whose dirty rects touch at least one and fewer than 32 tiles of a live
-region whose START went, no frame went to its encoder for 200 ms
-(`idleRegionLosslessUS`) and none is still in it, with no sync frame owed or
-asked for and no damage carried from skipped ticks (`routesRegionChange`),
-sends those tiles as this tick's records instead of waiting for a frame from
-an idle encoder (live: ~40 ms to encode, then the handoff). They join the
+**Small changes to an idle region** (fork, Wave 10B, byte-bounded in Wave
+11; `idleRegionLossless`, `RuntimeToggle.hostIdleRegionLossless`, an A/B,
+off by default). A capture whose dirty rects touch at least one and at most
+256 tiles of a live region whose START went, no frame went to its encoder
+for 200 ms (`idleRegionLosslessUS`) and none is still in it, with no sync
+frame owed or asked for and no damage carried from skipped ticks
+(`idleRegionChangeTiles`), sends those tiles as this tick's records instead
+of waiting for a frame from an idle encoder (live: ~40 ms to encode, then
+the handoff; a 512×384 click box, 48 tiles, showed at p50 124 ms by video
+against 65 ms by records), when:
+- its records fit the byte budget (`idleRegionRecordsFit`): the tiles at the
+  send governor's per-tile estimate (`admissionEstimate`, §4.9: what the
+  tile path's records have been costing, RAW-sized until it learns, and the
+  charge they will be admitted at) leave within 100 ms
+  (`idleRegionLosslessBudgetUS`) at the governor's rate. About what a cold
+  frame takes to show: past it, on a thin link or with tiles the governor
+  knows as costly, the frame shows first (`idleRegionOverBudget`), and its
+  handoff records follow it anyway;
+- a change of 32 tiles or more had no other that large go by records within
+  200 ms (`lastLargeIdleRouteUS`). A second is motion — a scroll, an
+  animation, a sheet sliding in — and goes as a frame, as a busy region's
+  would (`idleRegionMotionOnVideo`); smaller changes (typing, a caret, a
+  spinner) aren't counted.
+
+The ceiling of 256 tiles (`idleRegionLosslessMaxTiles`) is a megapixel — a
+menu, a popup, a dialog; more is a window's or a page's change — and
+`webpTileLimit` (320) less a fifth for the tick's other tiles, so the
+change keeps VP8L (the tick's gate is all-or-nothing). They join the
 tick's candidates past `videoHolds` (a tile an unacknowledged SCROLL wrote
 excepted) and qualify, encode and pack as any fresh tile. The region's diff
 (`diffRegionTiles`) leaves the tiles this tick's batch carries
@@ -1227,8 +1247,9 @@ carries them to the encoder with its next frame, which doesn't claim them.
   Viewer received but didn't apply (DELTA_NACK, §4.4), before or after its
   batch's ACK, unless a newer send owns the tile. A tile the next frames
   change again is video's again.
-- Counted as quiet like any small frame, so typing still dissolves the
-  region (`regionQuietLimit`, or at once once exact).
+- Counted as a frame of it would be: under 32 tiles quiet, so typing still
+  dissolves the region (`regionQuietLimit`, or at once once exact); 32 or
+  more, activity.
 
 **Settling a still region** (`settleStillRegion`): once the region has had
 no change of ≥ 32 tiles for 1 s, a pass runs from `tick` while no capture

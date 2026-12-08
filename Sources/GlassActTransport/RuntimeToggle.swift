@@ -196,10 +196,13 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let hostTwoTickVideoForm = RuntimeToggle(defaultsKey: "glassact.host.twoTickVideoForm",
                                                            environmentVariable: "GLASSACT_HOST_TWO_TICK_VIDEO_FORM")
 
-    /// Wave 10B: a small change (under 32 tiles, by its dirty rects) to an idle live region — no
-    /// frame went to its encoder for `HostEngine.idleRegionLosslessUS` — goes out at once as
-    /// lossless records over the overlay, from that tick's batch, not as a frame from a cold
-    /// encoder (`HostEngine.idleRegionLossless`). Off by default.
+    /// Wave 10B, byte-bounded in Wave 11: a change to an idle live region — no frame went to its
+    /// encoder for `HostEngine.idleRegionLosslessUS` — goes out at once as lossless records over
+    /// the overlay, from that tick's batch, not as a frame from a cold encoder
+    /// (`HostEngine.idleRegionLossless`), when it touches at most 256 tiles (by its dirty rects)
+    /// whose records, at the send governor's per-tile estimate, leave within 100 ms of its rate:
+    /// a menu, popup, dialog or click box goes lossless, a thin link or costly tiles a frame. A
+    /// second change of 32 tiles or more within 200 ms is motion, and video's. Off by default.
     public static let hostIdleRegionLossless = RuntimeToggle(defaultsKey: "glassact.host.idleRegionLossless",
                                                              environmentVariable: "GLASSACT_HOST_IDLE_REGION_LOSSLESS")
 

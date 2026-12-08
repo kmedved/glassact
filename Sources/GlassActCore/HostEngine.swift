@@ -208,6 +208,11 @@ public struct HostStats: Sendable {
     public var idleRegionLosslessTicks = 0
     public var idleRegionLosslessTiles = 0
     public var idleRegionFramesSaved = 0
+    /// Changes to an idle region within `idleRegionLosslessMaxTiles` that went as a frame anyway
+    /// (Wave 11): their records over the byte budget (`idleRegionRecordsFit`), or a second change of
+    /// 32 tiles or more within `idleRegionLosslessUS` (motion).
+    public var idleRegionOverBudget = 0
+    public var idleRegionMotionOnVideo = 0
     /// Session reuse (Wave 10B, `videoSessionReuse`): encoders a quiet dissolve parked, regions
     /// that restarted one, reused streams whose first frame failed and got a new encoder at once,
     /// and parked encoders stopped unused (another region formed, or `videoSessionParkUS` passed).
@@ -1073,14 +1078,33 @@ public final class HostEngine: @unchecked Sendable {
     /// How soon after a churning capture the next must come to form (`twoTickVideoForm`): two
     /// clicks seconds apart on a quiet screen are two first captures, never a region.
     static let twoTickFormWindowUS: UInt64 = 150_000
-    /// darko-display Wave 10B (an A/B: `RuntimeToggle.hostIdleRegionLossless`, off by default; read
-    /// when the engine is made; §4.6 "Small changes to an idle region"): a capture whose dirty
-    /// rects touch fewer than `pinnedFormMinTiles` tiles of a live region no frame went to for
-    /// `idleRegionLosslessUS` sends them as lossless records in its own batch
-    /// (`tickRoutesRegionChange`), not as a frame from an idle encoder; their tiles go unclaimed,
-    /// and a frame is submitted only for what else changed (or a forced sync). Off: a frame.
+    /// darko-display Wave 10B, byte-bounded in Wave 11 (an A/B: `RuntimeToggle.hostIdleRegionLossless`,
+    /// off by default; read when the engine is made; §4.6 "Small changes to an idle region"): a
+    /// capture whose dirty rects touch at most `idleRegionLosslessMaxTiles` tiles of a live region
+    /// no frame went to for `idleRegionLosslessUS`, whose records the tile path's rate carries
+    /// within `idleRegionLosslessBudgetUS` (`idleRegionRecordsFit`), sends them as lossless records
+    /// in its own batch (`tickRoutesRegionChange`), not as a frame from an idle encoder; their
+    /// tiles go unclaimed, and a frame is submitted only for what else changed (or a forced sync).
+    /// One of `pinnedFormMinTiles` tiles or more goes so only if no other did within
+    /// `idleRegionLosslessUS` (`lastLargeIdleRouteUS`: a second is motion). Off: a frame.
     public var idleRegionLossless = RuntimeToggle.hostIdleRegionLossless.isOn
     static let idleRegionLosslessUS: UInt64 = 200_000
+    /// The most region tiles one change sends by records (`idleRegionLossless`, Wave 11): a
+    /// megapixel (a menu, a popup, a dialog; more is a window's or a page's change), and
+    /// `webpTileLimit` (320) less a fifth for the tick's other fresh and owed tiles, so the change
+    /// keeps VP8L (the tick's gate is all-or-nothing, and LZ4 is ~3× the bytes on text) at ~6 ms
+    /// of fanned-out encode.
+    static let idleRegionLosslessMaxTiles = 256
+    /// The records of a change to an idle region must leave within this much of the tile path's
+    /// rate (`idleRegionRecordsFit`, Wave 11): about what a cold frame takes to show (live, Studio ↔
+    /// Air Wi-Fi: a 48-tile box's p50 was 124 ms by video, 65 ms by records; ~40 ms of the frame's
+    /// is its encode). Past it (a thin link, tiles the governor knows as costly) the frame shows
+    /// first, and its handoff records follow it anyway.
+    static let idleRegionLosslessBudgetUS: UInt64 = 100_000
+    /// When a change of `pinnedFormMinTiles` region tiles or more last went by records
+    /// (`idleRegionLossless`, engine time; 0: none). Another within `idleRegionLosslessUS` is motion
+    /// (a scroll, an animation, a sheet sliding in): video carries it, as a busy region's would.
+    var lastLargeIdleRouteUS: UInt64 = 0
     /// When the live region's encoder last got a frame (`submitRegionFrame`, engine time).
     var lastRegionSubmitUS: UInt64 = 0
     /// This tick's small change to an idle region goes by records (`idleRegionLossless`): its
@@ -3422,7 +3446,8 @@ public final class HostEngine: @unchecked Sendable {
         }
         let ts = TileGrid.tileSize
         // (Wave 10B, `idleRegionLossless`: a small change to an idle region goes by records)
-        let route = idleRegionLossless && !tickMissedDamage && routesRegionChange(rects)
+        let routed = idleRegionLossless && !tickMissedDamage ? idleRegionChangeTiles(rects) : 0
+        let route = routed > 0
         for r in rects {
             guard r.width > 0 && r.height > 0 else { continue }
             let c0 = max(0, r.x) / ts
@@ -3444,6 +3469,7 @@ public final class HostEngine: @unchecked Sendable {
         if route {
             tickRoutesRegionChange = true
             stats.idleRegionLosslessTicks += 1
+            if routed >= Self.pinnedFormMinTiles { lastLargeIdleRouteUS = max(lastEncodeNowUS, 1) }
         }
         for t in missedDirtyTiles {
             let idx = Int(t)
@@ -3505,16 +3531,19 @@ public final class HostEngine: @unchecked Sendable {
         }
     }
 
-    /// A small change to an idle region (Wave 10B, `idleRegionLossless`): the live region's
-    /// START went, no frame went to its encoder for `idleRegionLosslessUS` and none is still in
-    /// it (so no claim can land after this tick's records, newer than them), no sync frame is
-    /// owed or asked for, and `rects` touch at least one and fewer than `pinnedFormMinTiles` of
-    /// its tiles. Its tiles then go as this tick's records over the overlay, newer than any claim.
-    func routesRegionChange(_ rects: [DirtyRect]) -> Bool {
+    /// A small change to an idle region (Wave 10B, `idleRegionLossless`; byte-bounded, Wave 11): the
+    /// live region's START went, no frame went to its encoder for `idleRegionLosslessUS` and none
+    /// is still in it (so no claim can land after this tick's records, newer than them), no sync
+    /// frame is owed or asked for, and `rects` touch at least one and at most
+    /// `idleRegionLosslessMaxTiles` of its tiles, whose records fit the byte budget
+    /// (`idleRegionRecordsFit`); 32 or more (`pinnedFormMinTiles`), only if no change that large
+    /// went by records within `idleRegionLosslessUS` (`lastLargeIdleRouteUS`). Its tiles then go as
+    /// this tick's records over the overlay, newer than any claim. Returns how many (0: a frame).
+    func idleRegionChangeTiles(_ rects: [DirtyRect]) -> Int {
         guard regionActive, regionStartSent, handoffActive, firstBatchSent, regionFramesPending == 0,
               !generationSkipSyncOwed, !syncRequestPending,
               Self.elapsedUS(lastEncodeNowUS, since: lastRegionSubmitUS) >= Self.idleRegionLosslessUS
-        else { return false }
+        else { return 0 }
         let ts = TileGrid.tileSize
         let (bc0, br0, bc1, br1) = regionTileBox
         var count = 0
@@ -3537,19 +3566,39 @@ public final class HostEngine: @unchecked Sendable {
             let r0 = max(max(0, r.y) / ts, br0)
             let r1 = min(min(grid.height - 1, r.y + r.height - 1) / ts, br1)
             guard c0 <= c1 && r0 <= r1 else { continue }
-            if (c1 - c0 + 1) * (r1 - r0 + 1) >= Self.pinnedFormMinTiles { return false }
+            if (c1 - c0 + 1) * (r1 - r0 + 1) > Self.idleRegionLosslessMaxTiles { return 0 }
             for row in r0...r1 {
                 for col in c0...c1 {
                     let idx = row * grid.cols + col
                     if candidateMark[idx] != candidateEpoch {
                         candidateMark[idx] = candidateEpoch
                         count += 1
-                        if count >= Self.pinnedFormMinTiles { return false }
+                        if count > Self.idleRegionLosslessMaxTiles { return 0 }
                     }
                 }
             }
         }
-        return count > 0
+        guard count > 0 else { return 0 }
+        if count >= Self.pinnedFormMinTiles && lastLargeIdleRouteUS != 0
+            && Self.elapsedUS(lastEncodeNowUS, since: lastLargeIdleRouteUS) < Self.idleRegionLosslessUS {
+            stats.idleRegionMotionOnVideo += 1
+            return 0
+        }
+        guard idleRegionRecordsFit(tiles: count) else {
+            stats.idleRegionOverBudget += 1
+            return 0
+        }
+        return count
+    }
+
+    /// The byte bound on a change to an idle region (Wave 11, `idleRegionLossless`): its records,
+    /// at the governor's per-tile estimate (`admissionEstimate`: what the tile path's records have
+    /// been costing, RAW-sized until it learns; the charge they'll be admitted at), leave within
+    /// `idleRegionLosslessBudgetUS` at the governor's rate (the link's as the governor follows it,
+    /// or the user's cap). A thin link or costly tiles: the frame.
+    func idleRegionRecordsFit(tiles: Int) -> Bool {
+        let budget = governor.rate(rateLimit) * Int(Self.idleRegionLosslessBudgetUS) / 1_000_000
+        return tiles * governor.admissionEstimate <= budget
     }
 
     /// The region's video owns this tile: the lossless path keeps out of it,
