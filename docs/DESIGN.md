@@ -1929,7 +1929,10 @@ session never redials.
   - The Viewer makes its present surfaces off main meanwhile
     (`SurfacePresenter.PreparedSurfaces`, §5): at the requested size as the geometry
     is set, again at the HELLO's grid, and the session window's presenter
-    takes them on a match, else makes its own.
+    takes them on a match, else makes its own. As many as the Mac view's
+    presenter uses (Wave 11): the GPU composite's ring of three when the
+    session asked for it (`ViewerEngine.gpuCompositeRequested`), else the
+    flip pair, so that presenter makes none on main.
   - Logs: the Host's `connect stages:` line as the handshake completes
     (`hellos=`, `early_geometry=`, `mode_switch_ms=`, `capture_start_ms=`,
     `hello_ms=`, `running_ms=`), with or without the toggle; the Viewer's
@@ -2094,9 +2097,12 @@ the bitmap ACK. That covers records that were:
   - The session log's stats line says which ran (`yuv_path=metal`,
     `vimage`, `bgra` or `mixed`, with each path's frames) and the GPU's
     waits (`yuv_gpu_wait_p50_ms` …).
-- **Zero-copy GPU composite** (darko-display Wave 10C-2; A/B,
-  `RuntimeToggle.viewerZeroCopyGPUComposite`, off by default; read as each
-  session's engine is made, `ViewerEngine(gpuComposite:)`): an HEVC region
+- **Zero-copy GPU composite** (darko-display Wave 10C-2;
+  `RuntimeToggle.viewerZeroCopyGPUComposite`, on by default on Apple-silicon
+  Macs since Wave 11 — live: Viewer CPU −35 to −61 %, presents +61 %, no
+  fallback in 19 sessions — and opt-in on Intel Macs and iOS/iPadOS, as
+  native 4:2:0 decode is; read as each session's engine is made,
+  `ViewerEngine(gpuComposite:)`): an HEVC region
   whose rect is tile-aligned (each tile wholly in it or out of it; the
   Host's always are) asks its decoder for *native frames*.
   `VTRegionDecoder` then has VideoToolbox output its own '420v' at the
@@ -2122,10 +2128,22 @@ the bitmap ACK. That covers records that were:
     compute pass writes them into the surface (an `MTLTexture` over its
     IOSurface, made once): a thread a pixel, its centre mapped into the
     region's frame in normalized coordinates, both planes sampled with
-    `filter::linear` and `address::clamp_to_edge` (a reduced stream scales
-    up in the sampler; chroma is interpolated, not repeated over its 2×2),
-    video range, BT.709 or BT.601 as the buffer is tagged (the matrices of
-    `NativeYUVConverter`), clamped. It's committed with a completion
+    `filter::linear` and `address::clamp_to_edge` (chroma is interpolated,
+    not repeated over its 2×2), video range, BT.709 or BT.601 as the buffer
+    is tagged (the matrices of `NativeYUVConverter`), clamped. A frame at its
+    region's size takes exactly that kernel (`composite_420v`). A reduced
+    stream (coded smaller either way, Wave 10A's motion scale) takes
+    `composite_420v_scaled` (Wave 11): its luma is a Catmull-Rom bicubic
+    (B = 0, C = ½) of the 4×4 texels around the sample point — four
+    `gather`s, each texel exact, edges clamped as the sampler clamps them —
+    clamped to the min and max of the 2×2 a bilinear sample would read, so
+    glyph edges come out steeper than bilinear's with no overshoot or halo;
+    chroma stays one bilinear sample. (Catmull-Rom rather than an
+    RCAS-style sharpen: a fixed linear filter of exact texels, so it has an
+    exact reference, where RCAS's lobe adapts to local contrast and would
+    sit on top of the sampler's 8-bit filter weights.) It costs the pass
+    +0.24 ms of GPU at 4K on an M5 Max (BENCHMARKS "A reduced stream's luma
+    upscale"). It's committed with a completion
     handler, which hands the surface to the caller
     (`SurfacePresenter.present(from:landed:)`): the apply queue doesn't
     wait, and full-screen video costs no CPU copy and no VideoToolbox
@@ -2138,7 +2156,10 @@ the bitmap ACK. That covers records that were:
     tile naming an entry with no frame the pass can sample (none should)
     shows its canvas copy. Against the CPU composite: within 2 per channel at full scale (Q11
     against float, chroma interpolated), and within 2 of a reference
-    bilinear upscale for reduced streams (`GPUCompositeTests`).
+    upscale for reduced streams (luma the clamped Catmull-Rom, chroma
+    bilinear); a full-scale frame's surface is byte-identical to Wave
+    10C-2's kernel's; a reduced stream's luma never leaves its 2×2's range
+    (`GPUCompositeTests`).
   - **What stays on the CPU.** AV1, 4:4:4, 10-bit, '32BGRA', a region not
     tile-aligned, and a region that started while the kernel was still
     compiling (it compiles once a process, on a background queue as the
@@ -2198,8 +2219,8 @@ the bitmap ACK. That covers records that were:
   catch-up); false means the blit would find nothing, so an idle picture
   costs no hop to the apply queue and back.
 - **With the GPU composite** (§5 "Video", Wave 10C-2): three surfaces as a
-  ring (`SurfacePresenter(gpuComposite:)`; Wave 8.3's prepared pair and a
-  third), each written from the union of this drain and the drains the
+  ring (`SurfacePresenter(gpuComposite:)`; all three made ahead during the
+  handshake since Wave 11, §4.10), each written from the union of this drain and the drains the
   other two were last written from (buffer age three). One pass at a time
   (a present while one runs finds nothing), so a surface is never written
   while it's shown, while it's in a pass, or right after the flip away from
@@ -3407,6 +3428,12 @@ clock) and the Viewer's time at the flip.
   `DispatchSource` timers, which fire in every run-loop mode: a default-mode
   `Timer` waited out an open menu and logged it as a 2 s stall. The
   clipboard and subtitle timers run in the common modes.
+- A flip's glass-to-glass samples are only appended on main
+  (`ViewerController.recordGlassToGlass`); the 5 s stats line summarizes
+  the interval's (`g2g_p50_ms` …) and `session_end` the session's. The 2 s
+  console line that sorted and formatted the whole 5,000-sample window on
+  main went in Wave 11 (nothing parsed it); its 2 s refresh of the clock
+  offset and the engine's diagnostic line run on the engine's queue.
 - The Mac Viewer keeps one session window across sessions
   (`CanvasWindowReuse`, Wave 10C): made deferred at launch, ordered out
   (cleared first: no picture, pointer, notice or status left to flash)

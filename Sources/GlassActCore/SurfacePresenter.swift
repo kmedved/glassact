@@ -78,6 +78,9 @@ public final class SurfacePresenter: @unchecked Sendable {
 
     /// Whether this presenter took `PreparedSurfaces` instead of making its own (Wave 8.3).
     public let reusedPreparedSurfaces: Bool
+    /// How many surfaces this presenter made itself as it was made (on the caller's thread, the
+    /// Mac view's main): 0 when prepared surfaces covered them all (Wave 11).
+    let madeSurfaces: Int
 
     /// Three surfaces and a GPU composite that doesn't wait (`present(from:landed:)`; Wave 10C-2).
     public let composesOnGPU: Bool
@@ -144,23 +147,34 @@ public final class SurfacePresenter: @unchecked Sendable {
         public var lastGPUTiles = 0
         /// Times the GPU composite gave up (at most once a session).
         public var fallbacks = 0
+        /// Tiles of reduced streams the GPU wrote with the scaled kernel (Wave 11), all presents.
+        public var scaledTiles = 0
     }
     public private(set) var compositeStats = CompositeStats()
+    /// A reduced stream's luma upscale (Wave 11): the clamped Catmull-Rom, or Wave 10C-2's one
+    /// bilinear sample for the bench's before arm (`glassact-bench gpucomposite`) and tests.
+    /// Engine queue.
+    package var lumaUpscale: CompositeLumaUpscale = .clampedCatmullRom
 
-    /// Wave 8.3 fast cold connect (§5, §4.10): the flip pair made ahead, during the handshake,
-    /// for the grid the session expects, so the presenter the session window makes needn't
-    /// allocate (and fault in) two full-canvas surfaces on main as the first picture waits.
-    /// Immutable once made; any thread.
+    /// The surfaces a presenter uses: the flip pair, or three as the GPU composite's ring.
+    public static func surfaceCount(gpuComposite: Bool) -> Int { gpuComposite ? 3 : 2 }
+
+    /// Wave 8.3 fast cold connect (§5, §4.10): the presenter's surfaces made ahead, during the
+    /// handshake, for the grid the session expects, so the presenter the session window makes
+    /// needn't allocate (and fault in) full-canvas surfaces on main as the first picture waits:
+    /// the flip pair, or all three of the GPU composite's ring (Wave 11). Immutable once made;
+    /// any thread.
     public final class PreparedSurfaces: @unchecked Sendable {
         public let grid: TileGrid
         let surfaces: [IOSurface]
 
-        /// Any thread (off main: it touches every page). Two surfaces for `grid`, tagged sRGB,
-        /// written black so their pages are in before the first full blit; what a fresh
-        /// presenter's surfaces hold (IOSurface memory starts zeroed).
-        public init(grid: TileGrid) {
+        /// Any thread (off main: it touches every page). The surfaces a presenter made with
+        /// `gpuComposite` uses (`surfaceCount`) for `grid`, tagged sRGB, written black so their
+        /// pages are in before the first full blit; what a fresh presenter's surfaces hold
+        /// (IOSurface memory starts zeroed).
+        public init(grid: TileGrid, gpuComposite: Bool = false) {
             self.grid = grid
-            surfaces = (0..<2).map { _ in
+            surfaces = (0..<SurfacePresenter.surfaceCount(gpuComposite: gpuComposite)).map { _ in
                 let surface = SurfacePresenter.makeSurface(grid)
                 surface.lock(options: [], seed: nil)
                 surface.baseAddress.initializeMemory(as: UInt8.self, repeating: 0, count: surface.allocationSize)
@@ -177,17 +191,22 @@ public final class SurfacePresenter: @unchecked Sendable {
 
     /// Main thread or any: construction only. Everything else: engine queue.
     /// `reusing`: surfaces made ahead (Wave 8.3), taken when they're for this grid; otherwise
-    /// (nil, or another size) the presenter makes its own, as it always did.
+    /// (nil, or another size) the presenter makes its own, as it always did. Prepared for the
+    /// same `gpuComposite` (`PreparedSurfaces(grid:gpuComposite:)`), they're all it needs: it makes
+    /// none (`madeSurfaces`); fewer, it makes the rest; more, it takes the first.
     /// `gpuComposite` (Wave 10C-2; `ViewerEngine.gpuCompositeRequested`): three surfaces, and
     /// `present(from:landed:)` doesn't wait for the GPU.
     public init(grid: TileGrid, reusing prepared: PreparedSurfaces? = nil, gpuComposite: Bool = false) {
         self.grid = grid
-        let count = gpuComposite ? 3 : 2
+        let count = Self.surfaceCount(gpuComposite: gpuComposite)
         if let prepared, prepared.matches(grid) {
-            surfaces = prepared.surfaces + (prepared.surfaces.count..<count).map { _ in Self.makeSurface(grid) }
+            let taken = min(count, prepared.surfaces.count)
+            surfaces = Array(prepared.surfaces.prefix(taken)) + (taken..<count).map { _ in Self.makeSurface(grid) }
+            madeSurfaces = count - taken
             reusedPreparedSurfaces = true
         } else {
             surfaces = (0..<count).map { _ in Self.makeSurface(grid) }
+            madeSurfaces = count
             reusedPreparedSurfaces = false
         }
         composesOnGPU = gpuComposite
@@ -558,11 +577,11 @@ public final class SurfacePresenter: @unchecked Sendable {
             list[entryOffsets[e]] = packed & 0xFF_FFFF
             entryOffsets[e] += 1
         }
-        encoder.setComputePipelineState(gpu.kernel.pipeline)
         encoder.setTexture(target, index: 2)
         encoder.setBuffer(gpu.tiles, offset: 0, index: 0)
         let side = gpu.kernel.groupSide
         var first = 0
+        var scaledSet: Bool?
         for e in 1..<entryCounts.count where entryCounts[e] > 0 {
             let count = entryCounts[e]
             defer { first += count }
@@ -572,6 +591,16 @@ public final class SurfacePresenter: @unchecked Sendable {
             let entry = sources.entries[e]
             // (never skipped: `withCompositeSources` names only entries the pass can sample)
             guard entry.hasFrame, entry.width > 0, entry.height > 0 else { continue }
+            // A reduced stream's luma by the clamped Catmull-Rom (Wave 11); a full-scale frame by
+            // Wave 10C-2's one-sample kernel, as before.
+            let pipeline = gpu.kernel.pipeline(codedWidth: entry.codedWidth, codedHeight: entry.codedHeight,
+                                               width: entry.width, height: entry.height, luma: lumaUpscale)
+            let scaled = pipeline === gpu.kernel.scaledPipeline
+            if scaledSet != scaled {
+                encoder.setComputePipelineState(pipeline)
+                scaledSet = scaled
+            }
+            if scaled { compositeStats.scaledTiles += count }
             let m = MetalCompositeKernel.matrix(bt601: entry.bt601)
             var params = MetalCompositeKernel.Params(
                 originX: Int32(entry.x), originY: Int32(entry.y),

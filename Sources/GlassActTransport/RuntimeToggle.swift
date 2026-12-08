@@ -37,8 +37,9 @@ public struct RuntimeToggle: Sendable, Equatable {
     public var logField: String { "\(defaultsKey)=\(isOn ? "on" : "off")" }
 
     /// On macOS, toggles live-validated on Studio ↔ Air ship on by default; on iOS/iPadOS they
-    /// stay opt-in until validated on a physical iPad. Metal 4:2:0 decode additionally requires
-    /// Apple Silicon (`arch(arm64)`) so unmeasured Intel integrated GPUs stay opt-in.
+    /// stay opt-in until validated on a physical iPad. Metal 4:2:0 decode and the zero-copy GPU
+    /// composite additionally require Apple Silicon (`arch(arm64)`) so unmeasured Intel
+    /// integrated GPUs stay opt-in.
     #if os(macOS)
     private static let macOSDefaultOn = true
     #else
@@ -269,9 +270,13 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// coded size (no conversion to BGRA, no VideoToolbox upscale of a reduced stream), and one
     /// Metal pass a present converts, scales and composites them into the presenter's surface
     /// (three, as a ring), the lossless tiles copied as before. Read as each session's engine is
-    /// made. Off by default: a live A/B first.
+    /// made. On by default on Apple-silicon Macs since Wave 11, as `viewerNativeYUVDecode` (its
+    /// live A/B: Viewer CPU −35 to −61 %, presents +61 %, 0 fallbacks in 19 sessions); default-off
+    /// (opt-in) on Intel Macs and iOS/iPadOS until measured there. Without a unified-memory Metal
+    /// GPU or its kernel, a session falls back to the CPU composite as it starts (§5 "Fallbacks").
     public static let viewerZeroCopyGPUComposite = RuntimeToggle(defaultsKey: "glassact.viewer.zeroCopyGPUComposite",
-                                                                 environmentVariable: "GLASSACT_VIEWER_ZERO_COPY_GPU_COMPOSITE")
+                                                                 environmentVariable: "GLASSACT_VIEWER_ZERO_COPY_GPU_COMPOSITE",
+                                                                 defaultOn: appleSiliconMacDefaultOn)
 
     /// The Host's A/B toggles, in the order its session's `experiments` line logs them.
     public static let hostExperiments: [RuntimeToggle] = [

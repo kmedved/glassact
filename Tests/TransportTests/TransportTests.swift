@@ -326,13 +326,19 @@ import Testing
         #expect(RuntimeToggle.logLine(RuntimeToggle.viewerExperiments).contains(field))
     }
 
-    /// Wave 10C-2's zero-copy GPU composite: a Viewer toggle, named as documented, off by default on
-    /// every platform, in the Viewer's `experiments` line only.
-    @Test func theZeroCopyGPUCompositeIsAViewerToggleOffByDefault() {
+    /// Wave 10C-2's zero-copy GPU composite: a Viewer toggle, named as documented, on by default on
+    /// Apple-silicon Macs only since Wave 11 (as `viewerNativeYUVDecode`), in the Viewer's
+    /// `experiments` line only.
+    @Test func theZeroCopyGPUCompositeIsAViewerToggleOnByDefaultOnAppleSiliconMacs() {
         let toggle = RuntimeToggle.viewerZeroCopyGPUComposite
         #expect(toggle.defaultsKey == "glassact.viewer.zeroCopyGPUComposite")
         #expect(toggle.environmentVariable == "GLASSACT_VIEWER_ZERO_COPY_GPU_COMPOSITE")
+        #if os(macOS) && arch(arm64)
+        #expect(toggle.defaultOn)
+        #else
         #expect(!toggle.defaultOn)
+        #endif
+        #expect(toggle.defaultOn == RuntimeToggle.viewerNativeYUVDecode.defaultOn, "the same platforms")
         #expect(RuntimeToggle.viewerExperiments.contains(toggle) && !RuntimeToggle.hostExperiments.contains(toggle))
         #expect(RuntimeToggle.logLine(RuntimeToggle.viewerExperiments)
             .contains("glassact.viewer.zeroCopyGPUComposite=\(toggle.isOn ? "on" : "off")"))
@@ -340,19 +346,20 @@ import Testing
 
     /// Wave 9's defaults: the macOS live-proven toggles are on; forward-OWD steering and telemetry
     /// stay off until sparse/stall/ambient-delay qualification passes, and Wave 10A's thin-link
-    /// pacer burst until it's benched, and Wave 10C-2's zero-copy GPU composite until its live A/B; iOS/iPadOS holds
-    /// `fastColdConnect` and `viewerNativeYUVDecode` opt-in until device-tested. Either way the
-    /// environment or UserDefaults still turns each one off or on for an A/B.
+    /// pacer burst until it's benched. Wave 11 turns Wave 10C-2's zero-copy GPU composite on where
+    /// `viewerNativeYUVDecode` is (Apple-silicon Macs); iOS/iPadOS holds `fastColdConnect`,
+    /// `viewerNativeYUVDecode` and the GPU composite opt-in until device-tested, Intel Macs the last
+    /// two. Either way the environment or UserDefaults still turns each one off or on for an A/B.
     @Test func theLiveProvenTogglesAreOnByDefaultAndTheRestOff() {
         #if os(macOS) && arch(arm64)
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec,
-                                   .viewerNativeYUVDecode]
+                                   .viewerNativeYUVDecode, .viewerZeroCopyGPUComposite]
         let off: [RuntimeToggle] = [.viewerGatewayKeepAwake, .wifiVideoServiceType, .hostLosslessScrollLease,
                                     .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
                                     .hostMotionScaleLadder, .hostThinLinkMotionRelief,
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases, .thinLinkPacerBurst,
-                                    .hostThinLinkSettleBudget, .hostThinLinkHoldVideo, .viewerZeroCopyGPUComposite,
+                                    .hostThinLinkSettleBudget, .hostThinLinkHoldVideo,
                                     .hostVideoBurstBound,
                                     .hostVideoSessionReuse,
                                     .hostTwoTickVideoForm, .hostIdleRegionLossless,

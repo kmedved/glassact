@@ -1,6 +1,7 @@
 import Testing
-import GlassActCore
+@testable import GlassActCore
 @testable import GlassActSession
+import GlassActTransport
 
 /// What the Viewer makes ahead during the handshake (Wave 8.3's flip pair): handed over once, for its
 /// grid; and a pair still being made when the window gave up on it is dropped when it finishes,
@@ -32,6 +33,21 @@ import GlassActCore
         slot.finish(generation: g2, "pair")
         #expect(slot.take(grid: air) == nil, "another size: the window makes its own")
         #expect(slot.made == nil && slot.grid == nil, "and the pair made for the old size is let go")
+    }
+
+    /// Wave 11: the controller prepares as many surfaces as the Mac view's presenter uses (made
+    /// with `gpuComposite: engine.gpuCompositeRequested`, as `CanvasView` makes it): the GPU
+    /// composite's ring of three when the session asked for it (the default on Apple-silicon
+    /// Macs), so that presenter makes none on main.
+    @Test func theControllerPreparesWhatTheMacViewsPresenterUses() {
+        let controller = ViewerController(host: "127.0.0.1", port: 9, fingerprint: "", identity: nil)
+        let grid = TileGrid(width: 200, height: 130)
+        let prepared = controller.makePreparedSurfaces(for: grid)
+        let presenter = SurfacePresenter(grid: grid, reusing: prepared, gpuComposite: controller.engine.gpuCompositeRequested)
+        #expect(presenter.reusedPreparedSurfaces && presenter.madeSurfaces == 0)
+        #expect(prepared.surfaces.count == (controller.engine.gpuCompositeRequested ? 3 : 2))
+        #expect(controller.engine.gpuCompositeRequested == RuntimeToggle.viewerZeroCopyGPUComposite.isOn,
+                "setup: a video session asks for the GPU composite by the toggle")
     }
 
     /// A pair for an older grid finishing after a newer begin is dropped; the newer one is kept.

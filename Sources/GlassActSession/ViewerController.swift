@@ -423,22 +423,31 @@ public final class ViewerController: @unchecked Sendable {
 
     // MARK: - Present surfaces made during the handshake (Wave 8.3)
 
-    /// Any thread: the flip pair being made (or made) ahead of the session window.
+    /// Any thread: the presenter's surfaces being made (or made) ahead of the session window.
     private let preparedSurfaces = Mutex(PreparedSlot<SurfacePresenter.PreparedSurfaces>())
     /// Main thread: what the session window's presenter got (`first_picture`'s `surfaces=`).
     private var presenterSurfaces = "-"
 
-    /// Any thread (`RuntimeToggle.fastColdConnect`): make `SurfacePresenter`'s flip pair for
-    /// `grid` off main, in the handshake's shadow, replacing a pair made (or being made) for
+    /// Any thread (`RuntimeToggle.fastColdConnect`): make `SurfacePresenter`'s surfaces for
+    /// `grid` off main, in the handshake's shadow, replacing a set made (or being made) for
     /// another grid. Nothing waits on it: a window that comes first makes its own. Started on
     /// `queue` the moment the engine configures a grid (`ViewerSession.onGridConfigured`), the
-    /// first and each in-session one, so the new grid's pair is under way before main hears of it.
+    /// first and each in-session one, so the new grid's set is under way before main hears of it.
     public func prepareSurfaces(for grid: TileGrid) {
         guard let generation = preparedSurfaces.withLock({ $0.begin(grid: grid) }) else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let made = SurfacePresenter.PreparedSurfaces(grid: grid)
-            self?.preparedSurfaces.withLock { $0.finish(generation: generation, made) }
+            guard let self else { return }
+            let made = self.makePreparedSurfaces(for: grid)
+            self.preparedSurfaces.withLock { $0.finish(generation: generation, made) }
         }
+    }
+
+    /// Any thread: as many surfaces as the Mac view's presenter uses — it's made with
+    /// `gpuComposite: engine.gpuCompositeRequested` (fixed as the engine is made), so the GPU
+    /// composite's three when the session asked for it (Wave 11: none made on main at first
+    /// picture). The iPad's presenter, the flip pair, takes the first two.
+    func makePreparedSurfaces(for grid: TileGrid) -> SurfacePresenter.PreparedSurfaces {
+        SurfacePresenter.PreparedSurfaces(grid: grid, gpuComposite: engine.gpuCompositeRequested)
     }
 
     /// Main thread: the pair made ahead for `grid`, once, or nil (none, not made yet, or for
@@ -985,7 +994,10 @@ public final class ViewerController: @unchecked Sendable {
         }
     }
 
-    /// Capture→present latency samples (µs).
+    /// Capture→present latency samples (µs). Main thread. No sorting or formatting here (Wave 11):
+    /// the session log's 5 s `stats` line carries this interval's percentiles (`g2g_p50_ms` …),
+    /// `session_end` the session's, and the title bar its median; the 2 s line that sorted the
+    /// whole window on main went (nothing parsed it).
     func recordGlassToGlass(_ samples: [UInt64]) {
         telemetryG2G.append(contentsOf: samples)
         g2gLock.lock()
@@ -1011,10 +1023,6 @@ public final class ViewerController: @unchecked Sendable {
                     + " · cache \(s.cacheRefsApplied)/\(s.cacheRefMisses) miss"
                 print("glassact-viewer: \(diag)")
                 Self.log.notice("\(diag, privacy: .public)")
-            }
-            if let summary = glassToGlassSummary() {
-                print("glassact-viewer: \(summary)")
-                Self.log.notice("\(summary, privacy: .public)")
             }
         }
     }
@@ -1063,17 +1071,6 @@ public final class ViewerController: @unchecked Sendable {
         g2gLock.unlock()
         guard sorted.count >= 20 else { return nil }
         return Double(sorted[sorted.count / 2]) / 1000.0
-    }
-
-    public func glassToGlassSummary() -> String? {
-        g2gLock.lock()
-        let sorted = g2gSamplesUS.sorted()
-        g2gLock.unlock()
-        guard sorted.count >= 20 else { return nil }
-        let p50 = sorted[sorted.count / 2]
-        let p95 = sorted[min(sorted.count - 1, sorted.count * 95 / 100)]
-        return String(format: "glass-to-glass p50 %.1f ms  p95 %.1f ms  (n=%d)",
-                      Double(p50) / 1000.0, Double(p95) / 1000.0, sorted.count)
     }
 
     // MARK: - Session log telemetry (main thread)

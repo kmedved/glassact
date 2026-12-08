@@ -14,7 +14,8 @@ import GlassActTestSupport
 /// region's '420v' frames, retained as decoded, are converted, scaled and composited by one Metal
 /// pass a present. Every presented surface is held to the CPU composite of the same canvas, overlay
 /// and frames: lossless tiles exactly; video tiles within `tolerance` of the CPU's conversion at full
-/// scale, and of a reference bilinear upscale for reduced streams. Which tiles show video is the
+/// scale, and of a reference upscale for reduced streams (luma by a clamped Catmull-Rom, chroma
+/// bilinear: Wave 11; full scale stays Wave 10C-2's kernel bit for bit). Which tiles show video is the
 /// CPU composite's decision exactly (INV-8): partial claims, a dissolve's repaint taking tiles back,
 /// REVEAL, STOP, a new generation over a stopped one's lingering frame. Each way it can fail falls
 /// back to the CPU composite, once.
@@ -74,8 +75,11 @@ import GlassActTestSupport
 
     /// `buffer` as the composite shows it at `width`×`height`, computed on the CPU: each pixel's
     /// centre in the frame's normalized coordinates, both planes bilinear with clamped edges (each
-    /// at its own size), video range, the buffer's matrix, rounded. Packed BGRA.
-    static func reference(_ buffer: CVPixelBuffer, width: Int, height: Int) -> [UInt8] {
+    /// at its own size), video range, the buffer's matrix, rounded. Packed BGRA. A reduced frame
+    /// (smaller either way, Wave 11): luma by the clamped Catmull-Rom instead (`clampedCatmullRom`),
+    /// unless `luma` is `.bilinear`.
+    static func reference(_ buffer: CVPixelBuffer, width: Int, height: Int,
+                          luma: CompositeLumaUpscale = .clampedCatmullRom) -> [UInt8] {
         CVPixelBufferLockBaseAddress(buffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         let y = CVPixelBufferGetBaseAddressOfPlane(buffer, 0)!.assumingMemoryBound(to: UInt8.self)
@@ -97,13 +101,14 @@ import GlassActTestSupport
             let bottom = at(x0, y0 + 1) * (1 - fx) + at(x0 + 1, y0 + 1) * fx
             return top * (1 - fy) + bottom * fy
         }
+        let scaled = luma == .clampedCatmullRom && (yw < width || yh < height)
         func px(_ v: Double) -> UInt8 { UInt8(min(255, max(0, v.rounded()))) }
         var out = [UInt8](repeating: 255, count: width * height * 4)
         for py in 0..<height {
             let v = (Double(py) + 0.5) / Double(height)
             for pxl in 0..<width {
                 let u = (Double(pxl) + 0.5) / Double(width)
-                let lum = (sample(y, ys, yw, yh, 1, 0, u, v) - 16) * 255 / 219
+                let lum = ((scaled ? clampedCatmullRom(y, ys, yw, yh, u, v) : sample(y, ys, yw, yh, 1, 0, u, v)) - 16) * 255 / 219
                 let cb = (sample(c, cs, cw, ch, 2, 0, u, v) - 128) * 255 / 224
                 let cr = (sample(c, cs, cw, ch, 2, 1, u, v) - 128) * 255 / 224
                 let o = (py * width + pxl) * 4
@@ -113,6 +118,30 @@ import GlassActTestSupport
             }
         }
         return out
+    }
+
+    /// Catmull-Rom's weights (B = 0, C = ½) for the four texels around a point `f` past the second.
+    static func catmullRom(_ f: Double) -> [Double] {
+        let f2 = f * f, f3 = f2 * f
+        return [0.5 * (-f + 2 * f2 - f3), 0.5 * (2 - 5 * f2 + 3 * f3), 0.5 * (f + 4 * f2 - 3 * f3), 0.5 * (f3 - f2)]
+    }
+
+    /// A luma plane at (`u`, `v`) as the scaled kernel reads it: Catmull-Rom over the 4×4 texels
+    /// around the point (edges clamped), clamped to the min and max of the bilinear 2×2.
+    static func clampedCatmullRom(_ base: UnsafePointer<UInt8>, _ stride: Int, _ pw: Int, _ ph: Int,
+                                  _ u: Double, _ v: Double) -> Double {
+        let x = u * Double(pw) - 0.5, y = v * Double(ph) - 0.5
+        let x0 = Int(x.rounded(.down)), y0 = Int(y.rounded(.down))
+        let wx = catmullRom(x - Double(x0)), wy = catmullRom(y - Double(y0))
+        func at(_ xi: Int, _ yi: Int) -> Double { Double(base[min(max(yi, 0), ph - 1) * stride + min(max(xi, 0), pw - 1)]) }
+        var sum = 0.0
+        for j in 0..<4 {
+            var row = 0.0
+            for i in 0..<4 { row += wx[i] * at(x0 - 1 + i, y0 - 1 + j) }
+            sum += wy[j] * row
+        }
+        let near = [at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1)]
+        return min(max(sum, near.min()!), near.max()!)
     }
 
     /// A region decoder whose frames are the test's '420v' buffers (`frames[data[0]]`): native
@@ -392,11 +421,12 @@ import GlassActTestSupport
         #expect(stats.gpuPresents > 0 && stats.fallbacks == 0)
     }
 
-    /// Reduced streams (Wave 10A's 67 / 50 / 33 %), and full scale with sharp chroma: the GPU's
-    /// sampler scales the coded frame up as a reference bilinear does, to within `tolerance`.
+    /// Reduced streams (Wave 10A's 75 / 67 / 50 / 33 %), and full scale with sharp chroma: the
+    /// pass scales the coded frame up as the reference does (luma by the clamped Catmull-Rom,
+    /// chroma bilinear; Wave 11), to within `tolerance`; full scale by Wave 10C-2's kernel.
     @Test(.enabled(if: GPUCompositeTests.gpuComposites, "needs a Metal GPU that shares memory (not a VM's)"),
-          arguments: [100, 67, 50, 33])
-    func reducedStreamsScaleBilinearlyInTheSampler(percent: Int) throws {
+          arguments: [100, 75, 67, 50, 33])
+    func reducedStreamsScaleUpAsTheReferenceDoes(percent: Int) throws {
         let p = Pair(width: 456, height: 298, cpuBGRA: .reference)
         let coded = VTHEVCRegionEncoder.codedSize(width: 456, height: 298, percent: percent)
         p.frames.buffers[1] = Self.yuvFrame(width: coded.width, height: coded.height, seed: 11, chroma: .sharp)
@@ -409,6 +439,9 @@ import GlassActTestSupport
         p.lossless(seq: 12, tiles: [3, 30])
         #expect(p.check("\(percent) %, BT.601, partial", async: true) > 0)
         #expect(p.gpuPresenter.compositeStats.gpuTiles >= p.grid.count)
+        // The scaled kernel ran for the reduced stream's tiles only.
+        let stats = p.gpuPresenter.compositeStats
+        #expect(percent == 100 ? stats.scaledTiles == 0 : stats.scaledTiles == stats.gpuTiles)
     }
 
     /// A region that isn't tile-aligned stays on the CPU composite (each tile must show one frame).
@@ -924,6 +957,245 @@ extension ViewerEngine {
     func wantsBlitAfterFailure(_ presenter: SurfacePresenter) -> Bool { presenter.wantsBlit(from: self) }
 }
 
+// MARK: - Wave 11: a reduced stream's luma, scaled up by a clamped Catmull-Rom
+
+extension GPUCompositeTests {
+    /// Wave 10C-2's kernel as it shipped (glassact 1221c03), frozen: a full-scale frame must still
+    /// compose exactly as it did.
+    static let wave10C2Source = """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct Params {
+            int originX; int originY; float invWidth; float invHeight;
+            float crR; float cbG; float crG; float cbB;
+            uint offset; uint cols; uint canvasWidth; uint canvasHeight;
+        };
+        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+        kernel void composite_420v(texture2d<float, access::sample> luma [[texture(0)]],
+                                   texture2d<float, access::sample> chroma [[texture(1)]],
+                                   texture2d<float, access::write> out [[texture(2)]],
+                                   const device uint *tiles [[buffer(0)]],
+                                   constant Params &p [[buffer(1)]],
+                                   uint3 gid [[thread_position_in_grid]]) {
+            uint t = tiles[p.offset + gid.z];
+            uint2 px = uint2((t % p.cols) * 64 + gid.x, (t / p.cols) * 64 + gid.y);
+            if (px.x >= p.canvasWidth || px.y >= p.canvasHeight) return;
+            float2 uv = float2(float(int(px.x) - p.originX) + 0.5, float(int(px.y) - p.originY) + 0.5)
+                * float2(p.invWidth, p.invHeight);
+            float y = (luma.sample(s, uv).r * 255.0 - 16.0) * (255.0 / 219.0);
+            float2 c = (chroma.sample(s, uv).rg * 255.0 - 128.0) * (255.0 / 224.0);
+            float3 rgb = float3(y + p.crR * c.y, y + p.cbG * c.x + p.crG * c.y, y + p.cbB * c.x);
+            out.write(float4(clamp(rgb * (1.0 / 255.0), 0.0, 1.0), 1.0), px);
+        }
+        """
+
+    /// `buffer` shown full-screen over a `width`×`height` canvas through the product: an engine with
+    /// the GPU composite, a region over the whole canvas, its frame, a new presenter's (full)
+    /// composite. Packed BGRA, and the presenter's stats.
+    static func compose(_ buffer: CVPixelBuffer, width: Int, height: Int,
+                        luma: CompositeLumaUpscale = .clampedCatmullRom) throws -> (pixels: [UInt8], stats: SurfacePresenter.CompositeStats) {
+        let frames = FrameBank()
+        frames.buffers[1] = buffer
+        let engine = ViewerEngine(transport: CaptureTransport(), videoDecoderFactory: { SyntheticDecoder(frames: frames) },
+                                  gpuComposite: true)
+        let hello = ControlMessage.hello(ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
+                                         tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: 0)
+        engine.handleControl(Data(hello.encoded()), nowUS: 0)
+        engine.handleVideo(Data(VideoMessage.start(region: 0, generation: 1, x: 0, y: 0, width: UInt16(width),
+                                                   height: UInt16(height), codec: VideoCodec.hevc, config: []).encoded()),
+                           nowUS: 0)
+        engine.handleVideo(Data(VideoMessage.frame(region: 0, generation: 1, seq: 10, sync: true, captureUS: 0,
+                                                   data: [1]).encoded()), nowUS: 0)
+        let presenter = SurfacePresenter(grid: TileGrid(width: width, height: height), gpuComposite: true)
+        presenter.lumaUpscale = luma
+        let frame = try #require(presenter.blit(from: engine))
+        #expect(presenter.compositeStats.lastGPUTiles == TileGrid(width: width, height: height).count, "every tile on the GPU")
+        let s = frame.surface
+        s.lock(options: .readOnly, seed: nil)
+        defer { s.unlock(options: .readOnly, seed: nil) }
+        var out = [UInt8](repeating: 0, count: width * height * 4)
+        out.withUnsafeMutableBytes { dst in
+            for row in 0..<height {
+                dst.baseAddress!.advanced(by: row * width * 4)
+                    .copyMemory(from: s.baseAddress.advanced(by: row * s.bytesPerRow), byteCount: width * 4)
+            }
+        }
+        return (out, presenter.compositeStats)
+    }
+
+    /// `buffer` over a `width`×`height` canvas by the frozen Wave 10C-2 kernel, dispatched as its
+    /// presenter dispatched it (every tile, its Params). Packed BGRA.
+    static func wave10C2Composite(_ buffer: CVPixelBuffer, width: Int, height: Int) throws -> [UInt8] {
+        let device = try #require(MetalCompositeKernel.loadNow()).device
+        let library = try device.makeLibrary(source: wave10C2Source, options: nil)
+        let pipeline = try device.makeComputePipelineState(function: try #require(library.makeFunction(name: "composite_420v")))
+        var made: CVMetalTextureCache?
+        try #require(CVMetalTextureCacheCreate(nil, nil, device, nil, &made) == kCVReturnSuccess)
+        let cache = try #require(made)
+        func plane(_ index: Int, _ format: MTLPixelFormat) throws -> (CVMetalTexture, any MTLTexture) {
+            var ref: CVMetalTexture?
+            try #require(CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, nil, format,
+                                                                   CVPixelBufferGetWidthOfPlane(buffer, index),
+                                                                   CVPixelBufferGetHeightOfPlane(buffer, index), index,
+                                                                   &ref) == kCVReturnSuccess)
+            let held = try #require(ref)
+            return (held, try #require(CVMetalTextureGetTexture(held)))
+        }
+        let (lumaRef, luma) = try plane(0, .r8Unorm)
+        let (chromaRef, chroma) = try plane(1, .rg8Unorm)
+        defer { _ = (lumaRef, chromaRef) }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+        desc.usage = [.shaderWrite]
+        desc.storageMode = .shared
+        let target = try #require(device.makeTexture(descriptor: desc))
+        let grid = TileGrid(width: width, height: height)
+        let list = (0..<UInt32(grid.count)).map { $0 }
+        let tiles = try #require(device.makeBuffer(bytes: list, length: list.count * 4, options: .storageModeShared))
+        let m = MetalCompositeKernel.matrix(bt601: NativeYUVConverter.isBT601(buffer))
+        var params = MetalCompositeKernel.Params(originX: 0, originY: 0, invWidth: 1 / Float(width), invHeight: 1 / Float(height),
+                                                 crR: m.crR, cbG: m.cbG, crG: m.crG, cbB: m.cbB, offset: 0,
+                                                 cols: UInt32(grid.cols), canvasWidth: UInt32(width), canvasHeight: UInt32(height))
+        let queue = try #require(device.makeCommandQueue())
+        let commands = try #require(queue.makeCommandBuffer())
+        let encoder = try #require(commands.makeComputeCommandEncoder())
+        encoder.setComputePipelineState(pipeline)
+        encoder.setTexture(luma, index: 0)
+        encoder.setTexture(chroma, index: 1)
+        encoder.setTexture(target, index: 2)
+        encoder.setBuffer(tiles, offset: 0, index: 0)
+        encoder.setBytes(&params, length: MemoryLayout<MetalCompositeKernel.Params>.stride, index: 1)
+        encoder.dispatchThreadgroups(MTLSize(width: 4, height: 4, depth: grid.count),
+                                     threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        encoder.endEncoding()
+        commands.commit()
+        commands.waitUntilCompleted()
+        try #require(commands.status == .completed)
+        var out = [UInt8](repeating: 0, count: width * height * 4)
+        target.getBytes(&out, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        return out
+    }
+
+    /// A '420v' frame of glyph-like strokes: luma two levels, 60 and 180 (high contrast, and far
+    /// enough inside video range that an overshoot would show), in bars, a grid of 1-texel lines
+    /// and blocks; chroma neutral, so every channel is the luma's conversion.
+    static func glyphFrame(width: Int, height: Int) -> CVPixelBuffer {
+        let buffer = yuvFrame(width: width, height: height, seed: 1, chroma: .smooth)
+        CVPixelBufferLockBaseAddress(buffer, [])
+        let y = CVPixelBufferGetBaseAddressOfPlane(buffer, 0)!.assumingMemoryBound(to: UInt8.self)
+        let ys = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+        for r in 0..<height {
+            for x in 0..<width {
+                let stroke = (x % 11 < 3 && r % 17 < 12) || r % 13 == 4 || x % 29 == 20 || (x / 9 + r / 7) % 6 == 0
+                y[r * ys + x] = stroke ? 180 : 60
+            }
+        }
+        let c = CVPixelBufferGetBaseAddressOfPlane(buffer, 1)!.assumingMemoryBound(to: UInt8.self)
+        let cs = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
+        for r in 0..<(height / 2) {
+            for x in 0..<width { c[r * cs + x] = 128 }
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        return buffer
+    }
+
+    /// Full scale: Wave 10C-2's kernel, bit for bit — the product's present of a frame at its
+    /// region's size is byte-identical to the frozen kernel's, sharp chroma, both matrices, an odd
+    /// canvas; and the scaled kernel never runs for it.
+    @Test(.enabled(if: GPUCompositeTests.gpuComposites, "needs a Metal GPU that shares memory (not a VM's)"),
+          arguments: [false, true])
+    func aFullScaleFrameComposesBitForBitAsWave10C2s(bt601: Bool) throws {
+        let (width, height) = (456, 298)
+        let frame = Self.yuvFrame(width: width, height: height, seed: bt601 ? 31 : 30, chroma: .sharp, bt601: bt601)
+        let product = try Self.compose(frame, width: width, height: height)
+        let before = try Self.wave10C2Composite(frame, width: width, height: height)
+        #expect(product.stats.scaledTiles == 0, "a full-scale frame takes Wave 10C-2's kernel")
+        let differing = zip(product.pixels, before).filter { $0 != $1 }.count
+        #expect(differing == 0, "\(differing) bytes differ from Wave 10C-2's composite")
+    }
+
+    /// A reduced stream (Wave 10A's 75 / 67 / 50 / 33 %) of glyph strokes: every pixel of the
+    /// product's luma upscale lies within the min and max of the 2×2 texels around its sample
+    /// point (no overshoot, no halo: flat areas next to an edge stay exactly flat), it matches the
+    /// reference, and its edges are steeper than Wave 10C-2's bilinear upscale of the same frame:
+    /// a larger largest step between neighbouring pixels, and more gradient energy (the same rise
+    /// over fewer pixels).
+    @Test(.enabled(if: GPUCompositeTests.gpuComposites, "needs a Metal GPU that shares memory (not a VM's)"),
+          arguments: [75, 67, 50, 33])
+    func aReducedStreamsLumaStaysInsideItsLocal2x2AndSharpensItsEdges(percent: Int) throws {
+        let (width, height) = (456, 298)
+        let coded = VTHEVCRegionEncoder.codedSize(width: width, height: height, percent: percent)
+        let frame = Self.glyphFrame(width: coded.width, height: coded.height)
+        let sharp = try Self.compose(frame, width: width, height: height)
+        let soft = try Self.compose(frame, width: width, height: height, luma: .bilinear)
+        let tiles = TileGrid(width: width, height: height).count
+        #expect(sharp.stats.scaledTiles == tiles && soft.stats.scaledTiles == 0)
+
+        // Within the local 2×2, by each pixel's sample point (both candidate 2×2s where the point
+        // sits within float rounding of a texel centre, where GPU and CPU may pick either).
+        CVPixelBufferLockBaseAddress(frame, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
+        let plane = CVPixelBufferGetBaseAddressOfPlane(frame, 0)!.assumingMemoryBound(to: UInt8.self)
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(frame, 0)
+        func at(_ x: Int, _ y: Int) -> Int {
+            Int(plane[min(max(y, 0), coded.height - 1) * stride + min(max(x, 0), coded.width - 1)])
+        }
+        func blocks(_ p: Int, _ size: Int, _ texels: Int) -> [Int] {
+            let t = (Double(p) + 0.5) / Double(size) * Double(texels) - 0.5
+            let b = Int(t.rounded(.down)), f = t - Double(b)
+            return [b] + (f < 1e-3 ? [b - 1] : []) + (f > 1 - 1e-3 ? [b + 1] : [])
+        }
+        func level(_ v: Int) -> Int { Int(((Double(v) - 16) * 255 / 219).rounded()) }
+        var outside = 0, flatOff = 0, firstOutside = ""
+        for py in 0..<height {
+            let ys = blocks(py, height, coded.height)
+            for px in 0..<width {
+                var lo = 255, hi = 0
+                for by in ys {
+                    for bx in blocks(px, width, coded.width) {
+                        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                            lo = min(lo, at(bx + dx, by + dy))
+                            hi = max(hi, at(bx + dx, by + dy))
+                        }
+                    }
+                }
+                let o = (py * width + px) * 4
+                for k in 0..<3 where Int(sharp.pixels[o + k]) < level(lo) || Int(sharp.pixels[o + k]) > level(hi) {
+                    if outside == 0 { firstOutside = "(\(px), \(py)) = \(sharp.pixels[o + k]) outside [\(level(lo)), \(level(hi))]" }
+                    outside += 1
+                    if lo == hi { flatOff += 1 }
+                }
+            }
+        }
+        #expect(outside == 0, "\(outside) values outside their 2×2 (\(flatOff) in flat areas), first \(firstOutside)")
+
+        // The reference's clamped Catmull-Rom.
+        let reference = Self.reference(frame, width: width, height: height)
+        let worst = zip(sharp.pixels, reference).enumerated().filter { $0.offset % 4 != 3 }.map { abs(Int($0.element.0) - Int($0.element.1)) }.max() ?? 0
+        #expect(worst <= Self.tolerance, "off the reference by \(worst)")
+
+        // Steeper than bilinear: neighbouring pixels across and down (green: all three are equal).
+        func edges(_ pixels: [UInt8]) -> (step: Int, energy: Double) {
+            var step = 0, energy = 0.0
+            for py in 0..<height {
+                for px in 0..<width {
+                    let g = Int(pixels[(py * width + px) * 4 + 1])
+                    for (nx, ny) in [(px + 1, py), (px, py + 1)] where nx < width && ny < height {
+                        let d = abs(Int(pixels[(ny * width + nx) * 4 + 1]) - g)
+                        step = max(step, d)
+                        energy += Double(d * d)
+                    }
+                }
+            }
+            return (step, energy)
+        }
+        let (s, b) = (edges(sharp.pixels), edges(soft.pixels))
+        print(String(format: "luma upscale at %d %%: largest step %d (bilinear %d), gradient energy ×%.3f of bilinear",
+                     percent, s.step, b.step, s.energy / b.energy))
+        #expect(s.step > b.step, "largest step \(s.step) against bilinear's \(b.step)")
+        #expect(s.energy > b.energy * 1.05, "gradient energy \(s.energy) against bilinear's \(b.energy)")
+    }
+}
+
 // MARK: - INV-7: a steady-state present allocates nothing of its own
 
 extension GPUCompositeTests {
@@ -933,10 +1205,11 @@ extension GPUCompositeTests {
     /// completion handler's block: measured here on a bare pass with the same calls), as a SCROLL's
     /// one allocation is the Data every control frame takes. No per-present textures, buffers or
     /// Swift allocations. Counted on the calling thread (`MallocCounter`), asserted in optimized
-    /// builds only (`ScrollAllocationTests.assertsCounts`).
+    /// builds only (`ScrollAllocationTests.assertsCounts`). Both kernels (Wave 11): a reduced
+    /// stream's (half size each way, the scaled kernel) and a full-scale frame's.
     @Test(.enabled(if: GPUCompositeTests.gpuComposites, "needs a Metal GPU that shares memory (not a VM's)"),
-          arguments: [true, false])
-    func INV_7_steadyStatePresentAllocatesOnlyMetalsSubmission(async: Bool) throws {
+          arguments: [true, false], [false, true])
+    func INV_7_steadyStatePresentAllocatesOnlyMetalsSubmission(async: Bool, fullScale: Bool) throws {
         switch MallocCounter.install() {
         case .installed: break
         case .missing:
@@ -947,7 +1220,10 @@ extension GPUCompositeTests {
         defer { MallocCounter.uninstall() }
         let (width, height) = (1280, 768)
         let frames = FrameBank()
-        for id: UInt8 in 1...4 { frames.buffers[id] = Self.yuvFrame(width: 640, height: 384, seed: UInt64(id), chroma: .smooth) }
+        let coded = fullScale ? (width, height) : (width / 2, height / 2)
+        for id: UInt8 in 1...4 {
+            frames.buffers[id] = Self.yuvFrame(width: coded.0, height: coded.1, seed: UInt64(id), chroma: .smooth)
+        }
         let engine = ViewerEngine(transport: CaptureTransport(), videoDecoderFactory: { SyntheticDecoder(frames: frames) },
                                   gpuComposite: true)
         let hello = ControlMessage.hello(ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
@@ -1019,7 +1295,9 @@ extension GPUCompositeTests {
         }
         #expect(presenter.compositeStats.lastGPUTiles == TileGrid(width: width, height: height).count)
         #expect(presenter.compositeStats.lastCPUCopyBytes == 0, "full-screen video: no CPU copy")
-        print("GPU composite present allocations (\(async ? "async" : "sync")): \(presents), a bare Metal pass: \(boundaries)")
+        #expect((presenter.compositeStats.scaledTiles > 0) == !fullScale, "the reduced stream's kernel, or full scale's")
+        print("GPU composite present allocations (\(async ? "async" : "sync"), \(fullScale ? "full scale" : "reduced")): "
+              + "\(presents), a bare Metal pass: \(boundaries)")
         if ScrollAllocationTests.assertsCounts, let boundary = boundaries.min(), boundary > 0 {
             #expect(presents.min()! <= boundary, "a present allocated \(presents) against Metal's \(boundaries)")
             #expect(presents.max()! <= boundaries.max()!, "a present allocated \(presents) against Metal's \(boundaries)")

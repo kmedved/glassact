@@ -6,13 +6,15 @@ import GlassActSync
 import Metal
 
 /// The zero-copy GPU composite (§5 "Zero-copy GPU composite"; darko-display Wave 10C-2,
-/// `RuntimeToggle.viewerZeroCopyGPUComposite`, off by default): an 8-bit 4:2:0 HEVC region's frames
-/// stay as VideoToolbox decoded them — '420v' at the stream's coded size, retained here a region at
-/// a time — and at present time one Metal pass samples their planes (bilinear, so a reduced stream
-/// scales up in the sampler), converts to BGRA and writes the tiles that show them straight into
-/// the presenter's surface. No CPU copy of video, no VideoToolbox conversion or upscale. INV-8
-/// holds as before: the canvas never holds video; which tiles show it is decided per tile by the
-/// same `overlayOn && newer(overlaySeq, tileSeq)` at present time.
+/// `RuntimeToggle.viewerZeroCopyGPUComposite`, on by default on Apple-silicon Macs since Wave 11):
+/// an 8-bit 4:2:0 HEVC region's frames stay as VideoToolbox decoded them — '420v' at the stream's
+/// coded size, retained here a region at a time — and at present time one Metal pass samples their
+/// planes, converts to BGRA and writes the tiles that show them straight into the presenter's
+/// surface. No CPU copy of video, no VideoToolbox conversion or upscale. At full scale both planes
+/// are one bilinear sample; a reduced stream (Wave 10A's motion scale) scales its luma up by a
+/// clamped Catmull-Rom (Wave 11, `composite_420v_scaled`), its chroma still one bilinear sample.
+/// INV-8 holds as before: the canvas never holds video; which tiles show it is decided per tile by
+/// the same `overlayOn && newer(overlaySeq, tileSeq)` at present time.
 ///
 /// ## Deviations
 /// - The spec's per-present `showsOverlay` bitmask is a list of the tiles to write, grouped by the
@@ -42,15 +44,34 @@ struct GPUCompositeFaults: OptionSet, Sendable {
     static let gpu = GPUCompositeFaults(rawValue: 1 << 5)
 }
 
+/// How the GPU composite scales a reduced stream's luma up (Wave 11): the clamped Catmull-Rom, or
+/// Wave 10C-2's one bilinear sample (the bench's before arm, tests). A frame at its region's size
+/// takes the one-sample kernel either way, and chroma is always one bilinear sample.
+package enum CompositeLumaUpscale: Sendable {
+    case clampedCatmullRom
+    case bilinear
+}
+
 /// The composite's GPU half, made once a process (device, queue, pipeline: all thread-safe), on a
 /// background queue as a session's engine is made (`prepare`), as `MetalYUVKernel` is.
 final class MetalCompositeKernel: @unchecked Sendable {
     let device: any MTLDevice
     let queue: any MTLCommandQueue
+    /// `composite_420v`: a frame at its region's size (and any frame, with `LumaUpscale.bilinear`).
     let pipeline: any MTLComputePipelineState
-    /// A threadgroup's threads across and down: a 64×64 tile in 16×16 groups (or 8×8 where the
+    /// `composite_420v_scaled`: a reduced stream's frame (coded smaller than its region).
+    let scaledPipeline: any MTLComputePipelineState
+    /// A threadgroup's threads across and down: a 64×64 tile in 16×16 groups (or 8×8 where either
     /// pipeline allows fewer than 256 threads a group).
     let groupSide: Int
+
+    /// The pipeline for a frame coded `codedWidth`×`codedHeight` shown over a `width`×`height`
+    /// region: the scaled kernel only for a reduced stream (smaller either way), so a full-scale
+    /// frame's pass is Wave 10C-2's exactly — the same kernel, the same output, no extra work.
+    func pipeline(codedWidth: Int, codedHeight: Int, width: Int, height: Int,
+                  luma: CompositeLumaUpscale = .clampedCatmullRom) -> any MTLComputePipelineState {
+        luma == .clampedCatmullRom && (codedWidth < width || codedHeight < height) ? scaledPipeline : pipeline
+    }
 
     /// One dispatch's parameters, as `Params` in `source` (scalars only, so both sides lay it out alike).
     struct Params {
@@ -65,11 +86,19 @@ final class MetalCompositeKernel: @unchecked Sendable {
     }
 
     static let functionName = "composite_420v"
+    static let scaledFunctionName = "composite_420v_scaled"
 
     /// A thread a pixel of a listed tile: its canvas pixel's centre mapped into the region's frame
     /// (normalized, so the planes' own sizes don't matter: the coded size of a reduced stream, half
     /// that for chroma), both planes sampled bilinearly (smooth chroma; at full scale luma lands on
     /// texel centres, so it reads exact), video range to full, the matrix, clamped, written.
+    ///
+    /// `composite_420v_scaled` (Wave 11), for a reduced stream only: the same, but luma is a
+    /// Catmull-Rom bicubic (B = 0, C = ½) of the 4×4 texels around the sample point, its result
+    /// clamped to the min and max of the 2×2 a bilinear sample would read — sharper glyph edges,
+    /// and nothing outside what's there locally: no overshoot, no halo. The 4×4 comes from four
+    /// `gather`s (each the 2×2 around a texel corner, exactly as stored: no filter weights), edges
+    /// clamped as the sampler clamps them. `composite_420v` is Wave 10C-2's, unchanged.
     static let source = """
         #include <metal_stdlib>
         using namespace metal;
@@ -95,6 +124,42 @@ final class MetalCompositeKernel: @unchecked Sendable {
             float3 rgb = float3(y + p.crR * c.y, y + p.cbG * c.x + p.crG * c.y, y + p.cbB * c.x);
             out.write(float4(clamp(rgb * (1.0 / 255.0), 0.0, 1.0), 1.0), px);
         }
+        static inline float4 catmull_rom(float f) {
+            float f2 = f * f, f3 = f2 * f;
+            return 0.5 * float4(-f + 2.0 * f2 - f3, 2.0 - 5.0 * f2 + 3.0 * f3,
+                                f + 4.0 * f2 - 3.0 * f3, f3 - f2);
+        }
+        kernel void composite_420v_scaled(texture2d<float, access::sample> luma [[texture(0)]],
+                                          texture2d<float, access::sample> chroma [[texture(1)]],
+                                          texture2d<float, access::write> out [[texture(2)]],
+                                          const device uint *tiles [[buffer(0)]],
+                                          constant Params &p [[buffer(1)]],
+                                          uint3 gid [[thread_position_in_grid]]) {
+            uint t = tiles[p.offset + gid.z];
+            uint2 px = uint2((t % p.cols) * 64 + gid.x, (t / p.cols) * 64 + gid.y);
+            if (px.x >= p.canvasWidth || px.y >= p.canvasHeight) return;
+            float2 uv = float2(float(int(px.x) - p.originX) + 0.5, float(int(px.y) - p.originY) + 0.5)
+                * float2(p.invWidth, p.invHeight);
+            // Texel space: texel i covers [i, i + 1); the bilinear 2×2 is b, b + 1 at fraction f.
+            float2 size = float2(luma.get_width(), luma.get_height()), inv = 1.0 / size;
+            float2 st = uv * size - 0.5, b = floor(st), f = st - b;
+            // gather(corner) = the 2×2 sharing that corner: x (i, j+1), y (i+1, j+1), z (i+1, j), w (i, j).
+            float4 q00 = luma.gather(s, b * inv);                          // texels b-1, b   × b-1, b
+            float4 q10 = luma.gather(s, float2(b.x + 2.0, b.y) * inv);     // b+1, b+2 × b-1, b
+            float4 q01 = luma.gather(s, float2(b.x, b.y + 2.0) * inv);     // b-1, b   × b+1, b+2
+            float4 q11 = luma.gather(s, (b + 2.0) * inv);                  // b+1, b+2 × b+1, b+2
+            float4 wx = catmull_rom(f.x), wy = catmull_rom(f.y);
+            float4 rows = float4(dot(wx, float4(q00.w, q00.z, q10.w, q10.z)),
+                                 dot(wx, float4(q00.x, q00.y, q10.x, q10.y)),
+                                 dot(wx, float4(q01.w, q01.z, q11.w, q11.z)),
+                                 dot(wx, float4(q01.x, q01.y, q11.x, q11.y)));
+            float lo = min(min(q00.y, q10.x), min(q01.z, q11.w));
+            float hi = max(max(q00.y, q10.x), max(q01.z, q11.w));
+            float y = (clamp(dot(wy, rows), lo, hi) * 255.0 - 16.0) * (255.0 / 219.0);
+            float2 c = (chroma.sample(s, uv).rg * 255.0 - 128.0) * (255.0 / 224.0);
+            float3 rgb = float3(y + p.crR * c.y, y + p.cbG * c.x + p.crG * c.y, y + p.cbB * c.x);
+            out.write(float4(clamp(rgb * (1.0 / 255.0), 0.0, 1.0), 1.0), px);
+        }
         """
 
     /// Nil: no device, one that shares no memory with the CPU, or the kernel didn't compile.
@@ -104,11 +169,14 @@ final class MetalCompositeKernel: @unchecked Sendable {
         let name = faults.contains(.pipeline) ? "missing_" + Self.functionName : Self.functionName
         guard let library = try? device.makeLibrary(source: Self.source, options: nil),
               let function = library.makeFunction(name: name),
-              let pipeline = try? device.makeComputePipelineState(function: function) else { return nil }
+              let pipeline = try? device.makeComputePipelineState(function: function),
+              let scaledFunction = library.makeFunction(name: Self.scaledFunctionName),
+              let scaledPipeline = try? device.makeComputePipelineState(function: scaledFunction) else { return nil }
         self.device = device
         self.queue = queue
         self.pipeline = pipeline
-        groupSide = pipeline.maxTotalThreadsPerThreadgroup >= 256 ? 16 : 8
+        self.scaledPipeline = scaledPipeline
+        groupSide = min(pipeline.maxTotalThreadsPerThreadgroup, scaledPipeline.maxTotalThreadsPerThreadgroup) >= 256 ? 16 : 8
         queue.label = "glassact.composite"
     }
 

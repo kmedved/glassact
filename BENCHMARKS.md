@@ -199,7 +199,8 @@ the numbers and the reasoning.
 | Codec demote/promote ladder (AV1 ⇄ HEVC on CPU pressure) | removed 2026-10-13, with AV1 | quality barely moves AV1 encode speed (57–64 fps across cq) | [P6b](#p6b--av1-regions-shipped-adaptive-hevc-fallback-2026-08-05), [cq lever](#quality-vs-speed-vs-bandwidth-at-5k--the-cq-lever-is-bandwidth-not-framerate-2026-08-07) |
 | The Viewer's VideoToolbox decode to '420v' with vImage's conversion to BGRA, not '32BGRA' (`glassact.viewer.nativeYUVDecode`) | superseded by Metal below (vImage kept as warm-up fallback only) | decode + conversion + overlay copy 3.67 → 2.61 ms at 2880×1864, 7.62 → 4.97 at 5K (M5 Max); about 1 dB lower PSNR on text-like content (vImage repeats chroma), higher on gradients | [entry](#native-420-decode-videotoolbox-to-420v-vimage-to-bgra-darko-display-fork-wave-82-2026-12-06) |
 | Native 4:2:0's conversion on the GPU (a Metal kernel), not vImage, where a Metal GPU shares memory with the CPU | kept, default-on on Apple Silicon Macs (`os(macOS) && arch(arm64)`) since Wave 9c/9d (startup + runtime BGRA fallback gate; opt-in on Intel Macs and iOS/iPadOS until device-tested) | M5 Max, frames at 60 fps, decode + conversion + overlay copy: process CPU 3.87 → 0.69 ms a frame at 4K (VideoToolbox's own BGRA 0.64), 5.49 → 1.12 at 5K; wall 3.09 → 3.45 ms at 4K (BGRA 4.76), 4.58 → 4.97 at 5K; live M4 Air Build 9c (`n=5` pairs): 10,788 Metal / 0 vImage / 0 BGRA frames, 0 decode failures, `yuv_gpu_wait` p50 1.4–1.9 ms, Air Viewer CPU +1.6–1.8 pts vs BGRA (vs 61 % under vImage) | [Wave 9.2](#native-420-on-the-gpu-a-metal-kernel-not-vimage-darko-display-fork-wave-92-2026-12-07), [Wave 9c/9d](#wave-9c9d-promotion-verification-counterbalanced-wi-fi-ab-115-quic-replays-and-owd-hold-darko-display-fork-wave-9c9d-2026-12-07) |
-| The Viewer's zero-copy GPU composite: native HEVC 4:2:0 frames kept as decoded ('420v' at the coded size, no VideoToolbox conversion or upscale), one Metal pass a present into a three-surface ring (`glassact.viewer.zeroCopyGPUComposite`, Wave 10C-2) | built, **off** (A/B; live A/B next) | M5 Max, 4K full-screen video at 60 fps, a present (decode + apply + present): process CPU 3.43–4.41 → 0.43–0.54 ms at 100 %, 4.02–4.35 → 0.51–0.53 ms at 50 % coded; CPU copy 66.4 MB → 0; apply queue 6.7–7.5 → 2.7–2.9 ms (100 %), 8.2–8.4 → 1.5–1.6 ms (50 %); the pass's own GPU time 0.32 ms p50 (2.3–3.7 p95, clocked down between frames); a present allocates exactly a bare Metal submission (6 async, 4 sync) | [entry](#zero-copy-gpu-composite-native-420-frames-composited-by-one-metal-pass-a-present-darko-display-fork-wave-10c-2-ab-off-2026-12-07) |
+| The Viewer's zero-copy GPU composite: native HEVC 4:2:0 frames kept as decoded ('420v' at the coded size, no VideoToolbox conversion or upscale), one Metal pass a present into a three-surface ring (`glassact.viewer.zeroCopyGPUComposite`, Wave 10C-2) | built, off → kept, **on on Apple-silicon Macs** since Wave 11 (`os(macOS) && arch(arm64)`, as native 4:2:0 decode; opt-in on Intel Macs and iOS/iPadOS until measured there); its three surfaces all made during the handshake since Wave 11 | M5 Max, 4K full-screen video at 60 fps, a present (decode + apply + present): process CPU 3.43–4.41 → 0.43–0.54 ms at 100 %, 4.02–4.35 → 0.51–0.53 ms at 50 % coded; CPU copy 66.4 MB → 0; apply queue 6.7–7.5 → 2.7–2.9 ms (100 %), 8.2–8.4 → 1.5–1.6 ms (50 %); the pass's own GPU time 0.32 ms p50 (2.3–3.7 p95, clocked down between frames); a present allocates exactly a bare Metal submission (6 async, 4 sync); live A/B (Wave 11 promotion): Viewer CPU −35 to −61 %, presents +61 %, 0 fallbacks in 19 sessions | [entry](#zero-copy-gpu-composite-native-420-frames-composited-by-one-metal-pass-a-present-darko-display-fork-wave-10c-2-ab-off-2026-12-07), [Wave 11](#a-reduced-streams-luma-upscale-a-clamped-catmull-rom-in-the-gpu-composite-and-the-composite-on-by-default-darko-display-fork-wave-11-2026-12-07) |
+| A reduced stream's luma scaled up by a clamped Catmull-Rom in the GPU composite (four `gather`s of exact texels, clamped to the bilinear 2×2's min/max; chroma one bilinear sample; full-scale frames keep Wave 10C-2's kernel), Wave 11 | kept, the product (no toggle; the bench's before arm keeps the bilinear kernel) | M5 Max, 4K full-screen video, the pass's GPU time p50 314–315 → 549–550 µs at 75 / 67 / 50 % coded (+235 µs, four runs alike), 315 = 315 µs at 100 %; p95 noise-bound (identical kernels at 100 % differ by up to ±0.3 ms); surface ready p50 +0.22–0.29 ms; CPU and allocations unchanged; glyph strokes: largest neighbour step +30–55 % over bilinear, gradient energy ×1.19–1.27, nothing outside the local 2×2 | [entry](#a-reduced-streams-luma-upscale-a-clamped-catmull-rom-in-the-gpu-composite-and-the-composite-on-by-default-darko-display-fork-wave-11-2026-12-07) |
 | Pinned full-screen video (P8) | kept, the only mode | first live run (AV1 then): 0.3–15 Mbit moving, 5–35 KB/s calm | [entry](#p8-pinned-mode--first-live-session-2026-08-07) |
 | Per-tile handoff inside a live region | kept | cursor-drag video coverage 90.1 → 41.5 % for +0.5 % bytes | [entry](#per-tile-handoff-inside-a-live-video-region-2026-10-10) |
 | Ungated record handoffs | rejected | photos 38 → 95 MB, host encode p95 5 → 20 ms | [entry](#per-tile-handoff-inside-a-live-video-region-2026-10-10) |
@@ -427,6 +428,74 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### A reduced stream's luma upscale: a clamped Catmull-Rom in the GPU composite, and the composite on by default (darko-display fork, Wave 11) (2026-12-07)
+
+Before (Wave 10C-2): the GPU composite sampled both planes of a reduced stream (Wave 10A's motion
+scale codes video at 75, 67, 50 or 33 % each way) with one bilinear sample, so text in a scaled-up
+region came out soft. Now (`MetalCompositeKernel`, DESIGN §5 "Zero-copy GPU composite"): a frame
+coded smaller than its region either way takes a second kernel, `composite_420v_scaled`, whose luma
+is a Catmull-Rom bicubic (B = 0, C = ½) of the 4×4 texels around the sample point — four `gather`s,
+each texel as stored, edges clamped as the sampler clamps them — clamped to the min and max of the
+2×2 a bilinear sample reads: steeper glyph edges with no overshoot or halo. Chroma stays one
+bilinear sample. A frame at its region's size takes Wave 10C-2's kernel unchanged.
+
+Why Catmull-Rom and not a 5-tap RCAS-style sharpen: Catmull-Rom is a fixed linear filter of exact
+texels, so the test's CPU reference computes the same thing (the GPU matches it to within the 2
+levels chroma's 8-bit filter weights already cost); RCAS's lobe adapts to local contrast through
+approximate reciprocals and would run on top of five bilinear samples' 8-bit weights, which a
+reference can't pin down as tightly. Both need the same clamp for zero halo.
+
+Bench: `glassact-bench gpucomposite` (M5 Max, macOS 27, 3840×2160, the synthetic screen of the
+Wave 10C-2 entry coded by the Host's HEVC encoder at each scale; 240 frames an arm after 8 of
+warm-up). It now runs three arms in rotating order, each with its own engine, VideoToolbox decoder
+and presenter: the CPU composite, the GPU composite with a reduced stream's luma bilinear (Wave
+10C-2's kernel: the before arm, `SurfacePresenter.lumaUpscale = .bilinear`), and the product. Its
+default scales are now 100, 75, 67, 50. Two runs a frame every 16.667 ms and two back to back
+(`--every 0`); other worktrees were building on the machine (load ~20). The pass's own GPU time
+(`gpuEndTime − gpuStartTime`), µs a present, p50 / p95:
+
+| scale (coded) | arm | 60 fps, run 1 | 60 fps, run 2 | back to back, run 1 | back to back, run 2 |
+|---|---|---|---|---|---|
+| 100 % (3840×2160) | bilinear (before) | 315 / 2509 | 315 / 474 | 315 / 749 | 315 / 711 |
+| | Catmull-Rom (same kernel here) | 315 / 2437 | 315 / 789 | 315 / 837 | 315 / 496 |
+| 75 % (2880×1620) | bilinear (before) | 314 / 1626 | 315 / 473 | 314 / 653 | 314 / 721 |
+| | clamped Catmull-Rom | 550 / 2826 | 550 / 747 | 550 / 998 | 550 / 1100 |
+| 67 % (2572×1446) | bilinear (before) | 314 / 2569 | 314 / 738 | 314 / 828 | 314 / 897 |
+| | clamped Catmull-Rom | 550 / 2589 | 550 / 1005 | 550 / 1204 | 550 / 818 |
+| 50 % (1920×1080) | bilinear (before) | 314 / 1250 | 314 / 479 | 314 / 471 | 314 / 755 |
+| | clamped Catmull-Rom | 549 / 2924 | 549 / 1095 | 549 / 1080 | 549 / 942 |
+
+- **+235 µs p50 at every reduced scale** (314–315 → 549–550, all four runs to the µs, and the same at
+  every coded size: the cost goes with the output's 8.3 M pixels), under the +0.4 ms budget; **0 at
+  100 %** (the same kernel). The p95s are the GPU's clock state: at 100 %, where both arms run the
+  identical kernel, they differ by up to 0.3 ms either way, and at reduced scales the difference
+  ranges −0.08 to +0.62 ms. Four `gather`s and a chroma sample are five texture operations a pixel
+  against two; a threadgroup-tiled variant (the 16×16 group's footprint read once into threadgroup
+  memory) would bring that back toward two if the Air's live `gpu_composite_p50_ms` asks for it.
+- **The rest of the present is unchanged:** apply queue, thread and process CPU and allocations
+  within run noise of the before arm (allocations 107–109 across all threads, both arms); latency to
+  a ready surface p50 +0.22–0.29 ms at reduced scales (the pass's added time), unchanged at 100 %.
+  A present on the apply queue still allocates exactly a bare Metal submission at both scales (6
+  async, 4 sync; `GPUCompositeTests.INV_7_steadyStatePresentAllocatesOnlyMetalsSubmission`,
+  release, now for both kernels).
+- **Sharper, no halo** (`GPUCompositeTests.aReducedStreamsLumaStaysInsideItsLocal2x2AndSharpensItsEdges`,
+  a 456×298 region of glyph strokes at luma 60 and 180, chroma neutral): no output value outside the
+  local 2×2's range at 75, 67, 50 or 33 % (flat areas beside an edge stay exactly flat); largest
+  step between neighbouring pixels 106 → 138 (75 %), 94 → 128 (67 %), 70 → 108 (50 %), 47 → 73
+  (33 %) against the bilinear kernel on the same frame; gradient energy ×1.22, ×1.19, ×1.27, ×1.21.
+  Real VideoToolbox frames at 50 %: mean |Δ| against VideoToolbox's own upscale 1.56 → 1.52.
+- **Full scale bit for bit:** a frame at its region's size composes byte-identically to a frozen
+  copy of Wave 10C-2's kernel (`aFullScaleFrameComposesBitForBitAsWave10C2s`, sharp chroma, both
+  matrices), and the scaled kernel never runs for it.
+- **Promotion** (same wave): `RuntimeToggle.viewerZeroCopyGPUComposite` is on by default on
+  Apple-silicon Macs (`appleSiliconMacDefaultOn`, as `viewerNativeYUVDecode`; opt-in on Intel Macs
+  and iOS/iPadOS) on its live A/B: Viewer CPU −35 to −61 %, presents +61 %, 0 fallbacks in 19
+  sessions. `SurfacePresenter.PreparedSurfaces` now makes all three of the ring's surfaces during the
+  handshake when the session asked for the composite, so the session window's presenter makes none
+  on main at first picture (it made the third there before). The Viewer's 2 s console line
+  (`glass-to-glass p50 … p95 … (n=…)`), which sorted the 5,000-sample window on main, is gone:
+  nothing parsed it, and the 5 s stats line carries the interval's `g2g_*` percentiles.
 
 ### Zero-copy GPU composite: native 4:2:0 frames composited by one Metal pass a present (darko-display fork, Wave 10C-2, A/B off) (2026-12-07)
 
