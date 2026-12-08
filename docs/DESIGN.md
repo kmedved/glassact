@@ -68,9 +68,9 @@ a test checks is the rule in this document.
   - The express slot (fork, Wave 10B; opt-in, `expressTileSlot`, off by
     default): with both batches open and the pacer holding nothing back, a
     capture whose fresh tiles are a few (≤ 8, all under its own dirty rects,
-    nothing in flight on any, ≤ 24 KB coded, the governor's tokens enough)
-    sends them as one express batch, at most one open, its seq newer than
-    every batch's. The capture is still skipped for the regular path and its
+    nothing in flight on any, ≤ 24 KB coded, and as packed within the
+    governor's tokens and 20 ms of the link at its rate) sends them as one
+    express batch, at most one open, its seq newer than every batch's. The capture is still skipped for the regular path and its
     damage still carries forward. Nothing is sent behind a pacer backlog,
     and no third regular batch ever opens.
 - **INV-5 Reliability is for state, not pixels.** Tile records ride datagrams
@@ -537,9 +537,16 @@ A skipped tick still has work to do:
   capture's own dirty-rect tiles outside any region, at most 8 of them (a
   ninth and none go), each changed from its ACKed copy with nothing in
   flight (INV-9), absolute payloads (RAW/LZ4/LZBITMAP/VP8L; no DELTA, no
-  cache) at most 24 KB in all, admitted by the governor's tokens and charged
-  to it, in a slot of their own (`expressSlot`; one express batch open at a
-  time; `openBatchCount` counts it, INV-4's gate doesn't). It stamps no
+  cache) at most 24 KB in all, charged to the governor, in a slot of their
+  own (`expressSlot`; one express batch open at a time; `openBatchCount`
+  counts it, INV-4's gate doesn't). The batch goes only if its datagrams as
+  packed, headers and all, are within the governor's tokens and take at most
+  20 ms on the link at the governor's rate (`expressFits`,
+  `expressMaxQueueUS`): checked before any tile is marked in flight, so a
+  refused one leaves nothing behind (`expressRefusedQueue`). 24 KB is 3 ms
+  on a LAN and 8 ms on 24 Mbit/s Wi-Fi, but 98–655 ms ahead of everything
+  else on a 2–0.3 Mbit/s cellular link, where a keystroke's few hundred
+  bytes still go. It stamps no
   pace, so the pace controller never reads it; its ACKs give the governor
   no path-delay sample (it left behind two batches, its wait unmodelled) and
   its timeout no loss event; a loss times out into the usual cold repaint

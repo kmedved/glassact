@@ -163,6 +163,46 @@ import GlassActTestSupport
         #expect(off.capture.sentDatagrams.count == sent && off.host.stats.expressBatches == 0)
     }
 
+    /// The packed batch, headers and all, against the governor's tokens and the link's time at its
+    /// rate (≤ 20 ms): 24 KB goes on Wi-Fi or a LAN, not on a 2 Mbit/s (or 0.3) cellular link,
+    /// where a keystroke's few hundred bytes still go.
+    @Test func expressFitsTheTokensAndTwentyMillisecondsOfTheLink() {
+        let burst = 24 * 1024 + 200
+        #expect(HostEngine.expressFits(packedBytes: burst, tokens: 1 << 20, rate: 8_400_000), "a LAN: 3 ms")
+        #expect(HostEngine.expressFits(packedBytes: burst, tokens: 1 << 20, rate: 3_000_000), "Wi-Fi at 24 Mbit/s: 8 ms")
+        #expect(!HostEngine.expressFits(packedBytes: burst, tokens: 1 << 20, rate: 250_000), "2 Mbit/s: 100 ms")
+        #expect(!HostEngine.expressFits(packedBytes: burst, tokens: 1 << 20, rate: 37_500), "0.3 Mbit/s: 660 ms")
+        #expect(HostEngine.expressFits(packedBytes: 600, tokens: 1 << 20, rate: 37_500), "a keystroke: 16 ms")
+        #expect(HostEngine.expressFits(packedBytes: 5_000, tokens: 5_000, rate: 8_400_000))
+        #expect(!HostEngine.expressFits(packedBytes: 5_001, tokens: 5_000, rate: 8_400_000), "over the tokens")
+        #expect(!HostEngine.expressFits(packedBytes: 100, tokens: 1 << 20, rate: 0))
+    }
+
+    /// Through the engine: one noisy tile (~16 KB packed) goes express on the fast link, and not
+    /// with the tile path capped at 2 Mbit/s (its tokens plenty): nothing marked in flight, the
+    /// tick waits as before; a flat keystroke there still goes.
+    @Test func aBurstTooLongForTheLinkDoesntGoExpress() {
+        for capped in [false, true] {
+            let rig = Rig(on: true, seed: capped ? 10_508 : 10_507)
+            if capped { rig.host.rateLimit = .capped(bytesPerSecond: 250_000) }
+            rig.openTwoBatches()
+            let sent = rig.capture.sentDatagrams.count
+            let noisy = rig.type(3...3, noisy: true)
+            rig.encode([noisy])
+            let idx = 4 * 8 + 3
+            if capped {
+                #expect(rig.host.stats.expressBatches == 0 && rig.host.stats.expressRefusedQueue == 1,
+                        "100 ms of a 2 Mbit/s link: not express")
+                #expect(rig.host.inflight(forTile: idx).seq == 0, "nothing marked in flight")
+                #expect(rig.capture.sentDatagrams.count == sent)
+                rig.encode([rig.type(5...5)]) // a flat tile: a few hundred bytes
+                #expect(rig.host.stats.expressBatches == 1, "a keystroke still goes")
+            } else {
+                #expect(rig.host.stats.expressBatches == 1 && rig.host.inflight(forTile: idx).seq != 0, "a LAN: express")
+            }
+        }
+    }
+
     /// An express batch lost: it times out, its tiles go cold and the next tick that runs repaints
     /// them (absolute, newer); the pace controller, the governor's loss cuts and its path samples
     /// never see it. ACKed, it commits as any batch.

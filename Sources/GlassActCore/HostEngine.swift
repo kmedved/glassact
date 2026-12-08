@@ -188,6 +188,9 @@ public struct HostStats: Sendable {
     public var expressBatches = 0
     public var expressTiles = 0
     public var expressTimeouts = 0
+    /// Express batches packed but not sent: over the governor's tokens, or too long on the link at
+    /// its rate (`HostEngine.expressFits`).
+    public var expressRefusedQueue = 0
     /// Two ticks of churn (Wave 10B, `twoTickVideoForm`): ticks whose churn would have formed a
     /// region, put off to the next tick (their tiles went as records).
     public var videoFormsDeferred = 0
@@ -1003,7 +1006,8 @@ public final class HostEngine: @unchecked Sendable {
     /// default; read when the engine is made; §1 INV-4's extension, §4.3 step 1): on a tick INV-4
     /// skips because both regular batches are open (the pacer not holding back), a few fresh tiles
     /// — at most `expressMaxTiles`, every one under this capture's own dirty rects, nothing in
-    /// flight on them (INV-9), at most `expressMaxBytes` coded — go at once as one express batch
+    /// flight on them (INV-9), at most `expressMaxBytes` coded, within the governor's tokens and
+    /// `expressMaxQueueUS` of the link as packed — go at once as one express batch
     /// in a slot of their own (`expressSlot`, at most one open), strictly newer than every batch,
     /// charged to the governor. The pace controller never reads it (no pace stamped), nor do the
     /// governor's path-delay samples and loss events; a loss times out into the usual cold
@@ -1013,6 +1017,17 @@ public final class HostEngine: @unchecked Sendable {
     static let expressSlot = 2
     static let expressMaxTiles = 8
     static let expressMaxBytes = 24 * 1024
+    /// The longest an express batch may take on the link at the tile path's rate: 24 KB is 98 ms at
+    /// 2 Mbit/s (655 ms at 0.3), ahead of whatever comes next on a cellular link, and 3 ms on a LAN.
+    static let expressMaxQueueUS: UInt64 = 20_000
+
+    /// Whether an express batch of `packedBytes` (its datagrams, headers and all) may go: the
+    /// governor's `tokens` cover it, and at `rate` (bytes/s, the tile path's: the governor's) it
+    /// takes at most `expressMaxQueueUS` on the link.
+    static func expressFits(packedBytes: Int, tokens: Int, rate: Int) -> Bool {
+        guard packedBytes <= tokens, rate > 0 else { return false }
+        return UInt64(packedBytes) &* 1_000_000 <= UInt64(rate) &* expressMaxQueueUS
+    }
     /// darko-display Wave 10B, two ticks of churn (an A/B: `RuntimeToggle.hostTwoTickVideoForm`, off
     /// by default; read when the engine is made; §4.6 Formation): a region forms only on the
     /// second capture in a row whose fresh candidates churn on ≥ `pinnedFormMinTiles` tiles (a
@@ -3527,9 +3542,11 @@ extension HostEngine {
     /// capture's own dirty rects (no missed damage, no owed tiles) — at most `expressMaxTiles` of
     /// them outside any region, every one changed from its ACKed copy with nothing in flight
     /// (INV-9: one in-flight slot each, so this send is a tile's only one), at most
-    /// `expressMaxBytes` coded, all admitted by the governor's tokens — go as one batch in the
-    /// express slot, its seq strictly newer than every batch's (INV-2), absolute payloads only (no
-    /// DELTA, no cache). Anything short of that and nothing goes: the tick waits as before, its
+    /// `expressMaxBytes` coded, their datagrams (as packed, headers and all) within the governor's
+    /// tokens and at most `expressMaxQueueUS` on the link at its rate (`expressFits`: on a thin
+    /// cellular link a burst would hold up what comes next, on Wi-Fi it goes) — go as one batch in
+    /// the express slot, its seq strictly newer than every batch's (INV-2), absolute payloads only
+    /// (no DELTA, no cache). Anything short of that and nothing goes: the tick waits as before, its
     /// damage carried (`missedDirty`). The capture's damage is carried either way; the tiles sent
     /// are in flight with this content and don't qualify again unless they change. No pace is
     /// stamped (the pace controller never reads it), its ACKs give the governor no path-delay
@@ -3627,11 +3644,23 @@ extension HostEngine {
             }
             batches[slot].tiles.append(BatchTile(tileIdx: UInt16(idx), hash: qualHashes[q],
                                                  firstDgram: firstDgram, lastDgram: lastDgram, remaining: 0))
-            ledger.markInflight(idx, hash: qualHashes[q], seq: frameSeq)
-            traceTile(idx, "host send express seq=\(frameSeq) hash=\(String(qualHashes[q], radix: 16)) op=\(meta.opcode)")
-            stats.tilesSent += 1
         }
         let dgramCnt = packer.finish(frameSeq: frameSeq, captureTimestampUS: captureTimestampUS)
+        // What actually goes, headers and all: within the governor's tokens, and a short wait on
+        // the link at the tile path's rate (`expressFits`), or nothing goes (nothing marked yet).
+        var packedBytes = 0
+        for i in 0..<dgramCnt { packedBytes += packer.datagram(i).count }
+        guard Self.expressFits(packedBytes: packedBytes, tokens: governor.tokens, rate: governor.rate(rateLimit)) else {
+            batches[slot].tiles.removeAll(keepingCapacity: true)
+            stats.expressRefusedQueue += 1
+            return
+        }
+        for q in 0..<count {
+            let idx = Int(qualTiles[q])
+            ledger.markInflight(idx, hash: qualHashes[q], seq: frameSeq)
+            traceTile(idx, "host send express seq=\(frameSeq) hash=\(String(qualHashes[q], radix: 16)) op=\(encodeMeta[q].opcode)")
+            stats.tilesSent += 1
+        }
         for i in 0..<batches[slot].tiles.count {
             batches[slot].tiles[i].remaining = batches[slot].tiles[i].lastDgram - batches[slot].tiles[i].firstDgram + 1
         }
