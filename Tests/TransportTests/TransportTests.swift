@@ -349,15 +349,16 @@ import Testing
     /// pacer burst until it's benched. Wave 11 turns Wave 10C-2's zero-copy GPU composite on where
     /// `viewerNativeYUVDecode` is (Apple-silicon Macs); iOS/iPadOS holds `fastColdConnect`,
     /// `viewerNativeYUVDecode` and the GPU composite opt-in until device-tested, Intel Macs the last
-    /// two. Either way the environment or UserDefaults still turns each one off or on for an A/B.
+    /// two. Wave 11.6 turns the motion scale and thin-link motion relief on everywhere (live Wi-Fi and
+    /// 5G Slice 3). Either way the environment or UserDefaults still turns each one off or on for an A/B.
     @Test func theLiveProvenTogglesAreOnByDefaultAndTheRestOff() {
         #if os(macOS) && arch(arm64)
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
                                    .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec,
-                                   .viewerNativeYUVDecode, .viewerZeroCopyGPUComposite]
+                                   .viewerNativeYUVDecode, .viewerZeroCopyGPUComposite,
+                                   .hostMotionScaleLadder, .hostThinLinkMotionRelief]
         let off: [RuntimeToggle] = [.viewerGatewayKeepAwake, .wifiVideoServiceType, .hostLosslessScrollLease,
                                     .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
-                                    .hostMotionScaleLadder, .hostThinLinkMotionRelief,
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases, .thinLinkPacerBurst,
                                     .hostThinLinkSettleBudget, .hostThinLinkHoldVideo,
                                     .hostVideoBurstBound,
@@ -367,10 +368,10 @@ import Testing
                                     .hostInputInjectionQueue, .hostVideoIdleStamps]
         #elseif os(macOS)
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
-                                   .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec]
+                                   .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec,
+                                   .hostMotionScaleLadder, .hostThinLinkMotionRelief]
         let off: [RuntimeToggle] = [.viewerGatewayKeepAwake, .wifiVideoServiceType, .hostLosslessScrollLease,
                                     .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
-                                    .hostMotionScaleLadder, .hostThinLinkMotionRelief,
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases,
                                     .viewerNativeYUVDecode, .thinLinkPacerBurst, .hostThinLinkSettleBudget, .hostThinLinkHoldVideo,
                                     .viewerZeroCopyGPUComposite,
@@ -381,10 +382,10 @@ import Testing
                                     .hostInputInjectionQueue, .hostVideoIdleStamps]
         #else
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
-                                   .hostLANHeadroomUnlock, .hostHotTileFastCodec]
+                                   .hostLANHeadroomUnlock, .hostHotTileFastCodec,
+                                   .hostMotionScaleLadder, .hostThinLinkMotionRelief]
         let off: [RuntimeToggle] = [.viewerGatewayKeepAwake, .wifiVideoServiceType, .hostLosslessScrollLease,
                                     .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
-                                    .hostMotionScaleLadder, .hostThinLinkMotionRelief,
                                     .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases,
                                     .fastColdConnect, .viewerNativeYUVDecode, .thinLinkPacerBurst, .hostThinLinkSettleBudget, .hostThinLinkHoldVideo,
                                     .viewerZeroCopyGPUComposite,

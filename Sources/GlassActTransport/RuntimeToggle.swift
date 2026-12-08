@@ -133,22 +133,26 @@ public struct RuntimeToggle: Sendable, Equatable {
     public static let hostVideoGenerationSkip = RuntimeToggle(defaultsKey: "glassact.host.videoGenerationSkip",
                                                               environmentVariable: "GLASSACT_HOST_VIDEO_GENERATION_SKIP")
 
-    /// Wave 10A: the motion scale (`HostEngine.motionScaleLadder`, `MotionScaleLadder`). On a link
-    /// with no room whose measured cap a moving region's HEVC overshoots at its size (skipping
-    /// over 30 % of the captures for the network), the region's video is coded at 67 %, then 50 %
-    /// (33 % at ≤ 1.5 Mbit/s) of its size each way, the Viewer scaling it back up
-    /// (`WireCaps.videoReducedHEVC`); back up as the link allows. Lossless tiles stay at full size.
-    /// Off by default.
+    /// Wave 10A: the motion scale (`HostEngine.motionScaleLadder`, `MotionScaleLadder`). When a
+    /// moving region's HEVC at its size doesn't fit the link it measured (Wave 11: over 1.3 × the
+    /// capacity, skipping over 30 % of the captures for the network; never on a fast link), the
+    /// region's video is coded at the largest of 75 / 67 / 50 / 33 % of its size each way that fits
+    /// (50 % ≤ 5, 33 % ≤ 1.5 Mbit/s), the Viewer scaling it back up (`WireCaps.videoReducedHEVC`);
+    /// back up as the link allows. Lossless tiles stay at full size. On by default since Wave 11.6
+    /// (live Wi-Fi and 5G Slice 3, approved by the four reviewers).
     public static let hostMotionScaleLadder = RuntimeToggle(defaultsKey: "glassact.host.motionScaleLadder",
-                                                            environmentVariable: "GLASSACT_HOST_MOTION_SCALE_LADDER")
+                                                            environmentVariable: "GLASSACT_HOST_MOTION_SCALE_LADDER",
+                                                            defaultOn: true)
 
     /// Wave 10A: thin-link motion relief (`HostEngine.thinLinkMotionRelief`). While a moving region
-    /// is over the link's budget (as `MotionScaleLadder` judges it) on a link with no room, its
-    /// encoder gets a 50 ms stamp-gap cap (frames after skips no longer get the skipped time's
-    /// bits) and a looser frame-QP ceiling (38, 40 under prefer smooth motion) until the motion
-    /// stops or the link has room. Off by default.
+    /// is over the link's budget (as `MotionScaleLadder` judges it, Wave 11: whatever the room
+    /// bit), its encoder gets a 50 ms stamp-gap cap (frames after skips no longer get the skipped
+    /// time's bits) and a looser frame-QP ceiling (38, 40 under prefer smooth motion; not on a
+    /// region the motion scale has stepped down) until the motion stops or the link reads fast. On
+    /// by default since Wave 11.6, with the motion scale.
     public static let hostThinLinkMotionRelief = RuntimeToggle(defaultsKey: "glassact.host.thinLinkMotionRelief",
-                                                               environmentVariable: "GLASSACT_HOST_THIN_LINK_MOTION_RELIEF")
+                                                               environmentVariable: "GLASSACT_HOST_THIN_LINK_MOTION_RELIEF",
+                                                               defaultOn: true)
 
     /// Wave 7.3: on a path with proven clean headroom, a still region's lossless handoff starts
     /// ~250 ms after its motion stops, nearest the viewer's pointer first (`HostEngine.fastFocusSettle`).

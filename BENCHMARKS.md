@@ -359,6 +359,8 @@ the numbers and the reasoning.
 | A still region held 30 s with one re-sharpen (`settleHold`) | built, off | hotspot InProc panel vt exact 3.05 → 5.55 s, desk vt rung 2/3, panel mock rung 1/3 (off: 2.90 s, 0/3, 0/3); without the re-sharpen panel mock still fired 1/3 | [entry](#still-region-settle-a-record-gate-that-reads-the-path-now-the-hold-off-darko-display-fork-wave-2b-2026-12-05) |
 | The motion scale: on a link with no room whose measured cap a moving region's HEVC overshoots (frames at 24 fps > 1.3 × cap, > 30 % network skips, a fresh link observation), code it at 67 → 50 % (33 % at ≤ 1.5 Mbit/s) of its size each way, the Viewer scaling it up (caps bit 30 `videoReducedHEVC`; `hostMotionScaleLadder`) | built, off (Wave 10A) | rig, cellular VT rows, ladder alone: frames 3.5–16.5 → 11–149, g2g p50 464–4900 → 171–583 ms, PSNR of shown frames 33–41 → 17–28 dB; typing-4k (3–5 frames a run) mostly unchanged; toggle off byte-identical | [entry](#wave-10a-cellular-motion-scale-thin-link-relief-settle-budget-pacer-burst-the-rigs-cellular-rows-darko-display-fork-2026-12-07) |
 | The motion scale judged on the link's fit, not the room bit (Wave 11): over budget when frames at the captures' rate (24–60 fps) want > 1.3 × the measured capacity (the Viewer's queued-span reading, else the cap) with > 30 % network skips; jump to the largest of 75/67/50/33 % fitting 0.8 × (50 % ≤ 5, 33 % ≤ 1.5 Mbit/s); never on a fast link (no cap, headroom, the ceiling, > 28 Mbit/s); relief on the same gate (`hostMotionScaleLadder`, `hostThinLinkMotionRelief`) | built, off (Wave 11) | rig 5G rows (8/12 Mbit/s, 70–110 ms RTT), VT, ladder + relief on, Wave 10 → 11: the old ladder held 100 % on five of the six 5G rows that changed (the 12 Mbit/s video row stepped before too); now 67 % (50 % on 8 Mbit/s desk); panel frames 25 → 84 / 42 → 138, g2g p50 416 → 190 / 273 → 135 ms, p95 2287 → 300 / 1397 → 223 ms; 15 Mbit/s hotspot/ethernet panel 68–70 → 228–237 frames; LAN rows stay 100 %; spinner-4k (one 1.5 s scroll) g2g p50 worse (the rescale's sync frame); toggles off byte-identical (120/120) | [entry](#wave-11-the-motion-scale-judged-on-the-links-fit-the-thin-link-held-settle-the-rigs-5g-rows-darko-display-fork-2026-12-07) |
+| The motion scale and thin-link motion relief on by default (`hostMotionScaleLadder`, `hostThinLinkMotionRelief`; Wave 11.6) | on by default (Wave 11.6) | live 5G Slice 3, stock → ladder + relief on a like link: presents 3743 → 4029, active g2g p50 112 → 85 ms, p95 358 → 300 ms, present gap p95 70 → 37 ms; no stalls, decode failures or GPU fallbacks in any arm; the four reviewers on live Wi-Fi and 5G | [entry](#wave-116-the-motion-scale-and-thin-link-motion-relief-on-by-default--live-5g-slice-3-darko-display-fork-2026-12-08) |
+| The thin-link held settle (`hostThinLinkHoldVideo`) | built, off (opt-in; Wave 11.6 kept it so) | rig typing exact settle 0.20 → 8.13 s (5G 8 Mbit/s); live 5G C arm 3059–4256 presents, g2g p50 62–122 ms; awaits a matched B/C time to sharp text under 20 Mbit/s | [entry](#wave-116-the-motion-scale-and-thin-link-motion-relief-on-by-default--live-5g-slice-3-darko-display-fork-2026-12-08) |
 | The motion scale's one-window step over 8 Mbit/s only while the region moves (Wave 11.5, `severeMaxCapBps`, `regionMoving`; part of `hostMotionScaleLadder`) | built, off (Wave 11.5) | rig spinner-4k (one 1.5 s scroll) at 15 Mbit/s, ladder + relief, Wave 11 → 11.5: no step (was 67 %), g2g p50 1000–1069 → 139–181 ms under load, 26–27 ms (= toggles off, = Wave 10) on a quiet machine; 5G 8/12 Mbit/s rows unchanged or better (8 Mbit/s video 25 → 59 frames) | [entry](#wave-115-the-motion-scales-one-window-step-while-the-motion-lasts-a-constrained-links-idle-region-floor-the-rigs-torture-rows-darko-display-fork-2026-12-08) |
 | Two over-budget windows over 8 Mbit/s whatever the motion (Wave 11.5's first try) | measured, not adopted | fixed the spinner, but the 5G 8 Mbit/s panel (capacity read 8.004 Mbit/s) 108 → 70 frames, g2g p95 246 → 659 ms | [entry](#wave-115-the-motion-scales-one-window-step-while-the-motion-lasts-a-constrained-links-idle-region-floor-the-rigs-torture-rows-darko-display-fork-2026-12-08) |
 | The idle-region byte bound charges ≥ 2,048 B a tile on a link under 20 Mbit/s (Wave 11.5; part of `hostIdleRegionLossless`), and `idle_ll_bytes` | built, off (Wave 11.5) | engine rig, 16 Mbit/s after typing (273 B/tile learned): a noisy 150-tile popup ~2.4 MB of RAW records → a frame; a keystroke, a 4-tile click and a 48-tile box still records; unit-tested, not benched | [entry](#wave-115-the-motion-scales-one-window-step-while-the-motion-lasts-a-constrained-links-idle-region-floor-the-rigs-torture-rows-darko-display-fork-2026-12-08) |
@@ -433,6 +435,38 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Wave 11.6: the motion scale and thin-link motion relief on by default — live 5G Slice 3 (darko-display fork) (2026-12-08)
+
+`hostMotionScaleLadder` and `hostThinLinkMotionRelief` are on by default (`defaultOn: true`, every
+platform; `GLASSACT_HOST_MOTION_SCALE_LADDER=0` / `GLASSACT_HOST_THIN_LINK_MOTION_RELIEF=0` or
+UserDefaults turn them off for an A/B), approved by the four reviewers on live Wi-Fi and the 5G Slice 3
+below. Still opt-in: `hostThinLinkHoldVideo` (pending a matched B/C measurement of time to sharp text
+under 20 Mbit/s: in the rig it took the typing settle from 0.20 to 8.13 s), `hostTwoTickVideoForm`,
+`hostIdleRegionLossless` and `hostVideoIdleStamps`. Rig rows that compare against the old defaults
+now need both set to 0 for their off arm.
+
+Live 5G Slice 3 (Studio Host ↔ Air Viewer over direct 5G, 4K, Wave 11.5's tree, 2026-12-08): R7 in
+8 runs, counterbalanced A B C D D C B A. A: stock (the toggles off); B: ladder + relief; C: B + the
+held settle; D: Compressed + ladder + relief. Each cell is run 1 · run 2. The link moved between runs
+(the Host's video link estimate 1.5–6.3 Mbit/s, SRTT 75–116 ms), so read the arms against their own
+link:
+
+| arm | presents | active g2g p50 / p95 (ms) | present gap p95 (ms) | frozen ≥ 500 ms | scales seen | link (Mbit/s) |
+|---|---|---|---|---|---|---|
+| A stock | 3743 · 3157 | 112 / 358 · 83 / 150 | 70 · 28 | 8 · 8 | — | 6.2 · 4.6 |
+| B ladder + relief | 4029 · 3755 | 85 / 300 · 104 / 359 | 37 · 50 | 5 · 9 | 67, 50 · 50, 33 | 5.9 · 1.7 |
+| C B + held settle | 4256 · 3059 | 122 / 289 · 62 / 162 | 50 · 49 | 5 · 2 | 67 · 50 | 6.3 · 5.1 |
+| D Compressed + B | 3820 · 3124 | 56 / 106 · 37 / 87 | 50 · 67 | 5 · 4 | 75, 67, 50 · 75, 50 | 5.3 · 1.5 |
+
+No arm had a Host stall, a decode failure or a GPU-composite fallback. Stock never stepped (its
+ladder judged 5–22 windows a run over budget, `vscale_fit`, acting on none); B stepped in both runs, its first run
+on a link like stock's first: presents 3743 → 4029, g2g p50 112 → 85 ms, p95 358 → 300 ms, present
+gap p95 70 → 37 ms. Click probe (about 38 clicks a run at 250 ms–10 s apart; click → shown, p50 / p95 /
+max, ms): A 183 / 415 / 481 · 181 / 250 / 375; B with `hostTwoTickVideoForm` and
+`hostIdleRegionLossless` also on 132 / 366 / 982 · 115 / 364 / 793; D 166 / 355 / 360. In the first B
+click run the input lease dropped a click that came during a 1.4 s 5G blackout (`in_drop_expired` 1):
+the lease's blind-click safety, as designed (the reviewers; no change).
 
 ### Wave 11.5: the motion scale's one-window step while the motion lasts, a constrained link's idle-region floor, the rig's torture rows (darko-display fork) (2026-12-08)
 
