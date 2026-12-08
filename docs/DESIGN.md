@@ -1180,8 +1180,11 @@ carries them to the encoder with its next frame, which doesn't claim them.
   and a dissolve keeps it in flight (`keepBits`). Lost, it times out cold as
   any record, and since no frame carried the change and no handoff pass
   would send it before the dissolve, the tile is owed a handoff record at
-  once (`routedRecordSeq`): its absolute repaint goes by the tile path while
-  the region lives. A tile the next frames change again is video's again.
+  once (`routedRecordSeq`, `repairLostRoutedRecord`): its absolute repaint
+  goes by the tile path while the region lives. The same goes for one the
+  Viewer received but didn't apply (DELTA_NACK, §4.4), before or after its
+  batch's ACK, unless a newer send owns the tile. A tile the next frames
+  change again is video's again.
 - Counted as quiet like any small frame, so typing still dissolves the
   region (`regionQuietLimit`, or at once once exact).
 

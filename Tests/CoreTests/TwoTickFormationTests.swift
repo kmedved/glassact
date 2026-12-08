@@ -289,6 +289,42 @@ import GlassActCodec
         #expect(rig.host.ackedHash(forTile: 0) == again.hash)
     }
 
+    /// The record arrived but wasn't applied (DELTA_NACK: its base didn't match the canvas), before
+    /// or after its batch's ACK: its tile's repaint goes by the tile path at once, absolute and
+    /// newer, while the region lives, as a lost one's does.
+    @Test(arguments: [false, true])
+    func aNackedRecordIsRepaintedWhileTheRegionLives(_ ackFirst: Bool) {
+        let rig = SaturatedFormationTests.Rig(seed: 10_215)
+        rig.host.idleRegionLossless = true
+        rig.host.fastFocusSettle = false
+        rig.host.assumeFastLinkForTests()
+        let all = DirtyRect(x: 0, y: 0, width: 512, height: 512)
+        for _ in 0..<3 {
+            rig.frame.fillRandom(&rig.rng)
+            rig.encode([all])
+            rig.ackAll()
+        }
+        #expect(rig.host.activeVideoRegionCount == 1, "setup: a live region")
+        rig.now += 300_000
+        rig.frame.fillRect(x: 0, y: 0, w: 64, h: 64, &rig.rng)
+        rig.encode([SaturatedFormationTests.tile0])
+        #expect(rig.host.stats.idleRegionLosslessTiles == 1)
+        let record = rig.host.inflight(forTile: 0)
+        #expect(record.seq != 0)
+        let nack = Data(ControlMessage.deltaNack(frameSeq: record.seq, tiles: [0]).encoded())
+        if ackFirst { rig.ackAll() }
+        rig.host.handleControl(nack, nowUS: rig.now)
+        if !ackFirst { rig.ackAll() } // (received, not applied: stale under the NACK)
+        #expect(rig.host.ackedHash(forTile: 0) == 0, "the Viewer's copy unknown")
+        rig.encode([])
+        let again = rig.host.inflight(forTile: 0)
+        #expect(again.seq != 0 && Serial.newer(again.seq, than: record.seq), "repainted now, newer")
+        #expect(again.hash == record.hash, "the same content")
+        #expect(rig.host.activeVideoRegionCount == 1, "while the region lives")
+        rig.ackAll()
+        #expect(rig.host.ackedHash(forTile: 0) == again.hash)
+    }
+
     @Test func offAKeystrokeIsAFrame() {
         let rig = Rig(on: false, seed: 10_212)
         let frames = rig.h.host.stats.videoFramesSent

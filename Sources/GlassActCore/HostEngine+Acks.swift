@@ -304,16 +304,20 @@ extension HostEngine {
         // (§4.4 cold-on-timeout; see resolveTimeouts).
         if ledger.invalidate(tile, seq: seq) {
             traceTile(tile, "host timeout-invalidate seq=\(seq)")
-            // A small change to an idle region went by this record, now lost (Wave 10B,
-            // `idleRegionLossless`): no frame carried the change, so the Viewer shows the tile older
-            // than the screen (its canvas, or an old frame's video), and nothing else would send it
-            // before the dissolve: its cold repaint goes by the tile path now, owed as a handoff
-            // record (newer than any claim).
-            if idleRegionLossless, routedRecordSeq[tile] == seq {
-                routedRecordSeq[tile] = 0
-                if regionActive, inRegion[tile], !claimPending[tile] { handoffDue[tile] = true }
-            }
+            repairLostRoutedRecord(tile, seq: seq)
         }
+    }
+
+    /// A small change to an idle region went by the record batch `seq` sent for `tile`, and it is
+    /// lost (Wave 10B, `idleRegionLossless`: timed out, or received but not applied, DELTA_NACK): no
+    /// frame carried the change, so the Viewer shows the tile older than the screen (its canvas,
+    /// or an old frame's video), and nothing else would send it before the dissolve. Its cold
+    /// repaint goes by the tile path now, owed as a handoff record (absolute, newer than any
+    /// claim), while the region lives. Only for that batch's record (`routedRecordSeq`).
+    func repairLostRoutedRecord(_ tile: Int, seq: UInt32) {
+        guard idleRegionLossless, routedRecordSeq[tile] == seq else { return }
+        routedRecordSeq[tile] = 0
+        if regionActive, inRegion[tile], !claimPending[tile] { handoffDue[tile] = true }
     }
 
     func updateSRTT(sample: UInt64) {
@@ -327,14 +331,20 @@ extension HostEngine {
     /// the bitmap ACK, which promotes on receipt): zero the acked hash so the
     /// tile re-qualifies as an absolute record, and clear the in-flight slot
     /// under the INV-9 seq guard so the bitmap ACK for the same send is
-    /// treated as stale instead of promoting the never-applied hash.
+    /// treated as stale instead of promoting the never-applied hash. A
+    /// small change to an idle region that record carried (Wave 10B) is
+    /// repainted at once, as a lost one is (`repairLostRoutedRecord`), unless
+    /// a newer send owns the tile.
     func repairAfterDeltaNack(frameSeq: UInt32, tiles: [UInt16]) {
         for t in tiles {
             let idx = Int(t)
             guard idx < grid.count else { continue } // INV-6: hostile index
+            // (no newer send on the tile: this one's in flight still, or its ACK came first)
+            let current = ledger[idx].inflightSeq == frameSeq || ledger[idx].inflightSeq == 0
             ledger.markCold(idx)
             unindexCacheRef(frameSeq: frameSeq, tile: idx)
             ledger.clearInflight(idx, onlyIfSeq: frameSeq)
+            if current { repairLostRoutedRecord(idx, seq: frameSeq) }
             stats.deltaNacksRepaired += 1
             traceTile(idx, "host deltaNack-repair seq=\(frameSeq)")
         }
