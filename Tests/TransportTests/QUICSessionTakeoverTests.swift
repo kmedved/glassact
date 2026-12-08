@@ -76,7 +76,7 @@ import Testing
         let after = Atomic<Int>(0)
         let probed = Atomic<Bool>(false)
         h.onHanded.withLock {
-            $0 = { [weak h] index, transport in
+            $0.call = { [weak h] index, transport in
                 guard let h else { return }
                 if index == 0 {
                     let count: @Sendable () -> Void = {
@@ -418,7 +418,10 @@ final class TakeoverHarness: @unchecked Sendable {
     var handed: [Peer] { hosts.withLock { $0 } }
     /// Runs on the server's queue for each host transport handed over (with
     /// its index in `handed`), before the harness's `onState` and `start()`.
-    let onHanded = Mutex<(@Sendable (Int, QUICTransport) -> Void)?>(nil)
+    /// The hand-off hook, boxed: a closure as a lock's state is re-abstracted on every access
+    /// (ClosureInLockLintTests).
+    struct HandedHook { var call: (@Sendable (Int, QUICTransport) -> Void)? }
+    let onHanded = Mutex(HandedHook())
 
     /// `local`: the local policy by key (nil: none, so no client auth and no
     /// viewer key); `remote`: the keys the remote policy approves (nil refuses all).
@@ -452,7 +455,7 @@ final class TakeoverHarness: @unchecked Sendable {
         server.onTransport = { transport in
             let peer = Peer(transport)
             let index = hosts.withLock { $0.append(peer); return $0.count - 1 }
-            onHanded.withLock { $0 }?(index, transport)
+            onHanded.withLock { $0.call }?(index, transport)
             transport.onState = { peer.append($0) }
             transport.start()
         }

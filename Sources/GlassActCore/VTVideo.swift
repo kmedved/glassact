@@ -215,11 +215,14 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                            completion: @escaping (Bool) -> Void) {
         nonisolated(unsafe) let onFrame = onFrame
         nonisolated(unsafe) let completion = completion
-        let pending = Mutex<((Bool) -> Void)?>(nil)
-        pending.withLock { $0 = completion }
+        // The completion boxed in a struct: a closure as a lock's state is re-abstracted on every
+        // `withLock` (darko-display edb0254, ClosureInLockLintTests).
+        struct Pending { var completion: ((Bool) -> Void)? }
+        let pending = Mutex(Pending())
+        pending.withLock { $0.completion = completion }
         let callbackQueue = self.callbackQueue
         @Sendable func answer(_ ok: Bool) {
-            nonisolated(unsafe) let taken = pending.withLock { c in defer { c = nil }; return c }
+            nonisolated(unsafe) let taken = pending.withLock { p in defer { p.completion = nil }; return p.completion }
             taken?(ok)
         }
         vtQueue.async { [self] in
