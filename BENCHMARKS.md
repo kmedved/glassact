@@ -331,6 +331,8 @@ the numbers and the reasoning.
 | `k_me`'s SADs in floats: the window search's samples as 2^23 + v from their bits, the sub-sample steps' bilinear sums floored in floats (the same whole numbers) (`metal-av1`) | kept; a separate sub-sample kernel, lanes stepping a row at a time, stepped vectors and ten sub-sample variants not (no gain or slower) | the same streams; 5K q36 `k_me` video 4.52 → 3.38 ms a frame (medians), movie 3.05 → 2.66; now bound by instruction throughput, not the integer unit | [entry](#metal-av1-k_mes-sads-in-floats-the-same-streams-in-three-quarters-of-the-time-2026-11-20) |
 | The motion search seeded with the picture before's: in a mostly-new picture after a mostly-new picture, where the picture before searched a 16×16, a ±4 window around its whole-sample best and no motion's ±2 instead of ±8 (`AV1HybridEncoder.motionSeed`, `k_me_seed`) | kept, on; seed ±2 with no motion ±4 (half the bytes gain), seed ±4 with no motion ±4 (0.38 ms), every inter frame seeded (screens unchanged anyway), a zero best seeding and the seed in the inter gate not | 5K q36 motion search: video 5.39 → 4.81 ms, maps 5.60 → 5.30, movie 4.33 → 4.48; BD-rate (q20–44): video −5.4 %, movie −0.5 %, maps −13.0 %, app-switch, tabs, windows, ide, images-scroll and typing the same streams, the four-trace rotation −41 B (the same PSNR); at a fixed q video −0.17 to −0.20 dB; video 57.0 → 58.4–58.9 inter frames a second | [entry](#metal-av1-the-motion-search-seeded-with-the-picture-befores-2026-11-20) |
 | Glass Act's decoder scales reduced frames up itself (`rust/av1` `upscale`, `av1g_upscaler`: Lanczos-5 on the planes, then the full-size conversion), and offers `videoReducedFrames` | kept | a 5K inter frame, M4 Pro: reduced 8.7 ms against 14 at full size (was 26 with vImage's HQ on the BGRA), 15.5 against 28 on 4 threads; x86_64 under Rosetta ~39 against ~80; PSNR at or above vImage's HQ on video and text (+0.006 to +0.018 dB; Lanczos-3 −0.17 on text, rejected) | [entry](#glass-acts-decoder-scales-reduced-frames-up-itself-2026-11-20) |
+| Stamps after an idle spell: an HEVC region's frame, not forced, 200 ms or more after the last with none refused, stamped a 60 Hz frame on (`videoIdleStamps`, `VideoIdleStamps`; darko-display Wave 11.5) | built, A/B off | M5 Max, clicks 250 ms–2 s apart under an idle region (the live click probe's cadence): submitted → delivered p50 4K 49–52 → 17–18 ms (p95 60–67 → 20–21), 1080p 15–18 → 8.5–9 ms; the click's frame 114–355 → 15–16 KB, its changed area 1–3 dB PSNR lower until the handoff; after motion at 4K 40–54 → 18–29 ms. The Studio's live `venc` on such clicks: 36–43 ms (13–18 while frames flow). Not the media engine waking: VideoToolbox paces and budgets a frame by its stamps | [entry](#the-hevc-encoders-first-frame-after-idle-videotoolbox-reads-its-budget-and-its-pace-from-the-stamps-stamps-after-an-idle-spell-darko-display-fork-wave-115-ab-off-2026-12-08) |
+| For the idle click: CoreVideo's pool buffer age (`--pool-age`), `kVTCompressionPropertyKey_ExpectedFrameRate` 60, low-latency rate control | measured, not adopted | the pool never re-allocated a buffer (0 in every trial up to 10 s idle); `ExpectedFrameRate` 60: 4K p50 26 ms but 385 KB frames and round p50s 15–36 ms; low-latency RC 17–19 ms at 4K, rejected for its overshoot (2026-09-29) | [entry](#the-hevc-encoders-first-frame-after-idle-videotoolbox-reads-its-budget-and-its-pace-from-the-stamps-stamps-after-an-idle-spell-darko-display-fork-wave-115-ab-off-2026-12-08) |
 
 **Rate control and transport**
 
@@ -428,6 +430,150 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### The HEVC encoder's first frame after idle: VideoToolbox reads its budget and its pace from the stamps; stamps after an idle spell (darko-display fork, Wave 11.5, A/B off) (2026-12-08)
+
+**The question.** Live Studio ↔ Air click runs (Wave 11, `W11_WIFI_click_P{1,2,3}_off`: `videoSessionReuse`
+and `idleRegionLossless` off; the probe clicks a 512×384 box under a live but idle 4K region every
+250 ms, 500 ms, 2 s and 10 s): the Host's `input→update` for a click that went as a live region's frame
+was 76–90 ms per 5 s window, and its `venc` (submit → delivery on the engine's queue) 36–43 ms, against
+13–18 ms in the windows where frames flowed; `vage` (capture → handed to the transport) ran within a
+few ms of `venc`, so capture → submit and delivery → hand-off are small. About half the Host's share
+of a click was the encoder. Is it session creation, the first pool buffer, the media engine waking,
+a rate-control reset, or the engine?
+
+**Bench.** `glassact-bench encodercold` (new): a `VTHEVCRegionEncoder` per case, driven as the engine
+drives one (its queue, capture-time stamps, up to `maxPendingFrames` waiting), its stages stamped by a
+bench-only probe in `encode` (`VTEncodeStageProbe`: pool buffer, copy, the wait on VideoToolbox's
+queue, `VTCompressionSessionEncodeFrame`, the output handler, the hop back). Cases: `live` (the
+click is the session's next frame, not forced), `liveidr` (forced), `liverate` (a bitrate change just
+before it), `restart` (parked as the motion ended, `restartStream` after the gap, forced IDR),
+`fresh` (stopped as the motion ended, a new encoder after the gap, forced IDR). `--warm 0` gives the
+click probe's cadence (clicks a gap apart, nothing between). M5 Max, macOS 27.3, AC power; other
+worktrees' agents shared the machine (load per run below). "VT" is the call's start to the output
+handler: VideoToolbox and the media engine coding the frame.
+
+**1. Clicks a gap apart (the live probe's cadence), quiet machine (load 1.5–10).** 4K and 1080p, the
+click a 240×48 button on a static synthetic screen, 3 interleaved rounds of 15 clicks an arm; VT ms
+p50 / p95 (the click's bytes p50):
+
+| region | clicks | capture-time stamps (the product) | stamp gap capped 70 ms (the product on a roomy link) | `ExpectedFrameRate` 60 | low-latency RC | stamps 16.7 ms apart |
+|---|---|---|---|---|---|---|
+| 3840×2160 | 250 ms | 44.6 / 62.1 (193 KB) | 22.3 / 25.4 (70 KB) | 25.6 / 38.1 (385 KB) | 17.4 / 18.5 (32 KB) | 15.1 / 18.4 (20 KB) |
+| 3840×2160 | 2000 ms | 26.1 / 58.6 (355 KB) | 23.3 / 26.3 (70 KB) | 25.7 / 39.2 (384 KB) | 18.6 / 19.4 (31 KB) | 16.3 / 18.8 (20 KB) |
+| 1920×1080 | 250 ms | 15.8 / 20.2 (114 KB) | 9.0 / 16.5 (33 KB) | 11.2 / 18.7 (112 KB) | 6.2 / 6.6 (2 KB) | 7.8 / 9.5 (16 KB) |
+| 1920×1080 | 2000 ms | 9.1 / 20.3 (114 KB) | 9.7 / 22.4 (33 KB) | 16.2 / 20.3 (112 KB) | 6.6 / 7.0 (2 KB) | 7.8 / 10.3 (16 KB) |
+
+The product's arm is bimodal (round p50s at 4K, 2 s: 44.9, 53.1, 24.8 ms) and reproduces the Studio's
+36–43 ms `venc`. Everything before VideoToolbox is flat in every arm and run: the pool buffer 0.02–0.05
+ms and never a new one (0 allocations in every trial up to 10 s idle: CoreVideo's 1 s buffer age
+doesn't bite), the copy 0.3–1.6 ms at 4K, the wait on VideoToolbox's queue ≤ 0.1 ms (a bitrate change
+queued ahead of it, `liverate`, ≤ 0.3 ms), the call itself ≤ 0.1 ms, the hop back ≤ 0.1 ms. The
+time is VideoToolbox coding the frame, and it follows the stamps: given the gap's seconds of average
+bitrate the click comes back 10–18× larger and takes 2–3× as long; stamped a 60 Hz frame on, it takes
+15–16 ms at 4K and 8 ms at 1080p, every round. It isn't the bytes alone (with the `ExpectedFrameRate`
+hint the frames grow to 385 KB yet code faster, 26 ms, and erratically: round p50s 15–36 ms), and it
+isn't the hardware waking (nothing else differs between the arms; the 70 ms cap sits between).
+VideoToolbox paces a frame by the rate its stamps imply: a frame that looks like 4 fps gets 250 ms to
+finish, and takes a good part of it.
+
+**2. The fix, its own code (`--idle-stamps`: `VideoIdleStamps`, what `videoIdleStamps` hands the
+encoder), 3 interleaved rounds of 15 clicks, load 1.8–6:** click submitted → delivered, ms p50 / p95 /
+max (VT's part p50), the click's bytes p50:
+
+| region | clicks | capture-time stamps | stamps after an idle spell |
+|---|---|---|---|
+| 3840×2160 | 250 ms | 51.5 / 66.7 / 68.7 (49.9), 193 KB | **17.0 / 19.9 / 20.8** (15.3), 15 KB |
+| 3840×2160 | 2000 ms | 49.3 / 60.5 / 64.1 (48.6), 355 KB | **18.2 / 21.2 / 21.8** (16.5), 15 KB |
+| 1920×1080 | 250 ms | 15.4 / 20.0 / 21.5 (14.0), 114 KB | **8.5 / 10.7 / 10.8** (7.9), 16 KB |
+| 1920×1080 | 2000 ms | 18.1 / 20.8 / 21.7 (17.4), 114 KB | **8.9 / 11.5 / 12.9** (8.3), 16 KB |
+
+Round p50s with the fix: 15.3 / 15.2 / 15.4 and 16.4 / 16.5 / 16.5 ms at 4K; 7.5–8.3 at 1080p.
+
+**Quality** (`--psnr`: every frame decoded by VideoToolbox, the click's frame scored against its
+source; 7 clicks an arm): the button's PSNR p50 (min) at 4K 37.4–39.1 dB (32.0–32.2) with
+capture-time stamps against 35.7 (31.1) with the fix; at 1080p 39.6 (32.4) against 38.6 (32.3).
+Whole-frame PSNR 20.4 dB in every arm (the synthetic screen's noise box and one-pixel strokes
+dominate it). The click's own frame is 1–3 dB softer where it changed: the spell's bits that the
+capture-time stamp gave it went to refining what didn't change, at 10–60× the bytes (5 KB against
+141–311 KB at 4K), and the still-tile handoff makes the changed tiles exact anyway. On a thin link
+those bytes are the larger cost: 355 KB is 2.8 s of a 1 Mbit/s link.
+
+**3. After motion, then an idle gap** (`--warm 6`: six frames of a 640×480 noise box moving at 60 Hz,
+handed over as the engine hands them — capture-time stamps, up to three waiting — and all delivered
+before the gap; 8 repetitions; load 1.6–3). Click submitted → delivered, ms p50 / p95 (VT's p50), and
+the click's bytes p50:
+
+| region | gap | live | live, idle stamps | liveidr | restart | fresh (start · copy · call) |
+|---|---|---|---|---|---|---|
+| 3840×2160 | 0 ms | 39.8 / 52.7 (38.4), 30 KB | 18.2 / 36.4 (16.4), 25 KB | 36.8 / 41.5 (35.4), 7.8 MB | 76.6 / 88.9 (74.7), 7.6 MB | 55.6 / 62.4 (45.6), 3.6 MB (5.7 · 3.6 · 7.4) |
+| 3840×2160 | 500 ms | 53.6 / 55.3 (51.7), 43 KB | 28.7 / 32.9 (26.9), 25 KB | 41.5 / 42.5 (37.2), 7.8 MB | 70.1 / 85.4 (69.1), 7.6 MB | 57.6 / 62.5 (48.1), 3.6 MB (6.4 · 4.5 · 8.0) |
+| 3840×2160 | 2000 ms | 50.0 / 55.0 (48.1), 88 KB | 18.5 / 39.3 (16.9), 42 KB | 42.7 / 43.3 (38.5), 7.9 MB | 79.1 / 89.6 (77.0), 7.6 MB | 56.9 / 62.5 (45.9), 3.6 MB (6.3 · 3.9 · 7.2) |
+| 3840×2160 | 10000 ms | 46.3 / 55.1 (39.7), 95 KB | 19.2 / 40.5 (17.5), 44 KB | 42.9 / 44.7 (39.3), 7.9 MB | 86.1 / 95.1 (82.1), 7.6 MB | 57.9 / 63.3 (46.2), 3.6 MB (6.7 · 3.7 · 7.2) |
+| 1920×1080 | 0 ms | 11.6 / 16.1 (11.0), 17 KB | 15.5 / 17.5 (15.0), 2 KB | 25.0 / 27.0 (24.3), 2.2 MB | 22.0 / 25.8 (20.7), 2.2 MB | 41.5 / 51.6 (34.1), 1.2 MB (6.0 · 1.1 · 6.7) |
+| 1920×1080 | 500 ms | 16.2 / 18.2 (15.6), 22 KB | 14.9 / 19.8 (14.2), 3 KB | 26.8 / 29.3 (25.7), 2.2 MB | 26.3 / 29.4 (24.8), 2.2 MB | 33.7 / 45.5 (26.0), 1.2 MB (6.1 · 1.3 · 5.6) |
+| 1920×1080 | 2000 ms | 18.1 / 20.2 (17.6), 27 KB | 9.8 / 17.3 (8.2), 18 KB | 24.6 / 30.2 (23.7), 2.2 MB | 27.9 / 31.4 (26.4), 2.2 MB | 44.8 / 48.9 (36.4), 1.2 MB (6.4 · 1.3 · 6.9) |
+| 1920×1080 | 10000 ms | 18.3 / 23.0 (17.7), 27 KB | 15.0 / 18.7 (14.3), 18 KB | 29.3 / 30.8 (28.0), 2.2 MB | 25.2 / 28.6 (23.3), 2.2 MB | 40.6 / 51.4 (33.1), 1.2 MB (6.1 · 1.1 · 5.9) |
+
+- Before VideoToolbox it is as flat as in (1): no pool buffer allocated in any live or restart trial
+  (every `fresh` one: a new pool), the copy 0.4 ms (1080p) or 1.3–1.6 ms (4K), the wait on
+  VideoToolbox's queue ≤ 0.1 ms (≤ 0.8 ms for `restart`, its rate-control reset queued ahead of the
+  IDR), the call ≤ 0.1 ms, the hop ≤ 2.3 ms (an 8 MB frame's copy out).
+- Session creation is `fresh`'s alone: `start` 5.7–6.7 ms, the new pool's first buffer faulting in
+  (copy 3.6–4.5 ms at 4K against 1.4), a session's first `VTCompressionSessionEncodeFrame` 5.6–8 ms,
+  then its first IDR. A restarted session (`videoSessionReuse`) pays none of it; at 1080p it is the
+  cheaper (22–28 ms against 34–45), but at 4K its first IDR came back as large as a live session's
+  forced one (7.6 MB: the noise box at the QP-34 floor, the rate control just reset) and took 70–86
+  ms, against a fresh session's 3.6 MB in 46–48 ms.
+- A live session's click after motion at 4K took 40–54 ms with capture-time stamps, the motion's own
+  frames 46 ms p50 (a noise box is a costly frame, three of them waiting): VideoToolbox banks an idle
+  spell's bits and spends them on what follows. With idle stamps the click took 18–29 ms, and the
+  same session's motion frames 17 ms p50: what follows a spell no longer has its bank to spend. At
+  1080p n = 8 shows no clear change (15–18 ms at most gaps either way; 10 against 18 at 2 s).
+- It isn't the media engine waking from idle: no run's live click is slower after 10 s than after
+  0.5 s (4K 46 against 54; 1080p 18 against 16). The machine's own state moves it as much as the
+  gap: in the first run, under another worktree's ten benches (load 50–135), a 4K live click after
+  motion took 21–23 ms p50 at every gap from 0 to 10 s; on the quiet machine, 40–54.
+
+**The engine's path to the encoder** (read, then measured where the bench reaches): on a click under
+a live idle region the capture's tick hashes its dirty tiles outside the region, then `serviceRegion`
+copies the whole region out of the capture (`extractRegion`, 33 MB at 4K: about the 0.3–1.6 ms the
+pool copy takes) and compares it row by row with the last frame (`diffRegionTiles`); a click of 32
+tiles or more goes to `submitRegionFrame` (fewer, with the region's tiles exact, dissolves it, and
+the change goes lossless). Nothing forces an IDR there: `refreshDue` needs the region's last change
+within `handoffRecordActiveUS` (1 s), a sync request comes only from the Viewer, and
+`generationSkipSyncOwed` only after a rescale, a skip or a restart; a region the click forms
+(`formRegion`) or a restarted parked session opens on one, which is `liveidr` / `restart` above
+(4K 8 MB at the noise box's worst; 2.3 MB at 1080p). The send gate after an idle spell has an empty
+backlog and full tokens, the encoder nothing pending; `videoRate.observe` may change the cap, a
+property set queued ahead of the encode (≤ 0.3 ms). So a few ms of the engine's, then VideoToolbox —
+matching the Studio's `vage` ≈ `venc`. The rest of the Host's 76–90 ms `input→update` is before the
+capture reaches the engine: the app's repaint and ScreenCaptureKit (not measured here).
+
+**Changed.** `HostEngine.videoIdleStamps` (`RuntimeToggle.hostVideoIdleStamps`,
+`glassact.host.videoIdleStamps` / `GLASSACT_HOST_VIDEO_IDLE_STAMPS`, off by default, in the Host's
+`experiments` line; DESIGN §4.6 "Stamps after an idle spell"): an HEVC region's frame that ends an
+idle spell — 200 ms or more since its encoder last got a frame (`idleRegionLosslessUS`'s threshold, so
+24 or 10 fps content keeps its spacing), none refused meanwhile by the send gate or a full encoder,
+not forced — is stamped one 60 Hz frame past the frame before it (`VideoIdleStamps`, a restarted
+stream's rule), and later stamps keep their real spacing behind it. Forced frames (re-sharpen, sync
+answer, a stream's first) and a frame after a refused one (a thin link's gate skips: the capture-time
+rule) keep their time's bits; other codecs are untouched. The engine adjusts the time it passes
+`encode`, so darko-display's `BitrateCeilingEncoder` needs nothing. Off, the stamps are capture time,
+exactly (`VideoIdleStampsTests`). No keep-alive frame, no property, no timer: an idle Host sends the
+encoder nothing. Whether VideoToolbox spends more energy on a frame it's told is due in 16.7 ms is
+unmeasured here (`powermetrics` needs root); it is per coded frame only.
+
+**Not adopted.** CoreVideo's pool buffer age (`--pool-age`): no buffer was ever re-allocated, so
+nothing to keep. `ExpectedFrameRate` 60: faster on average, larger frames, erratic. Low-latency rate
+control: fast (17–19 ms at 4K), but rejected for the product before for its overshoot (BENCHMARKS
+"Video-layer quality: low-latency RC and half-res encode, measured"). Session reuse
+(`videoSessionReuse`, Wave 10B) still matters for a click that re-forms a region: `fresh` against
+`restart` above.
+
+**Deferred.** The live A/B (Studio ↔ Air click probe, `videoIdleStamps` on against off, with
+`idleRegionLossless` off so the clicks go as frames); the Studio's own `encodercold` numbers (its chip
+isn't the M5 Max's); the input → capture half of the Host's `input→update`.
 
 ### A reduced stream's luma upscale: a clamped Catmull-Rom in the GPU composite, and the composite on by default (darko-display fork, Wave 11) (2026-12-07)
 
