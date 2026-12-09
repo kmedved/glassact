@@ -297,7 +297,7 @@ import GlassActWire
 
     // MARK: - Toggle
 
-    /// On by default since Wave 9 (live-proven in Build 8).
+    /// On by default since Wave 9 (live-proven in Build 8), on iOS/iPadOS too since Wave 13A.
     @Test func theToggleIsOnByDefaultAndLoggedOnBothSides() {
         let toggle = RuntimeToggle.fastColdConnect
         #expect(toggle.defaultsKey == "glassact.transport.fastColdConnect")

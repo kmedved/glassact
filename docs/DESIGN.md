@@ -395,7 +395,8 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 
 **Enums:**
 - **INPUT kinds** (low 7 bits): 1 move, 2 down / 3 up (a = clicks, b = button),
-  4 scroll in lines / 7 scroll in points (a = dx, b = dy), 5 keyDown / 6 keyUp
+  4 scroll in lines / 7 scroll in points (a = dx, b = dy; the Host posts
+  7 marked continuous, a trackpad's or a touch's, Wave 13A), 5 keyDown / 6 keyUp
   (a = CGKeyCode, b = CGEventFlags), 8 scroll in points with its gesture's
   phases (fork, §15; only to a host with caps bit 27): a = dx i16, dy i16; b =
   phase u8 (0 none, 1 began, 2 changed, 3 ended, 4 cancelled, 5 may begin,
@@ -1028,7 +1029,15 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   queued span; never a queue-delay cut alone). Back up one level only once
   the frames go out with few skips for 5 windows and the next level's would
   fit under 0.75 × the capacity (on a fast link, few skips alone), 8 s
-  after the last change. A new
+  after the last change. Wave 13A, a full encoder, on any link (a fast
+  one too): when the encoder was full for at least 3 captures and over
+  30 % of those it was offered (`noteEncoderSkip`, the engine's
+  `videoEncoderFullSkips`), two such windows in a row step down one level
+  a 3 s dwell, to 50 % at most (`maxEncoderLevel`); never over budget, so
+  no relief (live, an M4 Mac mini's 6K over a LAN: `venc` 84–93 ms,
+  8–11 fps, input → update up to 4.3 s at 100 %). A step up then also
+  needs the encoder's skips under 5 %. A window without encoder skips is
+  judged as before. A new
   level is a new encoder in place (`rescaleRegion`, as a codec upgrade: a
   new generation's START and a sync frame, no STOP, nothing repainted),
   started off the engine's queue (`startAsync`) while the old one serves,
@@ -1036,7 +1045,9 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   a sync frame the gate refuses is owed (`generationSkipSyncOwed`) and sent
   by the next capture, or by `tick` every 250 ms on a still screen. A
   region forms at the level in force; one forming after 10 s without a
-  region, or on a fast link (the LAN guard), starts the ladder over. One
+  region, or on a fast link (the LAN guard), starts the ladder over —
+  unless a full encoder stepped it (`encoderScaled`: the geometry's
+  encoder is as slow then; a new geometry is a new engine and ladder). One
   forming on a link the Viewer read at least twice lately at 5 Mbit/s or
   less (Wave 12B, `formThin`) forms at the deepest level that capacity
   allows (50 %, 33 % at ≤ 1.5), never above the ladder's: a 4K region's
@@ -1963,7 +1974,8 @@ session never redials.
   - The Host's own switches rebuild capture as they make them, so they
     already match by then and the check does nothing.
 - **Fast cold connect** (darko-display Wave 8.3; `RuntimeToggle.fastColdConnect`,
-  on by default since Wave 9, each side reading its own). A cold connect captured the
+  on by default since Wave 9, on iOS/iPadOS too since Wave 13A, each side
+  reading its own). A cold connect captured the
   display at its own size, HELLOed that, took the viewer's geometry from
   HELLO_OK, switched the display's mode (~350 ms), rebuilt capture and HELLOed
   again (`hellos=2`, ~1 s to a picture). With it:
@@ -2025,6 +2037,10 @@ session never redials.
 
 **Single window:**
 - WINDOW_LIST and WINDOW_SELECT rebuild the SCK filter around one window.
+  The Host unhides and activates the window's app and unminimizes and
+  raises the window on every pick (Wave 13A): input maps through screen
+  coordinates, and SCK's `isOnScreen` is true for a window wholly covered
+  by another, whose pixels the filter streams anyway.
 - WINDOW_CONTROL drives the window's chrome.
 - If the shared window closes, the session ends without a redial.
 - **Behind the lock screen:** `SCContentFilter(desktopIndependentWindow:)` can
@@ -2154,8 +2170,9 @@ the bitmap ACK. That covers records that were:
   and may predict from them (HEVC's DPB, AV1's reference slots), which no
   decoder can tell. The rest are undecodable, which asks for a sync frame; a
   Host that saw the loss dissolves the region anyway.
-- **Native 4:2:0 decode** (A/B, `RuntimeToggle.viewerNativeYUVDecode`, off
-  by default): `VTRegionDecoder` asks VideoToolbox for '420v' instead of
+- **Native 4:2:0 decode** (A/B, `RuntimeToggle.viewerNativeYUVDecode`, on
+  by default on Apple-silicon Macs since Wave 9c and physical iPhones and
+  iPads since Wave 13A; opt-in on Intel Macs and the iOS Simulator): `VTRegionDecoder` asks VideoToolbox for '420v' instead of
   '32BGRA' and converts it into a region-sized BGRA scratch, which the table
   copies as before. Only for 8-bit 4:2:0 streams of even size, as their
   `hvcC` / `av1C` record says. The conversion uses the matrix each buffer is
@@ -2183,8 +2200,9 @@ the bitmap ACK. That covers records that were:
 - **Zero-copy GPU composite** (darko-display Wave 10C-2;
   `RuntimeToggle.viewerZeroCopyGPUComposite`, on by default on Apple-silicon
   Macs since Wave 11 — live: Viewer CPU −35 to −61 %, presents +61 %, no
-  fallback in 19 sessions — and opt-in on Intel Macs and iOS/iPadOS, as
-  native 4:2:0 decode is; read as each session's engine is made,
+  fallback in 19 sessions — and physical iPhones and iPads since Wave 13A,
+  opt-in on Intel Macs and the iOS Simulator, as native 4:2:0 decode is;
+  read as each session's engine is made,
   `ViewerEngine(gpuComposite:)`): an HEVC region
   whose rect is tile-aligned (each tile wholly in it or out of it; the
   Host's always are) asks its decoder for *native frames*.
@@ -3325,7 +3343,8 @@ windows with less work.
   kind 8 that scrolls toward input → update latency, as kind 7.
   The Viewer sends kind 8 only with `RuntimeToggle.viewerScrollPhases`
   (`glassact.viewer.scrollPhases` / `GLASSACT_VIEWER_SCROLL_PHASES`, off by
-  default, read as each session starts running) and the host's bit
+  default on macOS, on on iOS/iPadOS since Wave 13A, read as each session
+  starts running) and the host's bit
   (`ViewerController.sendsScrollPhases`); otherwise its scrolling is kind
   4/7 exactly as before. `ScrollForwarder` (the Mac Viewer's `scrollWheel`)
   maps the AppKit phases, sends every start and end of a gesture or its

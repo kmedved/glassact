@@ -574,8 +574,10 @@ extension HostEngine {
         // The motion scale (Wave 10A): a region after a long while without one, or on a fast link now
         // (Wave 11: the LAN guard, `motionFitCapacityBps` nil, not the room bit, which a 5G link has
         // while its motion still doesn't fit), starts the ladder over at full size (the link it
-        // stepped down on may be long gone).
-        if motionLadder.percent < 100, motionFitCapacityBps(nowUS: nowUS) == nil
+        // stepped down on may be long gone). Wave 13A: not a level a full encoder stepped to
+        // (`MotionScaleLadder.encoderScaled`): this geometry's encoder is as slow on a fast link and
+        // after a gap (a new geometry is a new engine); it climbs on clean windows instead.
+        if motionLadder.percent < 100, !motionLadder.encoderScaled, motionFitCapacityBps(nowUS: nowUS) == nil
             || (lastDissolveUS != 0 && Self.elapsedUS(nowUS, since: lastDissolveUS) >= Self.motionLadderResetUS) {
             motionLadder.reset(nowUS: nowUS)
         }
@@ -1630,6 +1632,7 @@ extension HostEngine {
         evaluateQualityPressure()
         guard !encoderFull else {
             stats.videoEncoderFullSkips += 1
+            motionLadder.noteEncoderSkip()
             regionFrameRefused = true
             return false
         }

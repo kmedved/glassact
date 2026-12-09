@@ -2121,24 +2121,31 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         if savedDisplayFilter == nil { savedDisplayFilter = lastFilter }
         singleWindowID = window.windowID
         sharedWindowFrameOwnedByExtension = false // a new pick: the Host snapshots its frame
-        // A hidden/minimized pick must surface the real window first: input
-        // maps through SCREEN coordinates, so an off-screen window would
-        // stream pixels while routing clicks to whatever sits under its
-        // stale frame. Unhide/activate before AX resolution so the element
-        // lookup and frame snapshot see the live window.
-        if !window.isOnScreen, let pid = window.owningApplication?.processID,
+        // The pick must be the frontmost window, whatever ScreenCaptureKit
+        // says: input maps through SCREEN coordinates, so a window that is
+        // hidden, minimized or only covered would stream pixels (the
+        // desktop-independent filter captures it anyway) while routing clicks
+        // and scrolls to whatever sits over its frame. `isOnScreen` is true
+        // for a window wholly behind another (Wave 13A, live: ChatGPT picked
+        // behind another window streamed while every tap, click and scroll
+        // went to the window in front, 0 Kbps for 24 s). Unhide/activate
+        // before AX resolution so the element lookup and frame snapshot see
+        // the live window.
+        if let pid = window.owningApplication?.processID,
            let app = NSRunningApplication(processIdentifier: pid) {
-            app.unhide()
+            if app.isHidden { app.unhide() }
             app.activate(options: [])
         }
         // Cache the AX element + snapshot the original frame ONCE, before any
         // resize (for restoring it on disconnect and for reliable later drives).
         sharedAXWindow = axWindow(for: window)
         if let ax = sharedAXWindow {
-            if !window.isOnScreen {
+            var minimized: CFTypeRef?
+            if AXUIElementCopyAttributeValue(ax, kAXMinimizedAttribute as CFString, &minimized) == .success,
+               (minimized as? Bool) == true {
                 AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-                AXUIElementPerformAction(ax, kAXRaiseAction as CFString)
             }
+            AXUIElementPerformAction(ax, kAXRaiseAction as CFString)
             originalWindowFrame = axFrame(ax)
         }
         let scale = CGFloat(filter.pointPixelScale)
@@ -4847,6 +4854,10 @@ extension HostController: HostInputPoster {
     func postScroll(pixels: Bool, wheel1: Int32, wheel2: Int32) -> Bool {
         guard let ev = CGEvent(scrollWheelEvent2Source: nil, units: pixels ? .pixel : .line,
                                wheelCount: 2, wheel1: wheel1, wheel2: wheel2, wheel3: 0) else { return false }
+        // Wave 13A: kind 7's pixels are a trackpad's or a touch's: continuous, as a phased
+        // scroll's (`PhasedScroll.makeCGEvent`), so apps take them as precise deltas, not a
+        // wheel's clicks. Kind 4's lines stay a wheel's.
+        if pixels { ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1) }
         ev.post(tap: .cghidEventTap)
         return true
     }

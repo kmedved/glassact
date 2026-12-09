@@ -36,19 +36,25 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// "name on/off" for a session's log line.
     public var logField: String { "\(defaultsKey)=\(isOn ? "on" : "off")" }
 
-    /// On macOS, toggles live-validated on Studio ↔ Air ship on by default; on iOS/iPadOS they
-    /// stay opt-in until validated on a physical iPad. Metal 4:2:0 decode and the zero-copy GPU
-    /// composite additionally require Apple Silicon (`arch(arm64)`) so unmeasured Intel
-    /// integrated GPUs stay opt-in.
-    #if os(macOS)
-    private static let macOSDefaultOn = true
+    /// Toggles live-validated on Studio ↔ Air ship on by default on macOS and, since Wave 13A, on
+    /// iOS/iPadOS. Metal 4:2:0 decode and the zero-copy GPU composite additionally require Apple
+    /// silicon (`arch(arm64)`) and a physical device, so unmeasured Intel integrated GPUs and the
+    /// iOS Simulator's Metal stay opt-in.
+    #if os(macOS) || os(iOS)
+    private static let macOSAndIOSDefaultOn = true
     #else
-    private static let macOSDefaultOn = false
+    private static let macOSAndIOSDefaultOn = false
     #endif
-    #if os(macOS) && arch(arm64)
-    private static let appleSiliconMacDefaultOn = true
+    #if (os(macOS) || (os(iOS) && !targetEnvironment(simulator))) && arch(arm64)
+    private static let appleSiliconDefaultOn = true
     #else
-    private static let appleSiliconMacDefaultOn = false
+    private static let appleSiliconDefaultOn = false
+    #endif
+    /// Wave 13A: on iOS/iPadOS only (macOS keeps its A/B baseline).
+    #if os(iOS)
+    private static let iOSDefaultOn = true
+    #else
+    private static let iOSDefaultOn = false
     #endif
 
     /// `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI` on the QUIC UDP sockets
@@ -108,12 +114,11 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// one final HELLO, and skips a display-mode switch the display is already in. On by default on
     /// macOS since Wave 9 (eliminates the duplicate HELLO: `hellos=1`, `early_geometry=used`,
     /// `surfaces=prepared`, Build 9c/9d counterbalanced Host `running_ms` 604 → 514 ms; end-to-end
-    /// `first_picture` is still dominated by post-HELLO startup and any display-mode switch);
-    /// default-off (opt-in) on iOS/iPadOS until device-tested. A peer without `WireCaps.earlyGeometry`
-    /// gets the old handshake.
+    /// `first_picture` is still dominated by post-HELLO startup and any display-mode switch); on
+    /// iOS/iPadOS too since Wave 13A. A peer without `WireCaps.earlyGeometry` gets the old handshake.
     public static let fastColdConnect = RuntimeToggle(defaultsKey: "glassact.transport.fastColdConnect",
                                                       environmentVariable: "GLASSACT_FAST_COLD_CONNECT",
-                                                      defaultOn: macOSDefaultOn)
+                                                      defaultOn: macOSAndIOSDefaultOn)
 
     /// Wave 7.4: the LAN headroom unlock (`HostEngine.lanHeadroomUnlock`). On a clean link carrying
     /// video at its 34 Mbit/s ceiling, the ceiling rises to 80 Mbit/s, HEVC's base bitrate with it,
@@ -261,17 +266,20 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// Wave 8.1: the Viewer sends a trackpad's scroll with its gesture's phases and momentum (INPUT
     /// kind 8, `PhasedScroll`) to a Host whose HELLO carries `WireCaps.scrollPhases`, so the Host's
     /// apps scroll it as a gesture (elastic edges, momentum) rather than as bare pixel deltas. Off,
-    /// or to any other Host: kind 7, as before. Read as each session starts running.
+    /// or to any other Host: kind 7, as before. Read as each session starts running. On by default
+    /// on iOS/iPadOS since Wave 13A; off on macOS, keeping its A/B baseline.
     public static let viewerScrollPhases = RuntimeToggle(defaultsKey: "glassact.viewer.scrollPhases",
-                                                         environmentVariable: "GLASSACT_VIEWER_SCROLL_PHASES")
+                                                         environmentVariable: "GLASSACT_VIEWER_SCROLL_PHASES",
+                                                         defaultOn: iOSDefaultOn)
 
     /// Wave 8.2 + 9.2: the Viewer's VideoToolbox decoder outputs its own 4:2:0 ('420v') and converts
     /// it to BGRA on a unified-memory Metal GPU (`VTRegionDecoder`, 8-bit 4:2:0 streams only),
     /// instead of VideoToolbox converting to '32BGRA'. Devices without a unified-memory Metal GPU
     /// (e.g. discrete-GPU Intel Macs) stay on '32BGRA' at start, and a decoder whose async shader
     /// compile resolves unavailable or hits repeated GPU errors switches once to '32BGRA' so vImage
-    /// permanently unavailable. On by default on Apple Silicon Macs since Wave 9c; default-off
-    /// (opt-in) on Intel Macs and iOS/iPadOS until device-tested. Controlled M5 Max 4K decode bench
+    /// permanently unavailable. On by default on Apple Silicon Macs since Wave 9c and on physical
+    /// iPhones and iPads since Wave 13A; default-off (opt-in) on Intel Macs and the iOS Simulator.
+    /// Controlled M5 Max 4K decode bench
     /// (wall / process CPU per frame, BENCHMARKS.md): '32BGRA' 4.76 / 0.64 ms, '420v'+vImage
     /// 3.09 / 3.87 ms, '420v'+Metal 3.45 / 0.69 ms (shorter decode wall time at similar bench CPU;
     /// allocates per-frame Metal objects outside ScrollAllocationTests). Build 9c 5-pair M4 Air A/B
@@ -279,7 +287,7 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// CPU +1.6–1.8 pts (32.4 → 34.2 % P2 scroll, 36.3 → 37.9 % P4; vs 61 % under vImage).
     public static let viewerNativeYUVDecode = RuntimeToggle(defaultsKey: "glassact.viewer.nativeYUVDecode",
                                                             environmentVariable: "GLASSACT_VIEWER_NATIVE_YUV_DECODE",
-                                                            defaultOn: appleSiliconMacDefaultOn)
+                                                            defaultOn: appleSiliconDefaultOn)
 
     /// darko-display Wave 10C-2: the Viewer's zero-copy GPU composite (§5 "Zero-copy GPU
     /// composite"): an 8-bit 4:2:0 HEVC region's frames stay VideoToolbox's own '420v' at their
@@ -287,12 +295,13 @@ public struct RuntimeToggle: Sendable, Equatable {
     /// Metal pass a present converts, scales and composites them into the presenter's surface
     /// (three, as a ring), the lossless tiles copied as before. Read as each session's engine is
     /// made. On by default on Apple-silicon Macs since Wave 11, as `viewerNativeYUVDecode` (its
-    /// live A/B: Viewer CPU −35 to −61 %, presents +61 %, 0 fallbacks in 19 sessions); default-off
-    /// (opt-in) on Intel Macs and iOS/iPadOS until measured there. Without a unified-memory Metal
-    /// GPU or its kernel, a session falls back to the CPU composite as it starts (§5 "Fallbacks").
+    /// live A/B: Viewer CPU −35 to −61 %, presents +61 %, 0 fallbacks in 19 sessions), and on
+    /// physical iPhones and iPads since Wave 13A; default-off (opt-in) on Intel Macs and the iOS
+    /// Simulator. Without a unified-memory Metal GPU or its kernel, a session falls back to the CPU
+    /// composite as it starts (§5 "Fallbacks").
     public static let viewerZeroCopyGPUComposite = RuntimeToggle(defaultsKey: "glassact.viewer.zeroCopyGPUComposite",
                                                                  environmentVariable: "GLASSACT_VIEWER_ZERO_COPY_GPU_COMPOSITE",
-                                                                 defaultOn: appleSiliconMacDefaultOn)
+                                                                 defaultOn: appleSiliconDefaultOn)
 
     /// The Host's A/B toggles, in the order its session's `experiments` line logs them.
     public static let hostExperiments: [RuntimeToggle] = [

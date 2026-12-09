@@ -91,12 +91,17 @@ import Testing
         #expect(WireMomentumPhase(eventPhase: Bits.began | Bits.ended) == .ended)
     }
 
-    /// The toggle: off unless turned on, and in the Viewer's `experiments` line.
-    @Test func theToggleIsOffByDefaultAndLogged() {
+    /// The toggle: off on macOS unless turned on, on by default on iOS/iPadOS (Wave 13A), and in the
+    /// Viewer's `experiments` line.
+    @Test func theToggleIsOffByDefaultOnMacOSAndLogged() {
         let toggle = RuntimeToggle.viewerScrollPhases
         #expect(toggle.defaultsKey == "glassact.viewer.scrollPhases")
         #expect(toggle.environmentVariable == "GLASSACT_VIEWER_SCROLL_PHASES")
+        #if os(iOS)
+        #expect(toggle.defaultOn)
+        #else
         #expect(!toggle.defaultOn)
+        #endif
         #expect(RuntimeToggle.viewerExperiments.contains(toggle))
         #expect(!RuntimeToggle.hostExperiments.contains(toggle), "the Host always takes kind 8")
         #expect(RuntimeToggle.logLine(RuntimeToggle.viewerExperiments).contains("glassact.viewer.scrollPhases="))

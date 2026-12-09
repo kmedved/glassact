@@ -327,13 +327,14 @@ import Testing
     }
 
     /// Wave 10C-2's zero-copy GPU composite: a Viewer toggle, named as documented, on by default on
-    /// Apple-silicon Macs only since Wave 11 (as `viewerNativeYUVDecode`), in the Viewer's
-    /// `experiments` line only.
-    @Test func theZeroCopyGPUCompositeIsAViewerToggleOnByDefaultOnAppleSiliconMacs() {
+    /// Apple-silicon Macs since Wave 11 and physical iPhones and iPads since Wave 13A (as
+    /// `viewerNativeYUVDecode`; not Intel Macs or the iOS Simulator), in the Viewer's `experiments`
+    /// line only.
+    @Test func theZeroCopyGPUCompositeIsAViewerToggleOnByDefaultOnAppleSilicon() {
         let toggle = RuntimeToggle.viewerZeroCopyGPUComposite
         #expect(toggle.defaultsKey == "glassact.viewer.zeroCopyGPUComposite")
         #expect(toggle.environmentVariable == "GLASSACT_VIEWER_ZERO_COPY_GPU_COMPOSITE")
-        #if os(macOS) && arch(arm64)
+        #if (os(macOS) || (os(iOS) && !targetEnvironment(simulator))) && arch(arm64)
         #expect(toggle.defaultOn)
         #else
         #expect(!toggle.defaultOn)
@@ -347,10 +348,12 @@ import Testing
     /// Wave 9's defaults: the macOS live-proven toggles are on; forward-OWD steering and telemetry
     /// stay off until sparse/stall/ambient-delay qualification passes, and Wave 10A's thin-link
     /// pacer burst until it's benched. Wave 11 turns Wave 10C-2's zero-copy GPU composite on where
-    /// `viewerNativeYUVDecode` is (Apple-silicon Macs); iOS/iPadOS holds `fastColdConnect`,
-    /// `viewerNativeYUVDecode` and the GPU composite opt-in until device-tested, Intel Macs the last
-    /// two. Wave 11.6 turns the motion scale and thin-link motion relief on everywhere (live Wi-Fi and
-    /// 5G Slice 3). Either way the environment or UserDefaults still turns each one off or on for an A/B.
+    /// `viewerNativeYUVDecode` is (Apple-silicon Macs); Intel Macs hold those two opt-in. Wave 11.6
+    /// turns the motion scale and thin-link motion relief on everywhere (live Wi-Fi and 5G Slice 3).
+    /// Wave 13A turns `fastColdConnect` and `viewerScrollPhases` on on iOS/iPadOS (scroll phases stay
+    /// off on macOS), and native 4:2:0 decode and the GPU composite on physical iPhones and iPads (the
+    /// Simulator holds them opt-in). Either way the environment or UserDefaults still turns each one
+    /// off or on for an A/B.
     @Test func theLiveProvenTogglesAreOnByDefaultAndTheRestOff() {
         #if os(macOS) && arch(arm64)
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
@@ -380,14 +383,28 @@ import Testing
                                     .hostTwoTickVideoForm, .hostIdleRegionLossless,
                                     .hostExpressTileSlot,
                                     .hostInputInjectionQueue, .hostVideoIdleStamps]
-        #else
+        #elseif os(iOS) && !targetEnvironment(simulator) && arch(arm64)
         let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
-                                   .hostLANHeadroomUnlock, .hostHotTileFastCodec,
+                                   .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec,
+                                   .viewerNativeYUVDecode, .viewerZeroCopyGPUComposite, .viewerScrollPhases,
                                    .hostMotionScaleLadder, .hostThinLinkMotionRelief]
         let off: [RuntimeToggle] = [.viewerGatewayKeepAwake, .wifiVideoServiceType, .hostLosslessScrollLease,
                                     .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
-                                    .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases,
-                                    .fastColdConnect, .viewerNativeYUVDecode, .thinLinkPacerBurst, .hostThinLinkSettleBudget, .hostThinLinkHoldVideo,
+                                    .hostVideoHEVC444, .viewerVideoHEVC444, .thinLinkPacerBurst,
+                                    .hostThinLinkSettleBudget, .hostThinLinkHoldVideo,
+                                    .hostVideoBurstBound,
+                                    .hostVideoSessionReuse,
+                                    .hostTwoTickVideoForm, .hostIdleRegionLossless,
+                                    .hostExpressTileSlot,
+                                    .hostInputInjectionQueue, .hostVideoIdleStamps]
+        #else  // the iOS Simulator
+        let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
+                                   .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec, .viewerScrollPhases,
+                                   .hostMotionScaleLadder, .hostThinLinkMotionRelief]
+        let off: [RuntimeToggle] = [.viewerGatewayKeepAwake, .wifiVideoServiceType, .hostLosslessScrollLease,
+                                    .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
+                                    .hostVideoHEVC444, .viewerVideoHEVC444,
+                                    .viewerNativeYUVDecode, .thinLinkPacerBurst, .hostThinLinkSettleBudget, .hostThinLinkHoldVideo,
                                     .viewerZeroCopyGPUComposite,
                                     .hostVideoBurstBound,
                                     .hostVideoSessionReuse,
@@ -401,15 +418,15 @@ import Testing
         #expect(listed == Set((on + off).map(\.defaultsKey)), "every A/B toggle has its default decided here")
     }
 
-    /// Wave 8.2 + 9.2's Viewer toggle: on by default on macOS (off on iOS/iPadOS until device-tested),
-    /// named as documented, and in the Viewer's `experiments` line. (Wave 9 removed the other two,
-    /// pre-tick prep and the playout pacer.)
+    /// Wave 8.2 + 9.2's Viewer toggle: on by default on Apple-silicon Macs and (Wave 13A) physical
+    /// iPhones and iPads (off on Intel Macs and the iOS Simulator), named as documented, and in the
+    /// Viewer's `experiments` line. (Wave 9 removed the other two, pre-tick prep and the playout pacer.)
     @Test func theViewerExperimentsLineNamesTheWave82Toggles() {
         let viewer = RuntimeToggle.logLine(RuntimeToggle.viewerExperiments)
         let toggles: [(RuntimeToggle, String, String)] = [
             (.viewerNativeYUVDecode, "glassact.viewer.nativeYUVDecode", "GLASSACT_VIEWER_NATIVE_YUV_DECODE"),
         ]
-        #if os(macOS) && arch(arm64)
+        #if (os(macOS) || (os(iOS) && !targetEnvironment(simulator))) && arch(arm64)
         let expectedDefault = true
         let expectedField = "on"
         #else

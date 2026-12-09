@@ -43,6 +43,17 @@
 /// - Over budget needs a fresh observation of the link in the window (`evaluate`'s `evidence`: a
 ///   backlogged video window's drain, or a receiver-reported queued span), never a queue-delay cut
 ///   alone (a Wi-Fi radio's doze).
+/// - **Encoder overloaded** (Wave 13A, on any link, a fast one too): the encoder was full
+///   (`noteEncoderSkip`) for at least `minFrames` captures and more than `skipShareMin` of the
+///   captures it was offered (`submits + encoderSkips`). After `downWindows` such windows in a row,
+///   at least `dwellUS` after the last change, one level down, to 50 % at most
+///   (`maxEncoderLevel`); `encoderScaled` then holds the level through later regions' formations
+///   (a geometry change makes a new engine, and a new ladder). Not over budget: the link isn't the
+///   bottleneck, so the relief stays off.
+///   Live on an M4 Mac mini sharing 6K (6016 × 3384) over a LAN: `venc` 84–93 ms, `vfull 23`,
+///   8–11 fps, input to update up to 4,309 ms, the ladder held at 100 % by the LAN guard
+///   (`capacityBps` nil). Stepping up also needs the encoder clean (under `cleanSkipShareMax` of
+///   its captures skipped). A window with no encoder skips is judged exactly as before.
 ///
 /// Plain value type, engine-queue confined, deterministic for tests. The engine acts on it only
 /// with `HostEngine.motionScaleLadder` (the scale) or `thinLinkMotionRelief` (the stamp-gap cap
@@ -91,6 +102,8 @@ struct MotionScaleLadder: Sendable {
     /// A capacity over this is a fast link (LAN, good Wi-Fi): never judged. 4K HEVC motion at the
     /// QP floor wants 30–50 Mbit/s; the rate controller at its ceiling caps 28.9 Mbit/s.
     static let maxCapBps = 28_000_000
+    /// Wave 13A: the deepest level a full encoder steps to (50 %), on any link.
+    static let maxEncoderLevel = levels.count - 2
 
     private(set) var level = 0
     var percent: Int { Self.levels[level] }
@@ -98,12 +111,19 @@ struct MotionScaleLadder: Sendable {
     private(set) var overBudget = false
     /// Windows judged over budget, session-long (the Host's activity line).
     private(set) var overBudgetWindows = 0
+    /// Wave 13A: a full encoder stepped the level down (`noteEncoderSkip`), not the link; cleared
+    /// back at full size. A region forming keeps the level then (`HostEngine.formRegion`'s reset).
+    private(set) var encoderScaled = false
     private var windowStartUS: UInt64 = 0
     private var frames = 0
     private var bytes = 0
     private var submits = 0
     private var networkSkips = 0
+    /// Captures skipped because the encoder was full (Wave 13A).
+    private var encoderSkips = 0
     private var overStreak = 0
+    /// Encoder-overloaded windows in a row (Wave 13A).
+    private var encoderStreak = 0
     private var cleanStreak = 0
     private var lastChangeUS: UInt64 = 0
     /// The last judged window's mean frame size (bytes).
@@ -117,6 +137,8 @@ struct MotionScaleLadder: Sendable {
     mutating func noteSubmitted() { submits += 1 }
     /// The send gate skipped a capture for the network.
     mutating func noteNetworkSkip() { networkSkips += 1 }
+    /// Wave 13A: a capture the gate let through was skipped because the encoder was full.
+    mutating func noteEncoderSkip() { encoderSkips += 1 }
     /// Tests: `count` frames to the encoder and back, `bytes` each.
     mutating func noteSubmittedFrames(_ count: Int, bytes: Int) {
         for _ in 0..<count {
@@ -135,7 +157,9 @@ struct MotionScaleLadder: Sendable {
         if level != 0 { lastChangeUS = nowUS }
         level = 0
         overBudget = false
+        encoderScaled = false
         overStreak = 0
+        encoderStreak = 0
         cleanStreak = 0
         startWindow(nowUS)
     }
@@ -177,10 +201,15 @@ struct MotionScaleLadder: Sendable {
         let fresh = evidence != lastEvidence
         lastEvidence = evidence
         let captures = submits + networkSkips
-        guard captures > 0 else { return nil }  // no motion: the streaks hold
+        guard captures + encoderSkips > 0 else { return nil }  // no motion: the streaks hold
         if frames > 0 { lastBytesPerFrame = bytes / frames }
-        let skipShare = Double(networkSkips) / Double(captures)
+        let skipShare = Double(networkSkips) / Double(max(1, captures))
+        // Wave 13A: the share of the captures the encoder was offered that it was too full to take.
+        let encoderSkipShare = Double(encoderSkips) / Double(max(1, submits + encoderSkips))
+        let encoderOverloaded = encoderSkips >= Self.minFrames && encoderSkipShare > Self.skipShareMin
+        encoderStreak = encoderOverloaded ? encoderStreak + 1 : 0
         let lowSkips = frames >= Self.minFrames && skipShare < Self.cleanSkipShareMax
+            && encoderSkipShare < Self.cleanSkipShareMax
         let capacity = Double(capacityBps ?? 0)
         let effective = min(percent, ceilingPercent)
         // The next level up as it would code (under the ceiling): nil when a step up changes nothing.
@@ -231,6 +260,12 @@ struct MotionScaleLadder: Sendable {
                 : below
             return step(to: target, nowUS: nowUS)
         }
+        // Wave 13A: a full encoder, one level a dwell, to 50 % at most (the link isn't judged).
+        if encoderStreak >= Self.downWindows, below <= Self.maxEncoderLevel,
+           lastChangeUS == 0 || nowUS &- lastChangeUS >= Self.dwellUS {
+            encoderScaled = true
+            return step(to: below, nowUS: nowUS)
+        }
         if nextUp != nil, cleanStreak >= Self.upCleanWindows, nowUS &- lastChangeUS >= Self.upDwellUS {
             return step(to: level - 1, nowUS: nowUS)
         }
@@ -273,8 +308,10 @@ struct MotionScaleLadder: Sendable {
 
     private mutating func step(to target: Int, nowUS: UInt64) -> Int {
         level = min(Self.levels.count - 1, max(0, target))
+        if level == 0 { encoderScaled = false }
         lastChangeUS = nowUS
         overStreak = 0
+        encoderStreak = 0
         cleanStreak = 0
         return percent
     }
@@ -285,5 +322,6 @@ struct MotionScaleLadder: Sendable {
         bytes = 0
         submits = 0
         networkSkips = 0
+        encoderSkips = 0
     }
 }

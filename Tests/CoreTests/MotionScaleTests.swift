@@ -14,30 +14,33 @@ import GlassActWire
 @Suite struct MotionScaleTests {
     // MARK: - The ladder (a value type)
 
-    /// One second of motion: `frames` delivered of `bytes` each, `skips` captures the gate skipped.
-    /// `capacity`: the link's measured capacity (nil: a fast link). `fresh`: the window saw a new
-    /// observation of the link (the evidence counter moved).
+    /// One second of motion: `frames` delivered of `bytes` each, `skips` captures the gate skipped,
+    /// `encoderSkips` it let through to a full encoder. `capacity`: the link's measured capacity
+    /// (nil: a fast link). `fresh`: the window saw a new observation of the link (the evidence
+    /// counter moved).
     static func window(_ l: inout MotionScaleLadder, at t: UInt64, frames: Int, bytes: Int, skips: Int,
-                       capacity: Int?, measured: Bool = true, linkMeasured: Bool = true, moving: Bool = true,
-                       fresh: Bool = true, steps: Bool = true) -> Int? {
+                       encoderSkips: Int = 0, capacity: Int?, measured: Bool = true, linkMeasured: Bool = true,
+                       moving: Bool = true, fresh: Bool = true, steps: Bool = true) -> Int? {
         for _ in 0..<frames {
             l.noteSubmitted()
             l.noteFrame(bytes: bytes)
         }
         for _ in 0..<skips { l.noteNetworkSkip() }
+        for _ in 0..<encoderSkips { l.noteEncoderSkip() }
         // (A distinct reading each fresh window; a run without fresh ones reads the same 0 throughout.)
         return l.evaluate(nowUS: t, capacityBps: capacity, measured: measured, linkMeasured: linkMeasured,
                           moving: moving, evidence: fresh ? Int(t) : 0, steps: steps)
     }
 
     static func run(_ l: inout MotionScaleLadder, from t: inout UInt64, windows: Int, frames: Int, bytes: Int,
-                    skips: Int, capacity: Int?, measured: Bool = true, linkMeasured: Bool = true, fresh: Bool = true,
-                    steps: Bool = true) -> [(UInt64, Int)] {
+                    skips: Int, encoderSkips: Int = 0, capacity: Int?, measured: Bool = true, linkMeasured: Bool = true,
+                    fresh: Bool = true, steps: Bool = true) -> [(UInt64, Int)] {
         var moves: [(UInt64, Int)] = []
         for _ in 0..<windows {
             t += MotionScaleLadder.windowUS
-            if let p = window(&l, at: t, frames: frames, bytes: bytes, skips: skips, capacity: capacity,
-                              measured: measured, linkMeasured: linkMeasured, fresh: fresh, steps: steps) {
+            if let p = window(&l, at: t, frames: frames, bytes: bytes, skips: skips, encoderSkips: encoderSkips,
+                              capacity: capacity, measured: measured, linkMeasured: linkMeasured, fresh: fresh,
+                              steps: steps) {
                 moves.append((t, p))
             }
         }
@@ -246,6 +249,105 @@ import GlassActWire
         var t: UInt64 = 1
         let ups = Self.run(&l, from: &t, windows: 12, frames: 24, bytes: 2_000, skips: 0, capacity: 2_000_000)
         #expect(ups.map(\.1) == [67] && ups[0].0 - 1 >= MotionScaleLadder.upDwellUS, "\(ups)")
+    }
+
+    // MARK: - A full encoder (Wave 13A)
+
+    /// The live case: an M4 Mac mini's 6K over a LAN (no capacity: the LAN guard), VideoToolbox
+    /// taking ~90 ms a frame, so of ~30 captures a second the encoder takes 10 and is full for 20.
+    /// Two such windows step down one level, each next one a dwell later — 75, 67, then 50 %, never
+    /// under it — and it's never over budget (no relief: the link isn't the bottleneck).
+    @Test func aFullEncoderStepsDownOnAFastLinkOneLevelADwell() {
+        var l = MotionScaleLadder()
+        _ = l.evaluate(nowUS: 1, capacityBps: nil, measured: true)
+        var t: UInt64 = 1
+        let moves = Self.run(&l, from: &t, windows: 20, frames: 10, bytes: 200_000, skips: 0, encoderSkips: 20,
+                             capacity: nil)
+        #expect(moves.map(\.1) == [75, 67, 50], "one level a dwell, to 50 % at most: \(moves)")
+        #expect(moves.first?.0 == 1 + UInt64(MotionScaleLadder.downWindows) * MotionScaleLadder.windowUS,
+                "after two full-encoder windows")
+        for (a, b) in zip(moves, moves.dropFirst()) {
+            #expect(b.0 - a.0 >= MotionScaleLadder.dwellUS, "the dwell between steps: \(moves)")
+        }
+        #expect(l.percent == 50 && l.encoderScaled)
+        #expect(!l.overBudget && l.overBudgetWindows == 0, "never over budget on a fast link")
+        // On a thin link the full encoder steps the same way, the link judged as before (no skips for
+        // the network, so never over budget), and not past 50 % for the encoder.
+        var thin = MotionScaleLadder()
+        _ = thin.evaluate(nowUS: 1, capacityBps: 3_000_000, measured: true)
+        t = 1
+        let thinMoves = Self.run(&thin, from: &t, windows: 20, frames: 10, bytes: 10_000, skips: 0,
+                                 encoderSkips: 20, capacity: 3_000_000)
+        #expect(thinMoves.map(\.1) == [75, 67, 50] && !thin.overBudget, "\(thinMoves)")
+    }
+
+    /// Back up once the encoder keeps up: clean windows (no skips of either kind) climb a level at a
+    /// time, after `upCleanWindows` and `upDwellUS`, and `encoderScaled` clears at full size. A
+    /// window between clean and overloaded (an encoder full for a tenth of its captures) holds.
+    @Test func aCleanEncoderClimbsBackAndClearsEncoderScaled() {
+        var l = MotionScaleLadder()
+        _ = l.evaluate(nowUS: 1, capacityBps: nil, measured: true)
+        var t: UInt64 = 1
+        _ = Self.run(&l, from: &t, windows: 20, frames: 10, bytes: 200_000, skips: 0, encoderSkips: 20, capacity: nil)
+        #expect(l.percent == 50 && l.encoderScaled, "setup: down to 50 % for the encoder")
+        #expect(Self.run(&l, from: &t, windows: 20, frames: 27, bytes: 50_000, skips: 0, encoderSkips: 3,
+                         capacity: nil).isEmpty && l.percent == 50, "a tenth skipped: neither down nor up")
+        let from = t
+        let ups = Self.run(&l, from: &t, windows: 12, frames: 30, bytes: 50_000, skips: 0, capacity: nil)
+        #expect(ups.map(\.1) == [67], "\(ups)")
+        #expect(ups.first.map { $0.0 - from } == UInt64(MotionScaleLadder.upCleanWindows) * MotionScaleLadder.windowUS)
+        #expect(l.encoderScaled, "still scaled at 67 %")
+        let rest = Self.run(&l, from: &t, windows: 30, frames: 30, bytes: 50_000, skips: 0, capacity: nil)
+        #expect(rest.map(\.1) == [75, 100], "\(rest)")
+        if let first = ups.first, rest.count == 2 {
+            #expect(rest[0].0 - first.0 >= MotionScaleLadder.upDwellUS && rest[1].0 - rest[0].0 >= MotionScaleLadder.upDwellUS)
+        }
+        #expect(l.percent == 100 && !l.encoderScaled, "full size: no longer encoder-scaled")
+        // A reset (a region after a long gap on a link-stepped ladder, or a test) clears it too.
+        var r = MotionScaleLadder()
+        _ = r.evaluate(nowUS: 1, capacityBps: nil, measured: true)
+        t = 1
+        _ = Self.run(&r, from: &t, windows: 3, frames: 10, bytes: 200_000, skips: 0, encoderSkips: 20, capacity: nil)
+        #expect(r.encoderScaled && r.percent == 75)
+        r.reset(nowUS: t)
+        #expect(!r.encoderScaled && r.percent == 100)
+    }
+
+    /// A transient full encoder doesn't step: one full window (a sync frame's long encode) with
+    /// clean ones between, too few skips (under `minFrames`) however large their share, or a share
+    /// of 30 % or less.
+    @Test func aTransientFullEncoderDoesntStep() {
+        var l = MotionScaleLadder()
+        _ = l.evaluate(nowUS: 1, capacityBps: nil, measured: true)
+        var t: UInt64 = 1
+        var moves: [Int] = []
+        for i in 0..<20 {
+            t += MotionScaleLadder.windowUS
+            if let p = Self.window(&l, at: t, frames: i % 2 == 0 ? 10 : 30, bytes: 50_000, skips: 0,
+                                   encoderSkips: i % 2 == 0 ? 20 : 0, capacity: nil) { moves.append(p) }
+        }
+        #expect(moves.isEmpty && l.percent == 100 && !l.encoderScaled, "one full window at a time: \(moves)")
+        for (frames, encoderSkips) in [(1, MotionScaleLadder.minFrames - 1), (21, 9), (14, 6)] {
+            var f = MotionScaleLadder()
+            _ = f.evaluate(nowUS: 1, capacityBps: nil, measured: true)
+            t = 1
+            #expect(Self.run(&f, from: &t, windows: 12, frames: frames, bytes: 50_000, skips: 0,
+                             encoderSkips: encoderSkips, capacity: nil).isEmpty && f.percent == 100,
+                    "\(encoderSkips) of \(frames + encoderSkips) captures: no step")
+        }
+    }
+
+    /// With no encoder skips, nothing changes: a fast link with the gate skipping or not never steps
+    /// (the LAN guard), whatever the frames cost.
+    @Test func aFastLinkWithoutEncoderSkipsIsUntouched() {
+        for skips in [0, 5, 30] {
+            var l = MotionScaleLadder()
+            _ = l.evaluate(nowUS: 1, capacityBps: nil, measured: true)
+            var t: UInt64 = 1
+            #expect(Self.run(&l, from: &t, windows: 30, frames: 60, bytes: 400_000, skips: skips,
+                             capacity: nil).isEmpty, "\(skips) skips for the network")
+            #expect(l.percent == 100 && !l.overBudget && !l.encoderScaled && l.overBudgetWindows == 0)
+        }
     }
 
     // MARK: - The encoder and decoder
@@ -568,6 +670,99 @@ import GlassActWire
         let before = log.scales.count
         Self.move(h, &rng, ticks: 5)
         #expect(log.scales.count > before && log.scales[before] == 100, "the next region forms at full size: \(log.scales)")
+    }
+
+    /// Wave 13A: HEVC-id frames held until the test releases them, one waiting at most (an encoder too
+    /// slow for the captures: the engine skips them, `videoEncoderFullSkips`).
+    final class SlowEncoder: VideoRegionEncoder {
+        final class Log {
+            var scales: [Int] = []
+            /// The encoder started last (a rescale's starts at once here, and takes over).
+            var live: SlowEncoder?
+        }
+        let log: Log
+        private var scale = 100
+        private var sent = false
+        private var held: [Bool] = []
+        private var onFrame: (([UInt8], Bool, [UInt8]?) -> Void)?
+        init(log: Log) { self.log = log }
+        var codecID: UInt8 { VideoCodec.hevc }
+        var maxPendingFrames: Int { 1 }
+        func setMotionScale(_ percent: Int) { scale = percent }
+        var motionScalePercent: Int { scale }
+        func start(width: Int, height: Int, onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
+            self.onFrame = onFrame
+            log.scales.append(scale)
+            log.live = self
+            return true
+        }
+        func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
+            held.append(!sent || forceSync)
+        }
+        /// The oldest held frame comes out.
+        func release() {
+            guard !held.isEmpty else { return }
+            let sync = held.removeFirst()
+            let config: [UInt8]? = sent ? nil : [UInt8(scale), 1, 2, 3]
+            sent = true
+            onFrame?([UInt8](repeating: 0x5A, count: sync ? 6_000 : 2_000), sync, config)
+        }
+        func stop() {
+            onFrame = nil
+            held.removeAll()
+        }
+    }
+
+    /// Wave 13A, the 6K Mac mini over a LAN: an encoder that takes one of every three captures steps
+    /// the motion scale down to 50 % — never over budget, no relief — and a region forming after the
+    /// last dissolved, soon or after a long gap, keeps that level (the fast link's and the long gap's
+    /// resets are for a level the link stepped).
+    @Test func aFullEncoderStepsTheScaleDownOnALANAndTheNextRegionKeepsIt() {
+        let log = SlowEncoder.Log()
+        var rng = SplitMix64(seed: 13_01)
+        let caps = WireCaps.videoHEVC | WireCaps.videoReducedHEVC
+        let h = Harness(width: 1024, height: 512, video: true, hostCodecs: [VideoCodec.hevc],
+                        encoderFactory: { _ in SlowEncoder(log: log) },
+                        viewerDecoders: ViewerVideoDecoders(caps: caps) { _ in FlatDecoder() },
+                        sendClock: true)
+        h.host.motionScaleLadder = true
+        h.host.thinLinkMotionRelief = true
+        func move(ticks: Int) {
+            for tick in 0..<ticks {
+                h.frame.fillRandom(&rng)
+                h.encodeFrame()
+                if tick % 3 == 2 { log.live?.release() }
+                h.run(untilUS: h.now + 40_000)
+            }
+        }
+        // A LAN: the Viewer saw a second of 50 Mbit/s delivered (the LAN guard, for a minute).
+        func readsFast() {
+            h.host.linkEstimate.noteReceived(bytes: 1, viewerTUS: 1, nowUS: h.now, queued: false)
+            h.host.linkEstimate.noteReceived(bytes: 6_250_001, viewerTUS: 1 + LinkEstimate.spanUS, nowUS: h.now,
+                                             queued: false)
+        }
+        readsFast()
+        move(ticks: 25 * 14)
+        #expect(h.host.motionFitCapacityBps(nowUS: h.now) == nil, "setup: a fast link (the LAN guard)")
+        #expect(h.host.stats.videoEncoderFullSkips > 100, "setup: \(h.host.stats.videoEncoderFullSkips) skipped")
+        #expect(h.host.motionScaleLevelPercent == 50 && h.host.regionMotionScalePercent == 50, "\(log.scales)")
+        #expect(h.host.stats.videoMotionScaleDowns == 3 && h.host.stats.videoMotionOverBudgetWindows == 0)
+        #expect(!h.host.motionReliefActive && h.host.stats.videoMotionReliefOn == 0, "no relief on a fast link")
+        for gapUS: UInt64 in [0, 12_000_000] {
+            for _ in 0..<100 where h.host.activeVideoRegionCount > 0 {
+                log.live?.release()
+                h.run(untilUS: h.now + 100_000)
+            }
+            #expect(h.host.activeVideoRegionCount == 0, "setup: dissolved")
+            h.run(untilUS: h.now + gapUS)
+            readsFast()
+            #expect(h.host.motionFitCapacityBps(nowUS: h.now) == nil, "setup: still a fast link")
+            let before = log.scales.count
+            let formed = h.host.stats.videoRegionsFormed
+            for _ in 0..<100 where h.host.stats.videoRegionsFormed == formed { move(ticks: 1) }
+            #expect(log.scales.count > before && log.scales[before] == 50,
+                    "a region \(gapUS / 1_000_000) s after forms at 50 %: \(log.scales)")
+        }
     }
 
     /// Wave 12B, forming thin: 1.2 s of whole-screen motion (one window, which can't step 2 or 4
