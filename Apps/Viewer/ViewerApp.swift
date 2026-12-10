@@ -98,6 +98,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var dialPort: UInt16 = 0
     /// The key this dial pinned ("" = trust on first use).
     private var dialPin = ""
+    /// `dialPin` is the connect window's Host key (not a fork's key, nor a
+    /// remembered one): remembered once a session proves it.
+    private var dialPinIsEnteredKey = false
     /// A fork's pinned dial (`ViewerAppControls.connect`): its address, key
     /// and name, kept for its redials until the user connects anew.
     private var extensionDial: (host: String, port: UInt16, fingerprint: String, name: String)?
@@ -219,7 +222,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         // (--auto-connect / --connect) — otherwise wait for the Connect button.
         if let host = value(of: "--host") { model.host = host }
         if let port = value(of: "--port") { model.port = port }
-        if let fp = value(of: "--fingerprint") { model.hostKey = fp }
+        if let fp = value(of: "--fingerprint") {
+            model.hostKey = fp
+            model.bindHostKey() // --host's: never carried to a Nearby Mac or another address
+        }
         if args.contains("--auto-connect") || args.contains("--connect") {
             dialFromCommandLine = true
             connect()
@@ -622,6 +628,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         dialHost = host
         dialPort = port
         dialPin = fingerprint
+        dialPinIsEnteredKey = pinned == nil && !typed.isEmpty
+        if dialPinIsEnteredKey { model.bindHostKey() } // dialed here: another address clears it
         sessionName = pinned?.name ?? model.displayName
         if !dialFromCommandLine { model.save() }
         model.notice = nil
@@ -801,7 +809,12 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     /// Trust on first use: the first session with an unpinned host proved
     /// out (both TLS directions + the HELLO), so remember the key it used.
+    /// A Host key the user entered is remembered too, where nothing is saved
+    /// for the address yet (`rememberEnteredHostKey`).
     private func rememberHostKeyIfNew() {
+        if dialPinIsEnteredKey, let presented = controller?.observedHostFingerprint {
+            return rememberEnteredHostKey(presented)
+        }
         guard trustingOnFirstUse, let presented = controller?.observedHostFingerprint else { return }
         trustingOnFirstUse = false
         do {
@@ -813,6 +826,24 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         } catch {
             note("couldn't remember the host key: \(error.localizedDescription)")
         }
+    }
+
+    /// The session proved the Host key the user entered: Known Hosts pins it
+    /// for this address unless another key is saved there (replacing that is
+    /// the user's call: Forget Saved Key), and once it does, the field is
+    /// cleared, so the next address typed isn't dialed with this Mac's key.
+    private func rememberEnteredHostKey(_ presented: String) {
+        do {
+            guard try knownHosts.rememberEntered(host: dialHost, port: dialPort, fingerprint: presented) else {
+                return note("another key is saved for \(dialHost):\(dialPort): kept, and the host key entered stays")
+            }
+        } catch {
+            return note("couldn't remember the host key: \(error.localizedDescription)")
+        }
+        windowSizes.migrateAddressToFingerprint(addressKey: KnownHosts.key(host: dialHost, port: dialPort),
+                                                fingerprint: presented)
+        note("remembered the host key entered for \(dialHost):\(dialPort)")
+        if QUICIdentity.normalize(model.hostKey) == QUICIdentity.normalize(presented) { model.hostKey = "" }
     }
 
     /// The host ended the session on purpose (single-window mode: the shared
@@ -862,6 +893,11 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         alert.messageText = remembered ? "“\(sessionName)” has a new identity"
                                        : "The host key doesn’t match"
         let source = remembered ? "the one remembered from earlier connections" : "the host key you entered"
+        // A Host key entered for this dial gets no way past it here (Cancel only): say what to do instead.
+        let advice = !remembered && dialPinIsEnteredKey
+            ? "If you copied this key from the host, don’t connect. If it belongs to another Mac, "
+                + "clear Host key under Advanced and try again."
+            : "Only continue if you know why it changed."
         alert.informativeText = """
             \(dialHost) presented a different key than \(source).
 
@@ -869,8 +905,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             Presented: \(SettingsView.abbreviated(presented))
 
             This happens when the host’s identity was reset — and it’s also exactly \
-            what someone listening in between would look like. Only continue if you \
-            know why it changed.
+            what someone listening in between would look like. \(advice)
             """
         alert.addButton(withTitle: "Cancel")
         if remembered {

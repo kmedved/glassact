@@ -65,10 +65,20 @@ final class ConnectModel {
     }
 
     var host = "" {
-        didSet { if host != oldValue, host != chosenNearby?.host { chosenNearby = nil } }
+        didSet {
+            if host != oldValue, host != chosenNearby?.host { chosenNearby = nil }
+            // A Host key that belongs to another address isn't this one's.
+            if let keyHost = hostKeyHost, trimmedHost != keyHost { hostKey = "" }
+        }
     }
     var port = "4433"
-    var hostKey = ""
+    /// Not kept across launches: a key that works is remembered in Known Hosts with its address.
+    var hostKey = "" {
+        didSet { if hostKey != oldValue { hostKeyHost = nil } }
+    }
+    /// The address `hostKey` belongs to (`bindHostKey`); nil while it's freshly typed or pasted, when it goes
+    /// with whichever address is dialed next, a Nearby Mac's too.
+    private(set) var hostKeyHost: String?
     var shareMode: ShareMode = .display
     var resolution: Resolution = .matchThisMac
     var showAdvanced = false
@@ -113,14 +123,20 @@ final class ConnectModel {
     }
 
     /// A Mac picked from the list is dialed by its own key (Known Hosts, or
-    /// trust on first use), never by a Host key typed or saved for another
-    /// one, as on the iPad and iPhone.
+    /// trust on first use), never by a Host key that belongs to another
+    /// address (`host` clears it). A key pasted just now, before any dial,
+    /// stays: the user's own check of this Mac.
     func choose(_ nearbyHost: NearbyHost) {
         chosenNearby = nearbyHost
         host = nearbyHost.host
         port = String(nearbyHost.port)
-        hostKey = ""
         notice = nil
+    }
+
+    /// `hostKey` belongs to the address now entered: it was dialed there, or
+    /// came with it (`--host` / `--fingerprint`). Another address clears it.
+    func bindHostKey() {
+        hostKeyHost = hostKey.isEmpty ? nil : trimmedHost
     }
 
     func isChosen(_ nearbyHost: NearbyHost) -> Bool {
@@ -129,8 +145,9 @@ final class ConnectModel {
 
     // MARK: - Persistence (stored keys; keep them stable)
 
+    /// The Host key field isn't stored ("glassact.viewer.fingerprint", an
+    /// older Viewer's; not reused): a key that worked is in Known Hosts.
     private static let keys = (host: "glassact.viewer.host", port: "glassact.viewer.port",
-                               fingerprint: "glassact.viewer.fingerprint",
                                displayMode: "glassact.viewer.displayMode",
                                singleWindow: "glassact.viewer.singleWindow",
                                hostName: "glassact.viewer.hostName",
@@ -140,7 +157,6 @@ final class ConnectModel {
         let d = UserDefaults.standard, k = Self.keys
         if let v = d.string(forKey: k.host), !v.isEmpty { host = v }
         if let v = d.string(forKey: k.port), !v.isEmpty { port = v }
-        if let v = d.string(forKey: k.fingerprint) { hostKey = v }
         resolution = Resolution(rawValue: d.integer(forKey: k.displayMode)) ?? .matchThisMac
         shareMode = d.bool(forKey: k.singleWindow) ? .window : .display
         if let name = d.string(forKey: k.hostName), !name.isEmpty, !host.isEmpty,
@@ -148,14 +164,13 @@ final class ConnectModel {
             chosenNearby = NearbyHost(name: name, host: host, port: port, isLaptop: false)
         }
         recents = d.stringArray(forKey: k.recents) ?? []
-        showAdvanced = !hostKey.isEmpty || port != "4433"
+        showAdvanced = port != "4433"
     }
 
     func save() {
         let d = UserDefaults.standard, k = Self.keys
         d.set(trimmedHost, forKey: k.host)
         d.set(port.trimmingCharacters(in: .whitespaces), forKey: k.port)
-        d.set(hostKey.trimmingCharacters(in: .whitespaces), forKey: k.fingerprint)
         d.set(resolution.rawValue, forKey: k.displayMode)
         d.set(shareMode == .window, forKey: k.singleWindow)
         d.set(chosenNearby?.name ?? "", forKey: k.hostName)

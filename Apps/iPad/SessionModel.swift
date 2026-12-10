@@ -574,13 +574,18 @@ final class SessionModel {
 
     private func handleHostKeyChanged(expected: String, presented: String) {
         let remembered = knownHosts.fingerprint(host: dialHost, port: dialPort) == expected
+        // The Host key entered for this dial (the only other pin here) has no way past it: say what to do instead.
+        let advice = !remembered && !dialPin.isEmpty
+            ? "If you copied this key from the host, don’t connect. If it belongs to another Mac, clear Host key "
+                + "under “Port and host key”, then try again."
+            : "Only continue if you know why it changed."
         let name = sessionName
         endSession()
         notice = .init(kind: .problem,
                        title: remembered ? "“\(name)” has a new identity" : "The host key doesn’t match",
                        text: "It presented a different key than \(remembered ? "the one saved from earlier connections" : "the one you entered"). "
                            + "That happens when a Mac’s identity is reset, and it’s also exactly what someone listening in "
-                           + "between would look like. Only continue if you know why it changed.",
+                           + "between would look like. \(advice)",
                        offersForgetKey: remembered)
     }
 

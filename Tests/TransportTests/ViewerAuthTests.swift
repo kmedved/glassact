@@ -340,6 +340,34 @@ import GlassActTestSupport
         #expect(agreeing.fingerprint(host: "2001:0db8::7", port: 4433) == a)
     }
 
+    /// A Host key the user entered (the connect form's field), proven by a session, is pinned for its
+    /// address the way a saved Mac's is: where nothing is held, so the next dial is pinned with the field
+    /// empty. Never over a key held there or spellings that disagree: true only when the address now pins
+    /// exactly the entered key, which is when the field can be cleared.
+    @Test func knownHostsRememberAnEnteredKeyOnlyWhereNothingIsHeld() throws {
+        let fm = FileManager.default
+        let url = fm.temporaryDirectory.appendingPathComponent("glassact-known-\(UInt64.random(in: 0...UInt64.max))")
+        defer { try? fm.removeItem(at: url) }
+        let a = String(repeating: "ab", count: 32), b = String(repeating: "cd", count: 32)
+        let hosts = KnownHosts(url: url)
+        // Entered as people copy it (Copy Host Key's short key string): pinned, stored as hex.
+        #expect(try hosts.rememberEntered(host: "Studio.local", port: 4433, fingerprint: QUICIdentity.keyString(a)))
+        #expect(KnownHosts(url: url).fingerprint(host: "studio.local", port: 4433) == a, "on disk")
+        #expect(try hosts.rememberEntered(host: "studio.local", port: 4433, fingerprint: a), "held already: still true")
+        // Another key held for the address: left as it was (forgetting it is the user's call).
+        #expect(try !hosts.rememberEntered(host: "studio.local", port: 4433, fingerprint: b))
+        #expect(KnownHosts(url: url).fingerprint(host: "studio.local", port: 4433) == a)
+        #expect(hosts.fingerprint(host: "studio.local", port: 4434) == nil, "per port")
+        // Spellings that disagree: neither replaced, and a spelling with neither key still needs the field.
+        try Data("2001:db8::89:4433 \(a)\n2001:db8:0:0:0:0:0:89:4433 \(b)\n".utf8).write(to: url)
+        let conflicted = KnownHosts(url: url)
+        #expect(try !conflicted.rememberEntered(host: "2001:0db8::89", port: 4433, fingerprint: a))
+        #expect(KnownHosts(url: url).pin(host: "2001:db8::89", port: 4433) == .conflicting([a, b]))
+        #expect(try conflicted.rememberEntered(host: "2001:db8::89", port: 4433, fingerprint: a),
+                "the spelling dialed pins it already (`fingerprint`)")
+        #expect(throws: QUICError.self) { try conflicted.rememberEntered(host: "x.local", port: 4433, fingerprint: "nope") }
+    }
+
     /// One store per file (darko-display Wave 10B-2 sign-off): every window of an iPad Viewer shares
     /// it, so a key change confirmed in one survives another's seed of another Mac, on disk too (a
     /// copy per window wrote its stale file back), and mutations from many threads all reach the file

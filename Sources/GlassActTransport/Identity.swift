@@ -572,6 +572,17 @@ public final class KnownHosts: Sendable {
         }
     }
 
+    /// A Host key the user entered for `host:port`, proven by a session: pinned there as a saved Mac's key is
+    /// (`seed`), only where nothing is held for it, so later dials are pinned without it being entered again. True
+    /// when a dial of `host:port` now pins exactly this key (`fingerprint`), just pinned or held already: the entered
+    /// key isn't needed any more. False when another key (or spellings that disagree) stays as it was: replacing a
+    /// saved key is the user's call (forget it first), never a side effect of a session pinned to another one.
+    @discardableResult
+    public func rememberEntered(host: String, port: UInt16, fingerprint: String) throws -> Bool {
+        try seed(host: host, port: port, fingerprint: fingerprint)
+        return self.fingerprint(host: host, port: port) == QUICIdentity.normalize(fingerprint)
+    }
+
     /// Forgets `host:port` in every spelling of it.
     public func forget(host: String, port: UInt16) throws {
         let canonical = Self.key(host: host, port: port)

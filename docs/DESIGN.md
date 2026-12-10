@@ -2905,7 +2905,10 @@ What an observer still sees:
   - Once an app's identity is in the keychain, its old key file is deleted.
 
 **Viewer → host:**
-- The viewer pins the host's fingerprint if one was given.
+- The viewer pins the host's fingerprint if one was given. Once a session
+  proves it, the Mac Viewer records it in `known_host_keys` for that
+  `host:port` where nothing is recorded yet (`KnownHosts.rememberEntered`,
+  never over another key), so later dials are pinned without it.
 - Otherwise it trusts on first use and records `host:port <key ID>` in
   `known_host_keys`, with SSH accept-new semantics.
 - A changed key is a hard refusal. The viewer never redials into it.
@@ -2944,7 +2947,8 @@ What an observer still sees:
   presented. A mismatch stops the exchange before anything is sent. A
   first-ever connection is still trust on first use: an active attacker on
   that very first exchange could capture the password. The viewer shows the
-  host's key prefix so it can be compared.
+  host's key as the Host's Copy Host Key shows it
+  (`QUICIdentity.abbreviatedKeyString`), so it can be compared.
 - Both sides show a **verification code** for the pair of keys: 80 bits of
   SHA-256 over a domain separator (`…-v2`) plus both key IDs, as 16 Crockford
   base32 characters. Matching codes rule out a man in the middle, which also

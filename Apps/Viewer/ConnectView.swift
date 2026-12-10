@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import GlassActSession
+import GlassActTransport
 
 /// The connect window: pick a nearby Mac (or type an address), choose what
 /// to show, connect. While a connection is in progress the same window
@@ -299,8 +300,9 @@ private struct SignInPanel: View {
             }
             .frame(minHeight: 20)
             if let key = model.signInHostKey {
-                Text("First time connecting to this Mac. Its key starts \(String(key.prefix(16)).uppercased()). "
-                     + "If you’re not on your own network, check it matches Glass Act Host › Copy Host Key.")
+                // As the host app's menu shows it under Copy Host Key (and copies it, in full).
+                Text("First time connecting to this Mac. Its key is \(QUICIdentity.abbreviatedKeyString(key)). "
+                     + "If you’re not on your own network, check it matches Copy Host Key in the host app’s menu.")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
                     .multilineTextAlignment(.center)
