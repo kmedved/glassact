@@ -101,6 +101,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// A fork's pinned dial (`ViewerAppControls.connect`): its address, key
     /// and name, kept for its redials until the user connects anew.
     private var extensionDial: (host: String, port: UInt16, fingerprint: String, name: String)?
+    /// This dial came from the launch arguments (`--auto-connect`): a demo or
+    /// a benchmark's, so it and its redials leave the user's saved address and
+    /// host key alone. The next Connect in the window is the user's again.
+    private var dialFromCommandLine = false
     /// The connect window's Connects a fork's extension may take over
     /// (`connectTyped`): a newer Connect, Cancel or the session's end
     /// invalidates an older one's probe.
@@ -217,6 +221,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if let port = value(of: "--port") { model.port = port }
         if let fp = value(of: "--fingerprint") { model.hostKey = fp }
         if args.contains("--auto-connect") || args.contains("--connect") {
+            dialFromCommandLine = true
             connect()
         }
     }
@@ -538,6 +543,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// While the extension probes, the window shows it connecting, with Cancel.
     private func connectTyped() {
         guard controller == nil else { return }
+        dialFromCommandLine = false
         let attempt = typedConnects.begin()
         // Before anything is checked: an extension's own probe for an earlier
         // Connect (a saved Mac's row) dials nothing once this one was pressed.
@@ -617,7 +623,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         dialPort = port
         dialPin = fingerprint
         sessionName = pinned?.name ?? model.displayName
-        model.save()
+        if !dialFromCommandLine { model.save() }
         model.notice = nil
         if model.phase == .idle { model.phase = .connecting }
         note(trustingOnFirstUse ? "connecting to a new host (trust on first use)…" : "connecting…")
@@ -2101,9 +2107,13 @@ extension ViewerAppDelegate: ViewerAppControls {
 
     func connect(host: String, port: UInt16, fingerprint: String, name: String) {
         guard controller == nil, model.phase == .idle else { return }
+        dialFromCommandLine = false
         extensionDial = (host, port, fingerprint, name)
         model.host = host
         model.port = String(port)
+        // Pinned to its own key: a Host key typed for another Mac isn't kept
+        // (nor saved) with this address.
+        model.hostKey = ""
         connect()
     }
 }

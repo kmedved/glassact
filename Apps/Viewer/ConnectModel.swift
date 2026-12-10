@@ -112,10 +112,14 @@ final class ConnectModel {
         return name.isEmpty ? "the host" : name
     }
 
+    /// A Mac picked from the list is dialed by its own key (Known Hosts, or
+    /// trust on first use), never by a Host key typed or saved for another
+    /// one, as on the iPad and iPhone.
     func choose(_ nearbyHost: NearbyHost) {
         chosenNearby = nearbyHost
         host = nearbyHost.host
         port = String(nearbyHost.port)
+        hostKey = ""
         notice = nil
     }
 
