@@ -3775,8 +3775,9 @@ main thread:
   one still pins the key it expects); and
   `connect(host:port:fingerprint:name:)`, a dial pinned to `fingerprint`
   whatever was typed or remembered for that address (never trust on first
-  use), its session called `name`. Its redials keep the pin until the user
-  connects anew; it is ignored while a connection is in progress. And
+  use), its session called `name`. Its redials keep the pin until the
+  session ends or the user connects anew; it is ignored while a connection
+  is in progress. And
   `showSessionStatus(_:)`: a short status in a pill over the top of the
   session's picture, inside its window (nil hides it), kept for a session
   window that opens later and cleared when the session ends.
@@ -3819,6 +3820,15 @@ main thread:
   confined to `controller.queue`). `sessionDidEnd()`: that controller
   stopped, the session ended or the dial failed (a redial starts over with
   `sessionWillStart`).
+- `hostKeyForgotten(host:port:fingerprint:)`: Forget Saved Key in the
+  key-changed alert. `host:port` presented another key than `fingerprint`,
+  the key its dial pinned, and the Viewer forgot its own pin for that
+  address; the extension forgets what it keeps under that key (a saved
+  Mac's record and its other addresses' pins), so its next dial doesn't
+  pin the old key again. The alert offers Forget whenever the dial pinned
+  a remembered key, a fork's saved Mac's included; never for the Host key
+  entered under Advanced, nor for a sign-in's key on a dial that pinned
+  none (trust on first use): Cancel only.
 
 *App folder.* `AppPaths.folderName` is the app's `GlassActAppFolder`
 Info.plist string, else "Glass Act" (also for an empty name, one with a

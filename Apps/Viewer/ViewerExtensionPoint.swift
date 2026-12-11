@@ -53,6 +53,12 @@ protocol ViewerExtension: AnyObject {
     /// That dial's controller was stopped: the session ended, or it failed
     /// (a redial starts over with `sessionWillStart`).
     func sessionDidEnd()
+    /// Forget Saved Key, in the key-changed alert: `host:port` presented
+    /// another key than `fingerprint`, the key its dial pinned, and the
+    /// Viewer has forgotten its own pin for that address. The extension
+    /// forgets what it keeps under that key (a saved Mac's record, its other
+    /// addresses' pins), so its next dial doesn't pin the old key again.
+    func hostKeyForgotten(host: String, port: UInt16, fingerprint: String)
 }
 
 extension ViewerExtension {
@@ -68,6 +74,7 @@ extension ViewerExtension {
     func makeController(for target: ViewerDialTarget) -> ViewerController? { nil }
     func sessionWillStart(_ controller: ViewerController, host: String, port: UInt16) {}
     func sessionDidEnd() {}
+    func hostKeyForgotten(host: String, port: UInt16, fingerprint: String) {}
 }
 
 /// The connect window's Connect (`ViewerExtension.connectTyped`): what was

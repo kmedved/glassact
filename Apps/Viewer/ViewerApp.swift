@@ -102,7 +102,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// remembered one): remembered once a session proves it.
     private var dialPinIsEnteredKey = false
     /// A fork's pinned dial (`ViewerAppControls.connect`): its address, key
-    /// and name, kept for its redials until the user connects anew.
+    /// and name, kept for its redials (which never end the session) until
+    /// the session ends or the user connects anew.
     private var extensionDial: (host: String, port: UInt16, fingerprint: String, name: String)?
     /// This dial came from the launch arguments (`--auto-connect`): a demo or
     /// a benchmark's, so it and its redials leave the user's saved address and
@@ -884,8 +885,15 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// A pinned host presented a different key: never redial into it. Like
     /// SSH, re-trusting is a deliberate act (forget, then connect again).
     private func handleHostKeyChanged(expected: String, presented: String) {
-        endSession()
-        let remembered = knownHosts.fingerprint(host: dialHost, port: dialPort) == expected
+        let host = dialHost, port = dialPort
+        // The key this dial pinned was remembered (Known Hosts, or a fork's
+        // saved Mac: `ViewerAppControls.connect`, pinned whether or not its
+        // key could be written to Known Hosts), unless it is the Host key
+        // entered under Advanced: that gets Cancel only. So does a sign-in's
+        // key on a dial that pinned none (trust on first use): nothing saved.
+        let remembered = !dialPinIsEnteredKey && !dialPin.isEmpty
+            && QUICIdentity.normalize(expected) == QUICIdentity.normalize(dialPin)
+        endSession() // a fork's pinned dial (`extensionDial`) ends with it
         model.notice = .init(kind: .problem, text: "Didn’t connect: “\(sessionName)” presented a different key.",
                              detail: "expected \(expected), presented \(presented)")
         let alert = NSAlert()
@@ -899,7 +907,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 + "clear Host key under Advanced and try again."
             : "Only continue if you know why it changed."
         alert.informativeText = """
-            \(dialHost) presented a different key than \(source).
+            \(host) presented a different key than \(source).
 
             Expected:  \(SettingsView.abbreviated(expected))
             Presented: \(SettingsView.abbreviated(presented))
@@ -907,15 +915,23 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             This happens when the host’s identity was reset — and it’s also exactly \
             what someone listening in between would look like. \(advice)
             """
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Cancel") // Escape
         if remembered {
             let forget = alert.addButton(withTitle: "Forget Saved Key")
-            forget.hasDestructiveAction = true
+            // Liquid Glass (macOS 26+) draws an alert's destructive button
+            // as red text on a translucent red pill: about 1.5:1 in Dark
+            // Mode, 2.2:1 in Light. NSAlert overrides its buttons' bezel
+            // color, content tint, tint prominence and title color, so the
+            // standard button (the label color on glass, as Cancel) is the
+            // legible one; the critical style and the text carry the warning.
+            if #unavailable(macOS 26) { forget.hasDestructiveAction = true }
         }
         guard alert.runModal() == .alertSecondButtonReturn else { return }
-        try? knownHosts.forget(host: dialHost, port: dialPort)
-        forgetRememberedWindowSizes(addressKey: KnownHosts.key(host: dialHost, port: dialPort),
-                                    fingerprint: expected)
+        try? knownHosts.forget(host: host, port: port)
+        forgetRememberedWindowSizes(addressKey: KnownHosts.key(host: host, port: port), fingerprint: expected)
+        // A fork's saved Mac under that key goes too (its other addresses'
+        // pins with it), or its next Connect would pin the old key again.
+        for e in extensions { e.hostKeyForgotten(host: host, port: port, fingerprint: expected) }
         model.notice = .init(kind: .info,
                              text: "Forgot the saved key. Connect again to trust the host’s new key — "
                                 + "then check the code it shows matches.")
@@ -943,6 +959,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private func endSession() {
         pendingRedial?.cancel(); pendingRedial = nil
         typedConnects.cancel() // an extension's probe for the Connect it ends dials nothing
+        // Redials keep a fork's pinned dial (they never come through here);
+        // the next session is a new Connect, which pins its own key.
+        extensionDial = nil
         awaitingConfigure = false
         stopPictureWait()
         windowPicker?.close(); windowPicker = nil
