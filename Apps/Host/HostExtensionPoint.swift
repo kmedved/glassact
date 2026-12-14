@@ -9,6 +9,13 @@ import GlassActTransport
 // own instead of `HostExtensions+Default.swift`; upstream's project compiles
 // the default, which returns none, so every seam below is a no-op there.
 
+// A fork's command line: `handleHostCLI(CommandLine.arguments)`, defined
+// beside `makeHostExtensions()`, is the very first thing `HostAppDelegate.main`
+// runs, before the build line is printed and before `NSApplication` exists,
+// so a command that prints machine-readable output (`--json`) owns stdout. An
+// exit code ends the process with it (the app never starts); nil, the Host
+// launches as usual. Upstream's default returns nil.
+
 /// App-level hooks. Main thread.
 @MainActor
 protocol HostExtension: AnyObject {

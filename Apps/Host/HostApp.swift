@@ -34,6 +34,8 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     nonisolated static func stamp() -> String { wallFormatter.string(from: Date()) }
 
     static func main() {
+        // A fork's command line (HostExtensionPoint.swift) runs before anything prints or AppKit starts.
+        if let code = handleHostCLI(CommandLine.arguments) { exit(code) }
         setvbuf(stdout, nil, _IOLBF, 0) // stream prints when stdout is a pipe
         print("\(stamp()) glassact-host: build \(BuildInfo.stamp)")
         log.notice("build \(BuildInfo.stamp, privacy: .public)")

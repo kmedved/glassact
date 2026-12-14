@@ -52,7 +52,7 @@ struct ConnectView: View {
                 .accessibilityHidden(true)
             Text("Connect to a Mac")
                 .font(.title2.weight(.semibold))
-            Text("Choose a Mac running Glass Act Host, or enter its address.")
+            Text("Choose a Mac running Darko Host, or enter its address.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

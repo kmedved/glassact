@@ -24,6 +24,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     nonisolated(unsafe) private static var signalSources: [any DispatchSourceSignal] = []
 
     static func main() {
+        // A fork's command line (ViewerExtensionPoint.swift) runs before anything prints or AppKit starts.
+        if let code = handleViewerCLI(CommandLine.arguments) { exit(code) }
         setvbuf(stdout, nil, _IOLBF, 0) // stream prints when stdout is a pipe
         print("glassact-viewer: build \(BuildInfo.stamp)")
         log.notice("build \(BuildInfo.stamp, privacy: .public)")
@@ -473,6 +475,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         NSApp.windowsMenu = window
         let help = submenu("Help", [
             item("Send Logs to Host", #selector(sendLogsToHost), target: self),
+        ] + extensions.flatMap { $0.helpMenuItems() } + [
             .separator(),
             item("Open Current Log", #selector(openCurrentLog), target: self),
             item("Show Logs in Finder", #selector(showSessionLogs), target: self),

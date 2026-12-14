@@ -21,6 +21,28 @@ struct UnsafeSendableBox<T>: @unchecked Sendable {
     init(_ value: T) { self.value = value }
 }
 
+/// What the Host is doing at one moment (`HostController.liveSnapshot`): read-only, for status reports.
+struct HostLiveSnapshot: Equatable, Sendable {
+    /// Viewers can connect.
+    var listening: Bool
+    /// This Host's key ID (64 hex; "" before the identity loads).
+    var identityFingerprint: String
+    /// Where the identity is kept (`QUICIdentity.loadForApp`'s source).
+    var identityStorage: String
+    /// A session is live.
+    var inSession: Bool
+    /// The live session's key ID (64 hex, normalized; the caller redacts it as it needs).
+    var connectedViewerFingerprint: String?
+    var connectedViewerIsAgent: Bool
+    var connectedAt: Date?
+    /// What capture shows (display or window).
+    var captureTarget: HostCaptureTarget
+    /// The last status line the Host logged.
+    var lastStatusLine: String
+    var sessionsSinceLaunch: Int
+    var approvedViewerCount: Int
+}
+
 /// Wires capture (`ScreenCapture`) → HostEngine → QUICServer, plus the §7
 /// recorder flag.
 ///
@@ -45,7 +67,19 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// kept in the package), make this `.libaom`.
     static let av1Encoder: HostVideoEncoders.AV1 = .glassAct
 
-    var onStatus: (String) -> Void = { _ in }
+    /// Any thread: the app's status sink. Every line also becomes `liveSnapshot.lastStatusLine`.
+    var onStatus: (String) -> Void {
+        get {
+            let sink = statusSink, last = lastStatus
+            return { text in
+                last.withLock { $0 = text }
+                sink(text)
+            }
+        }
+        set { statusSink = newValue }
+    }
+    private var statusSink: (String) -> Void = { _ in }
+    private let lastStatus = OSAllocatedUnfairLock(initialState: "")
 
     /// What the menu bar shows: a summary of the session, not the log.
     enum Phase: Equatable {
@@ -63,6 +97,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// Main thread: when the current viewer's transport came up.
     private(set) var viewerConnectedAt: Date?
     private(set) var fingerprint = ""
+    /// Where the identity came from (`QUICIdentity.loadForApp`'s source), once loaded.
+    private(set) var identityStorage = ""
+    /// Main thread: sessions that went live since launch.
+    private(set) var sessionsSinceLaunch = 0
     /// Main thread: capture is running. It runs only while something needs frames — a
     /// viewer's session, or a trace being recorded — not merely because the Host is.
     private(set) var isRunning = false {
@@ -380,6 +418,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             hostKey.withLock { $0 = box }
         }
         fingerprint = try QUICIdentity.fingerprint(of: loaded)
+        identityStorage = source.description
         print("glassact-host key: \(QUICIdentity.keyString(fingerprint))")
         onStatus("identity: \(source.description)")
         onStatus("ready (port \(Self.controlPort))")
@@ -616,6 +655,47 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
         }
         approvalsChanged()
+    }
+
+    /// Main thread. Another process changed the approvals file (darko-display's command line): this Host takes
+    /// the file's list as it is now (`AuthorizedViewers.reloadFromDisk`, under the file's lock). A connected or
+    /// handshaking viewer whose key is gone is disconnected; a connected key switched to or from view only
+    /// changes at once, as `setViewerViewOnly` does. Removed keys may be asked about again. Observers always
+    /// hear it (`approvalsChanged`), so the relay publishes the new allowlist even when nothing was connected.
+    ///
+    /// Not `forgetViewer`: the file no longer holds the key, so its `remove` finds nothing and returns before
+    /// the disconnect. Nor `disconnectViewer`: nobody is at the Mac, so the lock after a session stays, and the
+    /// transport closes now, before the command line hears it applied (`disconnectRevokedViewer`).
+    ///
+    /// Throws when the file is there but can't be read: nothing changed, and the caller must not confirm it.
+    @MainActor @discardableResult
+    func reconcileExternalApprovalsChange() throws -> (removed: [String], disconnectedSessions: Int) {
+        let peer = transport?.peerCertificate
+        let removed = try authorizedViewers.reloadFromDisk().removed.sorted()
+        for key in removed { deniedThisRun.remove(key) }
+        var disconnected = 0
+        if let peer {
+            let short = QUICIdentity.abbreviatedKeyString(peer.fingerprint)
+            let what = peer.isAgent ? "agent" : "viewer"
+            // The file's flag against the session's live one, not against this list before the reload: a
+            // `noteSeen` or `noteDevice` meanwhile may already have taken the new flag into the list.
+            let viewOnly = authorizedViewers.isViewOnly(peer.fingerprint)
+            if !authorizedViewers.contains(peer.fingerprint) {
+                if peer.isAgent { agentAudit.log("agent key \(short) revoked outside the Host") }
+                disconnectRevokedViewer(status: "the connected \(what)'s approval was revoked")
+                onStatus("\(what) \(short) revoked and disconnected")
+                disconnected = 1
+            } else if connectedViewerFingerprint != nil, agentAccess.snapshot.viewOnly != viewOnly {
+                agentAudit.log("key \(short) set to \(viewOnly ? "view only" : "control") outside the Host")
+                agentAccess.setViewOnly(viewOnly)
+                if viewOnly {
+                    encodeQueue.async { [weak self] in self?.releaseHeldInput(because: "the viewer was made view only") }
+                }
+            }
+        }
+        if !removed.isEmpty { onStatus("approvals changed outside the Host: \(removed.count) removed") }
+        approvalsChanged()
+        return (removed, disconnected)
     }
 
     /// Main thread. Revokes every approval and drops the current session.
@@ -1353,8 +1433,35 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
     }
 
+    /// Main thread. The connected key was revoked outside the Host (`reconcileExternalApprovalsChange`): unlike
+    /// `disconnectViewer`, nobody is known to be at the Mac, so a lock after the session isn't suppressed (no
+    /// `endedHere`, `pendingLock` left alone), and the transport closes now rather than after 500 ms. The
+    /// end-of-session message is queued first; it goes if it can.
+    private func disconnectRevokedViewer(status: String) {
+        guard let transport else { return }
+        onStatus(status)
+        encodeQueue.async { self.engine?.sendSharedWindowClosed() }
+        transport.cancel()
+    }
+
     /// Main thread: a session is up (Disconnect Viewer is offered).
     var hasViewer: Bool { viewerSessionLive }
+
+    /// Main thread: what this Host is doing now, read-only (darko-display's status report).
+    @MainActor var liveSnapshot: HostLiveSnapshot {
+        let peer = viewerSessionLive ? transport?.peerCertificate : nil
+        return HostLiveSnapshot(listening: isListening,
+                                identityFingerprint: fingerprint,
+                                identityStorage: identityStorage,
+                                inSession: viewerSessionLive,
+                                connectedViewerFingerprint: peer.map { QUICIdentity.normalize($0.fingerprint) },
+                                connectedViewerIsAgent: peer?.isAgent ?? false,
+                                connectedAt: viewerConnectedAt,
+                                captureTarget: captureTarget,
+                                lastStatusLine: lastStatus.withLock { $0 },
+                                sessionsSinceLaunch: sessionsSinceLaunch,
+                                approvedViewerCount: authorizedViewers.count)
+    }
 
     // MARK: - Clipboard sync (main thread)
 
@@ -3933,6 +4040,15 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private func transportStateChanged(_ state: TransportState) {
         switch state {
         case .ready:
+            // A handshake that passed before its key was revoked (`reconcileExternalApprovalsChange`) ends here,
+            // before a session, capture or a frame.
+            if let peer = transport?.peerCertificate, !authorizedViewers.contains(peer.fingerprint) {
+                endedHere = true
+                onStatus("\(peer.isAgent ? "agent" : "viewer") \(QUICIdentity.abbreviatedKeyString(peer.fingerprint)) "
+                         + "is no longer approved: closing its connection")
+                transport?.cancel()
+                return
+            }
             refreshScreenLockState()
             if pendingLock == nil {
                 lockedWhenViewerArrived = isScreenLockedNow
@@ -3942,6 +4058,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             pendingLock?.cancel()
             pendingLock = nil
             viewerSessionLive = true
+            sessionsSinceLaunch += 1
             viewerBye = nil
             holdDisplayAwake(true)
             // Capture died while nobody watched (display slept, screen

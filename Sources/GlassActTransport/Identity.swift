@@ -207,6 +207,13 @@ public enum IdentityFiles {
 /// percent-encoded; unknown fields are ignored, and a bare fingerprint means
 /// full control. Thread-safe: the TLS verify block consults it on the
 /// listener queue while the app edits it on main.
+///
+/// Another process may edit the file too (darko-display's command line).
+/// Every change is a read-modify-write under the file's `FileStoreLock`: it
+/// applies to the list on disk now, not to this instance's copy, so an edit
+/// made elsewhere is never written over; the file is replaced whole (0600,
+/// atomic rename), and memory takes the new list only once the file has it.
+/// `reloadFromDisk` takes another process's edit without making one.
 public final class AuthorizedViewers: Sendable {
     public struct Entry: Sendable, Equatable {
         public enum Kind: String, Sendable { case viewer, agent, unknown }
@@ -268,16 +275,34 @@ public final class AuthorizedViewers: Sendable {
     }
 
     private let url: URL
+    private let lock: FileStoreLock
     private let entries: Mutex<[String: Entry]>
 
     public init(url: URL) {
         self.url = url
-        let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        lock = FileStoreLock(store: url)
+        entries = Mutex((try? Data(contentsOf: url)).map(Self.parse) ?? [:])
+    }
+
+    static func parse(_ data: Data) -> [String: Entry] {
         var loaded: [String: Entry] = [:]
-        for line in text.split(whereSeparator: \.isNewline) {
+        for line in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline) {
             if let entry = Entry(line: line) { loaded[entry.fingerprint] = entry }
         }
-        entries = Mutex(loaded)
+        return loaded
+    }
+
+    /// Takes the file as it is now (another process may have edited it), under its lock: the keys it added and
+    /// removed against this instance's copy. No file is an empty list; a file that's there but can't be read
+    /// throws and leaves the copy as it was, so the caller never takes "nothing changed" for a reload.
+    @discardableResult
+    public func reloadFromDisk() throws -> (added: Set<String>, removed: Set<String>) {
+        let disk = try lock.withLock { try StoreFile.read(url).map(Self.parse) ?? [:] }
+        return entries.withLock { map in
+            let before = Set(map.keys), after = Set(disk.keys)
+            map = disk
+            return (after.subtracting(before), before.subtracting(after))
+        }
     }
 
     public func contains(_ fingerprint: String) -> Bool {
@@ -346,37 +371,44 @@ public final class AuthorizedViewers: Sendable {
         try update(QUICIdentity.normalize(fingerprint), create: false) { e in e.viewOnly = viewOnly }
     }
 
-    /// Forget one key. True if it was there.
+    /// Forget one key. True if it was there (on disk, when the change was made).
     @discardableResult
     public func remove(_ fingerprint: String) throws -> Bool {
         let normalized = QUICIdentity.normalize(fingerprint)
-        let (removed, snapshot) = entries.withLock { map -> (Bool, [String]) in
-            let removed = map.removeValue(forKey: normalized) != nil
-            return (removed, map.keys.sorted().map { map[$0]!.line })
-        }
-        if removed { try persist(snapshot) }
-        return removed
+        return try modify { map in map.removeValue(forKey: normalized) != nil }
     }
 
     public func removeAll() throws {
-        entries.withLock { $0.removeAll() }
-        try persist([])
+        try modify { map in
+            map.removeAll()
+            return true
+        }
     }
 
     private func update(_ fingerprint: String, create: Bool, _ change: (inout Entry) -> Void) throws {
-        let snapshot = entries.withLock { map -> [String]? in
-            guard var entry = map[fingerprint] ?? (create ? Entry(fingerprint: fingerprint) : nil) else { return nil }
+        try modify { map in
+            guard var entry = map[fingerprint] ?? (create ? Entry(fingerprint: fingerprint) : nil) else { return false }
             change(&entry)
             map[fingerprint] = entry
-            return map.keys.sorted().map { map[$0]!.line }
+            return true
         }
-        if let snapshot { try persist(snapshot) }
     }
 
-    private func persist(_ list: [String]) throws {
-        let data = Data((list.joined(separator: "\n") + (list.isEmpty ? "" : "\n")).utf8)
-        try data.write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    /// One read-modify-write under the file's lock: `change` edits the list on disk now and says whether to write
+    /// it (false: nothing changed). Memory takes the new list only once the file has it (or the disk's, when
+    /// nothing was written); a read or write that fails leaves both as they were.
+    @discardableResult
+    private func modify(_ change: (inout [String: Entry]) -> Bool) throws -> Bool {
+        try lock.withLock {
+            var map = try StoreFile.read(url).map(Self.parse) ?? [:]
+            let write = change(&map)
+            if write {
+                let lines = map.keys.sorted().map { map[$0]!.line + "\n" }
+                try StoreFile.write(Array(lines.joined().utf8), to: url)
+            }
+            entries.withLock { $0 = map }
+            return write
+        }
     }
 }
 
@@ -425,8 +457,14 @@ extension QUICIdentity {
 /// 0600) — trust on first use, SSH "accept-new" semantics: an unknown host's
 /// key is recorded after the first successful session; a known host that
 /// presents a different key is refused, never silently re-trusted.
+///
+/// Every change is a read-modify-write under the file's `FileStoreLock`, so a
+/// change another process made (darko-display's command line) is never written
+/// over with this instance's older copy; `reloadFromDisk` takes one without
+/// making a change.
 public final class KnownHosts: Sendable {
     private let url: URL
+    private let lock: FileStoreLock
     private let entries: Mutex<[String: String]>
 
     /// The one instance for the file at `url` in this process. Every window of a multi-window app
@@ -447,9 +485,20 @@ public final class KnownHosts: Sendable {
 
     public init(url: URL) {
         self.url = url
+        lock = FileStoreLock(store: url)
+        entries = Mutex((try? Data(contentsOf: url)).map(Self.parse) ?? [:])
+    }
+
+    /// Takes the file as it is now (another process may have edited it), under its lock. A file that can't be
+    /// read leaves this instance's copy as it was.
+    public func reloadFromDisk() {
+        guard let disk = try? lock.withLock({ try StoreFile.read(url).map(Self.parse) ?? [:] }) else { return }
+        entries.withLock { $0 = disk }
+    }
+
+    static func parse(_ data: Data) -> [String: String] {
         var loaded: [String: String] = [:]
-        let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-        for line in text.split(whereSeparator: \.isNewline) {
+        for line in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline) {
             let parts = line.split(separator: " ", omittingEmptySubsequences: true)
             guard parts.count == 2 else { continue }
             let fp = QUICIdentity.normalize(String(parts[1]))
@@ -458,7 +507,7 @@ public final class KnownHosts: Sendable {
             // (before `canonicalHost`) stays as it is, never merged into or dropped for another.
             loaded[String(parts[0])] = fp
         }
-        entries = Mutex(loaded)
+        return loaded
     }
 
     /// What this device holds for `host:port`, across every spelling of it (`canonicalHost`).
@@ -545,11 +594,10 @@ public final class KnownHosts: Sendable {
         let fp = QUICIdentity.normalize(fingerprint)
         guard fp.count == 64, fp.allSatisfy(\.isHexDigit) else { throw QUICError.invalidFingerprint }
         let canonical = Self.key(host: host, port: port)
-        try entries.withLock { map in
-            var next = map.filter { stored, _ in Self.canonicalKey(stored) != canonical }
-            next[canonical] = fp
-            try persist(next)
-            map = next
+        try modify { map in
+            map = map.filter { stored, _ in Self.canonicalKey(stored) != canonical }
+            map[canonical] = fp
+            return ((), true)
         }
     }
 
@@ -562,13 +610,10 @@ public final class KnownHosts: Sendable {
     public func seed(host: String, port: UInt16, fingerprint: String) throws -> Bool {
         let fp = QUICIdentity.normalize(fingerprint)
         guard fp.count == 64, fp.allSatisfy(\.isHexDigit) else { throw QUICError.invalidFingerprint }
-        return try entries.withLock { map in
-            guard Self.pin(in: map, host: host, port: port) == .none else { return false }
-            var next = map
-            next[Self.key(host: host, port: port)] = fp
-            try persist(next)
-            map = next
-            return true
+        return try modify { map in
+            guard Self.pin(in: map, host: host, port: port) == .none else { return (false, false) }
+            map[Self.key(host: host, port: port)] = fp
+            return (true, true)
         }
     }
 
@@ -586,20 +631,17 @@ public final class KnownHosts: Sendable {
     /// Forgets `host:port` in every spelling of it.
     public func forget(host: String, port: UInt16) throws {
         let canonical = Self.key(host: host, port: port)
-        try entries.withLock { map in
-            let next = map.filter { stored, _ in Self.canonicalKey(stored) != canonical }
-            try persist(next)
-            map = next
+        try modify { map in
+            map = map.filter { stored, _ in Self.canonicalKey(stored) != canonical }
+            return ((), true)
         }
     }
 
     /// Forget by `key(host:port:)`, as listed by `all`.
     public func forget(key: String) throws {
-        try entries.withLock { map in
-            var next = map
-            next[key] = nil
-            try persist(next)
-            map = next
+        try modify { map in
+            map[key] = nil
+            return ((), true)
         }
     }
 
@@ -608,44 +650,21 @@ public final class KnownHosts: Sendable {
         entries.withLock { map in map.keys.sorted().map { ($0, map[$0]!) } }
     }
 
-    /// Writes the whole file (an atomic replace); called with `entries` locked, so mutations replace
-    /// the file in the order they took the lock and none writes back a copy older than another's.
-    /// Each mutation writes its new map first and takes it into memory only once the file has it: a
-    /// write that fails leaves both as they were (darko-display Wave 10B-2 sign-off).
-    ///
-    /// The new file is a sibling created 0600 (never wider), written whole, then renamed over the
-    /// pin file: the rename is the last step that can fail, so a save that throws leaves the file
-    /// exactly as it was, and no temporary file behind (darko-display Wave 10B-2 sign-off: the file
-    /// was replaced first and its mode set after, so a failed chmod left the new key on disk while
-    /// memory kept the old one).
-    private func persist(_ map: [String: String]) throws {
-        let bytes = Array(map.keys.sorted().map { "\($0) \(map[$0]!)\n" }.joined().utf8)
-        let temp = url.deletingLastPathComponent()
-            .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp").path
-        let fd = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw Self.posixError() }
-        var failure: Int32 = 0
-        bytes.withUnsafeBytes { buf in
-            var offset = 0
-            while offset < buf.count {
-                let n = write(fd, buf.baseAddress! + offset, buf.count - offset)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    failure = errno
-                    return
-                }
-                offset += n
+    /// One read-modify-write under the file's lock (`FileStoreLock`): `change` edits the map on disk now and
+    /// says whether to write it. Mutations, in this process and others, replace the file in the order they took
+    /// the lock, and none writes back a copy older than another's. The new map is written first (`StoreFile.write`:
+    /// 0600 from the start, atomic rename) and taken into memory only once the file has it; a read or write that
+    /// fails leaves both as they were (darko-display Wave 10B-2 sign-off).
+    private func modify<R>(_ change: (inout [String: String]) -> (result: R, write: Bool)) throws -> R {
+        try lock.withLock {
+            var map = try StoreFile.read(url).map(Self.parse) ?? [:]
+            let (result, write) = change(&map)
+            if write {
+                try StoreFile.write(Array(map.keys.sorted().map { "\($0) \(map[$0]!)\n" }.joined().utf8), to: url)
             }
+            entries.withLock { $0 = map }
+            return result
         }
-        if close(fd) != 0, failure == 0 { failure = errno }
-        if failure == 0, Darwin.rename(temp, url.path) != 0 { failure = errno }
-        guard failure != 0 else { return }
-        unlink(temp)
-        throw Self.posixError(failure)
-    }
-
-    private static func posixError(_ code: Int32 = errno) -> POSIXError {
-        POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
     }
 }
 

@@ -2903,6 +2903,11 @@ What an observer still sees:
     corruption) is replaced with a fresh identity. Peers then see a new key:
     a host refuses it as changed, and an agent is approved again.
   - Once an app's identity is in the keychain, its old key file is deleted.
+- **Looking without making** (a fork's status report): `QUICIdentity
+  .existingForApp` finds the identity `loadForApp` would use, keychain or
+  file, and returns nil when there is none; it never makes, replaces or
+  deletes a key. A Mac not unlocked since it started answers
+  `errSecInteractionNotAllowed` (`KeychainIdentity.Failure.keychain`).
 
 **Viewer → host:**
 - The viewer pins the host's fingerprint if one was given. Once a session
@@ -2956,6 +2961,20 @@ What an observer still sees:
 - `approved_viewers` has one line per key:
   `<key ID> [view] [kind=] [label=] [device=] [name=] [addr=] [approved=] [seen=]`.
   A bare key ID means full control.
+- Another process may edit `approved_viewers` and `known_host_keys` too (a
+  fork's command line). Each change is a read-modify-write under
+  `FileStoreLock`, an exclusive `flock` on `<file>.lock` beside the file
+  (never the file itself: the save renames a new file over it). It applies
+  to the file as it is now, not the instance's copy, writes it whole (0600,
+  atomic rename), and takes it into memory only once the file has it.
+  `reloadFromDisk()` takes another process's edit without making one (a
+  file that's there but can't be read throws, and nothing changes); the
+  Host's `reconcileExternalApprovalsChange()` does that and then ends a
+  connected or handshaking session whose key is gone at once, without
+  suppressing the lock after it (a session reaching `.ready` is checked
+  against the list again), sets the connected session's view-only flag to
+  the file's, and tells the approvals observers, so the relay publishes the
+  new list.
 
 **Remote ingresses** (darko-display fork, §6.10): an ICE path (a viewer that
 arrived through internet signaling) and a **public source address** on the
@@ -3621,12 +3640,20 @@ two extension points and replaces only their one-line default factories,
 `makeViewerExtensions` (`Apps/Viewer/ViewerExtensions+Default.swift`),
 which return none here: a fork's project compiles its own definitions in
 place of those two files. With none, every call site below is a no-op.
+Beside each factory is a command-line hook, `handleHostCLI(_:)` and
+`handleViewerCLI(_:)` (main thread), the very first thing `main()` runs,
+before the build line is printed and before `NSApplication` exists, so a
+command that prints JSON owns stdout. An exit code ends the process with
+it; nil (upstream's default) launches the app.
 
 *Host* (`Apps/Host/HostExtensionPoint.swift`). `HostExtension`, main
 thread: `hostDidLaunch(_:)` once, at the end of
 `applicationDidFinishLaunching`, after the Host started listening;
 `statusMenuItems()`, the status menu's Options section, each time it
 opens; and `session`, its `HostSessionExtension`, read once at launch.
+`HostController.liveSnapshot` (main) is a read-only `HostLiveSnapshot` of
+the Host now (listening, its key and where it's kept, the session's key,
+the capture target, the last status line, counts) for a status report.
 The session half, each hook on the queue it names:
 - `sessionBegan(transport:)` (main) at the transport's `.ready`, where the
   Host reads the peer for AgentAccess, so `transport.peerCertificate` (an
@@ -3784,7 +3811,8 @@ main thread:
 - `connectSection()`: a section of the connect window below Nearby, built
   once with the window. `settingsPictureSection()`: rows at the end of
   Settings › Picture. `viewMenuItems()`: items at the end of the View menu,
-  built once at launch.
+  built once at launch. `helpMenuItems()`: items in the Help menu right
+  after Send Logs to Host, built once at launch.
 - `connectTyped(_:)` (Wave 10B-2): the connect window's Connect, before the
   Viewer dials what was typed (or picked from Nearby). `ViewerTypedConnect`
   carries the host, the checked port and the key typed under Advanced, as

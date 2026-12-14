@@ -10,6 +10,13 @@ import SwiftUI
 // own instead of `ViewerExtensions+Default.swift`; upstream's project compiles
 // the default, which returns none, so every seam below is a no-op there.
 
+// A fork's command line: `handleViewerCLI(CommandLine.arguments)`, defined
+// beside `makeViewerExtensions()`, is the very first thing
+// `ViewerAppDelegate.main` runs, before the build line is printed and before
+// `NSApplication` exists, so a command that prints machine-readable output
+// (`--json`) owns stdout. An exit code ends the process with it (the app never
+// starts); nil, the Viewer launches as usual. Upstream's default returns nil.
+
 /// Viewer app hooks. Main thread.
 @MainActor
 protocol ViewerExtension: AnyObject {
@@ -23,6 +30,9 @@ protocol ViewerExtension: AnyObject {
     func settingsPictureSection() -> AnyView?
     /// Items at the end of the View menu. Built once, at launch.
     func viewMenuItems() -> [NSMenuItem]
+    /// Items in the Help menu, right after Send Logs to Host. Built once, at
+    /// launch.
+    func helpMenuItems() -> [NSMenuItem]
     /// The connect window's Connect, for the address typed there (or picked
     /// from Nearby), before the Viewer dials it. True takes it over (say, to
     /// race a saved Mac's addresses for it): the extension then calls
@@ -66,6 +76,7 @@ extension ViewerExtension {
     func connectSection() -> AnyView? { nil }
     func settingsPictureSection() -> AnyView? { nil }
     func viewMenuItems() -> [NSMenuItem] { [] }
+    func helpMenuItems() -> [NSMenuItem] { [] }
     func connectTyped(_ request: ViewerTypedConnect) -> Bool { false }
     func connectsSuperseded() {}
     func videoDecoders(_ decoders: ViewerVideoDecoders, host: String, port: UInt16) -> ViewerVideoDecoders {

@@ -107,6 +107,13 @@ public enum KeychainIdentity {
         return (made.identity, storage)
     }
 
+    /// This device's identity for `name` in `accessGroup` as it is: nil when
+    /// there is none. Never makes one. Throws `.keychain(errSecInteractionNotAllowed)`
+    /// while the device hasn't been unlocked since it started.
+    public static func load(accessGroup: String, name: String) throws -> (identity: SecIdentity, storage: Storage)? {
+        try find(accessGroup: accessGroup, label: label(name))
+    }
+
     /// Removes `name`'s key and certificate (Forget This Mac's Key, tests).
     public static func delete(accessGroup: String, name: String) {
         for itemClass in [kSecClassCertificate, kSecClassKey] {
@@ -192,6 +199,28 @@ extension QUICIdentity {
             case .file(let reason): "key in a file (\(reason))"
             }
         }
+    }
+
+    /// The identity `loadForApp` would use, as it is: nil when there is none
+    /// yet. Never makes, replaces or deletes a key (a status report must not
+    /// change the identity every peer pins).
+    public static func existingForApp(directory: URL, name: String) throws -> (identity: SecIdentity, source: Source)? {
+        if let group = KeychainIdentity.appAccessGroup {
+            do {
+                return try KeychainIdentity.load(accessGroup: group, name: name)
+                    .map { (identity: $0.identity, source: Source.keychain($0.storage)) }
+            } catch KeychainIdentity.Failure.unavailable {
+                return try existingFile(directory: directory, name: name, reason: "this build can't reach the keychain")
+            }
+        }
+        return try existingFile(directory: directory, name: name, reason: "this build has no keychain entitlement")
+    }
+
+    private static func existingFile(directory: URL, name: String, reason: String) throws
+        -> (identity: SecIdentity, source: Source)? {
+        let fileKey = directory.appendingPathComponent("\(name).p12")
+        guard FileManager.default.fileExists(atPath: fileKey.path) else { return nil }
+        return (try load(p12URL: fileKey), .file(reason: reason))
     }
 
     /// The Host's or Viewer's identity: in the keychain when this build can
