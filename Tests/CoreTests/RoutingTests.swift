@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-import GlassActCore
+@testable import GlassActCore
 import GlassActTestSupport
 
 /// Codec routing memory (design from BENCHMARKS "Codec routing

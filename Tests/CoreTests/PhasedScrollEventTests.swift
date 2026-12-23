@@ -7,8 +7,8 @@ import Testing
 import GlassActTestSupport
 import GlassActWire
 
-/// The Host's side of INPUT kind 8 (§3.8, darko-display Wave 8.1): the Quartz fields a phased
-/// scroll posts with, the gesture a session that ends mid-scroll ends, and the engine passing it on.
+/// The Host's side of INPUT kind 8 (§3.8, darko-display): the Quartz fields a phased
+/// scroll posts with, and the engine passing it on.
 @Suite struct PhasedScrollEventTests {
     static let scrollPhase: [WireScrollPhase: Int64] = [
         .none: 0, .began: 1, .changed: 2, .stationary: 2, .ended: 4, .cancelled: 8, .mayBegin: 128,
@@ -54,52 +54,6 @@ import GlassActWire
             }
         }
     }
-
-    /// A session that ends mid-gesture (the connection dropped: no end will come) ends it: the
-    /// fingers' gesture cancelled, the momentum ended, without a delta; then nothing is open, and a
-    /// finished gesture leaves nothing to end.
-    @Test func aSessionThatEndsMidGestureEndsIt() {
-        func phases(_ events: [CGEvent]) -> [[Int64]] {
-            events.map { [$0.getIntegerValueField(.scrollWheelEventScrollPhase),
-                          $0.getIntegerValueField(.scrollWheelEventMomentumPhase),
-                          $0.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
-                          $0.getIntegerValueField(.scrollWheelEventIsContinuous)] }
-        }
-        var posted: [CGEvent] = []
-        var poster = PhasedScrollPoster()
-        poster.post(PhasedScroll(dx: 0, dy: 0, phase: .began, momentum: .none)) { posted.append($0) }
-        poster.post(PhasedScroll(dx: 0, dy: 9, phase: .changed, momentum: .none)) { posted.append($0) }
-        #expect(posted.count == 2 && poster.gesture.fingersOpen)
-        posted = []
-        #expect(poster.endOpenGesture { posted.append($0) } == 1)
-        #expect(phases(posted) == [[8, 0, 0, 1]], "cancelled, no delta")
-        #expect(!poster.gesture.isOpen)
-        #expect(poster.endOpenGesture { posted.append($0) } == 0 && posted.count == 1, "ended once")
-
-        // mid-momentum
-        poster.post(PhasedScroll(dx: 0, dy: 0, phase: .ended, momentum: .none)) { _ in }
-        poster.post(PhasedScroll(dx: 0, dy: 20, phase: .none, momentum: .began)) { _ in }
-        posted = []
-        #expect(poster.endOpenGesture { posted.append($0) } == 1)
-        #expect(phases(posted) == [[0, 3, 0, 1]], "momentum end")
-
-        // fingers down again while the last momentum coasts: both end, the fingers first
-        poster.post(PhasedScroll(dx: 0, dy: 3, phase: .none, momentum: .changed)) { _ in }
-        poster.post(PhasedScroll(dx: 0, dy: 0, phase: .mayBegin, momentum: .none)) { _ in }
-        posted = []
-        #expect(poster.endOpenGesture { posted.append($0) } == 2)
-        #expect(phases(posted) == [[8, 0, 0, 1], [0, 3, 0, 1]])
-
-        // a whole flick, ended as it should: nothing to end
-        for s in [PhasedScroll(dx: 0, dy: 2, phase: .began, momentum: .none),
-                  PhasedScroll(dx: 0, dy: 0, phase: .ended, momentum: .none),
-                  PhasedScroll(dx: 0, dy: 5, phase: .none, momentum: .began),
-                  PhasedScroll(dx: 0, dy: 0, phase: .none, momentum: .ended)] {
-            poster.post(s) { _ in }
-        }
-        posted = []
-        #expect(poster.endOpenGesture { posted.append($0) } == 0 && posted.isEmpty)
-    }
     #endif
 
     /// The engine takes kind 8: it hands it to the app (and its filter) as sent, and one that
@@ -115,7 +69,7 @@ import GlassActWire
             let (host, _) = makeRunningHost(width: 256, height: 192)
             var filtered: [[Int64]] = []
             var injected: [[Int]] = []
-            host.onFilterInput = { kind, x, y, a, b in
+            host.onFilterInputAt = { kind, x, y, a, b, _ in
                 filtered.append([Int64(kind), Int64(x), Int64(y), Int64(a), Int64(b)])
                 return true
             }

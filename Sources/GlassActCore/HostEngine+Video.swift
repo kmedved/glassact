@@ -21,18 +21,8 @@ extension HostEngine {
         var judgedStillSinceUS: UInt64?
         /// That still period is on a link where settling is costly
         /// (`settleCostlyUS`): its tiles go exact by paced handoff records
-        /// from `handoffStillUS` on (and, with `settleHold`, the region is
-        /// held instead of dissolving).
+        /// from `handoffStillUS` on.
         var costly = false
-        /// …held, and its records take long enough that one re-sharpening
-        /// keyframe first is worth its bytes (`settleResharpenDue`).
-        var resharpen = false
-        /// The quiet limit the hold replaced (0: not holding).
-        var heldFromLimit = 0
-        /// The hold's last sign of converging (its start, a record scheduled
-        /// or confirmed, a reveal, or the region found exact): the liveness
-        /// bound (`checkSettleHold`) counts from it.
-        var progressUS: UInt64 = 0
         /// Records the queue gate held back this still period, and its last
         /// reading (µs; nil: nothing of ours queued, or no fresh reading).
         var blocked = 0
@@ -73,13 +63,9 @@ extension HostEngine {
     /// Settling is costly (WAN) when the still tiles' repaint (pending tiles ×
     /// the session's bytes a tile, at the tile path's rate) or the keyframe a
     /// re-formation would cost (the session's mean sync frame, at the video
-    /// stream's) takes at least this long: records (and, with `settleHold`,
-    /// the hold). Cheaper links wait for the region's dissolve as before
-    /// (LAN: both well under 0.2 s).
+    /// stream's) takes at least this long: records. Cheaper links wait for the
+    /// region's dissolve (LAN: both well under 0.2 s).
     static let settleCostlyUS: UInt64 = 500_000
-    /// The re-sharpen is worth a keyframe when the records take at least this
-    /// long, and longer than the keyframe itself.
-    static let settleResharpenMinUS: UInt64 = 1_000_000
     /// Bytes a tile record is taken to cost until the session has sent this
     /// many tiles to measure it by.
     static let settleDefaultTileBytes = 4096
@@ -89,16 +75,6 @@ extension HostEngine {
     /// Handoff records aren't scheduled while the path holds a standing
     /// queue this deep (those already scheduled go on at the governor's pace).
     static let settleQueueMaxUS: UInt64 = 60_000
-    /// A costly still period's re-sharpen: once, at least this long after the
-    /// last keyframe.
-    static let settleResharpenMinIntervalUS: UInt64 = 1_000_000
-    /// The hold, in wall time from the region's last motion
-    /// (`checkSettleHold`; the region is exact long before). While it lasts
-    /// the quiet limit is out of reach (`settleHoldTicks`, an hour, the
-    /// bound `regionQuietFloor` keeps too): counted in ticks it would end at
-    /// a different time on every capture rate.
-    static let settleHoldUS: UInt64 = 30_000_000
-    static let settleHoldTicks = 72_000
     /// After a costly still period, a tile re-claimed within this of its
     /// record handoff backs off (`claimTile`; 10 s otherwise): a 2 s
     /// slideshow page still does, a pause to read doesn't.
@@ -112,9 +88,8 @@ extension HostEngine {
     /// been still for `handoffStillUS`, and while no encode tick has serviced
     /// it lately, a pass reveals what the canvas already holds and, on a
     /// costly settle, schedules records — owed tile work, which wakes the
-    /// app's drain, whose tick then sends them and the re-sharpen.
+    /// app's drain, whose tick then sends them.
     func serviceStillRegion(nowUS: UInt64) {
-        checkSettleHold(nowUS: nowUS)
         guard regionActive, regionStartSent, handoffActive, !contentPaused, state == .running,
               nowUS >= regionSettle.nextServiceUS,
               Self.elapsedUS(nowUS, since: lastEncodeNowUS) >= Self.stillServiceIdleUS else { return }
@@ -129,8 +104,7 @@ extension HostEngine {
     /// The handoff pass (`handOffStillTiles`), and once per still period the
     /// judgement of its cost: still tiles left showing video × the session's
     /// bytes a tile ÷ the governor's rate — the time the dissolve's repaint
-    /// would take. Costly (WAN): records go now, paced (with `settleHold`,
-    /// plus one re-sharpen, `refreshDue`, and the hold). Not: as before.
+    /// would take. Costly (WAN): records go now, paced.
     /// Measured cost, not RTT: a long path with room settles fast, and a near
     /// one can be thin.
     @discardableResult
@@ -138,7 +112,6 @@ extension HostEngine {
         // Not before the region reached the viewer: until its START goes no
         // tile shows video, and an empty pass would judge nothing to settle.
         guard regionStartSent, handoffActive else { return false }
-        checkSettleHold(nowUS: nowUS)
         let stillUS = Self.elapsedUS(nowUS, since: regionLastChangeUS)
         let judged = regionSettle.judgedStillSinceUS == regionLastChangeUS
         let settling = stillUS >= handoffStillUS
@@ -153,41 +126,10 @@ extension HostEngine {
             pass.worked = handOffStillTiles(nowUS: nowUS, hashBudget: 0, settleRecords: true).worked || pass.worked
         }
         traceDrag("region settle tick=\(videoTickCounter) now=\(nowUS) stillSince=\(regionLastChangeUS) "
-                  + "pending=\(pass.shown) \(cost) costly=\(regionSettle.costly) resharpen=\(regionSettle.resharpen) "
+                  + "pending=\(pass.shown) \(cost) costly=\(regionSettle.costly) "
                   + "scheduled=\(ledger.pendingRepaintCount - pending) blocked=\(regionSettle.blocked) "
                   + "gateQueueMs=\(regionSettle.gateQueueUS.map { "\($0 / 1000)" } ?? "-")")
         return pass.worked
-    }
-
-    /// The wall-time quiet limit `limit` ticks stand for (`tick`'s rule).
-    func quietWallUS(limit: Int) -> UInt64 {
-        Self.videoQuietUSLimit &* UInt64(max(limit, regionQuietFloor)) / UInt64(Self.videoQuietTicksLimit)
-    }
-
-    /// Ends a hold that has served its time, or that has stopped converging:
-    /// not exact and, since the region last changed, nothing scheduled,
-    /// revealed or confirmed for as long as the quiet limit it replaced
-    /// (records the gate never lets go, or a link that confirms nothing).
-    /// The region then dissolves as it would have without the hold — the
-    /// worst case is the old behaviour plus that wait.
-    func checkSettleHold(nowUS: UInt64) {
-        guard regionActive, regionSettle.heldFromLimit != 0 else { return }
-        let replacedUS = quietWallUS(limit: regionSettle.heldFromLimit)
-        let reason: String
-        if Self.elapsedUS(nowUS, since: regionLastChangeUS) >= max(Self.settleHoldUS, replacedUS) {
-            reason = "served"
-        } else if Self.elapsedUS(nowUS, since: max(regionSettle.progressUS, regionLastChangeUS)) >= replacedUS {
-            if regionExact(besidesChangesAt: .max) {
-                regionSettle.progressUS = nowUS // (exact: holding costs nothing)
-                return
-            }
-            reason = "stalled"
-        } else {
-            return
-        }
-        releaseSettleHold()
-        traceDrag("region hold released reason=\(reason) tick=\(videoTickCounter) now=\(nowUS) "
-                  + "blocked=\(regionSettle.blocked) gateQueueMs=\(regionSettle.gateQueueUS.map { "\($0 / 1000)" } ?? "-")")
     }
 
     /// Judges this still period's settle (`settleStillRegion`), measured
@@ -204,30 +146,12 @@ extension HostEngine {
         applyPace(nowUS: nowUS)
         let (tileBytes, keyframeBytes, rate, videoRateBps) = settleCostInputs()
         let cost = Self.settleCost(pendingTiles: pendingTiles, tileBytes: tileBytes, keyframeBytes: keyframeBytes,
-                                   tileRate: rate, videoRate: videoRateBps,
-                                   tilesMeasured: stats.tilesSent >= Self.settleTileSampleMin)
-        let (settleUS, reformUS) = (cost.settleUS, cost.reformUS)
-        // Held, and re-sharpened, only on a codec the link still allows: a
-        // loss of room waits for the next region (`allowedVideoCodecs`), which
-        // a hold would put off, and a keyframe for a region counting down to
-        // its dissolve is wasted.
-        let held = cost.costly && settleHold && allowedVideoCodecs.contains(activeVideoCodec)
+                                   tileRate: rate, videoRate: videoRateBps)
         regionSettle.costly = cost.costly
-        regionSettle.resharpen = cost.resharpen && held
-        lastSettleJudgement = (settleUS, reformUS, rate)
-        if regionSettle.costly {
-            stats.videoSettlesCostly += 1
-            regionSettle.progressUS = nowUS
-        }
-        if held {
-            stats.videoSettlesHeld += 1
-            if regionSettle.heldFromLimit == 0 { regionSettle.heldFromLimit = regionQuietLimit }
-            regionQuietLimit = max(regionQuietLimit, Self.settleHoldTicks)
-        } else {
-            releaseSettleHold()
-        }
+        lastSettleJudgement = (cost.settleUS, cost.reformUS, rate)
+        if cost.costly { stats.videoSettlesCostly += 1 }
         return glassactDragDebug ? "tileBytes=\(tileBytes) keyframeBytes=\(keyframeBytes) rate=\(rate) videoRate=\(videoRateBps) "
-            + "settleMs=\(settleUS / 1000) reformMs=\(reformUS / 1000)" : ""
+            + "settleMs=\(cost.settleUS / 1000) reformMs=\(cost.reformUS / 1000)" : ""
     }
 
     /// What a settle is costed by, as the session has measured it: its mean
@@ -238,38 +162,21 @@ extension HostEngine {
         let tileBytes = stats.tilesSent >= Self.settleTileSampleMin
             ? stats.tileBytesOut / stats.tilesSent : Self.settleDefaultTileBytes
         let syncFrames = stats.videoRegionsFormed + stats.videoRefreshes + stats.videoSyncRequestSyncs
-            + stats.videoCodecUpgrades + stats.videoGenerationSkips
+            + stats.videoCodecUpgrades
         let keyframeBytes = syncFrames > 0 ? stats.videoSyncBytesSent / syncFrames : 0
-        return (tileBytes, keyframeBytes, max(1, thinLinkSettleRate), max(linkCapacityBytesPerSecond, videoRate.rate))
+        return (tileBytes, keyframeBytes, max(1, governor.rate(rateLimit)), max(linkCapacityBytesPerSecond, videoRate.rate))
     }
 
     /// The settle's cost (`judgeSettle`): the still tiles' repaint at the tile
     /// path's rate (`tileRate`), and a re-formation's keyframe at the video
     /// stream's (`videoRate`; 0: unknown, it doesn't count — dividing it by
     /// the tile governor's share-capped rate read any slow-started LAN as a
-    /// WAN). Costly when either takes ≥ `settleCostlyUS`; a re-sharpen when
-    /// the records take ≥ `settleResharpenMinUS` and longer than a keyframe
-    /// (at the tile path's rate when video's is unknown), on a measured tile
-    /// size only. Rates in bytes/s.
-    static func settleCost(pendingTiles: Int, tileBytes: Int, keyframeBytes: Int, tileRate: Int, videoRate: Int,
-                           tilesMeasured: Bool) -> (costly: Bool, resharpen: Bool, settleUS: UInt64, reformUS: UInt64) {
-        let tileRate = UInt64(max(1, tileRate))
-        let keyframe = UInt64(max(0, keyframeBytes)) &* 1_000_000
-        let settleUS = UInt64(max(0, pendingTiles)) &* UInt64(max(1, tileBytes)) &* 1_000_000 / tileRate
-        let reformUS = videoRate > 0 ? keyframe / UInt64(videoRate) : 0
-        let costly = max(settleUS, reformUS) >= settleCostlyUS
-        let keyframeUS = videoRate > 0 ? reformUS : keyframe / tileRate
-        let resharpen = costly && tilesMeasured && settleUS >= max(settleResharpenMinUS, keyframeUS)
-        return (costly, resharpen, settleUS, reformUS)
-    }
-
-    /// Back to the quiet limit the hold replaced: a change too small to keep
-    /// a region alive (typing, a caret) ends the hold, as it ends a region —
-    /// the lossless tile path carries those better.
-    func releaseSettleHold() {
-        guard regionSettle.heldFromLimit != 0 else { return }
-        regionQuietLimit = max(regionSettle.heldFromLimit, regionQuietFloor)
-        regionSettle.heldFromLimit = 0
+    /// WAN). Costly when either takes ≥ `settleCostlyUS`. Rates in bytes/s.
+    static func settleCost(pendingTiles: Int, tileBytes: Int, keyframeBytes: Int, tileRate: Int,
+                           videoRate: Int) -> (costly: Bool, settleUS: UInt64, reformUS: UInt64) {
+        let settleUS = UInt64(max(0, pendingTiles)) &* UInt64(max(1, tileBytes)) &* 1_000_000 / UInt64(max(1, tileRate))
+        let reformUS = videoRate > 0 ? UInt64(max(0, keyframeBytes)) &* 1_000_000 / UInt64(videoRate) : 0
+        return (max(settleUS, reformUS) >= settleCostlyUS, settleUS, reformUS)
     }
 
     /// The live region has started and been still for `handoffStillUS` (or
@@ -303,17 +210,6 @@ extension HostEngine {
         return true
     }
 
-    /// A costly still period's one re-sharpening keyframe, when its records
-    /// take longer than the keyframe: due from `handoffStillUS` of
-    /// stillness, when none went since the motion stopped (`refreshDue` adds
-    /// its own damage test).
-    func settleResharpenDue(nowUS: UInt64) -> Bool {
-        regionSettle.resharpen && regionSettle.judgedStillSinceUS == regionLastChangeUS
-            && Self.elapsedUS(nowUS, since: regionLastChangeUS) >= handoffStillUS
-            && lastRegionSyncUS <= regionLastChangeUS
-            && Self.elapsedUS(nowUS, since: lastRegionSyncUS) >= Self.settleResharpenMinIntervalUS
-    }
-
     /// Reduced video phase for INV-4-dropped ticks: an active region keeps
     /// streaming (its frames don't ride batches) and can still dissolve;
     /// without one, motion under this capture's own dirty rects can form one
@@ -321,7 +217,6 @@ extension HostEngine {
     func videoSaturatedTick(frame: UnsafeRawBufferPointer, bytesPerRow: Int,
                             dirtyRects: [DirtyRect]?, nowUS: UInt64) {
         videoTickCounter += 1
-        if dirtyRects != nil { freshCaptureCounter += 1 }
         guard regionActive else {
             formOnSaturatedTick(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects, nowUS: nowUS)
             return
@@ -335,8 +230,7 @@ extension HostEngine {
     /// Formation on an INV-4-dropped tick (§4.6). On a jittery path ACKs wait
     /// for radio wakes and both batch slots stay open for seconds; motion
     /// then never reached a normal tick's formation and all went, later, as
-    /// lossless tiles (live, 2026-12-04: phone hotspot, Wi-Fi power save on
-    /// the Host). The rule is the normal tick's (`videoPhase`), on a bounded
+    /// lossless tiles (a phone hotspot, Wi-Fi power save on the Host). The rule is the normal tick's (`videoPhase`), on a bounded
     /// look: only the tiles under this capture's own dirty rects are hashed —
     /// no missed damage, no owed tiles, nothing drained — at most
     /// `saturatedFormHashCap` of them, sampled evenly; ≥ 32 of those sampled
@@ -349,9 +243,7 @@ extension HostEngine {
     ///
     /// No rects (nil, a full scan) get no look: on a saturated link they are
     /// the app's synthetic ticks draining a quiet screen (30 a second while
-    /// a repaint goes out), never motion: looking at them was 85 % of all
-    /// looks at 5K, 0.3–0.6 ms each (BENCHMARKS 2026-12-04). A capture
-    /// carries its rects.
+    /// a repaint goes out), never motion. A capture carries its rects.
     ///
     /// Shares the tick-local `worklist`/`hashResults` scratch with
     /// `collectCandidates` (an extension holds no storage of its own): both
@@ -371,27 +263,11 @@ extension HostEngine {
             worklist.removeAll(keepingCapacity: true)
             worklistFresh = 0
         }
-        candidateEpoch &+= 1
-        if candidateEpoch == 0 {
-            candidateEpoch = 1
-            for i in 0..<candidateMark.count { candidateMark[i] = 0 }
-        }
-        let ts = TileGrid.tileSize
-        for r in rects {
-            guard r.width > 0 && r.height > 0 else { continue }
-            let c0 = max(0, r.x) / ts
-            let c1 = min(grid.width - 1, r.x + r.width - 1) / ts
-            let r0 = max(0, r.y) / ts
-            let r1 = min(grid.height - 1, r.y + r.height - 1) / ts
-            guard c0 <= c1 && r0 <= r1 && c0 < grid.cols && r0 < grid.rows else { continue }
-            for row in r0...r1 {
-                for col in c0...c1 {
-                    let idx = row * grid.cols + col
-                    if candidateMark[idx] != candidateEpoch {
-                        candidateMark[idx] = candidateEpoch
-                        worklist.append(Int32(idx))
-                    }
-                }
+        nextCandidateEpoch()
+        forEachTile(in: rects) { idx in
+            if candidateMark[idx] != candidateEpoch {
+                candidateMark[idx] = candidateEpoch
+                worklist.append(Int32(idx))
             }
         }
         let total = worklist.count
@@ -417,18 +293,13 @@ extension HostEngine {
             if seen != 0 && h != seen && h != ledger[idx].ackedHash { churning += 1 }
         }
         if demand >= Self.pinnedFormMinTiles && churning >= Self.pinnedFormMinTiles {
-            // (the thin-link hold reads the rects' demand: the sample's, scaled to all of them)
+            // `twoTickVideoForm`: only the second churning capture in a row forms, but large fresh
+            // churn (> `webpTileLimit` by the sample, scaled to all the rects' tiles, as a normal
+            // tick's in `encodeTick`) at once.
             let rectDemand = demand * total / worklist.count
-            // Wave 10B, `twoTickVideoForm`: only the second churning capture in a row forms, but
-            // large fresh churn (> `webpTileLimit` by the sample, as a normal tick's in
-            // `encodeTick`) at once; the thin-link hold looks at this capture whatever two ticks
-            // decide (its heavy streak counts it), so a recovery each would allow on its second
-            // capture forms on that one, not a third.
-            let second = !twoTickVideoForm || secondChurnTick(nowUS: nowUS) || rectDemand > Self.webpTileLimit
-            let held = thinLinkHoldsReform(nowUS: nowUS, demand: rectDemand, tick: freshCaptureCounter)
-            if !second {
+            if twoTickVideoForm && !secondChurnTick(nowUS: nowUS) && rectDemand <= Self.webpTileLimit {
                 stats.videoFormsDeferred += 1
-            } else if !held {
+            } else {
                 formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
                 if regionActive {
                     stats.videoSaturatedForms += 1
@@ -454,11 +325,6 @@ extension HostEngine {
         videoTickCounter += 1
         let churning = !regionActive && demandCount >= Self.pinnedFormMinTiles
             && churningCandidateCount(atLeast: Self.pinnedFormMinTiles)
-        // A capture: its own rects, or motion a full scan found. A drain of the retained frame
-        // never is, whatever it finds (a saturated capture hashed only a sample, so its rescan can
-        // find the rest changed: not motion), so it neither counts nor breaks the thin-link hold's
-        // heavy streak.
-        if !retainedFrameDrain && (dirtyRects != nil || churning) { freshCaptureCounter += 1 }
         // A 3-tick guard after a dissolve only prevents same-instant thrash.
         // The trigger is CHURN, not qualification: a dissolve repaint's cold
         // tiles qualify for their whole ACK round trip, and any lost to
@@ -466,22 +332,14 @@ extension HostEngine {
         // re-form the full-screen region from its own repaint on a static
         // screen.
         if churning && videoTickCounter - lastDissolveTick >= Self.videoReformGuardTicks {
-            if retainedFrameDrain && (twoTickVideoForm || thinReformHoldUntilUS != 0) {
-                // A drain's churn is no motion vote: not a churning capture for two ticks, nor a heavy
-                // one for the hold (Wave 10B review, Astra). Its tiles went out above, as records.
+            if retainedFrameDrain && twoTickVideoForm {
+                // A drain's churn is no motion vote. Its tiles went out above, as records.
                 stats.videoDrainVotesIgnored += 1
             } else if twoTickVideoForm && !secondChurnTick(nowUS: nowUS) {
-                // The first capture of churn (Wave 10B): its tiles went out above, as records; a
-                // second in a row forms the region. The thin-link hold looks at this one too (its
-                // heavy streak counts it): a recovery it would allow on its second heavy capture
-                // forms on that one, not a third.
+                // The first capture of churn: its tiles went out above, as records; a second in a
+                // row forms the region.
                 stats.videoFormsDeferred += 1
-                _ = thinLinkHoldsReform(nowUS: nowUS, demand: demandCount, tick: freshCaptureCounter)
-            } else if scrollLeaseHolds(nowUS: nowUS) {
-                // A verified scroll's residual fits the tile budget: the
-                // scrolled content stays exact (the lossless scroll lease).
-                stats.scrollLeaseFormationsHeld += 1
-            } else if !thinLinkHoldsReform(nowUS: nowUS, demand: demandCount, tick: freshCaptureCounter) {
+            } else {
                 formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
                 if regionActive { return }
             }
@@ -545,6 +403,7 @@ extension HostEngine {
         for i in 0..<worklist.count {
             lastObservedHash[Int(worklist[i])] = hashResults[i]
         }
+        if worklist.count == grid.count { observedHoldsFrame = true }
     }
 
     /// Forms the full-screen region (trimmed to even pixel dimensions —
@@ -568,23 +427,19 @@ extension HostEngine {
         // saves a lossless repaint); a re-form after a real calm resets it.
         let quickReform = videoTickCounter - lastDissolveTick <= Self.videoReformWindowTicks
             && lastDissolveUS != 0 && Self.elapsedUS(nowUS, since: lastDissolveUS) <= Self.videoReformWindowUS
-        updateThinLinkHoldVideo(nowUS: nowUS)
-        if thinLinkHoldVideoActive { stats.thinLinkHoldVideoRegions += 1 }
         regionQuietLimit = max(quickReform ? Self.videoQuietTicksMax : Self.videoQuietTicksLimit, regionQuietFloor)
-        // The motion scale (Wave 10A): a region after a long while without one, or on a fast link now
-        // (Wave 11: the LAN guard, `motionFitCapacityBps` nil, not the room bit, which a 5G link has
-        // while its motion still doesn't fit), starts the ladder over at full size (the link it
-        // stepped down on may be long gone). Wave 13A: not a level a full encoder stepped to
-        // (`MotionScaleLadder.encoderScaled`): this geometry's encoder is as slow on a fast link and
-        // after a gap (a new geometry is a new engine); it climbs on clean windows instead.
+        // The motion scale: a region after a long while without one, or on a fast link now (the LAN
+        // guard, `motionFitCapacityBps` nil), starts the ladder over at full size (the link it
+        // stepped down on may be long gone). Not a level a full encoder stepped to
+        // (`encoderScaled`): this geometry's encoder is as slow on a fast link and after a gap; it
+        // climbs on clean windows instead.
         if motionLadder.percent < 100, !motionLadder.encoderScaled, motionFitCapacityBps(nowUS: nowUS) == nil
             || (lastDissolveUS != 0 && Self.elapsedUS(nowUS, since: lastDissolveUS) >= Self.motionLadderResetUS) {
             motionLadder.reset(nowUS: nowUS)
         }
-        // Wave 12B (`MotionScaleLadder.formThin`): on a thin link the Viewer measured (two recent
-        // readings, the ladder's `linkMeasured`), a region forms at the level the capacity allows.
-        // Never on a link not yet measured (a session's first region forms before any reading, its
-        // capacity the startup ramp's cap, on a LAN too), nor a fast one (`motionFitCapacityBps` nil).
+        // On a thin link the Viewer measured (two recent readings, the ladder's `linkMeasured`), a
+        // region forms at the level the capacity allows. Never on a link not yet measured: a
+        // session's first region forms before any reading, its capacity the startup ramp's cap.
         if motionScaleLadder, reducedHEVCNegotiated, linkEstimate.recentCapacityReadings(nowUS: nowUS) >= 2,
            let capBps = motionFitCapacityBps(nowUS: nowUS), capBps <= MotionScaleLadder.formThinMaxCapBps,
            let percent = motionLadder.formThin(capacityBps: capBps, nowUS: nowUS) {
@@ -595,56 +450,20 @@ extension HostEngine {
         // won't start simply yields to the next.
         regionGeneration &+= 1
         let generation = regionGeneration
-        // HEVC 4:4:4 (Wave 7.5): the link's headroom, read once, here; nil when 4:4:4 isn't in play.
-        let headroom = hevc444Negotiated ? hevc444Headroom(nowUS: nowUS) : nil
         var started: (encoder: any VideoRegionEncoder, codec: UInt8)?
-        var asked444 = false
-        var scale = 100
-        var reused = false
-        let deliver: ([UInt8], Bool, [UInt8]?) -> Void = { [weak self] data, sync, config in
-            self?.videoEncoderDelivered(generation: generation, data: data, sync: sync, config: config)
-        }
         for codec in allowedVideoCodecs {
-            asked444 = headroom?.proven == true && WireCaps.bit(forVideoCodec: codec) == WireCaps.videoHEVC
-            // The motion scale (Wave 10A): a region forms at the ladder's level on a link it has
-            // stepped down on (never with 4:4:4, which only a link with headroom gets).
-            scale = !asked444 && effectiveMotionScalePercent < 100 && codec == VideoCodec.hevc
-                ? effectiveMotionScalePercent : 100
-            // Session reuse (Wave 10B): the encoder a quiet dissolve parked, if it codes what this
-            // region would ask a new one for.
-            if videoSessionReuse, let parked = parkedEncoder, parked.codec == codec, parked.width == w,
-               parked.height == h, parked.scale == scale, parked.chroma444 == asked444 {
-                parkedEncoder = nil
-                if parked.encoder.restartStream(onFrame: deliver) {
-                    started = (parked.encoder, codec)
-                    reused = true
-                    break
-                }
-                parked.encoder.stop()
-                stats.videoSessionsReleased += 1
-            }
+            let scale = codec == VideoCodec.hevc ? effectiveMotionScalePercent : 100
             guard let encoder = factory(codec) else { continue }
-            if asked444 { encoder.setChroma444(true) }
             if scale < 100 { encoder.setMotionScale(scale) }
-            if encoder.start(width: w, height: h, onFrame: deliver) {
+            if encoder.start(width: w, height: h, onFrame: { [weak self] data, sync, config in
+                self?.videoEncoderDelivered(generation: generation, data: data, sync: sync, config: config)
+            }) {
                 started = (encoder, codec)
                 break
             }
         }
         guard let (encoder, startedCodec) = started else { return }
-        // (Wave 10B, `videoBurstBound`: stale motion evidence gone before the new encoder starts
-        // under the unlock's ceilings, `beginRegionStream`)
-        if videoBurstBound { applyVideoHeadroom() }
-        // (one session kept at a time: a region on another frees the parked one)
-        if !reused, parkedEncoder != nil { releaseParkedEncoder() }
-        regionRequestedScale = scale
-        regionRequested444 = asked444
         if encoder.motionScalePercent < 100 { stats.videoRegionsScaled += 1 }
-        regionChroma = Self.hevc444Choice(toggle: videoHEVC444, negotiated: hevc444Negotiated,
-                                          hevc: WireCaps.bit(forVideoCodec: startedCodec) == WireCaps.videoHEVC,
-                                          headroom: headroom, asked: asked444,
-                                          active: asked444 && encoder.chroma444Active)
-        if regionChroma.isFull { stats.videoRegionsHEVC444 += 1 }
         if startedCodec != negotiatedVideoCodecs.first, !videoAV1FromGlassAct, !linkRoom.hasRoom,
            negotiatedVideoCodecs.first.map(LinkRoomPolicy.governs) == true {
             stats.videoRegionsWithoutAV1 += 1
@@ -660,20 +479,9 @@ extension HostEngine {
         regionUpgradeFailed = false
         regionShownGeneration = nil
         beginRegionStream(encoder, codec: startedCodec, nowUS: nowUS)
-        if reused {
-            regionStreamReused = true
-            ptsGapCapEncoder = nil  // (the same encoder, its stamp-gap cap reset: applied again)
-            stats.videoSessionsReused += 1
-            // A restarted session codes its next frame from the last stream's unless it is forced:
-            // the sync frame is owed until one goes to the encoder (the gate refusing the submit
-            // below, the next serviced capture's or `tick`'s is forced), as after a rescale.
-            generationSkipSyncOwed = true
-        }
         regionPixels?.deallocate()
-        regionScratch?.deallocate()
         regionChanged?.deallocate()
         regionPixels = .allocate(byteCount: w * h * 4, alignment: 64)
-        regionScratch = .allocate(byteCount: w * h * 4, alignment: 64)
         regionChanged = .allocate(capacity: ((w + 63) / 64) * ((h + 63) / 64))
         regionChanged!.initialize(repeating: 0)
         // Video never touches the viewer's canvas (it is an overlay), so the
@@ -687,33 +495,16 @@ extension HostEngine {
         onVideoCodecChanged?(startedCodec)
         traceDrag("region form tick=\(videoTickCounter) box=(\(c0),\(r0))-(\(c1),\(r1)) bytesOut=\(stats.bytesOut)")
         extractRegion(frame: frame, bytesPerRow: bytesPerRow, into: regionPixels!)
+        regionHoldsFrame = true
         refreshQuietSinceUS = 0
         // Mid-session (the canvas already holds exact tiles): the first
         // frame claims only what isn't exact (`computeFormationClaims`).
-        // At cold start nothing is, so it claims everything as before.
+        // At cold start nothing is, so it claims everything.
         if handoffActive && firstBatchSent && selectiveInitialClaims {
             computeFormationClaims(frame: frame, bytesPerRow: bytesPerRow)
             regionSelectiveClaims = true
         }
         submitRegionFrame(forceSync: true)
-    }
-
-    /// What the link reads now, for a 4:4:4 region (`HEVC444Headroom`).
-    func hevc444Headroom(nowUS: UInt64) -> HEVC444Headroom {
-        HEVC444Headroom(deliveredBytesPerSecond: linkEstimate.deliveredBytesPerSecond(nowUS: nowUS),
-                        capacityBytesPerSecond: linkEstimate.capacityBytesPerSecond(nowUS: nowUS),
-                        standingQueueUS: pathStandingQueueUS(nowUS: nowUS))
-    }
-
-    /// The chroma a region formed with (Wave 7.5): `.off` without the toggle or for a codec other
-    /// than HEVC; 4:4:4 only when it was asked for (`headroom` proven) and the encoder took it.
-    static func hevc444Choice(toggle: Bool, negotiated: Bool, hevc: Bool, headroom: HEVC444Headroom?,
-                              asked: Bool, active: Bool) -> HEVC444Choice {
-        guard toggle, hevc else { return .off }
-        guard negotiated, let headroom else { return .notNegotiated }
-        guard headroom.proven else { return .noHeadroom(headroom) }
-        guard asked, active else { return .encoderRefused }
-        return .full
     }
 
     /// The region's tiles its first frame must claim (`formationClaims`,
@@ -732,7 +523,7 @@ extension HostEngine {
     /// text and code on a still part of the screen never soften, not for one
     /// frame, when motion elsewhere forms the full-screen region. A tile that
     /// changes later is claimed by the frame that carries the change (the
-    /// region diff), as before.
+    /// region diff).
     func computeFormationClaims(frame: UnsafeRawBufferPointer, bytesPerRow: Int) {
         formationClaims.removeAll(keepingCapacity: true)
         formationHashTiles.removeAll(keepingCapacity: true)
@@ -761,36 +552,20 @@ extension HostEngine {
                 }
             }
         }
-        let n = formationHashTiles.count
-        if n > 0 {
-            formationHashTiles.withUnsafeBufferPointer { tiles in
-                formationHashes.withUnsafeMutableBufferPointer { all in
-                    let results = UnsafeMutableBufferPointer(rebasing: all[0..<n])
-                    let job = HashJob(frame: frame, bytesPerRow: bytesPerRow, grid: grid,
-                                      candidates: tiles, results: results, chunkSize: Self.hashChunkSize)
-                    let chunks = (n + Self.hashChunkSize - 1) / Self.hashChunkSize
-                    if n >= Self.parallelHashThreshold {
-                        DispatchQueue.concurrentPerform(iterations: chunks) { job.run($0) }
-                    } else {
-                        for c in 0..<chunks { job.run(c) }
-                    }
-                }
-            }
-            for i in 0..<n { formationHashByTile[Int(formationHashTiles[i])] = formationHashes[i] }
-        }
-        var exact = 0
+        hashScratchTiles(frame: frame, bytesPerRow: bytesPerRow)
+        var exact = 0, next = 0
         for row in r0...r1 {
             for col in c0...c1 {
                 let idx = row * grid.cols + col
-                let t = ledger[idx]
-                let marked = claimMarks[idx]
                 claimMarks[idx] = false
-                if !marked && t.ackedHash != 0 && t.inflightSeq == 0 && !claimPending[idx]
-                    && formationHashByTile[idx] == t.ackedHash {
+                // (the hashed tiles are in this order too)
+                let hashed = next < formationHashTiles.count && Int(formationHashTiles[next]) == idx
+                if hashed && formationHashes[next] == ledger[idx].ackedHash {
                     exact += 1
                 } else {
                     formationClaims.append(Int32(idx))
                 }
+                if hashed { next += 1 }
             }
         }
         stats.selectiveFormations += 1
@@ -798,16 +573,24 @@ extension HostEngine {
         stats.formationClaimsForced += forced
     }
 
+    /// `formationHashTiles`' hashes in `frame`, into `formationHashes`.
+    func hashScratchTiles(frame: UnsafeRawBufferPointer, bytesPerRow: Int) {
+        formationHashTiles.withUnsafeBufferPointer { tiles in
+            formationHashes.withUnsafeMutableBufferPointer { hashes in
+                hashTiles(tiles, frame: frame, bytesPerRow: bytesPerRow, into: hashes)
+            }
+        }
+    }
+
     /// A new stream for the region (`regionTileBox`, `regionPixelRect`): `encoder`, already
     /// started under `regionGeneration`, with the policy's settings; its first frame, a sync
     /// frame, goes with a VIDEO_START and claims every tile.
     func beginRegionStream(_ encoder: any VideoRegionEncoder, codec: UInt8, nowUS: UInt64) {
         regionEncoder = encoder
-        regionStreamReused = false  // (`formRegion` sets it for a parked session it restarted)
         regionChangesKnown = false  // (its first frame has no frame before it)
         regionCodec = codec
         if effectiveQualityLevel > 0 { encoder.setQualityLevel(effectiveQualityLevel) } // carry policy+level across form
-        encoder.setBitrateCap(videoRate.bitrateCap)
+        applyVideoBitrateCap()
         if headroomApplied { encoder.setBitrateCeiling(Self.headroomBitrateCeiling) }
         if let qp = regionMaxFrameQP { encoder.setMaxFrameQP(qp) }
         if smoothFloor { encoder.setSmoothMotion(true) }
@@ -820,7 +603,7 @@ extension HostEngine {
         regionSubmitHead = 0
         regionEmptyDeliveries = 0
         syncRequestPending = false // the new generation starts on a sync frame
-        generationSkipSyncOwed = false
+        syncFrameOwed = false
         resetClaimsInFlight()
         let (c0, r0, c1, r1) = regionTileBox
         for row in r0...r1 {
@@ -838,17 +621,6 @@ extension HostEngine {
         claimPendingTiles.removeAll(keepingCapacity: true)
     }
 
-    /// Moves the live region to the codec the link allows first (`allowedVideoCodecs`) when it
-    /// ranks ahead of the region's: AV1 once the link has room, or once its encoder is ready (the
-    /// factory has none until then). A region keeps its codec until it dissolves otherwise, and a
-    /// moving screen (a lock screen's video, a full-screen movie) never does: live (26.11.2,
-    /// 2026-11-18) a lock screen ran HEVC for as long as it was shown, at 19 Mbit/s.
-    ///
-    /// In place, without a STOP: a new generation's VIDEO_START (the Viewer rebuilds the
-    /// region's decoder, as every release has) and a sync frame over the overlay, so the screen
-    /// keeps showing video and nothing is repainted. Only upward: on a link that lost its room
-    /// the region keeps AV1 until it dissolves, since a whole-screen sync frame mid-motion costs
-    /// most there (BENCHMARKS "AV1 only while the link has room"). Judged once a second.
     /// What a codec upgrade's first frame claims (`formationClaims`, ascending), read before
     /// `beginRegionStream` forgets the old stream's claims: every tile the viewer may show video
     /// on (`overlayUnrevealed`, which every claim sets: the shown tiles, and any an earlier
@@ -875,6 +647,17 @@ extension HostEngine {
         }
     }
 
+    /// Moves the live region to the codec the link allows first (`allowedVideoCodecs`) when it
+    /// ranks ahead of the region's: AV1 once the link has room, or once its encoder is ready (the
+    /// factory has none until then). A region keeps its codec until it dissolves otherwise, and a
+    /// moving screen (a lock screen's video, a full-screen movie) never does: live (26.11.2,
+    /// 2026-11-18) a lock screen ran HEVC for as long as it was shown, at 19 Mbit/s.
+    ///
+    /// In place, without a STOP: a new generation's VIDEO_START (the Viewer rebuilds the
+    /// region's decoder, as every release has) and a sync frame over the overlay, so the screen
+    /// keeps showing video and nothing is repainted. Only upward: on a link that lost its room
+    /// the region keeps AV1 until it dissolves, since a whole-screen sync frame mid-motion costs
+    /// most there (BENCHMARKS "AV1 only while the link has room"). Judged once a second.
     func upgradeRegionCodec(nowUS: UInt64) {
         guard upgradesLiveRegions, regionActive, !regionUpgradeFailed, let factory = videoEncoderFactory,
               let best = allowedVideoCodecs.first, best != regionCodec,
@@ -902,55 +685,35 @@ extension HostEngine {
         if regionStartSent { regionShownGeneration = regionGeneration }  // (else still the one before)
         regionGeneration = generation
         beginRegionStream(encoder, codec: best, nowUS: nowUS)
-        regionRequestedScale = 100
-        regionRequested444 = false
         if selective {
             regionSelectiveClaims = true
             stats.selectiveCodecUpgrades += 1
         }
         stats.videoCodecUpgrades += 1
-        regionChroma = .off  // (an upgrade moves up from HEVC, never to it)
         onVideoCodecChanged?(best)
         traceDrag("region codec upgrade tick=\(videoTickCounter) codec=\(best) bytesOut=\(stats.bytesOut)")
         // The new generation's sync frame: now, or — the gate refusing it — at the next serviced
         // capture, changed or not (cleared once a frame goes to the new encoder).
-        generationSkipSyncOwed = true
+        syncFrameOwed = true
         submitRegionFrame(forceSync: true)
     }
 
     func serviceRegion(frame: UnsafeRawBufferPointer, bytesPerRow: Int,
                                dirtyRects: [DirtyRect]?, nowUS: UInt64) {
-        var mayTouch = true
-        // Damage from skipped ticks (missedDirty) may lie in the region:
-        // without it, the region's last frame goes stale and a dissolve's
-        // overlay reveal would trust it.
         let missedDamage = tickMissedDamage || missedScanAll || !missedDirtyTiles.isEmpty
         tickMissedDamage = false
-        if let rects = dirtyRects, firstBatchSent, !missedDamage {
-            let r = regionPixelRect
-            mayTouch = rects.contains { rect in
-                rect.width > 0 && rect.height > 0
-                    && Int(rect.x) < r.x + r.w && Int(rect.x) + Int(rect.width) > r.x
-                    && Int(rect.y) < r.y + r.h && Int(rect.y) + Int(rect.height) > r.y
-            }
-        }
-        var changedTiles = 0
         routedRegionTiles = 0
-        if mayTouch, let scratch = regionScratch, let current = regionPixels {
-            // Extraction doubles as the change probe: comparing against the
-            // last region frame keeps quiescence detection independent of
-            // dirty rect quality (and of the excluded tiles' hash pipeline),
-            // and says per tile what changed (claims, handoff).
-            extractRegion(frame: frame, bytesPerRow: bytesPerRow, into: scratch)
-            changedTiles = diffRegionTiles(new: scratch, old: current, nowUS: nowUS)
-            if changedTiles > 0 {
-                regionPixels = scratch
-                regionScratch = current
-            }
-        }
+        // Comparing against the last region frame keeps quiescence detection
+        // independent of how coarse the dirty rects are (and of the excluded
+        // tiles' hash pipeline), and says per tile what changed (claims,
+        // handoff). An INV-4 skip's damage was looked at here on its own tick;
+        // only a paused one's wasn't.
+        let damage = firstBatchSent && !regionMissedCapture ? dirtyRects : nil
+        let changedTiles = regionHoldsFrame ? 0
+            : updateRegionPixels(frame: frame, bytesPerRow: bytesPerRow, damage: damage, nowUS: nowUS)
+        if damage == nil { regionHoldsFrame = true }
+        regionMissedCapture = false
         let changed = changedTiles > 0
-        if changed { regionDemandUS = max(nowUS, 1) }
-        if changed && videoBurstBound { noteRegionMotion(changedTiles: changedTiles, nowUS: nowUS) }
         // Re-sharpen bookkeeping: how much of the region this update touched
         // (dirty rects; unknown counts as all of it).
         let regionArea = regionPixelRect.w * regionPixelRect.h
@@ -967,9 +730,8 @@ extension HostEngine {
         }
         let refresh = refreshDue(nowUS: nowUS, regionArea: regionArea)
         // The viewer's decoder is waiting for a sync frame: send one now,
-        // changed or not (a static region's next frame might be far off). So
-        // is a generation skip's new stream, until its first frame went.
-        let forced = refresh || syncRequestDue || generationSkipSyncOwed
+        // changed or not (a static region's next frame might be far off).
+        let forced = refresh || syncRequestDue || syncFrameOwed
         if changed {
             // A full-screen region must not live on typing. A frame
             // that touches fewer tiles than would FORM a region (caret
@@ -981,16 +743,10 @@ extension HostEngine {
             let lowActivity = changedTiles < Self.pinnedFormMinTiles
             if lowActivity {
                 regionQuietTicks += 1
-                // It ends a hold. And the region goes now, the change taking
-                // the lossless path from this capture, when its tiles are all
-                // back on their exact canvas copies (the dissolve costs only
-                // the change), or when the quiet limit the hold replaced has
-                // run out — not a frame after seconds of none.
-                let held = regionSettle.heldFromLimit != 0
-                releaseSettleHold()
-                if regionExact(besidesChangesAt: nowUS) || held && (regionQuietTicks >= regionQuietLimit
-                    || Self.elapsedUS(nowUS, since: regionLastChangeUS)
-                        >= Self.videoQuietUSLimit &* UInt64(regionQuietLimit) / UInt64(Self.videoQuietTicksLimit)) {
+                // The region goes now, the change taking the lossless path
+                // from this capture, when its tiles are all back on their
+                // exact canvas copies (the dissolve costs only the change).
+                if regionExact(besidesChangesAt: nowUS) {
                     dissolveRegion(nowUS: nowUS)
                     return
                 }
@@ -999,14 +755,13 @@ extension HostEngine {
                 regionLastChangeUS = nowUS
             }
             // The 200 ms motion check (`idleRegionChangeTiles`) counts what this tick's records
-            // carried: 32 or more changed tiles the diff confirmed, not a damage rect's coarse box
-            // (Wave 11 review, Sol).
+            // carried: 32 or more changed tiles the diff confirmed, not a damage rect's coarse box.
             if tickRoutesRegionChange && routedRegionTiles >= Self.pinnedFormMinTiles {
                 lastLargeIdleRouteUS = max(nowUS, 1)
             }
             if tickRoutesRegionChange && routedRegionTiles == changedTiles && !forced {
-                // (Wave 10B, `idleRegionLossless`: every change went as this tick's records, which
-                // the next frame's change map carries to the encoder; no frame now)
+                // (every change went as this tick's records, which the next frame's change map
+                // carries to the encoder; no frame now)
                 stats.idleRegionFramesSaved += 1
             } else if submitRegionFrame(forceSync: forced) && refresh { stats.videoRefreshes += 1 }
         } else {
@@ -1048,24 +803,22 @@ extension HostEngine {
         // after a drag thousands go still at once, and one tick hashing them
         // all is a visible encode spike. The rest wait a tick or two.
         var hashBudget = budget
-        var progressed = false
         // Records while something keeps the region alive (a real change
         // within the last second): a region whose motion stopped used to be
         // about to dissolve, and its dissolve repaints the same tiles for
         // about half the bytes (photos' final settle: 9 MB vs 20 MB, the
         // records still in flight then sent again). A costly still period
         // (`settleStillRegion`) is the exception: the dissolve's repaint
-        // would take seconds (or the region is held, `settleHold`), and
-        // records in flight at a dissolve now land instead of going again —
-        // so its records go from `handoffStillUS` on, as owed tile work the
-        // governor paces.
+        // would take seconds, and records in flight at a dissolve land
+        // instead of going again — so its records go from `handoffStillUS`
+        // on, as owed tile work the governor paces.
         let gatedRecords = refreshQuietSinceUS != 0 && nowUS &- refreshQuietSinceUS >= Self.handoffRecordQuietUS
             && nowUS &- regionLastChangeUS < Self.handoffRecordActiveUS
         // None scheduled while the path holds a standing queue — read now, by
         // filters a power-save wake doesn't fool (the tile governor's
         // per-datagram minimum, else video's): a reading frozen at the last
-        // capture's held them back for the whole hold, and nothing else woke
-        // the drain. Nothing of ours queued or in flight: nothing to wait for.
+        // capture's would hold them back for good (nothing else wakes the
+        // drain). Nothing of ours queued or in flight: nothing to wait for.
         var settleGateOpen = false
         if settleRecords {
             let ownIdle = openBatchCount == 0 && transport.queuedDatagramBytes == 0 && transport.videoBacklogBytes == 0
@@ -1075,10 +828,8 @@ extension HostEngine {
             settleGateOpen = (queueUS ?? 0) < Self.settleQueueMaxUS
         }
         // A settle record's per-tile backoff (`claimTile`) waits no longer than
-        // the quiet limit the hold replaced: a dissolve then would have
-        // repainted the tile anyway.
-        let settleBackoffCapUS = quietWallUS(limit: regionSettle.heldFromLimit != 0
-                                             ? regionSettle.heldFromLimit : regionQuietLimit)
+        // the quiet limit: a dissolve then would have repainted the tile anyway.
+        let settleBackoffCapUS = regionQuietWallUS
         for row in r0...r1 {
             for col in c0...c1 {
                 let idx = row * grid.cols + col
@@ -1125,7 +876,6 @@ extension HostEngine {
                     handoffDue[idx] = false
                     revealed += 1
                     pass.worked = true
-                    progressed = true
                     continue
                 }
                 pass.shown += 1
@@ -1140,7 +890,6 @@ extension HostEngine {
                     handoffDue[idx] = true
                     ledger.scheduleRepaint(idx)
                     pass.worked = true
-                    progressed = true
                 } else if fastWaveDue && stillForUS >= max(Self.fastSettleStillUS, handoffBackoffUS[idx]) {
                     // (its backoff whole: a tile video soon re-claims waits it out)
                     if fastGateOpen { fastSettleMarks[idx] = true }
@@ -1150,7 +899,6 @@ extension HostEngine {
         }
         if revealed > 0, sendVideoMessage(.reveal(region: 0, generation: regionGeneration, tiles: reveal)) {
             stats.overlayHandoffReveals += revealed
-            if videoGenerationSkip { noteRevealOffsets(reveal) }
         }
         // A wave only once every still tile is hashed: one still unknown may
         // be nearer the focus than any of the wave's.
@@ -1159,10 +907,8 @@ extension HostEngine {
                 stats.fastFocusWavesBlocked += 1
             } else if scheduleFastWave(candidates: fastCandidates, schedule: pass.unhashed == 0, nowUS: nowUS) > 0 {
                 pass.worked = true
-                progressed = true
             }
         }
-        if progressed { regionSettle.progressUS = nowUS }
         return pass
     }
 
@@ -1171,10 +917,6 @@ extension HostEngine {
     /// now shows that exact copy (LWW: records win ties with video).
     func noteExactCopyConfirmed(_ idx: Int, seq: UInt32) {
         guard idx < videoShown.count else { return }
-        // (A hold converging: any of its handoff records confirmed.)
-        if handoffDue[idx] && regionSettle.heldFromLimit != 0 {
-            regionSettle.progressUS = max(regionSettle.progressUS, lastControlNowUS)
-        }
         let asNewAsTheClaim = !Serial.newer(videoClaimSeq[idx], than: seq)
         if videoShown[idx] && asNewAsTheClaim {
             videoShown[idx] = false
@@ -1187,7 +929,7 @@ extension HostEngine {
         handoffDue[idx] = false // still owed? the next handoff pass re-decides
     }
 
-    // MARK: - Fast focus settle (Wave 7.3, A/B)
+    // MARK: - Fast focus settle
 
     /// The fast focus settle's still threshold: the region's (its last change
     /// of ≥ 32 tiles) and each tile's.
@@ -1229,8 +971,7 @@ extension HostEngine {
         applyPace(nowUS: nowUS) // (the governor's rate as the transport paces it now: `judgeSettle`)
         let (tileBytes, keyframeBytes, rate, videoRateBps) = settleCostInputs()
         let cost = Self.settleCost(pendingTiles: pending, tileBytes: tileBytes, keyframeBytes: keyframeBytes,
-                                   tileRate: rate, videoRate: videoRateBps,
-                                   tilesMeasured: stats.tilesSent >= Self.settleTileSampleMin)
+                                   tileRate: rate, videoRate: videoRateBps)
         guard !cost.costly else { return false }
         regionSettle.fastStillSinceUS = regionLastChangeUS
         regionSettle.fastWaveUS = 0
@@ -1281,15 +1022,9 @@ extension HostEngine {
 
     /// Where the user is looking: the tile under the viewer's pointer, else
     /// the middle of the region's latest change (its tiles changed at or
-    /// after `regionLastChangeUS`). With the thin-link settle budget on, a
-    /// pointer parked for `focusPointerParkedUS` gives way to the latest
-    /// change (`thinLinkFocus`): typing beside it, the text.
-    func fastSettleFocus(nowUS: UInt64) -> Int {
-        if thinLinkSettleBudget {
-            if let tile = thinLinkFocus(nowUS: nowUS) { return tile }
-        } else if focusPointerTile >= 0 && focusPointerTile < grid.count {
-            return focusPointerTile
-        }
+    /// after `regionLastChangeUS`).
+    var fastSettleFocus: Int {
+        if focusPointerTile >= 0 && focusPointerTile < grid.count { return focusPointerTile }
         let (c0, r0, c1, r1) = regionTileBox
         var cols = 0, rows = 0, n = 0
         for row in r0...r1 {
@@ -1335,7 +1070,7 @@ extension HostEngine {
     /// mark; schedules nothing unless `schedule`. Returns the wave's size.
     @discardableResult
     func scheduleFastWave(candidates: Int, schedule: Bool, nowUS: UInt64) -> Int {
-        let focus = fastSettleFocus(nowUS: nowUS)
+        let focus = fastSettleFocus
         if focus != regionSettle.fastFocus { buildFastSettleOrder(focus: focus) }
         let limit = schedule ? fastSettleWaveTiles : 0
         var marked = candidates, scheduled = 0
@@ -1361,14 +1096,13 @@ extension HostEngine {
     }
 
     /// INPUT that carries the pointer (a move, a click, a scroll: canvas
-    /// pixels) at `nowUS` moves the fast settle's focus to the tile under it.
-    func noteFocusPointer(kind: UInt8, x: Int, y: Int, nowUS: UInt64) {
+    /// pixels) moves the fast settle's focus to the tile under it.
+    func noteFocusPointer(kind: UInt8, x: Int, y: Int) {
         switch kind {
-        case 1, 2, 3, 4, 7, 8: // (8: a trackpad scroll with its phases, Wave 8.1)
+        case 1, 2, 3, 4, 7, 8: // (8: a trackpad scroll with its phases)
             let col = min(x / TileGrid.tileSize, grid.cols - 1)
             let row = min(y / TileGrid.tileSize, grid.rows - 1)
             focusPointerTile = max(0, row) * grid.cols + max(0, col)
-            focusPointerUS = max(nowUS, 1)
         default:
             break
         }
@@ -1384,9 +1118,6 @@ extension HostEngine {
         let cap = videoRate.bitrateCap ?? Int.max
         let budgetGrew = capAtLastSync > 0 && cap / Self.refreshCapGrowth >= capAtLastSync
         guard damaged || budgetGrew else { return false }
-        // A held costly still period's: its records take seconds, and the
-        // region isn't counting down meanwhile (`settleResharpenDue`).
-        if settleResharpenDue(nowUS: nowUS) { return true }
         return refreshQuietSinceUS != 0
             && nowUS &- refreshQuietSinceUS >= Self.refreshQuietUS
             && nowUS &- lastRegionSyncUS >= Self.refreshMinIntervalUS
@@ -1451,38 +1182,64 @@ extension HostEngine {
         return total
     }
 
-    /// Counts the region tiles whose pixels differ between region frames
-    /// `new` and `old` (tight, region-sized); with handoff on, each one is
-    /// stamped changed now and queued to be claimed by the next frame.
-    /// Whole rows are compared first and only a differing row is split into
-    /// tile segments — about one whole-frame compare while a small area
-    /// animates, instead of a call per tile row.
-    func diffRegionTiles(new: UnsafeMutableRawBufferPointer, old: UnsafeMutableRawBufferPointer,
-                         nowUS: UInt64) -> Int {
+    /// Brings `regionPixels` up to `frame` in place (an encoder is done with
+    /// them when its `encode` returns) and counts the tiles that differed;
+    /// with handoff on, each one is stamped changed now and queued to be
+    /// claimed by the next frame. Looks only at the columns `damage` spans in
+    /// each tile row (nil: everywhere). Whole rows of that span are compared
+    /// first and only a differing row is split into tile segments, instead of
+    /// a call per tile row.
+    func updateRegionPixels(frame: UnsafeRawBufferPointer, bytesPerRow: Int, damage: [DirtyRect]?,
+                            nowUS: UInt64) -> Int {
+        guard let pixels = regionPixels?.baseAddress, let source = frame.baseAddress else { return 0 }
         let r = regionPixelRect
-        let (c0, r0, c1, r1) = regionTileBox
+        let box = regionTileBox
         let stride = r.w * 4
+        let new = source + r.y * bytesPerRow + r.x * 4
         let ts = TileGrid.tileSize
+        /// Where tile columns `first...last` lie in a region row, in bytes.
+        func span(_ first: Int, _ last: Int) -> (offset: Int, count: Int) {
+            let x0 = max(first * ts, r.x), x1 = min((last + 1) * ts, r.x + r.w)
+            return ((x0 - r.x) * 4, (x1 - x0) * 4)
+        }
         var count = 0
-        for row in r0...r1 {
+        for row in box.r0...box.r1 {
+            var c0 = box.c0, c1 = box.c1
+            if let damage {
+                (c0, c1) = (box.c1 + 1, box.c0 - 1)
+                for rect in damage {
+                    guard let hit = tileBox(rect), hit.r0 <= row, hit.r1 >= row else { continue }
+                    c0 = min(c0, max(hit.c0, box.c0))
+                    c1 = max(c1, min(hit.c1, box.c1))
+                }
+                guard c0 <= c1 else { continue }
+            }
             let bandTop = max(row * ts, r.y), bandBottom = min((row + 1) * ts, r.y + r.h)
-            var marked = 0
+            let looked = span(c0, c1)
+            var marked = 0, firstMarked = Int.max, lastMarked = 0
             let cols = c1 - c0 + 1
             for i in 0..<cols { diffBandScratch[i] = false }
-            for y in bandTop..<bandBottom where marked < cols {
-                let rowOff = (y - r.y) * stride
-                guard memcmp(new.baseAddress! + rowOff, old.baseAddress! + rowOff, stride) != 0 else { continue }
+            for y in bandTop - r.y..<bandBottom - r.y where marked < cols {
+                let newRow = new + y * bytesPerRow, oldRow = pixels + y * stride
+                guard memcmp(newRow + looked.offset, oldRow + looked.offset, looked.count) != 0 else { continue }
                 for i in 0..<cols where !diffBandScratch[i] {
-                    let x0 = max((c0 + i) * ts, r.x), x1 = min((c0 + i + 1) * ts, r.x + r.w)
-                    let off = rowOff + (x0 - r.x) * 4
-                    if memcmp(new.baseAddress! + off, old.baseAddress! + off, (x1 - x0) * 4) != 0 {
+                    let tile = span(c0 + i, c0 + i)
+                    if memcmp(newRow + tile.offset, oldRow + tile.offset, tile.count) != 0 {
                         diffBandScratch[i] = true
                         marked += 1
+                        firstMarked = min(firstMarked, i)
+                        lastMarked = max(lastMarked, i)
                     }
                 }
             }
             guard marked > 0 else { continue }
             count += marked
+            // (an unmarked tile between two marked ones is the same in both)
+            let changed = span(c0 + firstMarked, c0 + lastMarked)
+            for y in bandTop - r.y..<bandBottom - r.y {
+                (pixels + y * stride + changed.offset).copyMemory(from: new + y * bytesPerRow + changed.offset,
+                                                                  byteCount: changed.count)
+            }
             // the encoder's map of what changed since its last frame: the 64×64s of the region's
             // frame these tiles overlap
             if let map = regionChanged {
@@ -1501,7 +1258,7 @@ extension HostEngine {
                 regionTileChangedUS[idx] = nowUS
                 stillHash[idx] = 0
                 handoffDue[idx] = false
-                // A small change to an idle region (Wave 10B, `idleRegionLossless`) this tick's batch
+                // A small change to an idle region (`idleRegionLossless`) this tick's batch
                 // carries as a record: no claim, so no frame shows video over it (the record's seq
                 // beats any older claim there, `noteExactCopyConfirmed`).
                 if tickRoutesRegionChange && routedRegionSeq != 0 && ledger[idx].inflightSeq == routedRegionSeq {
@@ -1590,18 +1347,16 @@ extension HostEngine {
         // rate (VideoRateController). A byte limit (512 KB) would be 1.6 s of
         // lag at the 2.5 Mbps a remote Wi-Fi link carries.
         let backlog = transport.videoBacklogBytes
-        let signals = videoQueueSignals(nowUS: lastEncodeNowUS)
-        let forwardQueue = signals.forward ? signals.network : nil
-        videoRate.headroomUnlockEnabled = lanHeadroomUnlock
         if videoRate.observe(nowUS: lastEncodeNowUS, backlogBytes: backlog,
-                             networkQueueUS: signals.network, freshQueueUS: signals.fresh,
-                             linkCapacity: linkCapacityBytesPerSecond, forwardQueue: signals.forward) {
-            regionEncoder?.setBitrateCap(videoRate.bitrateCap)
+                             networkQueueUS: videoSmoothedQueueUS,
+                             freshQueueUS: freshQueueSignal ? videoFreshQueueUS : nil,
+                             linkCapacity: linkCapacityBytesPerSecond) {
+            applyVideoBitrateCap()
         }
         applyVideoHeadroom()
         evaluateMotionBudget(nowUS: lastEncodeNowUS)
         // (A rescale swapped encoders inline, from inside this submit: its sync frame is owed to
-        // the next serviced capture, `generationSkipSyncOwed`.)
+        // the next serviced capture, `syncFrameOwed`.)
         guard regionEncoder === encoder else { return false }
         let encoderFull = regionFramesPending >= min(max(1, encoder.maxPendingFrames), Self.videoPendingFramesCap)
         guard videoRate.allowsFrame(backlogBytes: backlog) else {
@@ -1615,8 +1370,7 @@ extension HostEngine {
             // transient token-bucket payback must not slam qualityLevel to 3
             // (11.9 Mbps ceiling for seconds while the link carries 34 Mbps).
             let transportBacked = backlog >= videoRate.queueLimitBytes
-            let netQueued = forwardQueue.map { $0 > Self.forwardQualityQueueUS }
-                ?? videoNetworkQueueUS.map { $0 > Self.videoQualityQueueUS } ?? (srttUS > Self.videoQualitySrttUS)
+            let netQueued = videoNetworkQueueUS.map { $0 > Self.videoQualityQueueUS } ?? (srttUS > Self.videoQualitySrttUS)
             let capBelowLadder = videoRate.bitrateCap.map { $0 < 12_000_000 } ?? false
             if transportBacked || netQueued { noteVideoHeadroomPressure() }
             notePressure(bandwidth: transportBacked || netQueued || capBelowLadder, cpu: encoderFull)
@@ -1625,8 +1379,7 @@ extension HostEngine {
         }
         // Queueing, not distance: a 250 ms path with an empty queue is not
         // pressure. Transports without an RTT view fall back to PING SRTT.
-        let queued = forwardQueue.map { $0 > Self.forwardQualityQueueUS }
-            ?? videoNetworkQueueUS.map { $0 > Self.videoQualityQueueUS } ?? (srttUS > Self.videoQualitySrttUS)
+        let queued = videoNetworkQueueUS.map { $0 > Self.videoQualityQueueUS } ?? (srttUS > Self.videoQualitySrttUS)
         if queued { noteVideoHeadroomPressure() }
         notePressure(bandwidth: queued, cpu: encoderFull)
         evaluateQualityPressure()
@@ -1653,11 +1406,8 @@ extension HostEngine {
         }
         let changed = regionChangesKnown ? regionChanged.map { UnsafeBufferPointer($0) } : nil
         encoder.encode(bgra: UnsafeRawBufferPointer(pixels), forceSync: forceSync, timeUS: stampUS, changed: changed)
-        // (A delivery inside the encode replaced the live region's encoder — a reused session's
-        // first frame failed, `recreateReusedRegionEncoder` — and owes the new one its sync frame.)
-        if regionActive, regionEncoder !== encoder { return false }
         motionLadder.noteSubmitted()
-        generationSkipSyncOwed = false
+        syncFrameOwed = false
         // (what changes from here on is since this frame)
         if let map = regionChanged {
             map.update(repeating: 0)
@@ -1679,10 +1429,10 @@ extension HostEngine {
         return true
     }
 
-    /// The stamp the region's encoder gets for the frame about to go (`videoIdleStamps`, Wave 11.5):
-    /// its capture time, less how far idle spells have put the stamps behind (`VideoIdleStamps`). Only
-    /// an HEVC region's frame that isn't forced and follows no refused one may end a spell. Once a
-    /// submit; the refusal is forgotten here.
+    /// The stamp the region's encoder gets for the frame about to go: its capture time, less how far
+    /// idle spells have put the stamps behind (`VideoIdleStamps`). Only an HEVC region's frame that
+    /// isn't forced and follows no refused one may end a spell. Once a submit; the refusal is
+    /// forgotten here.
     func encoderStampUS(forceSync: Bool) -> UInt64 {
         let eligible = videoIdleStamps && !forceSync && !regionFrameRefused && regionCodec == VideoCodec.hevc
         regionFrameRefused = false
@@ -1693,21 +1443,6 @@ extension HostEngine {
 
     static let videoQualitySrttUS: UInt64 = 45_000 // SRTT above this = video queuing (no transport RTT)
     static let videoQualityQueueUS: UInt64 = 45_000 // standing network queue above this = pressure
-    /// The same for the forward one-way delay's queue (Wave 7.2): its bands are a quarter of the
-    /// RTT queue's (`VideoRateController.forwardQueueHighUS`), and so is this.
-    static let forwardQualityQueueUS: UInt64 = 11_250
-
-    /// The video rate's queue signals now: the forward one-way delay's standing queue when it
-    /// controls (`forwardOWDQueueControl`, Wave 7.2), the viewer stamps first bytes
-    /// (`arrivalFirstByteNegotiated`, Wave 9.1) and it is fresh — real µs, against the
-    /// controller's forward bands (`forward`) — else the transport's RTT queue and the fresher
-    /// reading for cuts, as before.
-    func videoQueueSignals(nowUS: UInt64) -> (network: UInt64?, fresh: UInt64?, forward: Bool) {
-        if forwardOWDQueueControl, arrivalFirstByteNegotiated, let forward = forwardOWD.standingQueueUS(nowUS: nowUS) {
-            return (forward, forward, true)
-        }
-        return (videoSmoothedQueueUS, freshQueueSignal ? videoFreshQueueUS : nil, false)
-    }
 
     /// Standing queue in the network: transport smoothed − minimum RTT.
     var videoSmoothedQueueUS: UInt64? {
@@ -1822,12 +1557,10 @@ extension HostEngine {
             : smoothFloor ? Self.smoothMaxFrameQP : nil
     }
 
-    // MARK: The motion budget (darko-display Wave 10A, §4.6)
+    // MARK: The motion budget (§4.6)
 
-    /// The link has room (`linkRoom`) and no fresh reading says otherwise: the bit stands until 3 s
-    /// of thin readings clear it, so a brief 6 Mbit/s blip alone mustn't undo the motion scale.
-    /// The capacity a moving region's video is judged against (Wave 11, `MotionScaleLadder`), in
-    /// bit/s (`motionFitCapacity`), from the rate controller and the Viewer's readings now.
+    /// The capacity a moving region's video is judged against (`MotionScaleLadder`), in bit/s, from
+    /// the rate controller and the Viewer's readings now.
     func motionFitCapacityBps(nowUS: UInt64) -> Int? {
         Self.motionFitCapacity(cap: videoRate.bitrateCap, headroom: videoRate.headroom, rate: videoRate.rate,
                                deliveredPeakBps: linkEstimate.deliveredPeakBytesPerSecond(nowUS: nowUS) * 8,
@@ -1838,46 +1571,18 @@ extension HostEngine {
     /// The capacity the motion is judged against, bit/s: the Viewer's recent queued reading, else
     /// the rate controller's cap; what it saw delivered only raises that (a queued reading
     /// under-reads a link in a stall, a quiet desktop's delivery isn't the link). Not the cap when
-    /// the Viewer read the link: the cap is the controller's target, backed off under the very congestion that
-    /// makes motion over budget (a 3 Mbit/s link's region jumped to a third and climbed back).
-    /// Nil on a fast link (the LAN guard): no cap at all (uncapped, the startup ramp's ceiling
-    /// passed), the LAN headroom unlock in force, the controller at its ceiling, a delivery over
-    /// `MotionScaleLadder.maxCapBps` at any time in the last minute (Fable, live home Wi-Fi: queued
-    /// readings of 13.5 then 8.6 Mbit/s 20 s apart while it delivered 50), or a capacity over it.
-    /// RTT and the path's kind play no part.
+    /// the Viewer read the link: the cap is the controller's target, backed off under the very
+    /// congestion that makes motion over budget.
+    /// Nil on a fast link (the LAN guard): no cap at all, the LAN headroom unlock in force, the
+    /// controller at its ceiling, a delivery over `MotionScaleLadder.maxCapBps` at any time in the
+    /// last minute (home Wi-Fi's queued readings fell to 8.6 Mbit/s while it delivered 50), or a
+    /// capacity over it. RTT and the path's kind play no part.
     static func motionFitCapacity(cap: Int?, headroom: Bool, rate: Int, deliveredPeakBps: Int,
                                   recentQueuedBps: Int, deliveredBps: Int) -> Int? {
         guard let cap, !headroom, rate < VideoRateController.maxRate * 95 / 100,
               deliveredPeakBps <= MotionScaleLadder.maxCapBps else { return nil }
-        // The Viewer's queued reading, else the controller's cap (its measured drain); unqueued
-        // delivery only ever raises it (Astra: a quiet desktop's 0.5 Mbit/s isn't the link).
         let capacity = max(recentQueuedBps > 0 ? recentQueuedBps : cap, deliveredBps)
         return capacity > 0 && capacity <= MotionScaleLadder.maxCapBps ? capacity : nil
-    }
-
-    /// Evidence that the link itself was measured lately, for the held settle (Astra, Sol): a
-    /// receiver's capacity reading in the last `LinkEstimate.shortWindowUS`, or a backlogged window's
-    /// drain as recent. A backoff on the queue's delay alone (Wi-Fi jitter) sets the controller's
-    /// rate with neither, and holds nothing.
-    func linkMeasuredLately(nowUS: UInt64) -> Bool {
-        linkEstimate.recentCapacityReadings(nowUS: nowUS) > 0
-            || (videoRate.lastLinkMeasurementUS != 0
-                && Self.elapsedUS(nowUS, since: videoRate.lastLinkMeasurementUS) <= LinkEstimate.shortWindowUS)
-    }
-
-    /// `thinLinkHoldVideo` follows the link (formation and each submitted frame): in force while the
-    /// measured capacity is under `thinLinkHoldVideoMaxBps` — measured: the link itself lately
-    /// (`linkMeasuredLately`), never the startup ramp's cap or a delay-only backoff, so a LAN's first
-    /// region or a Wi-Fi jitter isn't held — coming into force, it raises a live region's quiet
-    /// limit to the floor (never lowered under a live region).
-    func updateThinLinkHoldVideo(nowUS: UInt64) {
-        let want = thinLinkHoldVideo && linkMeasuredLately(nowUS: nowUS)
-            && (motionFitCapacityBps(nowUS: nowUS).map { $0 < Self.thinLinkHoldVideoMaxBps } ?? false)
-        guard want != thinLinkHoldVideoActive else { return }
-        thinLinkHoldVideoActive = want
-        guard want else { return }
-        stats.thinLinkHoldVideoOn += 1
-        if regionActive { regionQuietLimit = max(regionQuietLimit, regionQuietFloor) }
     }
 
     /// Thin-link motion relief in force (`thinLinkMotionRelief`).
@@ -1892,8 +1597,7 @@ extension HostEngine {
     }
     /// The app's ceiling as it applies (`motionScaleCeilingPercent`, at least the encoder's
     /// smallest scale; 100 without one): the ladder judges and steps the scale the frames were
-    /// actually coded at, under it (Wave 11, Astra: Compressed's 75 % ceiling with the ladder at
-    /// 100 % made a step to 75 % a no-op that burned the dwell).
+    /// actually coded at, under it (else a step from 100 to 75 % under a 75 % ceiling changes nothing).
     var motionScaleCeilingPercentApplied: Int {
         max(VTHEVCRegionEncoder.minMotionScale, motionScaleCeilingPercent ?? 100)
     }
@@ -1924,18 +1628,17 @@ extension HostEngine {
                                           steps: steps)
         stats.videoMotionOverBudgetWindows = motionLadder.overBudgetWindows
         updateMotionRelief(nowUS: nowUS)
-        updateThinLinkHoldVideo(nowUS: nowUS)
         guard let percent = moved else { return }
         if percent < before { stats.videoMotionScaleDowns += 1 } else { stats.videoMotionScaleUps += 1 }
         traceDrag("motion scale \(before) → \(percent) tick=\(videoTickCounter) cap=\(videoRate.bitrateCap ?? 0)")
         guard regionActive, regionCodec == VideoCodec.hevc,
               regionEncoder?.motionScalePercent != effectiveMotionScalePercent else { return }
-        rescaleRegion(nowUS: nowUS)
+        rescaleRegion()
     }
 
-    /// The relief (`thinLinkMotionRelief`): in force once the region is judged over budget (the
-    /// link-fit rule, Wave 11: whatever the room bit says), and held while the motion lasts (lifting
-    /// it the moment the frames fit would put them straight back over); ended once the region has
+    /// The relief (`thinLinkMotionRelief`): in force once the region is judged over budget,
+    /// and held while the motion lasts (lifting it the moment the frames fit would put them straight
+    /// back over); ended once the region has
     /// been still `motionReliefStillUS`, dissolves, or the link reads fast (the LAN guard,
     /// `motionFitCapacityBps` nil). Each change re-applies the frame-QP ceiling and the stamp-gap
     /// cap to the live encoder.
@@ -1948,7 +1651,7 @@ extension HostEngine {
 
     /// The live region is moving: a change of `pinnedFormMinTiles` tiles or more (not a caret or a
     /// spinner) in the last `motionReliefStillUS` — the relief's test, and the ladder's for its
-    /// one-window step on a faster link (Wave 11.5).
+    /// one-window step on a faster link.
     func regionMoving(nowUS: UInt64) -> Bool {
         regionActive && Self.elapsedUS(nowUS, since: regionLastChangeUS) < Self.motionReliefStillUS
     }
@@ -1970,7 +1673,7 @@ extension HostEngine {
     /// 2 s start timeout, exactly when a thin link is struggling); the old one serves the region
     /// meanwhile, and `rescalePrepared` swaps them only if the region, its generation and the
     /// scale wanted are still what they were. At most one at a time (`rescalePrep`).
-    func rescaleRegion(nowUS: UInt64) {
+    func rescaleRegion() {
         guard regionActive, rescalePrep == nil, let factory = videoEncoderFactory,
               let encoder = factory(regionCodec) else { return }
         let percent = effectiveMotionScalePercent
@@ -1994,7 +1697,7 @@ extension HostEngine {
     /// Superseded, or the region moved on (dissolved, another generation, another scale wanted):
     /// stopped, nothing changes. Otherwise the swap, and the new generation's sync frame: now, or
     /// — the gate refusing it, or from inside a submit — at the next serviced capture, changed or
-    /// not (`generationSkipSyncOwed`), so the Viewer is never left on a stream that ended.
+    /// not (`syncFrameOwed`), so the Viewer is never left on a stream that ended.
     func rescalePrepared(_ prep: RescalePrep, started: Bool) {
         guard rescalePrep === prep else {
             if started { prep.encoder.stop() }
@@ -2012,7 +1715,7 @@ extension HostEngine {
             // the latest target now, not at the ladder's next step.
             if regionActive, regionCodec == VideoCodec.hevc,
                regionEncoder?.motionScalePercent != effectiveMotionScalePercent {
-                rescaleRegion(nowUS: lastEncodeNowUS)
+                rescaleRegion()
             }
             return
         }
@@ -2025,31 +1728,19 @@ extension HostEngine {
         regionGeneration = prep.fromGeneration &+ 1
         beginRegionStream(encoder, codec: regionCodec, nowUS: lastEncodeNowUS)
         if selective { regionSelectiveClaims = true }
-        regionRequestedScale = prep.percent
-        regionRequested444 = false
         stats.videoMotionRescales += 1
         lastMotionStepUS = max(lastEncodeNowUS, 1)  // (the resolution rung waits for it: `motionScaleSettling`)
-        regionChroma = .off  // (a scaled stream is 4:2:0)
         traceDrag("region rescale tick=\(videoTickCounter) scale=\(encoder.motionScalePercent) bytesOut=\(stats.bytesOut)")
-        generationSkipSyncOwed = true  // (cleared once a frame goes to the new encoder)
+        syncFrameOwed = true  // (cleared once a frame goes to the new encoder)
         // Not while paused (PAUSE_HINT): the owed frame goes on resume.
         if !submittingRegionFrame && !contentPaused { submitRegionFrame(forceSync: true) }
     }
 
     /// The LAN headroom unlock's state (`videoRate.headroom`, §4.9) onto the live encoder when
     /// it changed: the base bitrate's ceiling and the frame-QP ceiling (`regionMaxFrameQP`). A
-    /// region formed later starts under it (`beginRegionStream`). Off (`lanHeadroomUnlock`
-    /// false) the unlock never holds, and this does nothing.
+    /// region formed later starts under it (`beginRegionStream`).
     func applyVideoHeadroom() {
-        // (Wave 10B, `videoBurstBound`: only for large sustained motion, its evidence gone after a
-        // still window: a new region's sync frame or a resharpen of a still one never has it)
-        if videoBurstBound { expireRegionMotion(nowUS: lastEncodeNowUS) }
-        let on = videoRate.headroom && (!videoBurstBound || largeMotion)
-        if videoBurstBound {
-            let withheld = videoRate.headroom && !largeMotion
-            if withheld && !headroomWithheld { stats.videoHeadroomWithheld += 1 }
-            headroomWithheld = withheld
-        }
+        let on = videoRate.headroom
         guard on != headroomApplied else { return }
         headroomApplied = on
         if on { stats.videoHeadroomOn += 1 } else { stats.videoHeadroomOff += 1 }
@@ -2059,48 +1750,18 @@ extension HostEngine {
                   + "next=\(videoRate.headroomEnterWindows) windows")
     }
 
-    /// A serviced capture changed `changedTiles` of the region's tiles (Wave 10B, `videoBurstBound`):
-    /// the motion share, time-weighted (a capture after a still window starts it over: the
-    /// evidence before it expired, `expireRegionMotion`), and large motion with its hysteresis —
-    /// on only with the share at `largeMotionOnShare` and this capture the second large change
-    /// (≥ `largeMotionOnShare` of the region) within `largeMotionWindowUS` of the last, so one
-    /// redraw after a pause never unlocks the headroom. The next submit applies it
-    /// (`applyVideoHeadroom`).
-    func noteRegionMotion(changedTiles: Int, nowUS: UInt64) {
-        expireRegionMotion(nowUS: nowUS)
-        let (c0, r0, c1, r1) = regionTileBox
-        let tiles = max(1, (c1 - c0 + 1) * (r1 - r0 + 1))
-        let sample = Double(min(changedTiles, tiles)) / Double(tiles)
-        let dt = regionMotionShareAtUS == 0 ? Self.largeMotionWindowUS : Self.elapsedUS(nowUS, since: regionMotionShareAtUS)
-        let alpha = min(1.0, Double(dt) / Double(Self.largeMotionWindowUS))
-        regionMotionShare += alpha * (sample - regionMotionShare)
-        regionMotionShareAtUS = max(nowUS, 1)
-        let large = sample >= Self.largeMotionOnShare
-        let sustained = large && regionLargeChangeUS != 0
-            && Self.elapsedUS(nowUS, since: regionLargeChangeUS) <= Self.largeMotionWindowUS
-        if large { regionLargeChangeUS = max(nowUS, 1) }
-        largeMotion = largeMotion ? regionMotionShare >= Self.largeMotionOffShare
-            : regionMotionShare >= Self.largeMotionOnShare && sustained
-    }
-
-    /// No changing capture for longer than `largeMotionWindowUS` (Wave 10B, `videoBurstBound`): the
-    /// motion evidence expires — the share, the last large change and large motion itself — so
-    /// motion after a pause, or a region formed later, earns the headroom again.
-    func expireRegionMotion(nowUS: UInt64) {
-        guard regionMotionShareAtUS != 0,
-              Self.elapsedUS(nowUS, since: regionMotionShareAtUS) > Self.largeMotionWindowUS else { return }
-        regionMotionShare = 0
-        regionMotionShareAtUS = 0
-        regionLargeChangeUS = 0
-        largeMotion = false
-    }
-
     /// Bandwidth pressure ends a LAN headroom unlock at once (`VideoRateController.noteHeadroomPressure`):
     /// the lower cap and the encoder's normal ceilings go on now.
     func noteVideoHeadroomPressure() {
         guard videoRate.noteHeadroomPressure() else { return }
-        regionEncoder?.setBitrateCap(videoRate.bitrateCap)
+        applyVideoBitrateCap()
         applyVideoHeadroom()
+    }
+
+    /// The live region's bitrate cap: the link's (`videoRate`) under the app's (`videoBitrateCeiling`).
+    func applyVideoBitrateCap() {
+        let link = videoRate.bitrateCap
+        regionEncoder?.setBitrateCap(videoBitrateCeiling.map { min(link ?? .max, max($0, 1)) } ?? link)
     }
 
     /// Prefer smooth motion (§4.6): the looser ceiling while the link has no
@@ -2150,14 +1811,11 @@ extension HostEngine {
         // The capture this frame shows (its submit's); with none pending (a
         // delivery the ring didn't count), the newest.
         var frameCaptureUS = currentCaptureUS
-        var frameSubmitUS: UInt64 = 0
-        let encodedUS = clock?() ?? 0
         if regionFramesPending > 0 {
             regionFramesPending -= 1
             frameCaptureUS = regionCaptureUS[regionSubmitHead]
-            frameSubmitUS = regionSubmitUS[regionSubmitHead]
-            if clock != nil {
-                stats.videoEncodeUSSum &+= encodedUS &- frameSubmitUS
+            if let clock {
+                stats.videoEncodeUSSum &+= clock() &- regionSubmitUS[regionSubmitHead]
                 stats.videoEncodeCount += 1
             }
             regionSubmitHead = (regionSubmitHead + 1) % Self.videoPendingFramesCap
@@ -2172,15 +1830,8 @@ extension HostEngine {
         // invalidated by sleep/wake) and the region would freeze for as long
         // as motion lasts — dissolve (lossless repaint) and let a fresh
         // encoder re-form it.
-        // (Wave 10B: a restarted session's stream opens on a sync frame only. Any other first frame
-        // predicts from the last stream's pictures, which the Viewer's new decoder never had,
-        // parameter sets or not: a failed delivery, as an empty one.)
-        guard !data.isEmpty, sync || regionStartSent || !regionStreamReused else {
+        guard !data.isEmpty else {
             if let claimed { returnClaims(claimed) }
-            // A restarted session's first frame failed (Wave 10B: it died parked, say a sleep's
-            // `kVTInvalidSessionErr`), or came back no sync frame (it didn't honour the forced one):
-            // a new encoder at once, not 30 failed deliveries.
-            if regionStreamReused && !regionStartSent && recreateReusedRegionEncoder() { return }
             regionEmptyDeliveries += 1
             if regionEmptyDeliveries >= Self.videoMaxEmptyDeliveries {
                 stats.videoEncoderFailures += 1
@@ -2215,7 +1866,6 @@ extension HostEngine {
             }
             regionStartSent = true
             regionShownGeneration = nil  // (the START replaced it on the Viewer)
-            regionStartOffset = videoHandedBytes
         }
         regionEmptyDeliveries = 0
         if !sync { motionLadder.noteFrame(bytes: data.count) }
@@ -2256,17 +1906,11 @@ extension HostEngine {
             return
         }
         let handedUS = clock?() ?? 0
-        forwardOWD.noteSent(captureUS: frameCaptureUS, handedUS: handedUS != 0 ? handedUS : lastEncodeNowUS)
-        lastVideoFrameStages = VideoFrameStages(captureUS: frameCaptureUS, submitUS: frameSubmitUS,
-                                                encodedUS: encodedUS, handedUS: handedUS)
         if handedUS != 0, frameCaptureUS != 0, handedUS >= frameCaptureUS {
             stats.videoFrameAgeUSSum &+= handedUS - frameCaptureUS
             stats.videoFrameAgeCount += 1
         }
         stats.videoFramesSent += 1
-        if videoGenerationSkip {
-            genSkip.noteHanded(endOffset: videoHandedBytes, atUS: handedUS != 0 ? handedUS : lastEncodeNowUS)
-        }
         noteUpdateSent(nowUS: clock?() ?? lastEncodeNowUS, path: .videoLive)  // (`.videoForm` if it formed since)
         if sync { stats.videoSyncBytesSent += data.count }
         if stats.videoFramesSent == 1, let onFirstVideoFrame {
@@ -2347,9 +1991,7 @@ extension HostEngine {
         var revealed = 0, repainted = 0, kept = 0
         // `regionPixels` holds the region as of the last capture a tick
         // serviced (`serviceRegion`, on normal and INV-4-saturated ticks
-        // alike): re-extracted whenever that capture's dirty rects may touch
-        // the region, or damage from skipped ticks (`missedDirty`) is pending,
-        // and found changed. It is older than the screen only by a change no
+        // alike), as its dirty rects tell it. It is older than the screen only by a change no
         // serviced capture has reported yet (one arriving between the last
         // tick and a dissolve from `tick`'s quiet timer or a stream reset):
         // its tiles then read as changed from this baseline on the first look
@@ -2366,32 +2008,41 @@ extension HostEngine {
         // (`formOnSaturatedTick`). A tile never observed (0: after a video
         // cold start, all of them) has no baseline to correct and isn't
         // hashed for one: it stays unknown, which a saturated look skips.
+        observedHoldsFrame = false
         if let pixels = regionPixels {
-            let r = regionPixelRect
+            // With no STOP to carry a reveal (a region never shown), a tile an earlier
+            // region left on video isn't revealed by matching: it needs a send.
+            // Nor is a tile whose ACKed hash is a SCROLL's unconfirmed prediction.
+            func canReveal(_ idx: Int) -> Bool {
+                compare && ledger[idx].ackedHash != 0 && ledger[idx].inflightSeq == 0
+                    && (shown != nil || !overlayUnrevealed[idx]) && scrollUnconfirmed[idx] == 0
+            }
+            // (with no overlay to beat, any send of the current content lands exact)
+            func canKeep(_ idx: Int) -> Bool {
+                !keepBits.isEmpty && ledger[idx].inflightSeq != 0
+                    && (neverShown || !Serial.newer(videoClaimSeq[idx], than: ledger[idx].inflightSeq))
+            }
+            formationHashTiles.removeAll(keepingCapacity: true)
             for row in r0...r1 {
                 for col in c0...c1 {
                     let idx = row * grid.cols + col
-                    let t = ledger[idx]
-                    // With no STOP to carry a reveal (a region never shown), a tile an earlier
-                    // region left on video isn't revealed by matching: it needs a send.
-                    // Nor is a tile whose ACKed hash is a SCROLL's unconfirmed prediction.
-                    let revealable = compare && t.ackedHash != 0 && t.inflightSeq == 0
-                        && (shown != nil || !overlayUnrevealed[idx]) && scrollUnconfirmed[idx] == 0
-                    // (with no overlay to beat, any send of the current content lands exact)
-                    let keepable = !keepBits.isEmpty && t.inflightSeq != 0
-                        && (neverShown || !Serial.newer(videoClaimSeq[idx], than: t.inflightSeq))
-                    let observed = revealable || lastObservedHash[idx] != 0
-                    guard observed || keepable else { continue }
-                    let (x, y, tw, th) = grid.rect(of: idx)
-                    let h = XXH64.hashRows(frame: UnsafeRawBufferPointer(pixels), bytesPerRow: r.w * 4,
-                                           x: x - r.x, y: y - r.y, tw: tw, th: th)
-                    if observed { lastObservedHash[idx] = h }
-                    if revealable && h == t.ackedHash {
-                        revealBits[idx >> 3] |= 1 << UInt8(idx & 7)
-                        revealed += 1
-                    } else if keepable && h == t.inflightHash {
-                        keepBits[idx >> 3] |= 1 << UInt8(idx & 7)
+                    if lastObservedHash[idx] != 0 || canReveal(idx) || canKeep(idx) {
+                        formationHashTiles.append(Int32(idx))
                     }
+                }
+            }
+            // (the region starts at the canvas's origin: a tile lies in it where it does in a frame)
+            hashScratchTiles(frame: UnsafeRawBufferPointer(pixels), bytesPerRow: regionPixelRect.w * 4)
+            for i in 0..<formationHashTiles.count {
+                let idx = Int(formationHashTiles[i])
+                let h = formationHashes[i]
+                let revealable = canReveal(idx)
+                if revealable || lastObservedHash[idx] != 0 { lastObservedHash[idx] = h }
+                if revealable && h == ledger[idx].ackedHash {
+                    revealBits[idx >> 3] |= 1 << UInt8(idx & 7)
+                    revealed += 1
+                } else if h == ledger[idx].inflightHash && canKeep(idx) {
+                    keepBits[idx >> 3] |= 1 << UInt8(idx & 7)
                 }
             }
         }
@@ -2399,11 +2050,11 @@ extension HostEngine {
             sendVideoMessage(.stop(region: 0, generation: shown, reveal: revealBits))
         }
         if reveal { stats.overlayTilesRevealed += revealed }
-        retireRegionEncoder(quiet: revealUnchanged, nowUS: nowUS ?? max(lastEncodeNowUS, lastControlNowUS))
+        regionEncoder?.stop()
         regionEncoder = nil
         regionActive = false
         syncRequestPending = false
-        generationSkipSyncOwed = false
+        syncFrameOwed = false
         resetClaimsInFlight()
         for t in claimPendingTiles { claimPending[Int(t)] = false }
         claimPendingTiles.removeAll(keepingCapacity: true)
@@ -2462,65 +2113,7 @@ extension HostEngine {
                   + "repaint=\(repainted) keptInFlight=\(kept) bytesOut=\(stats.bytesOut)")
         stats.videoRegionsDissolved += 1
         stats.videoDissolveRepaintTiles += repainted
-        if thinLinkSettleBudget {
-            noteThinLinkDissolve(box: (c0, r0, c1, r1), revealed: compare ? revealBits : nil,
-                                 repaint: repainted + kept, nowUS: lastDissolveUS)
-        }
         onVideoCodecChanged?(nil)
-    }
-
-    /// The dissolving region's encoder: parked for the next region (Wave 10B, `videoSessionReuse`)
-    /// when its stream went cleanly — a quiet dissolve (`quiet`: not a lost stream or a stalled
-    /// encoder), its START out, no empty delivery, its codec still negotiated, video not
-    /// suppressed, and the encoder able to keep its session — else stopped, as before.
-    func retireRegionEncoder(quiet: Bool, nowUS: UInt64) {
-        guard let encoder = regionEncoder else { return }
-        guard videoSessionReuse, quiet, regionStartSent, regionEmptyDeliveries == 0, !videoStalled, !videoSuppressed,
-              negotiatedVideoCodecs.contains(regionCodec), encoder.canReuseSession else {
-            encoder.stop()
-            return
-        }
-        encoder.parkStream()
-        if parkedEncoder != nil { releaseParkedEncoder() }
-        parkedEncoder = ParkedEncoder(encoder: encoder, codec: regionCodec, width: regionPixelRect.w,
-                                      height: regionPixelRect.h, scale: regionRequestedScale,
-                                      chroma444: regionRequested444 && encoder.chroma444Active, sinceUS: max(nowUS, 1))
-        stats.videoSessionsParked += 1
-    }
-
-    func releaseParkedEncoder() {
-        guard let parked = parkedEncoder else { return }
-        parkedEncoder = nil
-        parked.encoder.stop()
-        stats.videoSessionsReleased += 1
-    }
-
-    /// The live region's restarted session failed its stream's first frame (Wave 10B: no frame, or
-    /// one that isn't a sync frame): a new encoder of the same codec, size, scale and chroma, at
-    /// once, under the same generation (its START hasn't gone: the Viewer knows nothing of the
-    /// stream yet), and the sync frame again —
-    /// now, or (from inside a submit, or the gate refusing it) owed to the next serviced capture
-    /// or `tick`. False when none starts: the empty delivery then counts as before.
-    func recreateReusedRegionEncoder() -> Bool {
-        guard let factory = videoEncoderFactory, let old = regionEncoder, let encoder = factory(regionCodec) else {
-            return false
-        }
-        let generation = regionGeneration
-        if regionRequested444 { encoder.setChroma444(true) }
-        if regionRequestedScale < 100 { encoder.setMotionScale(regionRequestedScale) }
-        let r = regionPixelRect
-        guard encoder.start(width: r.w, height: r.h, onFrame: { [weak self] data, sync, config in
-            self?.videoEncoderDelivered(generation: generation, data: data, sync: sync, config: config)
-        }) else { return false }
-        old.stop()
-        let selective = regionSelectiveClaims
-        beginRegionStream(encoder, codec: regionCodec, nowUS: lastEncodeNowUS)
-        regionSelectiveClaims = selective
-        stats.videoSessionReuseRecreated += 1
-        traceDrag("region reused session failed: a new encoder tick=\(videoTickCounter)")
-        generationSkipSyncOwed = true  // (cleared once a frame goes to the new encoder)
-        if !submittingRegionFrame && !contentPaused { submitRegionFrame(forceSync: true) }
-        return true
     }
 
     /// A tile outside any region back to its ACKed content (`hash`) while the
@@ -2567,7 +2160,6 @@ extension HostEngine {
         }
         stats.videoBytesSent += bytes.count
         stats.bytesOut += bytes.count
-        videoHandedBytes &+= UInt64(bytes.count)
         videoRate.noteHanded(bytes.count)
         transport.sendVideo(Data(bytes))
         return true
@@ -2584,20 +2176,21 @@ extension HostEngine {
     }
 }
 
-/// One video frame's way through the Host (engine clock, µs; 0 unknown):
-/// the capture it shows, when it went to the encoder, when the encoder
-/// returned it, and when it was handed to the transport. Its departure onto
-/// the wire is the stack's pacer's, not seen here.
-public struct VideoFrameStages: Sendable, Equatable {
-    public var captureUS: UInt64 = 0
-    public var submitUS: UInt64 = 0
-    public var encodedUS: UInt64 = 0
-    public var handedUS: UInt64 = 0
+/// A motion-scale step's replacement encoder while it starts (`HostEngine.rescaleRegion`), and the
+/// region it was asked for. Engine queue only; the encoder is its own until `startAsync` answers.
+final class RescalePrep {
+    let encoder: any VideoRegionEncoder
+    let fromGeneration: UInt32
+    let rect: (x: Int, y: Int, w: Int, h: Int)
+    let codec: UInt8
+    let percent: Int
 
-    public init(captureUS: UInt64 = 0, submitUS: UInt64 = 0, encodedUS: UInt64 = 0, handedUS: UInt64 = 0) {
-        self.captureUS = captureUS
-        self.submitUS = submitUS
-        self.encodedUS = encodedUS
-        self.handedUS = handedUS
+    init(encoder: any VideoRegionEncoder, fromGeneration: UInt32, rect: (x: Int, y: Int, w: Int, h: Int),
+         codec: UInt8, percent: Int) {
+        self.encoder = encoder
+        self.fromGeneration = fromGeneration
+        self.rect = rect
+        self.codec = codec
+        self.percent = percent
     }
 }

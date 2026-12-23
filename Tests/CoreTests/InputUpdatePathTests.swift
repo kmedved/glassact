@@ -34,6 +34,7 @@ import GlassActTestSupport
     /// its sync frame is the first update: the formation's path.
     @Test func aKeyAnsweredByAFormingRegionIsVideoForm() {
         let rig = Rig(seed: 10_102)
+        rig.host.twoTickVideoForm = false // (one burst forms the region here)
         rig.openTwoBatches()
         key(rig)
         rig.now += 3_000
@@ -47,6 +48,7 @@ import GlassActTestSupport
     /// A key while the region is live, answered by its next frame.
     @Test func aKeyAnsweredByALiveRegionIsVideoLive() {
         let rig = Rig(seed: 10_103)
+        rig.host.twoTickVideoForm = false // (one burst forms the region here)
         rig.openTwoBatches()
         rig.moveBox()
         rig.encode([SaturatedFormationTests.box], stepUS: 2_000)
@@ -59,15 +61,5 @@ import GlassActTestSupport
         #expect(counts(rig.host) == (0, 0, 1))
         #expect(rig.host.stats.inputUpdateVideoLiveUSSum == 6_000)
         #expect(rig.host.stats.inputUpdateCount == 1)
-    }
-
-    /// The send-busy skips keep their old counter, under their log name.
-    @Test func sendBusySkipsAreTheINV4Drops() {
-        let rig = Rig(seed: 10_104)
-        rig.openTwoBatches()
-        let before = rig.host.stats.batchesDropped
-        rig.encode([SaturatedFormationTests.tile0], stepUS: 2_000)
-        #expect(rig.host.stats.batchesDropped == before + 1)
-        #expect(rig.host.stats.sendBusySkips == rig.host.stats.batchesDropped)
     }
 }

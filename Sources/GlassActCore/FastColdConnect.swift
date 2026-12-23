@@ -2,11 +2,11 @@ public import Foundation
 public import GlassActWire
 import GlassActTransport
 
-/// Wave 8.3 fast cold connect (darko-display, DESIGN §4.10 "Fast cold connect",
-/// `RuntimeToggle.fastColdConnect`): the Host's half, as pure parts its app drives on the
-/// encode queue. A cold connect used to capture the display at its own size, HELLO that, take
-/// the viewer's geometry from HELLO_OK, switch the display's mode, rebuild capture and HELLO
-/// again (`hellos=2`). With it, the Host invites the viewer's geometry (EARLY_GEOMETRY, 0xD1)
+/// Fast cold connect (darko-display, DESIGN §4.10 "Fast cold connect"): the Host's half, as pure
+/// parts its app drives on the encode queue. With a viewer that doesn't send the hint, a cold
+/// connect captures the display at its own size, HELLOs that, takes the viewer's geometry from
+/// HELLO_OK, switches the display's mode, rebuilds capture and HELLOs again (`hellos=2`). To
+/// spare that, the Host invites the viewer's geometry (EARLY_GEOMETRY, 0xD1)
 /// as the control stream opens, holds its first engine (its HELLO) until the hint is in or a
 /// short wait runs out, starts capture at the hinted geometry, and HELLOs once, final.
 public enum FastColdConnect {
@@ -14,13 +14,13 @@ public enum FastColdConnect {
     /// waiting: four round trips (the invitation out and the hint back, with room for a radio
     /// waking from power save), 30–150 ms; 100 ms before the transport has an RTT.
     ///
-    /// `knownHintPeer` (Wave 10B-2): the viewer's verified key is one whose last handshake here
+    /// `knownHintPeer`: the viewer's verified key is one whose last handshake here
     /// said it sent EARLY_GEOMETRY (`EarlyGeometryPeers`), so its hint is coming: the ceiling is
     /// `knownPeerMaxHintWaitUS` instead. At a 182 ms round trip (Tailscale, live) the hint lands
     /// ~1 RTT after the invitation, past 150 ms: the HELLO went without it and the display's mode
     /// switch cost a second HELLO (`hellos=2`). An unknown or older viewer, which may never send
     /// one, keeps 30–150 ms. So does a known one whose smoothed round trip is already at or past
-    /// that ceiling (review fix): its hint, ~1 RTT out, can't be in by then, so the longer hold
+    /// that ceiling: its hint, ~1 RTT out, can't be in by then, so the longer hold
     /// would only delay the HELLO.
     public static func hintWaitUS(smoothedRTTUS: UInt64?, knownHintPeer: Bool = false) -> UInt64 {
         guard let rtt = smoothedRTTUS, rtt > 0 else { return 100_000 }
@@ -38,7 +38,7 @@ public enum FastColdConnect {
     public static let invitation = ControlMessage.earlyGeometry(mode: GeometryMode.none, width: 0, height: 0, scale: 0)
 }
 
-/// Host (Wave 10B-2): the viewers, by verified key (the certificate fingerprint mutual TLS proved,
+/// Host: the viewers, by verified key (the certificate fingerprint mutual TLS proved,
 /// `QUICTransport.peerCertificate`), whose latest handshake here said they sent EARLY_GEOMETRY
 /// (HELLO_OK's `WireCaps.earlyGeometry`, `HostEngine.viewerSentEarlyGeometry`). A cold connect
 /// from one waits longer for its hint (`FastColdConnect.hintWaitUS`'s `knownHintPeer`); a viewer
@@ -255,12 +255,10 @@ public struct EarlyGeometryGate: Equatable, Sendable {
 }
 
 /// Host, encode queue: where one session's connect time went, logged once as its handshake
-/// completes (`line`), with or without the fast path, so both arms of the A/B read alike.
+/// completes (`line`).
 /// Times are µs since the transport was adopted; 0: didn't happen.
 public struct ColdConnectStages: Sendable {
     public enum EarlyGeometry: String, Sendable {
-        /// The toggle is off.
-        case off
         /// Invited, and no hint came before the wait ran out (an older viewer).
         case none
         /// The hint came, and the first HELLO answered it.
@@ -274,7 +272,7 @@ public struct ColdConnectStages: Sendable {
     }
 
     public let startUS: UInt64
-    public var earlyGeometry = EarlyGeometry.off
+    public var earlyGeometry = EarlyGeometry.none
     public var readyUS: UInt64 = 0
     public var hintUS: UInt64 = 0
     /// The display-mode switch made for this handshake: how long it took, or that it was skipped
@@ -305,7 +303,7 @@ public struct ColdConnectStages: Sendable {
 
     /// The `connect stages` status line, once (nil after): `hellos=` counts every HELLO the
     /// session sent before its viewer answered one with HELLO_OK and no geometry request. An
-    /// invited hint adds `hint_wait_ms=` and `hint_peer=` (`known` or `new`, Wave 10B-2).
+    /// invited hint adds `hint_wait_ms=` and `hint_peer=` (`known` or `new`).
     public mutating func line(runningUS: UInt64, hellos currentEngineHellos: Int, viewerSentHint: Bool) -> String? {
         guard !logged else { return nil }
         logged = true

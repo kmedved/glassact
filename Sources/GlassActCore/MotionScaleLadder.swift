@@ -1,20 +1,13 @@
-/// darko-display Wave 10A (§4.6): whether a moving region's video fits the link at the size it's
-/// coded at, and the motion scale's ladder — the share of the region, each way, its HEVC is coded
-/// at (`VTHEVCRegionEncoder.setMotionScale`, `WireCaps.videoReducedHEVC`).
+/// Whether a moving region's video fits the link at the size it's coded at (§4.6), and the motion
+/// scale's ladder — the share of the region, each way, its HEVC is coded at
+/// (`VTHEVCRegionEncoder.setMotionScale`, `WireCaps.videoReducedHEVC`).
 ///
-/// Live on an iPhone hotspot (2026-12-07, 2.5–4.8 Mbit/s): a full-width 4K scroll coded at the
-/// frame-QP ceiling (`VTHEVCRegionEncoder.defaultMaxFrameQP`) came out at 19–29 KB a frame,
-/// where 30 frames a second on 3 Mbit/s leave 12.5. The ceiling is a quality floor the average
-/// bitrate can't override, so the bytes over the cap came out of frame rate through the send gate
-/// (`VideoRateController.allowsFrame`): 15–23 frames a second, 41–63 skipped every 2 s, glass to
-/// glass p50 93 / p95 353 ms. Fewer pixels a frame is what fits ~24 frames a second on such a link.
-///
-/// Wave 11 (live, Studio ↔ Air on 5G, 6.75–12 Mbit/s, 2026-12-07): the ladder never stepped in
-/// Hybrid Auto. It judged only a link with no room (`LinkRoomPolicy`), and a 5G link delivers 6
-/// Mbit/s in some second of any ten, so it always had room, while 4K motion at the QP floor wants
-/// 30–50 Mbit/s. Compressed, whose caps keep delivery under 6 Mbit/s, never had room, so its ladder
-/// stepped (75 → 67 %) and ran at 56 fps, 53 ms glass to glass. The judgement is now whether the
-/// motion fits the link it measured, whatever the room bit says.
+/// The frame-QP ceiling (`VTHEVCRegionEncoder.defaultMaxFrameQP`) is a quality floor the average
+/// bitrate can't override: a full-width 4K scroll at it is 19–29 KB a frame, where 30 frames a
+/// second on 3 Mbit/s leave 12.5, so the bytes over the cap come out of frame rate through the send
+/// gate (`VideoRateController.allowsFrame`). Fewer pixels a frame is what fits ~24 frames a second
+/// on such a link. Judged on the measured capacity, never the room bit (`LinkRoomPolicy`): a 5G link
+/// always has room, while 4K motion at the QP floor wants 30–50 Mbit/s.
 ///
 /// The judgement, once a `windowUS` of motion (a window in which captures came: frames went to
 /// the encoder or the gate skipped them; one the gate starved runs on until it has `minFrames`, up
@@ -43,23 +36,20 @@
 /// - Over budget needs a fresh observation of the link in the window (`evaluate`'s `evidence`: a
 ///   backlogged video window's drain, or a receiver-reported queued span), never a queue-delay cut
 ///   alone (a Wi-Fi radio's doze).
-/// - **Encoder overloaded** (Wave 13A, on any link, a fast one too): the encoder was full
+/// - **Encoder overloaded** (on any link, a fast one too): the encoder was full
 ///   (`noteEncoderSkip`) for at least `minFrames` captures and more than `skipShareMin` of the
 ///   captures it was offered (`submits + encoderSkips`). After `downWindows` such windows in a row,
 ///   at least `dwellUS` after the last change, one level down, to 50 % at most
 ///   (`maxEncoderLevel`); `encoderScaled` then holds the level through later regions' formations
 ///   (a geometry change makes a new engine, and a new ladder). Not over budget: the link isn't the
-///   bottleneck, so the relief stays off.
-///   Live on an M4 Mac mini sharing 6K (6016 × 3384) over a LAN: `venc` 84–93 ms, `vfull 23`,
-///   8–11 fps, input to update up to 4,309 ms, the ladder held at 100 % by the LAN guard
-///   (`capacityBps` nil). Stepping up also needs the encoder clean (under `cleanSkipShareMax` of
-///   its captures skipped). A window with no encoder skips is judged exactly as before.
+///   bottleneck, so the relief stays off. (An M4 Mac mini sharing 6K over a LAN: 84–93 ms an encode,
+///   8–11 fps at full size.) Stepping up also needs the encoder clean (under `cleanSkipShareMax` of
+///   its captures skipped).
 ///
-/// Plain value type, engine-queue confined, deterministic for tests. The engine acts on it only
-/// with `HostEngine.motionScaleLadder` (the scale) or `thinLinkMotionRelief` (the stamp-gap cap
-/// and the frame-QP relief); the judgement runs either way and costs a few additions a frame.
+/// Plain value type, engine-queue confined, deterministic for tests. The relief (the stamp-gap cap
+/// and the looser frame-QP ceiling, `HostEngine.updateMotionRelief`) reads its judgement too.
 struct MotionScaleLadder: Sendable {
-    /// Percent of the region each way: 75 % first (Wave 11), then 67, 50 and a third.
+    /// Percent of the region each way: 75 % first, then 67, 50 and a third.
     static let levels = [100, 75, 67, 50, 33]
     static let windowUS: UInt64 = 1_000_000
     static let targetFPS = 24
@@ -85,24 +75,21 @@ struct MotionScaleLadder: Sendable {
     /// What the encoder made over this × the capacity is over budget in one window (over
     /// `severeMaxCapBps`, only while the motion lasts).
     static let severeFactor = 4.0
-    /// Wave 11.5: over this capacity the one-window step needs the motion still going at the
-    /// judgement (`evaluate`'s `moving`); a window judged after it stopped takes a second one. A
-    /// step's new generation costs a sync frame, which a burst already over doesn't repay. The rig's
-    /// 15 Mbit/s rows (Wave 11): one 1.5 s full-page scroll (spinner-4k) gave one gate-starved
-    /// window — 3 frames of 0.8–1.3 MB, closed 2.7–3.3 s in, 1.5 s after the scroll had stopped, its
-    /// demand 14–22 × the link — and the step's 1.06 MB sync frame (0.6 s of the link) went out over
-    /// a still page: glass to glass p50 26 → 1000 ms. Requiring two windows whatever the motion
-    /// cost the 5G 8 Mbit/s panel (continuous motion, its first window far over while moving) 38 of
-    /// its 108 frames. At this or less, one far-over window steps (a frame is seconds of the link).
+    /// Over this capacity the one-window step needs the motion still going at the judgement
+    /// (`evaluate`'s `moving`); a window judged after it stopped takes a second one. A step's new
+    /// generation costs a sync frame, which a burst already over doesn't repay (15 Mbit/s: one 1.5 s
+    /// scroll's 1.06 MB sync frame over a still page took glass to glass p50 26 → 1000 ms).
+    /// Requiring two windows whatever the motion cost an 8 Mbit/s panel 38 of its 108 frames. At
+    /// this or less, one far-over window steps (a frame is seconds of the link).
     static let severeMaxCapBps = 8_000_000
     static let thirdMaxCapBps = 1_500_000
     static let halfMaxCapBps = 5_000_000
-    /// Wave 12B: a region forming on a measured capacity of this or less forms thin (`formThin`).
+    /// A region forming on a measured capacity of this or less forms thin (`formThin`).
     static let formThinMaxCapBps = halfMaxCapBps
     /// A capacity over this is a fast link (LAN, good Wi-Fi): never judged. 4K HEVC motion at the
     /// QP floor wants 30–50 Mbit/s; the rate controller at its ceiling caps 28.9 Mbit/s.
     static let maxCapBps = 28_000_000
-    /// Wave 13A: the deepest level a full encoder steps to (50 %), on any link.
+    /// The deepest level a full encoder steps to (50 %), on any link.
     static let maxEncoderLevel = levels.count - 2
 
     private(set) var level = 0
@@ -111,7 +98,7 @@ struct MotionScaleLadder: Sendable {
     private(set) var overBudget = false
     /// Windows judged over budget, session-long (the Host's activity line).
     private(set) var overBudgetWindows = 0
-    /// Wave 13A: a full encoder stepped the level down (`noteEncoderSkip`), not the link; cleared
+    /// A full encoder stepped the level down (`noteEncoderSkip`), not the link; cleared
     /// back at full size. A region forming keeps the level then (`HostEngine.formRegion`'s reset).
     private(set) var encoderScaled = false
     private var windowStartUS: UInt64 = 0
@@ -119,10 +106,10 @@ struct MotionScaleLadder: Sendable {
     private var bytes = 0
     private var submits = 0
     private var networkSkips = 0
-    /// Captures skipped because the encoder was full (Wave 13A).
+    /// Captures skipped because the encoder was full.
     private var encoderSkips = 0
     private var overStreak = 0
-    /// Encoder-overloaded windows in a row (Wave 13A).
+    /// Encoder-overloaded windows in a row.
     private var encoderStreak = 0
     private var cleanStreak = 0
     private var lastChangeUS: UInt64 = 0
@@ -137,15 +124,8 @@ struct MotionScaleLadder: Sendable {
     mutating func noteSubmitted() { submits += 1 }
     /// The send gate skipped a capture for the network.
     mutating func noteNetworkSkip() { networkSkips += 1 }
-    /// Wave 13A: a capture the gate let through was skipped because the encoder was full.
+    /// A capture the gate let through was skipped because the encoder was full.
     mutating func noteEncoderSkip() { encoderSkips += 1 }
-    /// Tests: `count` frames to the encoder and back, `bytes` each.
-    mutating func noteSubmittedFrames(_ count: Int, bytes: Int) {
-        for _ in 0..<count {
-            noteSubmitted()
-            noteFrame(bytes: bytes)
-        }
-    }
     /// A delivered frame that wasn't a sync frame (a keyframe's size says nothing of motion).
     mutating func noteFrame(bytes count: Int) {
         frames += 1
@@ -176,8 +156,7 @@ struct MotionScaleLadder: Sendable {
     /// for the one-window step over `severeMaxCapBps`;
     /// `ceilingPercent`: the app's ceiling, so the frames are coded at `min(percent, ceilingPercent)`
     /// (`effectivePercent`): demand is judged at that scale, a step down goes below it and a step up
-    /// only where it raises it, so every step changes the pixels and starts the dwell (Wave 11,
-    /// Astra: Compressed's 75 % with the ladder at 100 % made a step to 75 % a no-op); `steps`:
+    /// only where it raises it, so every step changes the pixels and starts the dwell; `steps`:
     /// the ladder may move (false: only `overBudget` is judged, the level stays at full size).
     /// Returns the new level's percent when it changed.
     mutating func evaluate(nowUS: UInt64, capacityBps: Int?, measured: Bool, linkMeasured: Bool = true,
@@ -204,7 +183,7 @@ struct MotionScaleLadder: Sendable {
         guard captures + encoderSkips > 0 else { return nil }  // no motion: the streaks hold
         if frames > 0 { lastBytesPerFrame = bytes / frames }
         let skipShare = Double(networkSkips) / Double(max(1, captures))
-        // Wave 13A: the share of the captures the encoder was offered that it was too full to take.
+        // The share of the captures the encoder was offered that it was too full to take.
         let encoderSkipShare = Double(encoderSkips) / Double(max(1, submits + encoderSkips))
         let encoderOverloaded = encoderSkips >= Self.minFrames && encoderSkipShare > Self.skipShareMin
         encoderStreak = encoderOverloaded ? encoderStreak + 1 : 0
@@ -260,7 +239,7 @@ struct MotionScaleLadder: Sendable {
                 : below
             return step(to: target, nowUS: nowUS)
         }
-        // Wave 13A: a full encoder, one level a dwell, to 50 % at most (the link isn't judged).
+        // A full encoder, one level a dwell, to 50 % at most (the link isn't judged).
         if encoderStreak >= Self.downWindows, below <= Self.maxEncoderLevel,
            lastChangeUS == 0 || nowUS &- lastChangeUS >= Self.dwellUS {
             encoderScaled = true
@@ -272,11 +251,10 @@ struct MotionScaleLadder: Sendable {
         return nil
     }
 
-    /// Wave 12B, a region forming on a thin link the Viewer measured (`formThinMaxCapBps` or less):
-    /// straight to the deepest level the capacity allows (`maxLevel`), not full size. The rig's LTE
-    /// rows: a 100 % 4K region's sync frame (~1.3 MB) is ~5 s of a 2 Mbit/s link, so every frame
-    /// was a sync frame and the ladder never had a window to judge. Only ever down; a step, so the
-    /// dwell starts and the streaks and window start over. Returns the new percent when it stepped.
+    /// A region forming on a thin link the Viewer measured (`formThinMaxCapBps` or less): straight to
+    /// the deepest level the capacity allows (`maxLevel`), not full size. A 100 % 4K region's sync
+    /// frame (~1.3 MB) is ~5 s of a 2 Mbit/s link, so every frame would be a sync frame and the
+    /// ladder never have a window to judge. Only ever down. Returns the new percent when it stepped.
     mutating func formThin(capacityBps: Int, nowUS: UInt64) -> Int? {
         guard capacityBps <= Self.formThinMaxCapBps else { return nil }
         let target = maxLevel(capacityBps: capacityBps)

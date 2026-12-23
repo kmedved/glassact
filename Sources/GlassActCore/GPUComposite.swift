@@ -5,14 +5,13 @@ import Foundation
 import GlassActSync
 import Metal
 
-/// The zero-copy GPU composite (§5 "Zero-copy GPU composite"; darko-display Wave 10C-2,
-/// `RuntimeToggle.viewerZeroCopyGPUComposite`, on by default on Apple-silicon Macs since Wave 11):
+/// The zero-copy GPU composite (§5 "Zero-copy GPU composite"; darko-display, on Apple silicon):
 /// an 8-bit 4:2:0 HEVC region's frames stay as VideoToolbox decoded them — '420v' at the stream's
 /// coded size, retained here a region at a time — and at present time one Metal pass samples their
 /// planes, converts to BGRA and writes the tiles that show them straight into the presenter's
 /// surface. No CPU copy of video, no VideoToolbox conversion or upscale. At full scale both planes
-/// are one bilinear sample; a reduced stream (Wave 10A's motion scale) scales its luma up by a
-/// clamped Catmull-Rom (Wave 11, `composite_420v_scaled`), its chroma still one bilinear sample.
+/// are one bilinear sample; a reduced stream (the motion scale's) scales its luma up by a
+/// clamped Catmull-Rom (`composite_420v_scaled`), its chroma still one bilinear sample.
 /// INV-8 holds as before: the canvas never holds video; which tiles show it is decided per tile by
 /// the same `overlayOn && newer(overlaySeq, tileSeq)` at present time.
 ///
@@ -23,7 +22,9 @@ import Metal
 /// - No staging buffer for lossless tiles: the presenter copies them from the canvas into the
 ///   surface itself, as the CPU composite does (the surface is neither shown nor being written by
 ///   the GPU), so a lossless tile costs one copy, not two; full-screen video costs none.
-/// - The kernel is a source string compiled at run time, as `MetalYUVKernel`'s is.
+/// - The kernel is a source string compiled at run time, not a `.metal` file: the package has no
+///   Metal resources (the AV1 kernels are read from the source tree or copied into the app by
+///   `scripts/build-rust --shaders`), and one small kernel doesn't justify that plumbing.
 /// - AV1, '32BGRA', 4:4:4 and anything not tile-aligned keep the CPU composite (BGRA into the
 ///   overlay); both kinds of tile mix freely in one present.
 
@@ -44,8 +45,8 @@ struct GPUCompositeFaults: OptionSet, Sendable {
     static let gpu = GPUCompositeFaults(rawValue: 1 << 5)
 }
 
-/// How the GPU composite scales a reduced stream's luma up (Wave 11): the clamped Catmull-Rom, or
-/// Wave 10C-2's one bilinear sample (the bench's before arm, tests). A frame at its region's size
+/// How the GPU composite scales a reduced stream's luma up: the clamped Catmull-Rom, or
+/// one bilinear sample (the bench's before arm, tests). A frame at its region's size
 /// takes the one-sample kernel either way, and chroma is always one bilinear sample.
 package enum CompositeLumaUpscale: Sendable {
     case clampedCatmullRom
@@ -53,7 +54,8 @@ package enum CompositeLumaUpscale: Sendable {
 }
 
 /// The composite's GPU half, made once a process (device, queue, pipeline: all thread-safe), on a
-/// background queue as a session's engine is made (`prepare`), as `MetalYUVKernel` is.
+/// background queue as a session's engine is made (`prepare`): a first compile after an install or
+/// an OS update takes ~1.7 s (M5 Max; a few ms once the system has the shader).
 final class MetalCompositeKernel: @unchecked Sendable {
     let device: any MTLDevice
     let queue: any MTLCommandQueue
@@ -67,7 +69,7 @@ final class MetalCompositeKernel: @unchecked Sendable {
 
     /// The pipeline for a frame coded `codedWidth`×`codedHeight` shown over a `width`×`height`
     /// region: the scaled kernel only for a reduced stream (smaller either way), so a full-scale
-    /// frame's pass is Wave 10C-2's exactly — the same kernel, the same output, no extra work.
+    /// frame's pass does no extra work.
     func pipeline(codedWidth: Int, codedHeight: Int, width: Int, height: Int,
                   luma: CompositeLumaUpscale = .clampedCatmullRom) -> any MTLComputePipelineState {
         luma == .clampedCatmullRom && (codedWidth < width || codedHeight < height) ? scaledPipeline : pipeline
@@ -78,7 +80,7 @@ final class MetalCompositeKernel: @unchecked Sendable {
         /// The region's top-left in the canvas, and 1 / its size (canvas pixels → the frame's 0…1).
         var originX: Int32, originY: Int32
         var invWidth: Float, invHeight: Float
-        /// The matrix's chroma terms (R = Y' + crR·Cr' …), as `YUVToBGRACoefficients`' doubles.
+        /// The matrix's chroma terms (R = Y' + crR·Cr' …).
         var crR: Float, cbG: Float, crG: Float, cbB: Float
         /// This dispatch's first entry in the tile list, the grid's columns, the canvas's size.
         var offset: UInt32, cols: UInt32
@@ -93,12 +95,12 @@ final class MetalCompositeKernel: @unchecked Sendable {
     /// that for chroma), both planes sampled bilinearly (smooth chroma; at full scale luma lands on
     /// texel centres, so it reads exact), video range to full, the matrix, clamped, written.
     ///
-    /// `composite_420v_scaled` (Wave 11), for a reduced stream only: the same, but luma is a
+    /// `composite_420v_scaled`, for a reduced stream only: the same, but luma is a
     /// Catmull-Rom bicubic (B = 0, C = ½) of the 4×4 texels around the sample point, its result
     /// clamped to the min and max of the 2×2 a bilinear sample would read — sharper glyph edges,
     /// and nothing outside what's there locally: no overshoot, no halo. The 4×4 comes from four
     /// `gather`s (each the 2×2 around a texel corner, exactly as stored: no filter weights), edges
-    /// clamped as the sampler clamps them. `composite_420v` is Wave 10C-2's, unchanged.
+    /// clamped as the sampler clamps them.
     static let source = """
         #include <metal_stdlib>
         using namespace metal;
@@ -180,13 +182,23 @@ final class MetalCompositeKernel: @unchecked Sendable {
         queue.label = "glassact.composite"
     }
 
-    /// The matrix's terms for a frame: BT.601 when VideoToolbox tagged it so, else BT.709 — the
-    /// matrices `NativeYUVConverter` uses (`YUVToBGRACoefficients`, vImage's).
+    /// The matrix's terms for a frame: BT.601 when VideoToolbox tagged it so, else BT.709.
     static func matrix(bt601: Bool) -> (crR: Float, cbG: Float, crG: Float, cbB: Float) {
         bt601 ? (1.402, -0.344136, -0.714136, 1.772) : (1.5748, -0.1873, -0.4681, 1.8556)
     }
 
     // MARK: The process's kernel
+
+    /// Whether this device composites on the GPU: Apple silicon, its default Metal device sharing
+    /// memory with the CPU (a VM's may not). Intel's integrated GPUs and the iOS Simulator's Metal
+    /// are unmeasured and keep the CPU composite.
+    static let hasUnifiedMemoryDevice: Bool = {
+        #if arch(arm64) && !targetEnvironment(simulator)
+        MTLCreateSystemDefaultDevice()?.hasUnifiedMemory ?? false
+        #else
+        false
+        #endif
+    }()
 
     private static let shared: MetalCompositeKernel? = MetalCompositeKernel()
     private static let loaded = Atomic<Bool>(false)
@@ -253,11 +265,11 @@ final class VideoGPUSources {
     /// Bit `e`: entry `e` holds a frame the pass can sample (its planes, a rect), kept with
     /// `entries` so a present reads one word, not the entries.
     private(set) var sampleable: UInt32 = 0
-    /// Frames between texture-cache flushes, as `NativeYUVConverter`'s.
+    /// Frames between texture-cache flushes (the cache keeps a texture for each of VideoToolbox's
+    /// buffers it has seen; a flush lets go of those no longer used).
     static let cacheFlushInterval = 120
     private var framesSinceFlush = 0
-    /// Frames stored, and refused (planes that didn't wrap) (tests, the bench).
-    private(set) var framesStored = 0
+    /// Frames refused: planes that didn't wrap.
     private(set) var framesRefused = 0
 
     init?(kernel: MetalCompositeKernel, faults: GPUCompositeFaults = []) {
@@ -322,9 +334,8 @@ final class VideoGPUSources {
         entries[e].chroma = chroma
         entries[e].codedWidth = CVPixelBufferGetWidth(image)
         entries[e].codedHeight = CVPixelBufferGetHeight(image)
-        entries[e].bt601 = NativeYUVConverter.isBT601(image)
+        entries[e].bt601 = Self.isBT601(image)
         noteSampleable(e)
-        framesStored += 1
         framesSinceFlush += 1
         if framesSinceFlush >= Self.cacheFlushInterval {
             framesSinceFlush = 0
@@ -345,14 +356,13 @@ final class VideoGPUSources {
     }
 
     /// The entries' textures go while `cache` is still alive: stored properties are destroyed in
-    /// declaration order after `deinit`, `cache` before `entries` (Wave 10C-2 review, Carbon).
+    /// declaration order after `deinit`, `cache` before `entries`.
     deinit {
         releaseAll()
     }
 
     /// Entry `e`'s frame as BGRA at its region's size, on the CPU (vImage: the '420v' converted at
-    /// its coded size, chroma repeated over its 2×2 as `NativeYUVConverter`'s, then scaled to the
-    /// region), for each tile `wants` names copied into `overlay` (canvas-sized, the grid's
+    /// its coded size, chroma repeated over its 2×2, then scaled to the region), for each tile `wants` names copied into `overlay` (canvas-sized, the grid's
     /// layout). For the rare times the CPU overlay must hold what the GPU composite showed: an
     /// in-session resize's seed, and the fallback to the CPU composite. Allocates; false when the
     /// entry has no frame or vImage refused it (the tiles keep what the overlay held).
@@ -360,25 +370,19 @@ final class VideoGPUSources {
                      wants: (Int) -> Bool) -> Bool {
         let entry = entries[e]
         guard let image = entry.image, entry.width > 0, entry.height > 0,
-              let converter = NativeYUVConverter(width: entry.codedWidth, height: entry.codedHeight,
-                                                 conversion: .vImage),
-              converter.convert(image) == .vImage else { return false }
+              var bgra = Self.convertWithVImage(image, bt601: entry.bt601) else { return false }
+        defer { bgra.deallocate() }
         let (w, h) = (entry.width, entry.height)
-        var scaled = converter.output
-        var owned: UnsafeMutableRawBufferPointer?
-        defer { owned?.deallocate() }
         if entry.codedWidth != w || entry.codedHeight != h {
-            let dst = UnsafeMutableRawBufferPointer.allocate(byteCount: w * h * 4, alignment: 64)
-            owned = dst
-            var src = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: converter.output.baseAddress!),
-                                    height: vImagePixelCount(entry.codedHeight),
+            let scaled = UnsafeMutableRawBufferPointer.allocate(byteCount: w * h * 4, alignment: 64)
+            var src = vImage_Buffer(data: bgra.baseAddress!, height: vImagePixelCount(entry.codedHeight),
                                     width: vImagePixelCount(entry.codedWidth), rowBytes: entry.codedWidth * 4)
-            var out = vImage_Buffer(data: dst.baseAddress!, height: vImagePixelCount(h),
+            var out = vImage_Buffer(data: scaled.baseAddress!, height: vImagePixelCount(h),
                                     width: vImagePixelCount(w), rowBytes: w * 4)
-            guard vImageScale_ARGB8888(&src, &out, nil, vImage_Flags(kvImageNoFlags)) == kvImageNoError else {
-                return false
-            }
-            scaled = UnsafeRawBufferPointer(dst)
+            let status = vImageScale_ARGB8888(&src, &out, nil, vImage_Flags(kvImageNoFlags))
+            bgra.deallocate()
+            bgra = scaled
+            guard status == kvImageNoError else { return false }
         }
         for t in 0..<grid.count where wants(t) {
             let (tx, ty, tw, th) = grid.rect(of: t)
@@ -387,10 +391,51 @@ final class VideoGPUSources {
             guard x1 > x0, y1 > y0 else { continue }
             for row in y0..<y1 {
                 overlay.baseAddress!.advanced(by: (row * grid.width + x0) * 4)
-                    .copyMemory(from: scaled.baseAddress!.advanced(by: ((row - entry.y) * w + x0 - entry.x) * 4),
+                    .copyMemory(from: bgra.baseAddress!.advanced(by: ((row - entry.y) * w + x0 - entry.x) * 4),
                                 byteCount: (x1 - x0) * 4)
             }
         }
         return true
+    }
+
+    /// The matrix VideoToolbox tagged the buffer with: BT.601 when it says so, else BT.709 (what it
+    /// assumes for untagged streams). Compared as CF values, not bridged to `String` (allocates).
+    static func isBT601(_ image: CVPixelBuffer) -> Bool {
+        guard let matrix = CVBufferCopyAttachment(image, kCVImageBufferYCbCrMatrixKey, nil) else { return false }
+        return CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4)
+    }
+
+    /// A '420v' buffer (unlocked) as packed BGRA at its own size, the caller's to deallocate; nil
+    /// when vImage refused it.
+    static func convertWithVImage(_ image: CVPixelBuffer, bt601: Bool) -> UnsafeMutableRawBufferPointer? {
+        // (vImage's `kvImage_YpCbCrToARGBMatrix_ITU_R_709_2` / `_601_4`, spelled out: Swift 6 won't
+        // read those globals)
+        var matrix = bt601
+            ? vImage_YpCbCrToARGBMatrix(Yp: 1, Cr_R: 1.402, Cr_G: -0.714136, Cb_G: -0.344136, Cb_B: 1.772)
+            : vImage_YpCbCrToARGBMatrix(Yp: 1, Cr_R: 1.5748, Cr_G: -0.4681, Cb_G: -0.1873, Cb_B: 1.8556)
+        var range = vImage_YpCbCrPixelRange(Yp_bias: 16, CbCr_bias: 128, YpRangeMax: 235, CbCrRangeMax: 240,
+                                            YpMax: 235, YpMin: 16, CbCrMax: 240, CbCrMin: 16)
+        var conversion = vImage_YpCbCrToARGB()
+        guard vImageConvert_YpCbCrToARGB_GenerateConversion(&matrix, &range, &conversion, kvImage420Yp8_CbCr8,
+                                                            kvImageARGB8888, vImage_Flags(kvImageNoFlags)) == kvImageNoError,
+              CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        let (width, height) = (CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image))
+        guard let yBase = CVPixelBufferGetBaseAddressOfPlane(image, 0),
+              let cBase = CVPixelBufferGetBaseAddressOfPlane(image, 1) else { return nil }
+        var yp = vImage_Buffer(data: yBase, height: vImagePixelCount(height), width: vImagePixelCount(width),
+                               rowBytes: CVPixelBufferGetBytesPerRowOfPlane(image, 0))
+        var cbcr = vImage_Buffer(data: cBase, height: vImagePixelCount(height / 2), width: vImagePixelCount(width / 2),
+                                 rowBytes: CVPixelBufferGetBytesPerRowOfPlane(image, 1))
+        let bgra = UnsafeMutableRawBufferPointer.allocate(byteCount: width * height * 4, alignment: 64)
+        var out = vImage_Buffer(data: bgra.baseAddress, height: vImagePixelCount(height),
+                                width: vImagePixelCount(width), rowBytes: width * 4)
+        let permute: [UInt8] = [3, 2, 1, 0] // ARGB → BGRA
+        guard vImageConvert_420Yp8_CbCr8ToARGB8888(&yp, &cbcr, &out, &conversion, permute, 255,
+                                                   vImage_Flags(kvImageNoFlags)) == kvImageNoError else {
+            bgra.deallocate()
+            return nil
+        }
+        return bgra
     }
 }

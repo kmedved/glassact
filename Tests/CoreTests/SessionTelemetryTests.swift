@@ -78,22 +78,13 @@ import Testing
         now.idleRegionLosslessTiles = 12
         now.idleRegionLosslessBytes = 9_640
         now.videoFormsDeferred = 1
-        now.videoSessionsReused = 1
-        now.expressBatches = 4
-        now.expressTiles = 37
-        now.videoHeadroomWithheld = 1
-        now.thinLinkDeferredTiles = 120
         now.videoDrainVotesIgnored = 5
         now.videoMotionOverBudgetWindows = 3
-        now.thinLinkHoldVideoRegions = 1
-        now.thinLinkHoldVideoOn = 1
         now.idleRegionOverBudget = 2
         now.idleRegionMotionOnVideo = 1
         #expect(HostFeatureActivity.fields(now: now, before: before, motionScalePercent: 75, motionReliefActive: true)
                     == "vscale=75 vscale_dn=2 vscale_fit=3 relief=1 idle_ll=3 idle_ll_tiles=12 idle_ll_bytes=9640 idle_ll_over=2"
-                        + " idle_ll_motion=1 two_tick=1 reuse=1"
-                        + " express=4 express_tiles=37 burst_bound=1 settle_deferred=120 hold_video=1 hold_video_on=1"
-                        + " drain_ignored=5")
+                        + " idle_ll_motion=1 two_tick=1 drain_ignored=5")
         // The next interval with nothing new: only the states still in force.
         #expect(HostFeatureActivity.fields(now: now, before: now, motionScalePercent: 75, motionReliefActive: false)
                     == "vscale=75")

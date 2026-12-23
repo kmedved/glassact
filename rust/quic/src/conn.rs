@@ -197,7 +197,7 @@ pub struct Stats {
 /// header, packet number and tag with an 8-byte CID, its frame header, and an ACK frame riding
 /// along. Without the ACK, `datagram_room` could read a few bytes left after one datagram, the
 /// application's pump (which feeds while it's above 0) added a second, and the first one's packet,
-/// an ACK frame in it, left the second under the reserve, where the window rule drops it (Wave 2c).
+/// an ACK frame in it, left the second under the reserve, where the window rule drops it.
 const DGRAM_OVERHEAD: usize = 32 + 16;
 
 /// A ring of fixed-size datagram buffers.
@@ -412,7 +412,7 @@ pub struct Connection<C = NewReno> {
     /// allows, as before it.
     pub pacer: Pacer,
     /// While normal streams and datagrams both have data, one packet in `datagram_turn` leads with
-    /// a datagram (`DATAGRAM_TURN`); 0 sends normal streams first, as before Wave 1b.
+    /// a datagram (`DATAGRAM_TURN`); 0 sends normal streams first.
     pub datagram_turn: u8,
     /// Normal-stream packets since the last datagram packet.
     normal_run: u8,
@@ -1179,7 +1179,6 @@ impl<C: Controller> Connection<C> {
             cwnd * 1_000_000 * n / d / srtt
         });
         self.pacer.set_startup(self.rec.cc.in_startup());
-        self.pacer.set_packet(self.max_packet as u64);
         self.pacer.update(now, rate.max(floor));
     }
 

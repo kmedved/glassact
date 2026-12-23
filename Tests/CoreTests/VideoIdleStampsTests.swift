@@ -6,7 +6,7 @@ import GlassActTestSupport
 import GlassActTransport
 
 /// darko-display Wave 11.5, stamps after an idle spell (an A/B: `HostEngine.videoIdleStamps`,
-/// `RuntimeToggle.hostVideoIdleStamps`, off by default; §4.6 "Stamps after an idle spell"): an HEVC
+/// `RuntimeToggle.hostVideoIdleStamps`, on by default; §4.6 "Stamps after an idle spell"): an HEVC
 /// frame that ends an idle spell — at least `videoIdleStampMinGapUS` with no frame to the encoder and
 /// none refused, not forced — is stamped one 60 Hz frame past the frame before it, and later frames
 /// keep their real spacing from it. Forced frames, frames after a refused one, other codecs and the
@@ -185,11 +185,11 @@ import GlassActTransport
         }
     }
 
-    @Test func theToggleIsNamedAsDocumentedOffByDefaultAndLogged() {
+    @Test func theToggleIsNamedAsDocumentedOnByDefaultAndLogged() {
         let toggle = RuntimeToggle.hostVideoIdleStamps
         #expect(toggle.defaultsKey == "glassact.host.videoIdleStamps")
         #expect(toggle.environmentVariable == "GLASSACT_HOST_VIDEO_IDLE_STAMPS")
-        #expect(!toggle.defaultOn)
+        #expect(toggle.defaultOn)
         #expect(RuntimeToggle.hostExperiments.contains(toggle))
         #expect(RuntimeToggle.logLine(RuntimeToggle.hostExperiments).contains("glassact.host.videoIdleStamps="))
     }

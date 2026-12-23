@@ -128,28 +128,13 @@ import VideoToolbox
         }
     }
 
-    /// The two-surface blit (no GPU composite), as the views always ran it: its frame goes to the
-    /// tee on the queue, then lands on main with the first-picture candidate, which `run` doesn't
-    /// take (the view's landing does).
-    @Test @MainActor func theBlitsFrameIsTeedThenLands() async throws {
+    /// No native frames: the CPU composite, landed from the
+    /// queue before `present(from:landed:)` returns; the tee runs on the queue in its next turn,
+    /// ahead of the view's next present (main may hear first). `run` doesn't take the first
+    /// picture (the view's landing does).
+    @Test @MainActor func theCPUCompositeIsTeedThenLands() async throws {
         let controller = Self.controllerWithContent()
         let presenter = SurfacePresenter(grid: TileGrid(width: 128, height: 64))
-        let canvas = FakeCanvas(), log = Log()
-        let generation = try #require(Self.begin(canvas))
-        Self.run(presenter, engine: controller.engine, controller: controller, log: log, canvas: canvas,
-                 generation: generation)
-        await Self.until { log.all.count == 2 }
-        #expect(log.all == ["queued frame=true engine_queue=true", "landed frame=true first=true main=true"])
-        #expect(canvas.shown == [true] && !canvas.loop.inFlight)
-        #expect(controller.claimFirstPicture(), "run takes no first picture")
-    }
-
-    /// The GPU composite's ring with no native frames in it: the CPU composite, landed from the
-    /// queue before `present(from:landed:)` returns; the tee runs on the queue in its next turn,
-    /// ahead of the view's next present (main may hear first).
-    @Test @MainActor func theRingsCPUCompositeIsTeedThenLands() async throws {
-        let controller = Self.controllerWithContent()
-        let presenter = SurfacePresenter(grid: TileGrid(width: 128, height: 64), gpuComposite: true)
         let canvas = FakeCanvas(), log = Log()
         let generation = try #require(Self.begin(canvas))
         Self.run(presenter, engine: controller.engine, controller: controller, log: log, canvas: canvas,
@@ -159,13 +144,14 @@ import VideoToolbox
         #expect(log.all.sorted() == ["landed frame=true first=true main=true", "queued frame=true engine_queue=true"])
         #expect(canvas.shown == [true])
         #expect(controller.queue.sync { presenter.compositeStats.cpuPresents } == 1)
+        #expect(controller.claimFirstPicture(), "run takes no first picture")
     }
 
     /// Nothing to present (no canvas yet): nil to the tee, then to main, and the loop is freed.
-    @Test(arguments: [false, true]) @MainActor func nothingToPresentLandsNothing(gpuComposite: Bool) async throws {
+    @Test @MainActor func nothingToPresentLandsNothing() async throws {
         let controller = ViewerController(host: "127.0.0.1", port: 9, fingerprint: "", identity: nil)
         controller.queue.setSpecific(key: Self.onEngineQueue, value: 1)
-        let presenter = SurfacePresenter(grid: TileGrid(width: 128, height: 64), gpuComposite: gpuComposite)
+        let presenter = SurfacePresenter(grid: TileGrid(width: 128, height: 64))
         let canvas = FakeCanvas(), log = Log()
         let generation = try #require(Self.begin(canvas))
         Self.run(presenter, engine: controller.engine, controller: controller, log: log, canvas: canvas,
@@ -179,7 +165,7 @@ import VideoToolbox
 
     /// A real GPU composites here, with its kernel loaded (not a VM's paravirtual one).
     static let gpuComposites: Bool = {
-        guard let kernel = MetalCompositeKernel.loadNow() else { return false }
+        guard MetalCompositeKernel.hasUnifiedMemoryDevice, let kernel = MetalCompositeKernel.loadNow() else { return false }
         return !kernel.device.name.localizedCaseInsensitiveContains("paravirtual")
     }()
 
@@ -245,13 +231,12 @@ import VideoToolbox
         return buffer
     }
 
-    /// An engine made with the GPU composite, showing one native frame over its whole 256×192
+    /// An engine showing one native frame over its whole 256×192
     /// canvas.
     static func nativeEngine() -> ViewerEngine {
         let (width, height) = (256, 192)
         let frame = yuvFrame(width: width, height: height)
-        let engine = ViewerEngine(transport: NullTransport(), videoDecoderFactory: { NativeDecoder(frame: frame) },
-                                  gpuComposite: true)
+        let engine = ViewerEngine(transport: NullTransport(), videoDecoderFactory: { NativeDecoder(frame: frame) })
         let hello = ControlMessage.hello(ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
                                          tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: 0)
         engine.handleControl(Data(hello.encoded()), nowUS: 0)
@@ -275,7 +260,7 @@ import VideoToolbox
         let kernel = try #require(MetalCompositeKernel.loadNow())
         let gate = try #require(kernel.device.makeSharedEvent())
         let grid = TileGrid(width: 256, height: 192)
-        var presenter: SurfacePresenter? = SurfacePresenter(grid: grid, gpuComposite: true)
+        var presenter: SurfacePresenter? = SurfacePresenter(grid: grid)
         weak let held = presenter
         presenter!.passGate = (gate, 1)
         let canvas = FakeCanvas(), log = Log()
@@ -297,7 +282,7 @@ import VideoToolbox
         await Self.until { held == nil }
         #expect(held == nil, "the presenter goes once its pass has landed")
         // The new presenter's present shows.
-        let replacement = SurfacePresenter(grid: grid, gpuComposite: true)
+        let replacement = SurfacePresenter(grid: grid)
         let next = try #require(Self.begin(canvas))
         Self.run(replacement, engine: engine, controller: controller, log: log, canvas: canvas, generation: next)
         let seenNext = await Self.logAtNextPresent(canvas, landings: 2, controller: controller, log: log)
@@ -326,7 +311,7 @@ import VideoToolbox
         weak var heldBox: Box?
         do {
             let box = Box()
-            let presenter = SurfacePresenter(grid: TileGrid(width: 256, height: 192), gpuComposite: true)
+            let presenter = SurfacePresenter(grid: TileGrid(width: 256, height: 192))
             box.presenter = presenter
             (heldPresenter, heldBox) = (presenter, box)
             let generation = try #require(Self.begin(canvas))
@@ -352,7 +337,7 @@ import VideoToolbox
     @MainActor func aFailedPassLandsNothing() async throws {
         let controller = Self.controllerWithContent()
         let engine = Self.nativeEngine()
-        let presenter = SurfacePresenter(grid: TileGrid(width: 256, height: 192), gpuComposite: true)
+        let presenter = SurfacePresenter(grid: TileGrid(width: 256, height: 192))
         presenter.gpuFaults = [.gpu]
         let canvas = FakeCanvas(), log = Log()
         let generation = try #require(Self.begin(canvas))
@@ -365,10 +350,8 @@ import VideoToolbox
 
     // MARK: - A reduced HEVC stream (the iPhone Viewer's cellular path)
 
-    /// Wave 12B (Fable: the iPhone Viewer advertises the reduced-HEVC bit): VideoToolbox's HEVC at 50
-    /// and 67 % of its region, through the real decoder and `PresentLoop` on both iOS present paths —
-    /// the two-surface blit (iOS's default) and the GPU composite's ring (native frames, its scaled
-    /// kernel) — lands at the region's size, close to the source, with no decode failure or fallback.
+    /// VideoToolbox's HEVC at 50 and 67 % of its region, through the real decoder and `PresentLoop`,
+    /// composited on the CPU (its fallback) and on the GPU (native frames, the scaled kernel), lands at the region's size, close to the source, with no decode failure or fallback.
     @Test(.enabled(if: PresentLoopTests.gpuComposites && VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC),
                    "needs hardware HEVC and a Metal GPU that shares memory"),
           arguments: [50, 67], [false, true])
@@ -390,8 +373,9 @@ import VideoToolbox
         encoder.stop()
         let frames = stream.withLock { $0 }
         try #require(frames.count == 3)
-        let engine = ViewerEngine(transport: NullTransport(), videoDecoderFactory: { VTRegionDecoder(nativeYUV: gpuComposite) },
-                                  extraVideoCaps: WireCaps.videoReducedHEVC, gpuComposite: gpuComposite)
+        let engine = ViewerEngine(transport: NullTransport(), videoDecoderFactory: { VTRegionDecoder() },
+                                  extraVideoCaps: WireCaps.videoReducedHEVC)
+        if !gpuComposite { engine.gpuFaults = .noDevice }
         let hello = ControlMessage.hello(ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
                                          tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: 0)
         engine.handleControl(Data(hello.encoded()), nowUS: 0)
@@ -403,11 +387,11 @@ import VideoToolbox
                                                        captureUS: 0, data: data).encoded()), nowUS: 0)
         }
         #expect(engine.stats.videoDecodeFailures == 0 && engine.stats.videoFramesApplied == 3)
-        #expect(engine.gpuCompositeState == (gpuComposite ? .active : .off))
+        #expect(engine.gpuCompositeState == (gpuComposite ? .active : .failed("no_device")))
 
         let controller = Self.controllerWithContent()
         let grid = TileGrid(width: width, height: height)
-        let presenter = SurfacePresenter(grid: grid, gpuComposite: gpuComposite)
+        let presenter = SurfacePresenter(grid: grid)
         let canvas = FakeCanvas(), landed = Mutex<SurfacePresenter.Frame?>(nil)
         let generation = try #require(Self.begin(canvas))
         controller.queue.async {
@@ -420,7 +404,7 @@ import VideoToolbox
         #expect(canvas.shown == [true])
         let stats = controller.queue.sync { presenter.compositeStats }
         #expect(stats.fallbacks == 0 && stats.gpuPresents == (gpuComposite ? 1 : 0)
-                    && stats.scaledTiles == (gpuComposite ? grid.count : 0), "the scaled kernel on the ring: \(stats)")
+                    && stats.scaledTiles == (gpuComposite ? grid.count : 0), "the scaled kernel: \(stats)")
         let surface = try #require(landed.withLock { $0 }).surface
         surface.lock(options: .readOnly, seed: nil)
         defer { surface.unlock(options: .readOnly, seed: nil) }
@@ -433,6 +417,6 @@ import VideoToolbox
             }
         }
         let psnr = 10 * log10(255 * 255 / max(se / n, 1e-9))
-        #expect(psnr > 26, "\(percent) % \(gpuComposite ? "GPU ring" : "blit"): \(psnr) dB (blank or garbage reads ~10)")
+        #expect(psnr > 26, "\(percent) % \(gpuComposite ? "GPU" : "CPU"): \(psnr) dB (blank or garbage reads ~10)")
     }
 }

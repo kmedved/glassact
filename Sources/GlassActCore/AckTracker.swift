@@ -168,6 +168,12 @@ struct AckTracker {
         }
     }
 
+    /// Some incomplete batch has datagrams no ACK has reported: a partial ACK is due within 8 ms.
+    var owesPartialAck: Bool {
+        for i in 0..<slots.count where slots[i].active && !slots[i].complete && slots[i].newSinceSent { return true }
+        return false
+    }
+
     private mutating func sendAck(_ slot: Int, nowUS: UInt64, send: Send) {
         let frameSeq = slots[slot].frameSeq
         let dgramCnt = UInt16(slots[slot].dgramCnt)

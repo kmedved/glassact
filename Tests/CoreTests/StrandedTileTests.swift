@@ -185,4 +185,63 @@ import GlassActTestSupport
         }
         #expect(h.canvasMatchesFrame(), "a scrolled tile stranded")
     }
+
+    /// A live region looks at a capture only where its dirty rects say. One
+    /// that came while the viewer was paused never reached it: the first
+    /// capture after looks at all of it, whatever its rects.
+    @Test func aRegionTileChangedWhilePausedIsNotStranded() {
+        var rng = SplitMix64(seed: 2131)
+        let box = DirtyRect(x: 64, y: 64, width: 384, height: 384)
+        let corner = DirtyRect(x: 0, y: 448, width: 64, height: 64)
+        let h = Harness(width: 512, height: 512, video: true)
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()
+        #expect(h.settle(maxSimMS: 120_000), "setup: the cold start settles")
+        func moveBox(_ ticks: Int) {
+            for _ in 0..<ticks {
+                h.frame.fillRect(x: box.x, y: box.y, w: box.width, h: box.height, &rng)
+                h.encodeFrame(dirtyRects: [box])
+                h.run(untilUS: h.now + 16_000)
+            }
+        }
+        moveBox(20)
+        #expect(h.host.activeVideoRegionCount == 1, "setup: the motion formed a region")
+        h.viewer.setContentPaused(true)
+        h.run(untilUS: h.now + 100_000)
+        #expect(h.host.contentPaused)
+        h.frame.fillRect(x: corner.x, y: corner.y, w: corner.width, h: corner.height, &rng)
+        h.encodeFrame(dirtyRects: [corner])
+        h.viewer.setContentPaused(false)
+        h.run(untilUS: h.now + 100_000)
+        #expect(h.host.activeVideoRegionCount == 1 && !h.host.contentPaused)
+        moveBox(5)
+        for _ in 0..<300 { // still: captures that report nothing changed
+            h.encodeFrame(dirtyRects: [])
+            h.run(untilUS: h.now + 16_000)
+        }
+        #expect(h.host.activeVideoRegionCount == 0)
+        #expect(h.canvasMatchesFrame(), "the paused capture's tile stranded")
+    }
+
+    /// A drain takes the hashes an earlier one got of the same retained frame;
+    /// a capture in between is a new frame, and the drain is what finds a
+    /// change its dirty rects left out.
+    @Test func aDrainAfterACaptureHashesTheNewFrame() {
+        var rng = SplitMix64(seed: 2132)
+        let h = Harness(width: 512, height: 512)
+        func drain() {
+            h.frame.encode(host: h.host, nowUS: h.now, retainedFrameDrain: true)
+            h.run(untilUS: h.now + 33_000)
+        }
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()
+        #expect(h.settle(maxSimMS: 120_000), "setup: the cold start settles")
+        drain()
+        h.frame.fillRect(x: 128, y: 128, w: 64, h: 64, &rng)
+        h.encodeFrame(dirtyRects: [])
+        h.run(untilUS: h.now + 16_000)
+        #expect(!h.canvasMatchesFrame(), "setup: no rect told of the change")
+        drain()
+        #expect(h.canvasMatchesFrame())
+    }
 }

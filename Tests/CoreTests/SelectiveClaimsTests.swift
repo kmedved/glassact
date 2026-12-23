@@ -39,6 +39,7 @@ import GlassActTestSupport
     /// canvas copy (no overlay) and the screen settles byte-exact.
     @Test func stillTilesStayOffVideoWhenMotionFormsTheRegion() {
         var (h, rng) = settled(seed: 6301)
+        h.host.twoTickVideoForm = false // (one burst forms the region here)
         let formed = h.host.stats.videoRegionsFormed
         moveBox(h, &rng) // (its tiles also go as records on this tick, which beat the first frame)
         #expect(h.host.stats.videoRegionsFormed == formed + 1, "the motion formed the region")
@@ -64,6 +65,7 @@ import GlassActTestSupport
         faults.latencyMinUS = 100_000
         faults.latencyMaxUS = 100_000
         var (h, rng) = settled(seed: 6302, faults: faults)
+        h.host.twoTickVideoForm = false // (one burst forms the region here)
         let corner = DirtyRect(x: 1216, y: 1216, width: 64, height: 64) // tile 399
         let a = h.frame.tightTile(399)
         h.frame.fillRect(x: corner.x, y: corner.y, w: corner.width, h: corner.height, &rng) // B

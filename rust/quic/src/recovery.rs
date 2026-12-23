@@ -249,7 +249,7 @@ impl Controller for NewReno {
 ///   application, not the window, limited the rate don't age it, so an idle spell keeps it;
 /// - loss doesn't shrink the window (BBRv1 also ignores random loss).
 ///
-/// After startup the window also covers ACK aggregation (BBR's `extra_acked`, Wave 2c): the most
+/// After startup the window also covers ACK aggregation (BBR's `extra_acked`): the most
 /// a round's ACKs ran ahead of the estimate, over the last 10 rounds, up to 50 ms at the estimate.
 /// Without it, on a path whose round trip is mostly ACKs held back (Wi-Fi power save on both
 /// radios: 8 ms minimum, 20–40 ms typical) a window of 2 × bandwidth × min RTT delivered
@@ -549,39 +549,6 @@ pub const PACE_MIN_BURST: u64 = 16 * 1024;
 /// The largest: at ≥ 64 MB/s, 4 ms of rate would be more than a loopback or LAN needs between
 /// timer wakes (the bucket wakes the connection at half of it).
 pub const PACE_MAX_BURST: u64 = 256 * 1024;
-/// The thin-link burst (`Pacer::set_thin_link_burst`, darko-display Wave 10A): at or under
-/// `PACE_THIN_RATE` the smallest burst is this long at the rate, not `PACE_MIN_BURST`.
-pub const PACE_THIN_BURST_US: u64 = 6_000;
-/// 8 Mbit/s: at or under it, the thin-link burst is `PACE_THIN_BURST_US` of the rate.
-pub const PACE_THIN_RATE: u64 = 1_000_000;
-/// 11 Mbit/s: at or over it, the thin-link burst is `PACE_MIN_BURST` (16 KB, 11.9 ms of it), as
-/// without; between the two rates it rises linearly in bytes, 6 000 B → 16 KB.
-pub const PACE_THIN_FULL_RATE: u64 = 1_375_000;
-/// The thin-link burst is never under this many of the connection's largest packets.
-pub const PACE_THIN_MIN_PACKETS: u64 = 2;
-
-/// The smallest burst with the thin-link burst on, past startup, at the controller's pacing `rate`
-/// (bytes/s) with `packet`-byte packets: on a 3 Mbit/s path a 16 KB burst is ~44 ms at the
-/// bottleneck, and a click or cursor packet sent behind it waits that long.
-/// - At or over `PACE_THIN_FULL_RATE` (11 Mbit/s): `PACE_MIN_BURST`, unchanged.
-/// - At or under `PACE_THIN_RATE` (8 Mbit/s): `PACE_THIN_BURST_US` (6 ms) of the rate.
-/// - Between: linear in bytes from 6 000 B to 16 384 B, so 6 → 11.9 ms of the rate.
-/// - Never under `PACE_THIN_MIN_PACKETS` packets (2 × 1452 = 2 904 B, 7.7 ms at 3 Mbit/s) nor
-///   over `PACE_MIN_BURST`: it only ever lowers the floor.
-///
-/// Monotonic and continuous in `rate` (each piece is non-decreasing and they meet at both knees),
-/// so the burst never jumps as the estimate drifts across a threshold.
-pub fn thin_link_min_burst(rate: u64, packet: u64) -> u64 {
-    let thin = PACE_THIN_RATE * PACE_THIN_BURST_US / 1_000_000;
-    let bytes = if rate >= PACE_THIN_FULL_RATE {
-        PACE_MIN_BURST
-    } else if rate <= PACE_THIN_RATE {
-        rate * PACE_THIN_BURST_US / 1_000_000
-    } else {
-        thin + (rate - PACE_THIN_RATE) * (PACE_MIN_BURST - thin) / (PACE_THIN_FULL_RATE - PACE_THIN_RATE)
-    };
-    bytes.max(PACE_THIN_MIN_PACKETS * packet).min(PACE_MIN_BURST)
-}
 const MICRO: i64 = 1_000_000;
 
 /// Paces 1-RTT ack-eliciting packets (RFC 9002 §7.7): a token bucket at the connection's pacing
@@ -610,10 +577,6 @@ pub struct Pacer {
     max_burst: u64,
     /// The controller is still in startup: the burst ceiling waits (`set_startup`).
     startup: bool,
-    /// The thin-link burst is on (`set_thin_link_burst`).
-    thin_link: bool,
-    /// The connection's largest packet, bytes, for the thin-link burst's floor (`set_packet`).
-    packet: u64,
 }
 
 impl Default for Pacer {
@@ -628,8 +591,6 @@ impl Default for Pacer {
             capped: false,
             max_burst: 0,
             startup: false,
-            thin_link: false,
-            packet: 1200,
         }
     }
 }
@@ -663,7 +624,7 @@ impl Pacer {
 
     /// An application ceiling on the burst, bytes (0: none), within `PACE_MIN_BURST`..=
     /// `PACE_MAX_BURST`: a Wi-Fi link whose drop-tail buffer overflows on a 32–48 KB burst at the
-    /// rate a 16 KB one passes cleanly (darko-display Wave 7.1). It applies once the controller
+    /// rate a 16 KB one passes cleanly. It applies once the controller
     /// leaves startup (`set_startup`): the startup's bursts are how the window grows. It changes
     /// only the burst — the rate, `capped`, and so the controller's probing, stay as they are.
     pub fn set_max_burst(&mut self, bytes: u64) {
@@ -683,24 +644,6 @@ impl Pacer {
         self.startup = startup;
     }
 
-    /// The thin-link burst (darko-display Wave 10A, off by default): once the controller leaves
-    /// startup, the smallest burst is `thin_link_min_burst` of the controller's rate rather than
-    /// `PACE_MIN_BURST`, so on a path paced under 11 Mbit/s a burst is down to ~6 ms of it (at least
-    /// 2 packets) and what's sent behind one (a click's tiles, a cursor) waits less at the
-    /// bottleneck. At 11 Mbit/s and over, and in startup (whose bursts grow the window, and whose
-    /// first flight leaves at once), the burst is as without. It reads the controller's rate, before
-    /// the application's ceiling (`set_max_rate`): the ceiling is the engine's choice, not the path,
-    /// and a fast path held to a slow pace still drains 16 KB in a few ms. It only lowers the floor:
-    /// `set_max_burst`'s ceiling and the rate are as before. Off, `update` is as before, exactly.
-    pub fn set_thin_link_burst(&mut self, on: bool) {
-        self.thin_link = on;
-    }
-
-    /// The connection's largest packet, bytes, for the next `update` (`set_thin_link_burst`).
-    pub fn set_packet(&mut self, bytes: u64) {
-        self.packet = bytes;
-    }
-
     /// Refills to `now` at the rate in effect since the last update, then sets the rate (under
     /// the application's ceiling).
     pub fn update(&mut self, now: u64, rate: u64) {
@@ -710,14 +653,9 @@ impl Pacer {
         }
         self.last = self.last.max(now);
         self.capped = self.max_rate > 0 && rate > self.max_rate;
-        let paced = if self.capped { self.max_rate } else { rate };
-        self.rate = paced.clamp(1, 10_000_000_000);
-        let min = if self.thin_link && !self.startup {
-            thin_link_min_burst(rate, self.packet)
-        } else {
-            PACE_MIN_BURST
-        };
-        self.burst = (self.rate * PACE_BURST_US / 1_000_000).clamp(min, PACE_MAX_BURST);
+        let rate = if self.capped { self.max_rate } else { rate };
+        self.rate = rate.clamp(1, 10_000_000_000);
+        self.burst = (self.rate * PACE_BURST_US / 1_000_000).clamp(PACE_MIN_BURST, PACE_MAX_BURST);
         if self.max_burst > 0 && !self.startup {
             self.burst = self.burst.min(self.max_burst);
         }
@@ -1276,7 +1214,7 @@ impl<C: Controller> Recovery<C> {
 mod pacer_tests {
     use super::*;
 
-    /// The burst ceiling (darko-display Wave 7.1): past startup, a 16 KB ceiling holds a 10 MB/s
+    /// The burst ceiling (darko-display): past startup, a 16 KB ceiling holds a 10 MB/s
     /// rate's 40 KB burst to 16 KB and leaves the rate (and `capped`) alone; in startup it waits;
     /// it stays within the burst bounds; 0 removes it.
     #[test]

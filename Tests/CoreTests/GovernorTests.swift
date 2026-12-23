@@ -329,6 +329,7 @@ import GlassActTestSupport
     @Test func pinnedModeFormsImmediatelyAndSettlesExact() {
         var rng = SplitMix64(seed: 1405)
         let h = Harness(width: 640, height: 640, video: true)
+        h.host.twoTickVideoForm = false // (one burst forms the region here)
         h.frame.fillRandom(&rng)
         h.encodeFrame()
         h.run(untilUS: h.now + 400_000)

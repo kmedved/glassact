@@ -46,7 +46,7 @@ public enum ClientResolutionFit {
         }
     }
 
-    /// Wave 8.3 (`RuntimeToggle.fastColdConnect`): what bringing display and capture to `target`
+    /// What bringing display and capture to `target`
     /// takes. The display switches only when it isn't in that mode already, points and pixels
     /// both (a 1920×1080 at 1× isn't the 2× one); capture rebuilds when it isn't at the mode's
     /// pixels, or after a switch. Neither: the geometry is already the viewer's.

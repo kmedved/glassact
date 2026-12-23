@@ -1,5 +1,5 @@
-/// The stamps the engine hands a region's encoder (§4.6 "Stamps after an idle spell"; darko-display
-/// Wave 11.5, `HostEngine.videoIdleStamps`): capture time, except that a frame which ends an idle
+/// The stamps the engine hands a region's encoder (§4.6 "Stamps after an idle spell",
+/// `HostEngine.videoIdleStamps`): capture time, except that a frame which ends an idle
 /// spell — at least `minGapUS` after the frame before it — is stamped `gapUS` (one 60 Hz frame) past
 /// that frame's stamp, and every stamp after it runs that spell, less a frame, further behind capture
 /// time (`behindUS`), so later frames keep their real spacing. VideoToolbox spends its average
@@ -12,8 +12,7 @@ public struct VideoIdleStamps: Sendable, Equatable {
     /// The shortest gap that is an idle spell: `HostEngine.idleRegionLosslessUS`'s, so 24 or 10 fps
     /// content keeps its spacing.
     public static let minGapUS: UInt64 = 200_000
-    /// How far past the frame before it a spell's frame is stamped: one 60 Hz frame, as a restarted
-    /// stream's first (`VTHEVCRegionEncoder.restartStampGapUS`).
+    /// How far past the frame before it a spell's frame is stamped: one 60 Hz frame.
     public static let gapUS: UInt64 = 16_667
     /// How far the stamps run behind capture time: the spells' lengths less a frame each. It only
     /// grows (a constant offset changes no gap).

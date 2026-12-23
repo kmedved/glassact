@@ -65,14 +65,6 @@ a test checks is the rule in this document.
   - The same rule appears elsewhere: video frames are submitted newest-wins,
     and a deferred tile is never queued; it re-qualifies against the current
     frame.
-  - The express slot (fork, Wave 10B; opt-in, `expressTileSlot`, off by
-    default): with both batches open and the pacer holding nothing back, a
-    capture whose fresh tiles are a few (≤ 8, all under its own dirty rects,
-    nothing in flight on any, ≤ 24 KB coded, and as packed within the
-    governor's tokens and 20 ms of the link at its rate) sends them as one
-    express batch, at most one open, its seq newer than every batch's. The capture is still skipped for the regular path and its
-    damage still carries forward. Nothing is sent behind a pacer backlog,
-    and no third regular batch ever opens.
 - **INV-5 Reliability is for state, not pixels.** Tile records ride datagrams
   and are never retransmitted. Reliable streams carry control (including
   SCROLL) and the video stream (HEVC, keyframes, lossy first paints), whose
@@ -120,8 +112,7 @@ a test checks is the rule in this document.
 - `INV_1_absolutePayloads`, `INV_1_absolutePayloads_parallelHashPath`
 - `INV_2_perTileLWW`
 - `INV_3_ackGatedReferences`
-- `INV_4_newestWinsNeverQueue`, `INV_4_droppedCaptureDamageStillRequalifies`,
-  plus `INV_4_expressSlotNeverQueues` in `ExpressTileSlotTests.swift`
+- `INV_4_newestWinsNeverQueue`, `INV_4_droppedCaptureDamageStillRequalifies`
 - `INV_5_reliabilityForStateNotPixels`
 - `INV_6_parserSafetyEngineLevel`, plus `INV_6_mutatedRealPayloadsNeverCrashTheViewer`
   in `EngineFuzzTests.swift`, the `INV_6_mutated*` decoder fuzz in
@@ -140,7 +131,7 @@ a test checks is the rule in this document.
 
 ```
 HOST                                          VIEWER
-ScreenCaptureKit                              present (CALayer + IOSurface flip pool)
+ScreenCaptureKit                              present (CALayer + IOSurface ring)
    │ CMSampleBuffer + dirtyRects                 ▲ display link; main only flips
    ▼                                             │
 latest-frame slot (newest wins)               blit: canvas ⊕ video overlay ⊕ cursor
@@ -303,7 +294,6 @@ TileLedger / batches ◄────── QUIC control ─── ACK, NACKs, SC
 | 0x1D | HOST_NOTICE | H→V | code u8 (`HostNotice`: 0 none, 1 the host's session is off the screen, 2 the host's screen is locked). Sent on a change, and at the handshake while one is in force. Viewers ignore codes they don't know |
 | 0x1E | VIEWER_BYE | V→H | reason u8 (`ViewerBye`: 1 its user disconnected or closed the window, 2 its user quit, 3 nothing from the host, redialing, 4 the session failed at the viewer, redialing). The control stream's last message: the viewer then ends the stream and gives the host 1 s to hang up before closing (a quitting Viewer waits that long). Hosts treat codes they don't know as no goodbye |
 | 0x1F | HOST_DISPLAY | H→V | width u16, height u16: the pixel size of the display the host shares, its current mode's. Sent at the handshake and on a change, only to a viewer whose HELLO_OK carries `hostDisplaySize` (§3.8), never in single-window mode. The viewer shows it beside its picture's size where they differ (Scale Down, a halved capture). Display only |
-| 0xD0 | VIDEO_ARRIVAL | V→H | captureUS u64, arrivalUS u64: the newest video FRAME received (its `captureUS`, echoed) and when it arrived, at the viewer's clock: its first byte with `videoArrivalFirstByte` negotiated (Wave 9.1), else its last. darko-display (§15, Wave 7.2): sent only to a host advertising `videoArrivalReports`, at most every 50 ms and only after a frame arrived (§4.9 forward one-way delay) |
 | 0x60 | DISPLAY_LIST | H→V | count u8, then each display: id u32, name (varint length + UTF-8), x i32, y i32 (global points), width u16, height u16 (points), pixelsPerPoint×100 u16, rotation u16 (degrees), flags u8 (1 main, 2 shown now), thumbFormat u8 (as WINDOW_LIST's, ≤ 2), thumbWidth u16, thumbHeight u16, thumb (varint length + bytes). Sent on DISPLAY_SELECT 0 and again when displays change, to a viewer that asked (§4.10 display choice) |
 | 0x61 | DISPLAY_SELECT | V→H | displayID u32 (0 = send DISPLAY_LIST), placePointer u8 (0/1), pointerX i32, pointerY i32 (global points). Share that display, in session; with placePointer, put the pointer there, clamped inside it. Only to a host whose HELLO carries `displayList` (§3.8) |
 | 0x62 | DISPLAY_SELECTED | H→V | requestedID u32, status u8 (0 ok, 1 not offered, 2 not now, 3 failed; 255 is the viewer's own "connection lost", never sent), displayID u32 (now shared; on a refusal the one still shared), x i32, y i32, width u16, height u16 (its place, points), pictureWidth u16, pictureHeight u16 (the picture sent, pixels), pointerPlaced u8, pointerX i32, pointerY i32. The answer to each DISPLAY_SELECT but 0, once the new session runs |
@@ -335,11 +325,7 @@ and cache slots.
 The video stream is opened by the host inside the control QUIC group. It starts
 with a single preamble byte `0x56` ('V'), then carries TLVs framed as in §3.5.
 - A body is at most 8 MiB.
-- A newer video stream replaces the old one (`onVideoReset`). Besides a lost
-  stream, the Host may abandon a stream itself (the generation skip, §4.6):
-  it resets it and opens the next, at most 16 times a connection, and only
-  to a one-connection (`glassact-2`) Viewer, which has always adopted a
-  replacement.
+- A newer video stream replaces the old one (`onVideoReset`).
 
 | type | name | body |
 |---|---|---|
@@ -385,11 +371,9 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 10 | virtualDisplay | geoMode 4 allowed |
 | 11 | agentControl | TEXT_INPUT, AGENT_STATE, UI_TREE*, agent-flagged INPUT |
 | 12 | hostDisplaySize | the viewer shows the shared display's size: a host sends it HOST_DISPLAY (§3.5). Only the viewer's bit matters |
-| 25 | videoArrivalReports | darko-display (§15, Wave 7.2): the host asks for VIDEO_ARRIVAL, and the viewer sends it to a host whose HELLO carries the bit (§4.9 forward one-way delay). The viewer always advertises it; the host only with `RuntimeToggle.hostForwardOWDTelemetry` or `hostForwardOWDQueueControl` on, so the baseline sends none |
-| 26 | videoHEVC444 | darko-display fork (§15, Wave 7.5): HEVC regions may be Main 4:4:4 (codec 1, the same VIDEO_START and frames; the parameter sets say 4:4:4). A Viewer advertises it only when opted in and it decodes 4:4:4 in hardware; a Host, when opted in. With both, a region forms 4:4:4 when the link has proven the headroom (§4.6), else 4:2:0. Bits 24–28 are the fork's (24 darko-display's own) |
+| 25, 26, 29 | — | Retired, never reuse: darko-display's rejected experiments (25 `videoArrivalReports` and 29 `videoArrivalFirstByte`, with control type 0xD0 VIDEO_ARRIVAL, the forward one-way delay; 26 `videoHEVC444`). Viewers built before 2026-12-23 still set 25 in HELLO_OK; it means nothing now |
 | 27 | scrollPhases | fork bit (§15): the host posts INPUT kind 8, a trackpad scroll with its gesture's phases. Only the host's bit matters: a viewer sends kind 8 only when the host's HELLO carries it, kind 7 otherwise |
 | 28 | earlyGeometry | darko-display Wave 8.3 (§4.10). Host's HELLO: its geometry was set from the viewer's EARLY_GEOMETRY, so with `geometryFinal` it's final only while the viewer still wants what it hinted (else HELLO_OK asks, as before). Viewer's HELLO_OK: it sent EARLY_GEOMETRY (informational). The fork's bit, outside upstream's sequential space |
-| 29 | videoArrivalFirstByte | darko-display (§15, Wave 9.1): VIDEO_ARRIVAL's `arrivalUS` is when the FRAME's first byte arrived, not its last (§4.9 forward one-way delay). The host offers it in HELLO beside bit 25; the viewer echoes it in HELLO_OK only to a host whose HELLO carries it, so its HELLO_OK to an older host is as before. With both, the forward queue may steer the video rate; without, `arrivalUS` is the last byte and the forward queue is telemetry. VIDEO_ARRIVAL's bytes are the same either way |
 | 30 | videoReducedHEVC | darko-display (§15, Wave 10A): viewer → host in HELLO_OK: it shows an HEVC stream coded smaller than its region (VIDEO_START's size), scaling each frame up. With it the host may code a moving region's HEVC at a fraction of its size (the motion scale, §4.6); without, every HEVC stream is at its region's size. The stream is ordinary HEVC either way: its parameter sets give the coded size |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
@@ -531,28 +515,6 @@ verification, DELTA bases and the cache all read it.
 
 A skipped tick still has work to do:
 - it stashes its dirty rects in `missedDirty`;
-- with the express slot on (fork, Wave 10B; `expressTileSlot`,
-  `RuntimeToggle.hostExpressTileSlot`, an A/B, off by default), a tick
-  skipped for two open batches alone (not the pacer) sends a few fresh
-  tiles as an express batch (`sendExpressBatch`, INV-4's extension): this
-  capture's own dirty-rect tiles outside any region, at most 8 of them (a
-  ninth and none go), each changed from its ACKed copy with nothing in
-  flight (INV-9), absolute payloads (RAW/LZ4/LZBITMAP/VP8L; no DELTA, no
-  cache) at most 24 KB in all, charged to the governor, in a slot of their
-  own (`expressSlot`; one express batch open at a time; `openBatchCount`
-  counts it, INV-4's gate doesn't). The batch goes only if its datagrams as
-  packed, headers and all, are within the governor's tokens and take at most
-  20 ms on the link at the governor's rate (`expressFits`,
-  `expressMaxQueueUS`): checked before any tile is marked in flight, so a
-  refused one leaves nothing behind (`expressRefusedQueue`). 24 KB is 3 ms
-  on a LAN and 8 ms on 24 Mbit/s Wi-Fi, but 98–655 ms ahead of everything
-  else on a 2–0.3 Mbit/s cellular link, where a keystroke's few hundred
-  bytes still go. It stamps no
-  pace, so the pace controller never reads it; its ACKs give the governor
-  no path-delay sample (it left behind two batches, its wait unmodelled) and
-  its timeout no loss event; a loss times out into the usual cold repaint
-  (INV-5). A keystroke on Wi-Fi then lands while a dozing radio holds both
-  batches' ACKs;
 - an INV-4 skip with video negotiated still runs `videoSaturatedTick`, so
   regions keep streaming, and motion under the capture's own dirty rects can
   form one (§4.6); no batch goes out either way (a paused tick does neither).
@@ -630,7 +592,11 @@ A collision costs one missed visual update, about 2⁻⁶⁴ per changed tile. I
 never causes divergence. Cache hits and scroll moves are memcmp-verified, so
 they don't rely on the hash.
 
-Hashing fans out across cores at ≥ 128 candidates.
+Hashing fans out across cores at ≥ 128 candidates. The app's drain ticks
+re-scan one retained frame about 30 times a second (`encodeTick`'s
+`retainedFrameDrain`): once a tick has hashed every tile of it, the next ones
+take those hashes (`observedHoldsFrame`), and the live region, once compared
+with all of it, isn't again (`regionHoldsFrame`). A capture ends both.
 
 ### 4.6 Video regions (`HostEngine+Video`, `VTVideo`, `VideoRegionTable`)
 
@@ -665,8 +631,8 @@ side.
   repaint is owed. Tiles never observed (after the cold start's region) stay
   unknown.
 - Paused ticks never form a region (§4.10).
-- Two ticks of churn (fork, Wave 10B; `twoTickVideoForm`,
-  `RuntimeToggle.hostTwoTickVideoForm`, an A/B, off by default): a region
+- Two ticks of churn (fork; `twoTickVideoForm`,
+  `RuntimeToggle.hostTwoTickVideoForm`, on by default): a region
   forms only on the second capture in a row (normal and saturated ticks
   alike) whose churn would form one, on either rule above
   (`secondChurnTick`), and only within 150 ms of the first
@@ -683,17 +649,11 @@ side.
   keeps capturing and forms a capture later. Large fresh churn (over
   `webpTileLimit`: the page swap or scroll start above, and on a saturated
   tick its bounded sample's demand scaled to all the rects' tiles) and the
-  cold start still form at once. The thin-link re-form hold (§4.9) looks at
-  every churning capture too, the first of a pair included, so its heavy
-  streak and the pair end together: a recovery each allows on its second
-  capture forms there, not on a third. Its streak counts captures (a
-  capture's own rects, or motion a full scan found), so the 100 ms drain of
-  a retained frame between two heavy captures neither counts nor breaks it.
-  The app marks that drain (`encodeTick`'s `retainedFrameDrain`): whatever it
-  finds (a saturated capture hashed only a sample, so its rescan can find the
-  rest changed) is never a capture, and with two ticks or the hold in force
-  casts no formation vote (`videoDrainVotesIgnored`); its tiles go out as
-  records.
+  cold start still form at once.
+  The app marks its drain of a retained frame (`encodeTick`'s
+  `retainedFrameDrain`): whatever it finds (a saturated capture hashed only a
+  sample, so its rescan can find the rest changed) casts no formation vote
+  (`videoDrainVotesIgnored`); its tiles go out as records.
   `videoFormsDeferred` counts the first captures.
 - Region edges are trimmed to even dimensions, because HEVC 4:2:0 needs them.
 
@@ -819,15 +779,15 @@ first negotiated codec whose encoder starts; START carries its id.
 
 **Lifecycle:**
 - Each region's stream is a *generation*: a region gets a new one when it
-  forms, when it moves to another codec (above), and on a generation skip
+  forms, and when it moves to another codec (above) or motion scale
   (below). The viewer drops stragglers from older generations. A region that dissolves right after
   a move, before the new stream's VIDEO_START went, stops the generation
   the Viewer still shows (`regionShownGeneration`).
 - **A stalled encoder ends its codec for the session.** VideoToolbox's calls
   are XPC to the system's encoder service, so `VTHEVCRegionEncoder` makes all
   of them on its own queue: one that never answers can't hold the engine's
-  queue. `start` waits for the service at most 2 s (a generation skip's
-  replacement doesn't wait: `startAsync`, below). A frame still in the
+  queue. `start` waits for the service at most 2 s (a rescale's new encoder
+  doesn't wait: `startAsync`, below). A frame still in the
   encoder after `videoEncoderStallUS` (3 s) means it stopped answering: the
   region dissolves with a full repaint and its codec leaves the negotiated
   list (`stalledVideoCodecs`, kept across an in-session resize). The next
@@ -844,79 +804,11 @@ first negotiated codec whose encoder starts; START carries its id.
     counts as quiet, so typing returns to tiles — at once when every tile
     is already back on its exact copy (the dissolve then costs only that
     frame's tiles);
-  - with the hold on (`settleHold`; off by default, below), a still region
-    whose settle is costly is held instead, up to 30 s (wall time) after its
-    last motion, or until it stops converging; a frame touching fewer than
-    32 tiles ends the hold;
   - after 30 empty encodes, frames before START without the config START
     needs (the first frame, which carries it, failed) counting as empty: each
     predicts from a frame the viewer never gets;
   - when a frame is too large for the wire;
-  - when the video stream resets (not when the Host abandons it itself, for
-    a generation skip).
-- **Generation skip** (darko-display Wave 7.4, an A/B: `videoGenerationSkip`,
-  `RuntimeToggle.hostVideoGenerationSkip`, off by default; off, none of
-  this runs). After a stall the reliable video stream delivers everything it
-  held before anything newer: live (Build 7, 4K on 6 GHz) it backed up
-  behind Wi-Fi stalls during high-rate HEVC, and the Viewer then played the
-  stall's stale frames. When the stream is head-of-line blocked, the Host
-  abandons it and moves the region to its next generation in place, as a
-  codec upgrade does: a new encoder of the same codec, the transport resets
-  the old stream and opens a new one (`restartVideoStream`), and a
-  VIDEO_START and a sync frame of the newest capture go first on it (a frame
-  owed until one goes to the encoder: the gate may skip the first). No STOP,
-  no repaint; the gate's window forgets the abandoned backlog
-  (`noteStreamRestart`). Judged each `tick`, after its quiet dissolve (a
-  skip never spends its restart on a region that tick tears down), by
-  `VideoGenerationSkip`, from the engine's video bytes handed
-  (`videoHandedBytes`) and the transport's unacknowledged count
-  (`videoUnackedBytes`; a transport without one never skips) and backlog:
-  what the Viewer has is handed − unacknowledged (its stack acknowledges
-  what it holds in order, and delivers that first).
-  - **Stalled, then resumed:** bytes outstanding and neither the
-    acknowledged nor the sent prefix moving for 200 ms; the skip may follow
-    the first move after, within 1 s. Not during the stall: the reset and
-    the new stream couldn't get through either. A thin link keeps moving, so
-    it never stalls by this rule.
-  - **Due:** the oldest frame the Viewer lacks went out ≥ 300 ms ago; the
-    region changed within 100 ms (a fresh capture waits); what the Viewer
-    lacks is at least a sync frame's bytes (the session's mean); the link
-    carries ≥ 8 Mbit/s (the link estimate, the gate's measured rate, or
-    what the startup ramp showed clean) and a sync frame takes ≤ 250 ms of
-    it; the region's START has reached the Viewer.
-  - **Rate limit:** 2 s after a skip; one within 30 s of the last doubles
-    it, up to 16 s. A transport that refuses (its budget spent, a legacy
-    connection) is not asked again that session.
-  - **The new encoder** starts without holding the engine's queue
-    (`VideoRegionEncoder.startAsync`: VideoToolbox makes its session on its
-    own queue, which can take up to its 2 s start timeout, and answers on
-    the engine's; an encoder without it starts inline, as before, and a
-    wrapping encoder must forward it). One at a time (`genSkipPrep`; one
-    that hasn't answered in 3 s is given up). Never for a region whose
-    encoder can't run beside a second one
-    (`supportsConcurrentReplacement` false: Glass Act's AV1, whose start
-    takes the process's one Metal encoder from the stream running on it).
-    Its replacement would leave the region without video whenever the skip
-    then didn't happen (a refused restart, a skip no longer due). Nothing
-    of the skip happens until it answers, and the old stream goes on
-    meanwhile. Then the skip is judged again from scratch on what the
-    transport says now: the same region, generation, rect and codec, not
-    paused, not past its quiet limit, and still due. Otherwise the new
-    encoder is stopped and nothing changes
-    (`videoGenerationSkipsAbandoned`).
-  - **Claims** stay as an upgrade's (`collectUpgradeClaims`), plus the tiles
-    whose last REVEAL the Viewer may not have got (`revealStreamOffset` past
-    what it acknowledged): gone with the old stream, they may still show its
-    video, so the skip marks them unrevealed (`overlayUnrevealed`, INV-3)
-    before anything reads the claims, with or without selective claims. The
-    new generation's first frame claims them and the handoff reveals them
-    again on the new stream; a dissolve before that first frame repaints
-    them as any unrevealed tile (its STOP, its repaint, and
-    `reclaimOverlaidTile` for one that reverts before its repaint goes).
-    Earlier STOPs and REVEALs reached the Viewer with the region's START.
-  - **Chroma** (Wave 7.5) stays the region's: a 4:4:4 region's new encoder
-    is asked for 4:4:4 before its start, and if it refuses, `regionChroma`
-    becomes `encoderRefused` and `onVideoCodecChanged` fires again.
+  - when the video stream resets.
 - While the viewer has paused content (§4.10) the region idles: nothing is
   encoded and it doesn't dissolve, so resuming continues it.
 
@@ -939,16 +831,22 @@ half of libaom's bytes at PSNR within 1–2 dB of it, and more frames get
 through a 6 Mbit/s link (BENCHMARKS "the hybrid as a live video encoder").
 - **The change map.** Each frame goes with a map of its 64×64s that changed
   since the frame the engine passed before (`encode(…changed:)`; nil for a
-  stream's first). The engine builds it from the region's own tile
-  comparison (extraction's diff against the last region frame), not from
-  dirty rects, OR-ing every tick's changed tiles until a frame is passed, so
-  frames it skipped are covered. The AV1 encoder's copy finder then compares
+  stream's first). The engine builds it as it brings its copy of the
+  region up to each capture (`updateRegionPixels`): it compares the tile
+  columns the capture's dirty rects span in each row (the whole region
+  without rects and after a paused capture) and copies what differs. So the
+  map marks what changed in the frames passed, not the rects; every tick's
+  changed tiles are OR-ed until a frame is passed, so frames it skipped are
+  covered. The AV1 encoder's copy finder then compares
   only the 64×64s marked (`AV1HybridEncoder.Picture.changed`). That relies on
   the conversion being local, which `ConversionLocalityTests` checks. The
   adapter drops the map after a frame that didn't reach the stream. A 64×64
   wrongly marked unchanged would be copied stale until it changes again or
   its tile is handed off (debug builds of the encoder check every one).
-  HEVC ignores it.
+  The HEVC encoder copies each frame into a pixel buffer for VideoToolbox;
+  a buffer its pool hands back still holds an earlier frame (whose number is
+  on its IOSurface), so only the 64×64 rows' spans changed since that one go
+  into it (`VTHEVCRegionEncoder.fill`).
 
 **libaom** (`AOMRegionEncoder`, vendored; the Host's AV1 before Glass Act's,
 kept unused): realtime speed 9 with screen tools, CBR with a one-second
@@ -970,8 +868,8 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   (`VideoPTSClock`). A thin link keeps capture time: there
   frames ≤ 5 fps need their time's bits (BENCHMARKS "Soft video for
   minutes").
-- **Stamps after an idle spell** (fork, Wave 11.5; `videoIdleStamps`,
-  `RuntimeToggle.hostVideoIdleStamps`, an A/B, off by default): an HEVC
+- **Stamps after an idle spell** (fork; `videoIdleStamps`,
+  `RuntimeToggle.hostVideoIdleStamps`, on by default): an HEVC
   region's frame that ends an idle spell — at least 200 ms since its
   encoder last got a frame (`VideoIdleStamps.minGapUS`), none refused
   meanwhile by the send gate or a full encoder (`regionFrameRefused`), not
@@ -993,8 +891,7 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   their time's bits, as does a frame after a refused one (the thin-link
   rule above); 24 or 10 fps content keeps its spacing.
 - `MaxAllowedFrameQP = 34` is the quality floor.
-- The motion scale (fork, Wave 10A, §15; `motionScaleLadder`, an A/B, on by
-  default since Wave 11.6): with the Viewer's caps bit 30 (`videoReducedHEVC`) the session
+- The motion scale (fork, §15): with the Viewer's caps bit 30 (`videoReducedHEVC`) the session
   codes `setMotionScale`'s share of the region each way (`codedSize`: even,
   ≥ 64), VT scaling each region-size frame down itself (averaging,
   `PixelTransferProperties`), and the Viewer's `VTRegionDecoder` decodes a
@@ -1042,7 +939,7 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   new generation's START and a sync frame, no STOP, nothing repainted),
   started off the engine's queue (`startAsync`) while the old one serves,
   and swapped only if the region, generation and wanted scale still match;
-  a sync frame the gate refuses is owed (`generationSkipSyncOwed`) and sent
+  a sync frame the gate refuses is owed (`syncFrameOwed`) and sent
   by the next capture, or by `tick` every 250 ms on a still screen. A
   region forms at the level in force; one forming after 10 s without a
   region, or on a fast link (the LAN guard), starts the ladder over —
@@ -1054,16 +951,14 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   sync frame at full size (~1.3 MB) is ~5 s of a 2 Mbit/s link, so on LTE
   each re-formed region was all sync frames and the ladder never had a
   window to judge. A session's first region forms before any reading (its
-  capacity is then the startup ramp's cap) and stays at full size. A generation
-  skip's encoder keeps the scale. For 6 s after a live region's rescale
+  capacity is then the startup ramp's cap) and stays at full size. For 6 s after a live region's rescale
   step (`lastMotionStepUS`; a region that forms thin isn't one), or while
   that step's encoder starts, the resolution rung's video and link rules
   start over each second (its ACK-delay rule counts on).
   An app may set a ceiling (`motionScaleCeilingPercent`: darko-display's
   Compressed mode, instead of halving the capture). Lossless tiles,
   pointer and geometry stay at full size.
-- Thin-link motion relief (fork, Wave 10A; `thinLinkMotionRelief`, an A/B,
-  on by default since Wave 11.6): once `MotionScaleLadder` judges the live region over
+- Thin-link motion relief (fork; `thinLinkMotionRelief`): once `MotionScaleLadder` judges the live region over
   budget (the link-fit rule above, whatever the room bit), its encoder gets
   a 50 ms stamp-gap cap (frames after skips no longer get the skipped time's
   bits; it wins over room's 70 ms) and a frame-QP ceiling of 38 (40 under
@@ -1071,15 +966,6 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
   which would soften it twice), held while the motion lasts and lifted once
   the region has been still 1 s, dissolves, or the link reads fast (the LAN
   guard).
-- The thin-link held settle (fork, Wave 11; `thinLinkHoldVideo`, an A/B, off
-  by default): while the link's measured capacity is under 20 Mbit/s —
-  measured lately: a receiver's capacity reading or a backlogged window's
-  drain in the last 10 s, never the startup ramp's cap or a backoff on the
-  queue's delay alone (Wi-Fi jitter) — a
-  region's quiet limit has a floor of 215 ticks (~5 s by the wall-time rule,
-  darko-display Compressed's `holdVideo`), raised on a live region when it
-  comes into force and never lowered under one: its lossless settle waits
-  past the motion, in any mode.
 - Bitrate is set by `VideoRateController` (§4.9). Quality levels 0–3 step it
   by about 0.66× each. The base (before the level and the link cap) is
   ~0.2 bpp at 60 fps, at most 36 Mbit/s (`setBitrateCeiling`: 80 Mbit/s
@@ -1087,63 +973,8 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
 - Bursts: under a link cap, `DataRateLimits` of 1.5 × the target over 1 s
   (an average alone lets VT spend seconds of link time on one detailed
   frame). With no cap (`vcap none`: the startup ramp ran past the ceiling,
-  video never backed up) only the average binds, unless the burst bound is
-  on (fork, Wave 10B; `videoBurstBound`, `RuntimeToggle.hostVideoBurstBound`,
-  an A/B, off by default; `boundsUncappedBursts`): then 1.5 × the target
-  over each 100 ms (`dataRateLimits`), so a detailed frame can't take a
-  large share of a second's bits at once into a Wi-Fi radio's queue
-  (live, 6 GHz: typing over a playing video). A cap coming or going sets the
-  window again at the same target.
-- Session reuse (fork, Wave 10B; `videoSessionReuse`,
-  `RuntimeToggle.hostVideoSessionReuse`, an A/B, off by default). A region
-  that dissolves quietly (not a lost stream, a stalled encoder, suppressed
-  video) whose START went and whose encoder never delivered empty parks
-  the encoder (`VideoRegionEncoder.parkStream`) when it can keep its
-  session (`canReuseSession`: VideoToolbox's HEVC with no encode error
-  reported since it started; every other encoder is made anew). The next
-  region on the same codec, size, motion scale and chroma restarts it
-  (`restartStream`) instead of making one: no `VTCompressionSession` to
-  create through the encoder service, which `start` waits for on the
-  engine's queue (~50 ms at 5K). The new stream is a new stream in every
-  other way: a new generation, its first frame the forced IDR every
-  formation submits, its parameter sets in VIDEO_START again (the config
-  is claimed per stream), frames the parked stream still had in VT never
-  delivered (each stream's own epoch), and rate control as a new encoder's
-  (quality level 0, no link cap, the last stream's `DataRateLimits` lifted,
-  the default base-bitrate and frame-QP ceilings, no stamp-gap cap, and the
-  average bitrate set again, which resets VT's rate control). The lift is
-  synchronous: only once VT took it does the encoder count the limits gone,
-  and if VT refuses, the restart fails and the region gets a new session,
-  which has none. A restarted session codes a frame not forced from the
-  last stream's pictures, so the stream never opens on one: the formation
-  owes its sync frame (`generationSkipSyncOwed`, as a rescale does) until a
-  frame goes to the encoder, so a submit the send gate refuses leaves the
-  next one (a capture's, or `tick`'s) forced; and a restarted stream's first
-  frame that isn't one (an encoder that didn't honour the forced IDR) is a
-  failed delivery, as an empty one is (no START with it, parameter sets or
-  not): a new encoder takes the region at once. Its stamps
-  run one frame (16.7 ms) on from the parked stream's last
-  (`VideoPTSClock.restart`): the seconds between two regions would
-  otherwise be the IDR's budget. A size, scale or chroma
-  change, or another codec first in line, never reuses; a region on
-  another encoder frees the parked one, and one unused for 30 s
-  (`videoSessionParkUS`) is stopped. A restarted session whose stream's
-  first frame fails (`kVTInvalidSessionErr`: it died parked, as across a
-  sleep) is replaced at once by a new encoder under the same generation,
-  its START not gone yet (`recreateReusedRegionEncoder`), not after the
-  30 empty deliveries that dissolve a region. A wrapping encoder forwards
-  the three calls (darko-display's `BitrateCeilingEncoder` does).
-- Main 4:2:0, or Main 4:4:4 (fork, Wave 7.5, §15) when both sides offer
-  `videoHEVC444` (§3.8) and the link has proven the headroom as the region
-  forms (`HEVC444Headroom`: ≥ 60 Mbit/s delivered in the last ~10 s, no
-  queued capacity reading under that in the last ~60 s, and a standing
-  queue under 30 ms). The engine asks the encoder before `start` (and a
-  4:4:4 region's generation skip asks its new encoder again)
-  (`VideoRegionEncoder.setChroma444`), never mid-stream; refused
-  (`chroma444Active` false), the region runs 4:2:0. The cold start's region
-  forms before any reading, so it is 4:2:0. Full-resolution chroma keeps
-  coloured text sharp under video (1-px red/blue columns at QP 18 on an M5
-  Max: 20 against 238 of |dB| + |dR| a pixel, `HEVC444VideoToolboxTests`).
+  video never backed up) only the average binds.
+- Main 4:2:0.
 
 **Submission** (newest-wins): a frame is submitted only while the encoder has
 fewer than its `maxPendingFrames` pending and the rate gate passes. The limit is
@@ -1247,16 +1078,13 @@ latency only while the encoder is behind.
   still pending: the frames behind the send gate when the motion stopped).
   It shows its canvas copy, older than the screen.
 - If a tile is re-claimed within 10 s of its record, its backoff doubles
-  (within 3 s after a costly still period: a held region carries scroll,
-  read, scroll, and a record that kept its tile exact for seconds wasn't
-  thrown away; a slideshow's 2 s pages still back off). A costly still
+  (within 3 s after a costly still period: a record that kept its tile exact
+  for seconds wasn't thrown away; a slideshow's 2 s pages still back off). A costly still
   period's record waits out the backoff only up to the region's quiet limit
-  (2.1 s, or 6.3 s; held, the one the hold replaced): the dissolve would
-  have repainted the tile by then.
+  (2.1 s, or 6.3 s): the dissolve would have repainted the tile by then.
 
-**Small changes to an idle region** (fork, Wave 10B, byte-bounded in Wave
-11; `idleRegionLossless`, `RuntimeToggle.hostIdleRegionLossless`, an A/B,
-off by default). A capture whose dirty rects touch at least one and at most
+**Small changes to an idle region** (fork; `idleRegionLossless`,
+`RuntimeToggle.hostIdleRegionLossless`, on by default). A capture whose dirty rects touch at least one and at most
 256 tiles of a live region whose START went, no frame went to its encoder
 for 200 ms (`idleRegionLosslessUS`) and none is still in it, with no sync
 frame owed or asked for and no damage carried from skipped ticks
@@ -1297,7 +1125,7 @@ menu, a popup, a dialog; more is a window's or a page's change — and
 change keeps VP8L (the tick's gate is all-or-nothing). They join the
 tick's candidates past `videoHolds` (a tile an unacknowledged SCROLL wrote
 excepted) and qualify, encode and pack as any fresh tile. The region's diff
-(`diffRegionTiles`) leaves the tiles this tick's batch carries
+(`updateRegionPixels`) leaves the tiles this tick's batch carries
 (`routedRegionSeq`) unclaimed, and the frame is skipped when they were all
 the change and nothing forces one (`idleRegionFramesSaved`); the change map
 carries them to the encoder with its next frame, which doesn't claim them.
@@ -1340,42 +1168,19 @@ measured cost, not RTT):
   scheduled while the path holds a standing queue ≥ 60 ms, read when they
   would be scheduled: with nothing of the session's queued (no open batch,
   no datagram or video waiting to send) there is nothing to wait for;
-  otherwise the governor's current reading, else video's, else none. (A
-  reading frozen at the last capture once held every record back for the
-  whole hold.);
+  otherwise the governor's current reading, else video's, else none;
 - the region dissolves at its quiet limit as before; its repaint finishes
   what the records started, and records in flight then land instead of
   going again (Overlay). The `region settle` trace carries the records
   scheduled and blocked and the gate's reading.
 
-The hold (`settleHold`) is off by default: on the hotspot rig it settled
-later than the dissolve's repaint (its re-sharpen and its records competing
-with live video) and fired the thin-link rung on a 15 Mbit/s link
-(BENCHMARKS, Wave 2b). With it on, a costly still period also:
-- sends one re-sharpening keyframe first when the records take ≥ 1 s and
-  longer than that keyframe (not before the session has measured its tile
-  sizes; the video rate unknown, the keyframe is costed at the tile path's);
-- holds the region (on a codec the link still allows: a loss of room waits
-  for the next region, and the hold would put that off; nor is it
-  re-sharpened then): its quiet limit is out of reach for 30 s of wall time
-  after its last motion (`settleHoldUS`), so the next motion continues it
-  (no re-formation, no keyframe), and its eventual dissolve finds every
-  tile exact. A hold that stops converging ends early: not exact, and
-  nothing scheduled, revealed or confirmed since the region last changed for
-  as long as the quiet limit it replaced (records the gate never lets go, a
-  link that confirms nothing). The region then dissolves as it would have
-  without the hold.
-
 On a cheap link (a LAN: both well under 0.2 s) the region dissolves at its
 quiet limit as before, its revealable tiles back at 1 s; any link ends a
 region at its first small change once every tile is exact (Lifecycle).
 
-**Fast focus settle** (Wave 7.3; `fastFocusSettle`, on by default since Wave 9:
-`RuntimeToggle.hostFastFocusSettle`, `glassact.host.fastFocusSettle` or
-`GLASSACT_HOST_FAST_FOCUS_SETTLE`). On a cheap link the tiles a still region
-can't reveal wait for its dissolve: live (Build 7, 4K, a clean LAN) the
-lossless repaint started ~2.2 s after the motion stopped, the text soft until
-then. With the toggle on, a still region on a path with proven clean headroom
+**Fast focus settle** (`fastFocusSettle`). On a cheap link the tiles a still
+region can't reveal would wait for its dissolve, ~2.2 s after the motion
+stopped, the text soft until then. So a still region on a path with proven clean headroom
 starts its handoff 250 ms after its last change (`fastSettleStillUS`):
 - It engages once per still period (`engageFastSettle`, from `tick`'s pass
   or an encode tick's) only with: a standing-queue reading of at most 25 ms
@@ -1407,66 +1212,6 @@ starts its handoff 250 ms after its last change (`fastSettleStillUS`):
   tie with the forming frame), so motion that goes on over those tiles backs
   their next record off (2 s): those still wait for the dissolve.
 
-**Thin-link settle budget** (Wave 10A; an A/B, `thinLinkSettleBudget`,
-`RuntimeToggle.hostThinLinkSettleBudget`, `glassact.host.thinLinkSettleBudget`
-or `GLASSACT_HOST_THIN_LINK_SETTLE_BUDGET`, off by default;
-`HostEngine+ThinLinkSettle`). Live (an iPhone hotspot, 4K, the link measured at
-~3.25 Mbit/s) the governor paced a dissolve's 2,026-tile repaint at 0.79–0.95 MB/s,
-about twice the link: input and video queued behind it (SRTT 88 → 360 ms, input →
-update 575 ms), and a region re-formed ~2 s later with the repaint still in
-flight. With the toggle on, on a *thin* link (nothing changes otherwise):
-- **Thin.** The link has no room (`LinkRoomPolicy`, above), the session has at
-  least two capacity readings (`LinkEstimate` queued spans, §4.9: a Wi-Fi
-  session's first readings went 2.3–2.9 Mbit/s in a startup stall before 26.7), and
-  `thinLinkBackgroundShare` (55 %) of the *fresh* capacity is under the
-  governor's rate. Fresh: the last 10 s of readings (`recentCapacityBytesPerSecond`),
-  else the newest in the minute, raised to what was delivered in the last 10 s
-  if that's more; never the minute's peak, which a link that stepped down
-  (12 → 2 Mbit/s) reads for 60 s.
-- **Background budget.** While input (any INPUT, a move too, or text) or video
-  (a live region, or one dissolved) was within 2 s, the owed pass's background
-  tiles — a dissolve's repaint (its unrevealed tiles, until a copy is
-  confirmed) and handoff records (`handoffDue`) — spend a bucket of their own,
-  refilled at 55 % of the capacity, holding 100 ms of it, starting empty, and
-  charged the bytes packed. Its deferrals aren't the governor's (no growth, no
-  `hostLimited` reading of its own pace) but count as pending work. Only those
-  tiles wait on it: fresh tiles (typing, the cursor's damage) never do, nor does
-  other owed work (a carried tile, a loss repair of anything else). A full scan
-  (`dirtyRects` nil: the app's drain ticks on its retained frame, a capture
-  without rects) makes every candidate fresh, so its background tiles go to the
-  owed pass first (`demoteUnchangedThinBackground`): a handoff record always (its
-  tile is still by the region's own diff; its churn baseline is from before the
-  region formed), a repaint tile unless it changed since the dissolve observed
-  it — one typed into stays fresh. Once the activity is 2 s old, a repaint the
-  budget was pacing doesn't snap free: the bucket keeps its debt and its rate
-  ramps over 1.5 s to `thinLinkRelaxShare` (80 %) of the link, where it stays
-  until the repaint lands (snapped off, the governor's rate queued ahead of the
-  next click).
-- **Nearest the focus first.** The owed pass goes by squared distance from the
-  focus (the pointer, else the region's latest change: the fast settle's
-  focus), whether or not the fast focus settle engaged; a counting sort over
-  preallocated scratch each tick. With the toggle on (on any link), a pointer
-  that hasn't moved for 3 s (`focusPointerParkedUS`) gives way to whichever
-  came last of the latest input's change (a fresh tile that changed on a tick
-  answering a key, click or text), the pointer and the region's latest change:
-  typing with the pointer parked aside, the text. The fast settle's waves use
-  the same focus.
-- **Costed at that rate.** `settleCostInputs` takes the lower of the governor's
-  rate and the budget's, so a still period and the fast settle's gate judge
-  the repaint as it will run.
-- **Re-form hold.** A dissolve whose repaint is costly at that rate
-  (`settleCost`, ≥ 0.5 s) holds off any formation (all three paths) for 3 s of
-  engine time (`thinLinkReformHoldUS`) while any of its repaint is
-  unconfirmed; motion meanwhile goes by lossless tiles. Heavy motion ends it
-  early: the second consecutive video tick whose fresh demand is over
-  `webpTileLimit` (a scroll, a page swap; a saturated tick's sampled demand
-  scaled to its rects) forms the region, which held would have gone as the
-  governor's tile burst past the link. The re-form after it is past the
-  re-form window, so it keeps the 2.1 s quiet limit (counted a quick re-form,
-  its 6.3 s limit put typing's exact seconds later in replay).
-  `thinLinkReformsHeld` counts holds that put a formation off (each once),
-  `thinLinkHoldsBroken` the ones heavy motion ended.
-
 **Re-sharpen:** a forced sync frame is sent once the region has been quiet for ≥ 1 s
 and the last sync is ≥ 5 s old, provided either:
 - the damage since that sync covers ≥ 1/10 of the region, or
@@ -1476,9 +1221,7 @@ and the last sync is ≥ 5 s old, provided either:
 ≥ 32 tiles within the last 1 s, the record handoff's own test). A region
 that nothing keeps alive is counting down to its dissolve, whose lossless
 repaint makes it exact anyway; a keyframe then would be a full-screen
-burst for a second or two of sharper video. The exception is a held costly
-still period's one re-sharpen (above, `settleHold`): that region is held,
-not counting down.
+burst for a second or two of sharper video.
 
 **Sync requests:** a SYNC_REQUEST (§3.5) from the viewer means its decoder
 lost the stream (§5). The host answers with a forced sync frame on the next
@@ -1536,15 +1279,6 @@ paint. They blit without advancing `tileSeq` and are never ACKed.
     a hit, or a heavy tick after 250 ms without one, starts it over.
 - **Verification:** every destination is memcmp-verified against the ACKed
   shadow, and the sources must be settled (INV-3).
-- **Lossless scroll lease** (an A/B, `losslessScrollLease`, off by default): a
-  verified scroll explaining ≥ 70 % of the fresh damage, its residual within
-  33 ms of the tile governor's rate and VP8L's per-tick limit, holds video
-  formation off for 250 ms (each such scroll renews it), so the uncovered
-  strip ships as tiles and scrolled text stays exact. It ends on a search
-  that finds no scroll, fresh tiles deferred or a saturated tick, a residual
-  over budget, or a SCROLL_ACK skipping more than 8 tiles or failing its
-  digest; video then forms as usual. The large-fresh-churn formation (more
-  than `webpTileLimit` fresh tiles) is unaffected.
 - **Emission:**
   - SCROLL goes on **control**, with its own seq. The residual batch gets a
     strictly newer seq.
@@ -1759,9 +1493,7 @@ is the lower of this and the stack's share, below):
 - It starts capped at 3 Mbit/s until the link is measured, then rises ×1.25
   per clean window. The range is 300 kbit/s–34 Mbit/s (`maxRate`; 80 with
   the headroom unlock, below).
-- **LAN headroom unlock** (darko-display Wave 7.4:
-  `HostEngine.lanHeadroomUnlock`, `RuntimeToggle.hostLANHeadroomUnlock`, on
-  by default since Wave 9; off, none of this runs). Live 4K on a clean 6 GHz LAN ran at
+- **LAN headroom unlock** (fork): 4K on a clean 6 GHz LAN ran at
   the 34 Mbit/s ceiling with room to spare. Once video has carried at least
   half the ceiling, the estimate at it (or the startup ramp past it,
   uncapped), for 8 clean windows in a row (2 s), the ceiling rises to
@@ -1780,22 +1512,6 @@ is the lower of this and the stack's share, below):
   base and ceiling go back with it. Each end doubles the clean run the next
   unlock needs, up to 128 windows (32 s), so a link that can't hold it
   settles at the normal ceiling instead of flapping.
-  - Large motion only (fork, Wave 10B; `videoBurstBound`, an A/B, off by
-    default): the unlock's encoder side (the 80 Mbit/s base, frame-QP 27)
-    goes only to a region with large sustained motion (`largeMotion`): the
-    share of the region's tiles a serviced capture changed, over the
-    captures that changed it, time-weighted over 500 ms
-    (`noteRegionMotion`), on at a half once two large changes (each at
-    least half the region) come within 500 ms of each other, off under
-    35 %. One redraw, after a pause or not, never unlocks it; no changing
-    capture for 500 ms expires the evidence (`expireRegionMotion`, also as
-    a submit or a formation applies the unlock), so motion after a pause
-    earns it again and a new region's sync frame or a still region's
-    resharpen never codes under a stale one. A full-screen scroll keeps it; a video
-    playing in a window under typing (P4) keeps the normal ceilings, which
-    spiked the Wi-Fi radio's queue live. The rate controller's own unlock
-    (its 80 Mbit/s estimate ceiling) is unchanged; `videoHeadroomWithheld`
-    counts the stretches small motion held the encoder's side back.
 - **Link ceiling:** the host's drain readings only see bytes leave it; on a
   deep-buffered path they leave 2–3× faster than the link carries them. With
   `deliveryReports`, `LinkEstimate` turns the viewer's RECEIVED reports into
@@ -1818,47 +1534,6 @@ is the lower of this and the stack's share, below):
   span reaching back across a pause reads close to nothing (#144). The video rate and the startup cap
   stay ≤ 0.9 × capacity. With no queued span, or no reports (an older
   viewer), there's no ceiling.
-- **Forward one-way delay** (darko-display Wave 7.2, `ForwardOWDEstimator`):
-  with `videoArrivalReports` negotiated, the viewer reports the newest video
-  frame's arrival (VIDEO_ARRIVAL: its `captureUS`, its own clock) at most every
-  50 ms, and the host matches it to when it handed that frame to the
-  transport. With `videoArrivalFirstByte` negotiated too (Wave 9.1) the
-  arrival is the frame's first byte: the `nowUS` of the video-stream chunk
-  that carried the FRAME's type byte (`ViewerEngine.handleVideo` keeps one
-  start time beside the deframer, which between chunks holds at most one
-  message's start). Otherwise it is the last byte, when the FRAME completes.
-  The host stamps a frame before its first byte leaves, so a last byte's
-  arrival carries the frame's own bytes over the path's rate: 100 KB at
-  40 Mbit/s reads 20 ms over a baseline small frames set, past the 15 ms
-  cut band whatever the queue, and a cut doesn't shrink it (the encoder
-  budgets bits a second: the gate drops frames, not bytes from each). Live
-  (Build 8, a 4K full-screen scroll on Wi-Fi) `fowd_q` read 17–78 ms of
-  100–160 KB frames with `netq` 3–18 ms and nothing in flight, and the
-  control cut the video from 15.3 to 0.6 Mbit/s at 2–7 fps. A first byte
-  still waits behind everything queued ahead of it (the host's send buffer,
-  the pacer, the bottleneck's or the radio's queue), so a standing queue
-  reads its full depth and only the frame's own bytes drop out. Not a
-  radio's doze: a sparse frame's first byte waits for the viewer's radio to
-  wake as its last did (BENCHMARKS, Wave 9.1). The clocks are unrelated, so only deltas between deltas count:
-  the baseline is the smallest `arrival − handed` of the last minute (six
-  10 s buckets, which follow a drift either way), the queue is how far a frame
-  stands above it, and the standing queue is the smallest of the last 150 ms
-  (one late frame on Wi-Fi is jitter); stale after 1 s without a match. It
-  sees the forward path alone: a viewer whose ACKs wait on its own radio
-  inflates the RTT queue, not this. The host asks for the reports only with
-  `RuntimeToggle.hostForwardOWDTelemetry` (telemetry alone) or the control
-  below on, so the all-off baseline sends no VIDEO_ARRIVAL; while reports
-  come, the host logs `fowd_q` and `fowd_min` beside `netq`, and `fowd_at
-  first` or `last` (which byte the viewer stamps). A reading asked at a time
-  behind its newest match (an encode tick's capture time, with a report
-  handled since) counts that match as current. With
-  `RuntimeToggle.hostForwardOWDQueueControl` (off by default), first bytes
-  negotiated (`HostEngine.arrivalFirstByteNegotiated`) and a fresh reading,
-  it is the video rate's queue signal (`HostEngine.videoQueueSignals`): real
-  µs against its own bands (`VideoRateController.forwardQueueHighUS` 15 ms,
-  `forwardQueueLowUS` 7.5 ms; quality pressure at 11.25 ms), and the tile
-  path's queue reading doesn't clamp it. Stale, unnegotiated, or an older
-  viewer's last bytes: the RTT signal, as before.
 
 **Resolution rung:** `onScalePressureConstrained` asks the app to halve the
 capture (`ScalePressure`) after any of:
@@ -1973,11 +1648,9 @@ session never redials.
     reverts it (at most 3 times a minute).
   - The Host's own switches rebuild capture as they make them, so they
     already match by then and the check does nothing.
-- **Fast cold connect** (darko-display Wave 8.3; `RuntimeToggle.fastColdConnect`,
-  on by default since Wave 9, on iOS/iPadOS too since Wave 13A, each side
-  reading its own). A cold connect captured the
-  display at its own size, HELLOed that, took the viewer's geometry from
-  HELLO_OK, switched the display's mode (~350 ms), rebuilt capture and HELLOed
+- **Fast cold connect** (darko-display). With a peer that lacks it, a cold
+  connect captures the display at its own size, HELLOs that, takes the viewer's geometry from
+  HELLO_OK, switches the display's mode (~350 ms), rebuilds capture and HELLOs
   again (`hellos=2`, ~1 s to a picture). With it:
   - The viewer sends its handshake geometry as EARLY_GEOMETRY (0xD1) once, as
     soon as it's set and before any HELLO; its transport holds it until the
@@ -1989,7 +1662,7 @@ session never redials.
     engine, so its HELLO (`EarlyGeometryGate`): until the hint is in, or, once
     a frame waits, four round trips (30–150 ms, `FastColdConnect.hintWaitUS`).
     A viewer whose verified key (mutual TLS) said in its latest HELLO_OK here
-    that it sent the hint (bit 28) waits up to 350 ms instead (Wave 10B-2): its
+    that it sent the hint (bit 28) waits up to 350 ms instead: its
     hint is coming, and at a 182 ms Tailscale round trip it landed past 150 ms
     (`hellos=2`). The Host keeps those keys in its defaults
     (`EarlyGeometryPeers`, `glassact.host.earlyGeometryPeers`, at most 64) and
@@ -2002,7 +1675,7 @@ session never redials.
     `connect stages` line adds `hint_wait_ms=` and `hint_peer=known|new` when
     it invited.
     Control bytes ahead of that engine are kept (64 KiB, `EarlyControlInbox`)
-    and read by it first; without the toggle they're dropped, as before.
+    and read by it first.
   - A hint in time that capture can start from (Client Resolution, Scale or
     Native with sane sizes; a virtual display or mode 0 is HELLO_OK's): before
     capture starts, the host switches the display's mode (not when it's in
@@ -2017,23 +1690,20 @@ session never redials.
     geometry settled by an earlier session) is taken as it always was.
   - A hint after the HELLO (a warm reconnect, whose engine HELLOs at once, or
     a lost race) reaches the engine, which ignores it: today's flow.
-  - Client Resolution in session (`applyResize`), under the toggle, compares
+  - Client Resolution in session (`applyResize`) compares
     the display's mode by points and pixels and skips the WindowServer switch
     when the display is in it already, rebuilding only a capture that isn't
     at its pixels.
   - The Viewer makes its present surfaces off main meanwhile
     (`SurfacePresenter.PreparedSurfaces`, §5): at the requested size as the geometry
     is set, again at the HELLO's grid, and the session window's presenter
-    takes them on a match, else makes its own. As many as the Mac view's
-    presenter uses (Wave 11): the GPU composite's ring of three when the
-    session asked for it (`ViewerEngine.gpuCompositeRequested`), else the
-    flip pair, so that presenter makes none on main.
+    takes them on a match, else makes its own.
   - Logs: the Host's `connect stages:` line as the handshake completes
     (`hellos=`, `early_geometry=`, `mode_switch_ms=`, `capture_start_ms=`,
-    `hello_ms=`, `running_ms=`), with or without the toggle; the Viewer's
+    `hello_ms=`, `running_ms=`); the Viewer's
     `first_picture` adds `early_geo=` and `surfaces=`.
-  - With only the Host on, an older viewer waits the hint wait once, at
-    connect, when capture's first frame beats it.
+  - An older viewer waits the hint wait once, at connect, when capture's
+    first frame beats it.
 
 **Single window:**
 - WINDOW_LIST and WINDOW_SELECT rebuild the SCK filter around one window.
@@ -2163,58 +1833,27 @@ the bitmap ACK. That covers records that were:
   while the region stays undecodable. The region recovers in place: no new
   START, and the session carries on.
 - **After a video stream reset** (§3.7) every live region takes only a sync
-  frame (a generation skip's new START replaces the region's decoder anyway;
-  the overlay keeps the picture it shows until the new sync frame decodes
-  over it, and frames of the old generation are dropped): frames the Host sent before it heard of the loss go out on the new
+  frame: frames the Host sent before it heard of the loss go out on the new
   stream under the same generation, after the ones lost with the old stream,
   and may predict from them (HEVC's DPB, AV1's reference slots), which no
   decoder can tell. The rest are undecodable, which asks for a sync frame; a
   Host that saw the loss dissolves the region anyway.
-- **Native 4:2:0 decode** (A/B, `RuntimeToggle.viewerNativeYUVDecode`, on
-  by default on Apple-silicon Macs since Wave 9c and physical iPhones and
-  iPads since Wave 13A; opt-in on Intel Macs and the iOS Simulator): `VTRegionDecoder` asks VideoToolbox for '420v' instead of
-  '32BGRA' and converts it into a region-sized BGRA scratch, which the table
-  copies as before. Only for 8-bit 4:2:0 streams of even size, as their
-  `hvcC` / `av1C` record says. The conversion uses the matrix each buffer is
-  tagged with (BT.601, else BT.709), video range, and repeats each chroma
-  sample over its 2×2 where VideoToolbox filters chroma. Faster than
-  '32BGRA' on Apple silicon (BENCHMARKS "Native 4:2:0 decode").
-  - **On the GPU** (Wave 9.2; `NativeYUVConverter`): a Metal kernel reads
-    the two planes in place (a `CVMetalTextureCache`) and writes the
-    scratch itself (a no-copy buffer over it), and `decode` waits for it,
-    since the engine is synchronous. It needs a Metal device that shares
-    memory with the CPU. Its integer arithmetic lands within 1 of vImage's
-    on every input. The kernel is compiled once a process, on a background
-    queue as a session's decoders are made (a first compile takes ~1.7 s);
-    frames convert with vImage until it's ready. It removes vImage's CPU
-    cost: the native path then costs about the CPU '32BGRA' does
-    (BENCHMARKS "Native 4:2:0 on the GPU").
-  - **Fallbacks.** No such device, or a kernel or texture cache that can't
-    be made: vImage. A frame the GPU fails: vImage for that frame; after
-    three in a row, vImage for the region. A frame neither converts:
-    undecodable (so a SYNC_REQUEST), and the decoder decodes to '32BGRA'
-    from then on. vImage's conversions not made: '32BGRA' from the start.
-  - The session log's stats line says which ran (`yuv_path=metal`,
-    `vimage`, `bgra` or `mixed`, with each path's frames) and the GPU's
-    waits (`yuv_gpu_wait_p50_ms` …).
-- **Zero-copy GPU composite** (darko-display Wave 10C-2;
-  `RuntimeToggle.viewerZeroCopyGPUComposite`, on by default on Apple-silicon
-  Macs since Wave 11 — live: Viewer CPU −35 to −61 %, presents +61 %, no
-  fallback in 19 sessions — and physical iPhones and iPads since Wave 13A,
-  opt-in on Intel Macs and the iOS Simulator, as native 4:2:0 decode is;
-  read as each session's engine is made,
-  `ViewerEngine(gpuComposite:)`): an HEVC region
+- **Zero-copy GPU composite** (darko-display), on Apple silicon (not in the
+  iOS Simulator; live: Viewer CPU −35 to −61 %, presents +61 %, no fallback
+  in 19 sessions): an HEVC region
   whose rect is tile-aligned (each tile wholly in it or out of it; the
   Host's always are) asks its decoder for *native frames*.
   `VTRegionDecoder` then has VideoToolbox output its own '420v' at the
   stream's picture size (the format description's clean aperture: no width
-  or height asked, so a reduced stream, Wave 10A, isn't scaled up) and hands
+  or height asked, so a reduced stream isn't scaled up) and hands
   each buffer over unconverted. The table keeps the region's latest frame in
   an entry of `VideoGPUSources` (its planes wrapped as `.r8Unorm` /
   `.rg8Unorm` textures by a `CVMetalTextureCache` as the frame lands, at
   each plane's own size) and, for each tile the frame wins by the same stamp
   gate, records the entry in `tileSource` instead of copying pixels into the
-  overlay; claims, `overlaySeq` and `overlayOn` as for a BGRA frame. Which
+  overlay; claims, `overlaySeq` and `overlayOn` as for a BGRA frame. Either
+  kind of frame dirties only the tiles it claims and those already showing
+  video: one still showing its canvas copy isn't copied again. Which
   tiles show video doesn't change (INV-8): `overlayOn && newer(overlaySeq,
   tileSeq)` at present time; only where their pixels come from does. A
   region's next frame replaces its entry in place (a tile it lost to a newer
@@ -2224,17 +1863,17 @@ the bitmap ACK. That covers records that were:
   is made only when something writes it (a BGRA frame, or native frames'
   pictures materialized, below): a session whose video is all native never
   allocates it (33–59 MB at 4K–5K).
-  - **The pass.** The presenter (below) copies canvas and overlay tiles as
-    before and lists the tiles showing native frames, grouped by entry; one
+  - **The pass.** The presenter (below) copies canvas and overlay tiles
+    itself and lists the tiles showing native frames, grouped by entry; one
     compute pass writes them into the surface (an `MTLTexture` over its
     IOSurface, made once): a thread a pixel, its centre mapped into the
     region's frame in normalized coordinates, both planes sampled with
     `filter::linear` and `address::clamp_to_edge` (chroma is interpolated,
     not repeated over its 2×2), video range, BT.709 or BT.601 as the buffer
-    is tagged (the matrices of `NativeYUVConverter`), clamped. A frame at its
+    is tagged, clamped. A frame at its
     region's size takes exactly that kernel (`composite_420v`). A reduced
-    stream (coded smaller either way, Wave 10A's motion scale) takes
-    `composite_420v_scaled` (Wave 11): its luma is a Catmull-Rom bicubic
+    stream (coded smaller either way, the motion scale's) takes
+    `composite_420v_scaled`: its luma is a Catmull-Rom bicubic
     (B = 0, C = ½) of the 4×4 texels around the sample point — four
     `gather`s, each texel exact, edges clamped as the sampler clamps them —
     clamped to the min and max of the 2×2 a bilinear sample would read, so
@@ -2255,8 +1894,8 @@ the bitmap ACK. That covers records that were:
     the presenter meanwhile (an in-session resize) still gets the landing,
     which frees its one-present-at-a-time gate, and the frames stay held. A
     tile naming an entry with no frame the pass can sample (none should)
-    shows its canvas copy. Against the CPU composite: within 2 per channel at full scale (Q11
-    against float, chroma interpolated), and within 2 of a reference
+    shows its canvas copy. Against the CPU composite: within 2 per channel at full scale (chroma
+    interpolated), and within 2 of a reference
     upscale for reduced streams (luma the clamped Catmull-Rom, chroma
     bilinear); a full-scale frame's surface is byte-identical to Wave
     10C-2's kernel's; a reduced stream's luma never leaves its 2×2's range
@@ -2264,13 +1903,13 @@ the bitmap ACK. That covers records that were:
   - **What stays on the CPU.** AV1, 4:4:4, 10-bit, '32BGRA', a region not
     tile-aligned, and a region that started while the kernel was still
     compiling (it compiles once a process, on a background queue as the
-    engine is made): BGRA into the overlay, as before. Both kinds of tile mix
+    engine is made; a first compile takes ~1.7 s): VideoToolbox's '32BGRA' into the overlay. Both kinds of tile mix
     in one present. A BGRA frame of a region that isn't tile-aligned that
     partly covers a tile still showing a native frame (a stopped region's,
     say) first puts that frame's pixels into the overlay for those tiles
     (vImage, an entry once), so the tile shows it around the new pixels, as
     the CPU composite does.
-  - **Fallbacks.** No unified-memory Metal device, a kernel that doesn't
+  - **Fallbacks.** No Apple silicon GPU, a kernel that doesn't
     compile, or a texture cache that can't be made: regions decode as
     without (the session log's `gpu_composite state=failed fallback=…`).
     Mid-session — a pass that reports an error (its frame isn't shown), a
@@ -2289,15 +1928,14 @@ the bitmap ACK. That covers records that were:
   - **Screenshots** (`ScreenFrame.capture`, the agent's) composite on the
     CPU (`ViewerEngine.compositeScreen`): the canvas, the overlay's video,
     and native frames' tiles converted with vImage as the fallback
-    materializes them. Without the toggle, byte for byte as before.
+    materializes them.
   - **Where it departs from the plan it was built to:** a tile list per
     entry rather than a 256-byte `showsOverlay` bitmask (5K has 3,600
     tiles, and the list launches threads for video tiles only); no staging
     buffer for lossless tiles (the CPU copies them straight into the surface,
     which nothing else is using then: one copy, not two).
-  - The stats line adds `gpu_composite_n` / `_p50_ms` … (the passes' own GPU
-    time) and `yuv_native=` (frames handed over unconverted) in a session
-    that asked for it; the others' lines are unchanged.
+  - The stats line's `gpu_composite_n` / `_p50_ms` … are the passes' own GPU
+    time.
 - **Last resort:** a region still undecodable 2 s after its first failed
   frame fails the session, and the app reconnects. That leaves room for the
   first answer (a round trip plus a sync frame, which on a thin link can
@@ -2306,40 +1944,44 @@ the bitmap ACK. That covers records that were:
 **ACK generation:** per-batch receive bitmaps, at the cadence in §3.5.
 
 **Present** (`SurfacePresenter`):
-- Two IOSurfaces form a flip pool. The blit runs on the apply queue and covers
-  the union of the last **two** dirty drains (buffer age).
+- Three IOSurfaces form a ring, made ahead during the handshake (§4.10). A
+  present runs on the apply queue and writes the next one with the union of
+  the last **three** dirty drains (buffer age). One present at a time (one
+  asked for while a GPU pass runs finds nothing), so a surface is never
+  written while it's shown, while it's in a pass, or right after the flip
+  away from it, when the window server may still hold it.
 - Per tile it reads canvas or overlay, so video composites at present time
   (INV-8). Neighbouring tiles of a tile row that read the same buffer are
   copied as one span, a copy per pixel row across all of them (one copy in
   all for a full-width span when both sides are packed): the same bytes as
   tile by tile, in a fraction of the calls.
-- The main thread only flips `layer.contents` on the display link. Each tick
-  first asks `SurfacePresenter.wantsBlit(from:)`, lock-free (the engine's
-  `hasPendingPresent`, set by the first dirty mark after a drain, or the
-  presenter's own debt: a surface never filled, or the other surface's
-  catch-up); false means the blit would find nothing, so an idle picture
+- The main thread only flips `layer.contents`, as presents land. Each
+  display-link tick first asks `SurfacePresenter.wantsBlit(from:)`, lock-free
+  (the engine's `hasPendingPresent`, set by the first dirty mark after a
+  drain, or the presenter's own debt: a surface never filled, or its catch-up
+  of the last drains); false means the present would find nothing, so an idle picture
   costs no hop to the apply queue and back.
-- **With the GPU composite** (§5 "Video", Wave 10C-2): three surfaces as a
-  ring (`SurfacePresenter(gpuComposite:)`; all three made ahead during the
-  handshake since Wave 11, §4.10), each written from the union of this drain and the drains the
-  other two were last written from (buffer age three). One pass at a time
-  (a present while one runs finds nothing), so a surface is never written
-  while it's shown, while it's in a pass, or right after the flip away from
-  it, when the window server may still hold it. Without the toggle the
-  present path is the two-surface pool above, byte for byte; a presenter of
-  an engine that has native frames but only the synchronous `blit` (the PiP
-  pump below) composites them on the GPU and waits. The views log
+- **A still picture** (`PresentIdle`, the Mac canvas and darko's iPhone and
+  iPad one): after 6 ticks with nothing to blit the canvas arms the engine
+  (`armPresentPending`), whose first dirty mark then tells main
+  (`onPresentPending`, once), and that change is presented at once instead of
+  at the next tick; the presents after it start on ticks again. After 30 such
+  ticks the link drops to about 10 Hz until something changes. It is never
+  paused for this, and a tick that finds a change restores the rate too, so a
+  lost wake-up costs 100 ms, not the picture. A panning Mac view never rests.
+- With native frames (the GPU composite, §5 "Video") the frame lands when its
+  Metal pass completes, and nothing waits on the apply queue; the
+  synchronous `blit` (the PiP pump below) waits for the pass. The views log
   `first_picture` as the first frame lands for their current presenter, so a
   failed pass, or one for a presenter a resize replaced, doesn't take it.
-- **The views' loop** (`PresentLoop`; the Mac's `CanvasView` runs the same
-  steps inline): a display tick starts a present only when none is in
-  flight, and its frame is shown only if the presenter it was started for is
-  still the view's (a generation `reconfigure` bumps). `PresentLoop.run`,
+- **The views' loop** (`PresentLoop`, every canvas): a display tick (or a
+  still picture's change) starts a present only when none is in flight, and
+  its frame is shown only if the presenter it was started for is still the
+  view's (a generation `reconfigure` bumps). `PresentLoop.run`,
   on the apply queue, presents without waiting for a GPU pass and hands the
-  frame to main as it lands. The iPad's canvas uses it since darko-display
-  Wave 11.5, as does darko's iPhone and iPad canvas, whose Picture in Picture
-  tee reads each landing's surface on the apply queue before main hears of
-  it (`run`'s `queued`), so in the layer's order and before any later
+  frame to main as it lands. darko's iPhone and iPad canvas adds a Picture in
+  Picture tee that reads each landing's surface on the apply queue before the
+  view's next present (`run`'s `queued`), so before any later
   present writes it; its background pump (a synchronous `blit`) waits out a
   display-link present still landing, and stopping the canvas drops one in
   flight from the layer and the tee alike.
@@ -2347,25 +1989,6 @@ the bitmap ACK. That covers records that were:
   surface's values as the screen's own colours, which oversaturates sRGB
   content on a P3 screen.
 - `magnificationFilter = .nearest` at whole-number zoom, linear otherwise.
-
-**Pre-tick prep** (removed in Wave 9): Wave 8.2's A/B
-(`RuntimeToggle.viewerPreTickPrep`, off by default) prepared a four-surface
-ring on the apply queue as frames landed, so the display tick only flipped,
-and never wrote a surface the window server still used (`IOSurface.isInUse`).
-Live on the M4 Air (Build 8, 4K over Wi-Fi) it was strictly slower than
-native 4:2:0 decode (§5 "Video") alone. With it and the playout delay below
-on: blit→flip p50 13.0 ms, present gap p95 50.0 ms, 673 prepares that found
-no surface to write, and no in-use overrides. Native 4:2:0 decode alone, on
-the two-surface pool above: glass-to-glass 31.4 / 65.3 ms (p50 / p95)
-against the baseline's 45.7 / 108.1 ms, with a 0.9 ms p50 blit. So the
-present path is that pool; surfaces made ahead during the handshake
-(`SurfacePresenter.PreparedSurfaces`, Wave 8.3, §4.10) still fill it.
-BENCHMARKS "Pre-tick prep and the motion playout pacer removed".
-
-**Motion playout delay** (removed in Wave 9, with pre-tick prep, which it
-needed): Wave 8.2's A/B (`RuntimeToggle.viewerMotionPlayoutDelay`, off by
-default, `MotionPlayoutPacer`) held a prepared frame up to one frame during
-sustained jittery video. Measured only together with pre-tick prep (above).
 
 **Cursor:** with the `cursor` cap, the pointer is a separate layer positioned
 from CURSOR_POS and drawn from CURSOR_IMAGE. It never touches the canvas.
@@ -2402,10 +2025,7 @@ Negotiation is additive (§12):
     when each datagram left its ring for the stack (§4.9).
   - Underneath, the stack paces its own 1-RTT packets (`rust/quic` `Pacer`, RFC 9002
     §7.7) at `DeliveryRate`'s bandwidth estimate × 2.89 in startup, × 1.25 after, in
-    bursts of 4 ms of that rate (16–256 KB; with the opt-in `thinLinkPacerBurst`, past
-    startup a path the controller paces under 11 Mbit/s bursts less, linearly down to
-    6 ms of its rate at 8 Mbit/s and under, at least 2 packets: a 16 KB burst is ~44 ms
-    at a 3 Mbit/s bottleneck). Datagrams and the video stream wait for
+    bursts of 4 ms of that rate (16–256 KB). Datagrams and the video stream wait for
     it, and `gq_datagram_room` counts it, so the sender's own queue holds what can't
     leave yet; control borrows up to a burst ahead; ACKs, probes and CONNECTION_CLOSE
     don't wait. Unpaced, a reliable stream left as one window in microseconds, over a
@@ -2428,11 +2048,6 @@ Negotiation is additive (§12):
     loss of packets sent on the allowance (in flight above the base window) comes to
     over 10 % of what it or the round before resolved, and 8 packets, turns it off for
     the connection: it overfilled a shallow buffer.
-  - The host's video stream counts what the Viewer hasn't acknowledged, from its first
-    gap (`videoUnackedBytes`), and can be abandoned for a fresh one
-    (`restartVideoStream`: RESET_STREAM, the next send opens the next stream; the
-    Viewer's `onVideoReset` fires, the host's doesn't), at most 16 times a connection,
-    one-connection only (§4.6's generation skip).
   - Limits: 64 bidirectional streams, 64 MiB of connection data, 24 MiB per stream,
     `maxDatagramFrameSize = 1400` (1200 B default payload until peer params land).
   - Automatic RFC 9001 §6 key updates rotate 1-RTT keys before AES-128-GCM's $2^{23}$
@@ -2484,9 +2099,7 @@ fixed seed.
   (`InProcLink.Bottleneck`). Video reaches the viewer a packet (1200 B) at a
   time, each as it leaves the bottleneck, as QUIC hands a stream's bytes up
   as they arrive: a frame's first byte lands its own bytes over the rate
-  ahead of its last (Wave 9.1). A stall (`stallPath`) holds what the
-  bottleneck has, so it has no more room at the stall's end than at its
-  start.
+  ahead of its last.
 - Optional **Wi-Fi power save** on the viewer's downlink models a jittery
   path with no bottleneck: once nothing has reached the viewer for a while
   (50 ms by default), the next packet waits a random 10–120 ms (say) for
@@ -2521,9 +2134,7 @@ Network.framework peer-to-peer or USB link will (M3). QUIC doesn't change.
   ChannelData + 48 B of IPv6/UDP fits a 1280 MTU) the client's Initial is
   exactly 1200 and the datagram payload 1168 (`handshake_and_bulk_at_max_packet_1200`,
   `QUICRemoteAdmissionTests`).
-- **Path MTU probe** (darko-display Wave 6A-2, `RuntimeToggle.probedPMTU1452`,
-  on by default since Wave 9).
-  The UDP sockets set "don't fragment". Once the handshake is confirmed, each
+- **Path MTU probe** (darko-display). The UDP sockets set "don't fragment". Once the handshake is confirmed, each
   end sends one 1452-byte probe (`gq_probe_mtu`, RFC 9000 §14.3). It travels
   outside the congestion window, and its loss is neither a congestion event
   nor a counted loss. On its ACK that end sends up to 1452; the tile budget
@@ -3302,8 +2913,7 @@ windows with less work.
   `0xDB`, at bulk priority (video's): Overview thumbnails and other bulk
   bytes there queue behind control and the darko stream, never ahead of
   them. `sendDarkoBulkStream` opens it lazily, reopening after a reset at
-  most `maxDarkoBulkStreams` (4) times from the same 64-stream budget;
-  `darkoBulkBacklogBytes` measures its backlog as above. A viewer demuxes
+  most `maxDarkoBulkStreams` (4) times from the same 64-stream budget. A viewer demuxes
   and drains it like the darko stream (`onDarkoBulkStream`,
   `onDarkoBulkStreamReset`, `setOnDarkoBulkStreamReset`), so a viewer that
   ignores it, or a stock one, still returns its credit.
@@ -3311,12 +2921,11 @@ windows with less work.
   through `HostEngine.extraHelloCaps`; this package gives it no meaning.
 - Fork allocations, away from upstream's sequential space (caps bits from 13
   up, control types from 0x20 up): caps bits 24–30 and control types 0xD0–0xD3
-  are the fork's. 24: darko-display's package. 25 `videoArrivalReports` and
-  0xD0 VIDEO_ARRIVAL (Wave 7.2, §4.9). 26 `videoHEVC444` (Wave 7.5). 27
+  are the fork's. 24: darko-display's package. 27
   scroll phases (Wave 8.1, with 0xD2 if it needs a type). 28 the early
-  geometry hint (Wave 8.3, 0xD1). 29 `videoArrivalFirstByte` (Wave 9.1,
-  §4.9). 30 `videoReducedHEVC` (Wave 10A, §4.6). 0xD3 is free; every fork
-  caps bit is now taken.
+  geometry hint (Wave 8.3, 0xD1). 30 `videoReducedHEVC` (Wave 10A, §4.6).
+  25, 26, 29 and 0xD0 are retired (§3.8), never to be reused. 0xD3 is free;
+  every fork caps bit is now taken.
 - Caps bit 30 `videoReducedHEVC` (Wave 10A): the Viewer offers it from
   `ViewerVideoDecoders.videoToolbox(av1:)` and `glassAct(av1:)`
   (`reducedHEVC`, default on: VideoToolbox scales a reduced stream up);
@@ -3326,50 +2935,20 @@ windows with less work.
   no-op / 100, so a wrapping encoder must forward them (darko-display's
   `BitrateCeilingEncoder` does, and since Wave 10A `setPTSGapCap` too,
   which it had dropped).
-- Caps bit 26 `videoHEVC444` (Wave 7.5): HEVC Main 4:4:4 regions (§3.8,
-  §4.6). Each side's offer is an A/B toggle, off by default
-  (`RuntimeToggle`: its UserDefaults key or environment variable turns it
-  on, and each side's `experiments` log line names it). The Viewer's
-  (`viewerVideoHEVC444`, `glassact.viewer.videoHEVC444` /
-  `GLASSACT_VIEWER_VIDEO_HEVC_444`) adds
-  the bit in `ViewerVideoDecoders.glassAct(av1:)` and `videoToolbox(av1:)`
-  (`offerHEVC444`, read at each dial) only where
-  `VTRegionDecoder.canDecodeHEVC444`: a hardware-only decode session
-  decodes a canned 64×64 Main 4:4:4 IDR and its four colours come back,
-  probed once, and only with the toggle on. The same `VTRegionDecoder`
-  decodes it. The Host's (`hostVideoHEVC444`, `glassact.host.videoHEVC444` /
-  `GLASSACT_HOST_VIDEO_HEVC_444`) is `HostEngine.videoHEVC444`, read when
-  the engine is made: HELLO carries the bit with HEVC, `hevc444Negotiated`
-  needs the Viewer's, and each HEVC region's choice is
-  `HostEngine.regionChroma` (`HEVC444Choice`: 4:4:4, or 4:2:0 and why), set
-  before `onVideoCodecChanged` fires (again after a generation skip whose
-  new encoder refused 4:4:4), which the Host's status line logs as
-  `video codec: HEVC chroma=4:4:4` (or `chroma=4:2:0 (…)`);
-  `HostStats.videoRegionsHEVC444` counts them. With the Host's toggle off
-  nothing is asked or logged. The Viewer's session log gets
-  `hevc444 offered=… hardware_decode=…` with its toggle on.
-  `VideoRegionEncoder.setChroma444` / `chroma444Active` default to no-op /
-  false, so a wrapping encoder (`HostSessionExtension.wrapEncoder`) must
-  forward them, or its regions stay 4:2:0.
-- Trackpad scroll phases (Wave 8.1): caps bit 27 (`WireCaps.scrollPhases`)
+- Trackpad scroll phases: caps bit 27 (`WireCaps.scrollPhases`)
   and INPUT kind 8 (`PhasedScroll`, §3.8), a precise scroll with the
   gesture's `NSEvent.phase` and `momentumPhase` packed into INPUT's fixed 13
   bytes, so it passes every `(kind, x, y, a, b)` hook below unchanged. The
-  Host app always advertises the bit (decoding is harmless: only a viewer
-  that opts in sends kind 8) and posts kind 8 as kind 7's pixel scroll with
+  Host app always advertises the bit and posts kind 8 as kind 7's pixel scroll with
   `scrollWheelEventIsContinuous` 1 and Quartz's scroll and momentum phases
   (`PhasedScroll.makeCGEvent`: stationary posts as changed, a momentum
-  cancel as its end). `PhasedScrollPoster` keeps the gesture its posts left
+  cancel as its end). `HostInputInjector` keeps the gesture its posts left
   open; `releaseHeldInput` (the session ended, or its key was made view
   only) ends it, the fingers' gesture cancelled and the momentum ended, so
   no app keeps tracking a gesture whose end never came. The engine counts a
   kind 8 that scrolls toward input → update latency, as kind 7.
-  The Viewer sends kind 8 only with `RuntimeToggle.viewerScrollPhases`
-  (`glassact.viewer.scrollPhases` / `GLASSACT_VIEWER_SCROLL_PHASES`, off by
-  default on macOS, on on iOS/iPadOS since Wave 13A, read as each session
-  starts running) and the host's bit
-  (`ViewerController.sendsScrollPhases`); otherwise its scrolling is kind
-  4/7 exactly as before. `ScrollForwarder` (the Mac Viewer's `scrollWheel`)
+  The Viewer sends kind 8 to a Host with the bit
+  (`ViewerController.sendsScrollPhases`), kind 4/7 to any other. `ScrollForwarder` (the Mac Viewer's `scrollWheel`)
   maps the AppKit phases, sends every start and end of a gesture or its
   momentum even without a delta (may begin, began, ended, cancelled;
   changed or stationary only with a whole point), starts the carried
@@ -3381,8 +2960,7 @@ windows with less work.
   next gesture or the session's end then closes.
 - Wave allocations, outside upstream's sequential space (caps bits 13 up,
   types 0x20 up): caps bit 28 `earlyGeometry` and type `0xD1`
-  EARLY_GEOMETRY, Wave 8.3's fast cold connect (§3.5, §3.8, §4.10), behind
-  `RuntimeToggle.fastColdConnect` on each side. A released peer skips the
+  EARLY_GEOMETRY, the fast cold connect (§3.5, §3.8, §4.10). A released peer skips the
   type and ignores the bit.
 
 **Handshake order.** `ViewerEngine.onHello` fires on every HELLO, with its
@@ -3400,7 +2978,7 @@ of a region that formed after the input arrived (`inputUpdateVideoForm*`:
 its sync frame, the formation's cost), or a frame of a region already live
 (`inputUpdateVideoLive*`). The Host's 2 s status line reads
 `input→update <mean> ms (<n>: tiles … ms ×n, form … ms ×n, live … ms ×n)`.
-INV-4's skips while sending is busy (`batchesDropped`, `sendBusySkips`) log
+INV-4's skips while sending is busy (`batchesDropped`) log
 as `send-busy-skips`, and the captures ScreenCaptureKit's latest slot
 superseded before the encode queue took them as `superseded`: both were
 `capture-drops` before.
@@ -3421,7 +2999,7 @@ side's periodic line reports this interval's non-zero counts as
   `pre_handshake` (the handshake gate's, §13:
   `HostStats.inputsDroppedBeforeHandshake`, INPUT and TEXT_INPUT; an
   in-session rebuild's new engine drops what came before its HELLO_OK),
-  the injector's `stale` (a fence), `refused` (`admit`/`admitText`: a key
+  the injector's `refused` (`admit`/`admitText`: a key
   made view only, the agent policy, no Accessibility) and `post_failed`
   (Quartz couldn't make the event: `HostInputPoster`'s posts answer false),
   `HostInputInjector.drops`; then each extension's
@@ -3432,8 +3010,7 @@ it happens, on the side that dropped it (`InputDropLine`): the Viewer's
 session log `input_drop side=viewer kind=down button=0 reason=<reason> …`
 (`ViewerController.logInputDrop`, main; a fork's drops go through it too),
 the Host's status line `input_drop side=host …` (the injector's
-`HostInputPoster.buttonDropped`, with the generation the click arrived in
-and the injector's now; the handshake gate's `onInputDroppedBeforeHandshake`).
+`HostInputPoster.buttonDropped`; the handshake gate's `onInputDroppedBeforeHandshake`).
 Each side writes at most `InputDropLineLimiter.linesPerWindow` (4) such lines
 a second; the drops held back past that are counted into the next line's
 `suppressed=N`. Moves, keys and scrolls are only counted: a paused gate drops
@@ -3445,64 +3022,39 @@ and two states read at the line, only what fired): `vscale` (the live
 region's motion scale while below 100 %), `vscale_dn`/`vscale_up`, `relief`
 (thin-link relief in force) and `relief_on`/`relief_off`, `idle_ll` /
 `idle_ll_tiles` / `idle_ll_bytes` / `idle_ll_over` / `idle_ll_motion`,
-`two_tick`, `reuse`, `express` / `express_tiles`,
-`burst_bound`, `settle_deferred` / `settle_costly` / `settle_held`,
-`drain_ignored`; then each extension's own
-(`HostSessionExtension.featureActivityFields`). A feature joins the group
-with one line in `HostFeatureActivity.fields`.
+`two_tick`, `drain_ignored`. A feature joins the group with one line in
+`HostFeatureActivity.fields`.
 
-**Input injection** (Wave 10B; `GlassActShare.HostInputInjector`). The Host
+**Input injection** (`GlassActShare.HostInputInjector`). The Host
 posts the Viewer's input (INPUT, TEXT_INPUT, a synthetic release, the release
 of everything at a session's end, a display pick's pointer placement) through
-one injector, which keeps what this session holds (keys, buttons, the held
-press's click count, the trackpad gesture its phased scrolls left open) and
+one injector, on `encodeQueue`, which keeps what this session holds (keys,
+buttons, the held press's click count, the trackpad gesture its phased scrolls
+left open) and
 decides each post (a drag while a button is held, a key repeat, each held
 modifier's side, a release); the app's `HostInputPoster` holds the policy
 (agents and their audit, Accessibility, the locked-screen note) and Quartz.
-With `RuntimeToggle.hostInputInjectionQueue` (an A/B, off by default; read
-at launch) every step runs on a serial queue of its own, in the order it was
-asked from `encodeQueue`; off, inline on `encodeQueue`, as before. The
-engine still parses INPUT on `encodeQueue` (the handshake gate, §13, and
-`onFilterInput`/`onFilterInputAt`, darko-display's input lease, keep their
-arrival order there); each input carries the mapping `encodeQueue` had when
-it arrived (`Mapping`: the picture's origin and size, one window or a
-display) and the display's scale measured then (`HostInputPoster.scale`,
-asked on `encodeQueue` for pointer input), its whole transform, so a resize
-or a display pick before it in the control stream moves it and none after it
-does. A slow post (the window server busy) then holds no encode tick, and a
-tick (an encoder starting, VP8L) holds no post.
-- Fencing: each step carries the generation it arrived in. The release of
-  everything (a session's end, a key made view only) and `invalidate`
-  (`HostControls.invalidateQueuedInput`: darko-display's input lease starting
-  a new generation, before its releases) start a new one at once: steps from
-  before that haven't run post nothing in their turn (`staleDropped`,
-  `drops.stale`) except
-  a release of what the session holds (an up, a key up, a gesture's end, a
-  synthetic release), which still goes, in order, so nothing is left down;
-  the release of everything runs after them. A reconnect's input never posts
-  the last session's.
-- Policy is asked in each step's turn, right before it posts: INPUT through
-  `admit`, TEXT_INPUT through `admitText` (agent control and its audit), so
-  a key made view only, or a session that ended, types and clicks nothing
-  that waited.
+Each input lands at the mapping `encodeQueue` has as it arrives (`Mapping`:
+the picture's origin and size, one window or a display) and the display's
+scale measured then (`HostInputPoster.scale`, for pointer input).
+- Policy is asked right before each post: INPUT through `admit`, TEXT_INPUT
+  through `admitText` (agent control and its audit). A release of what the
+  session holds always goes through, except for a key that may only watch.
 - A down's or up's button index posts as 1 right, 2 other, anything else
   left, and is held as the button it posted (bits 0–2), so the release of
-  everything lets go of it. The audit's one-denial-a-second throttle is
-  locked (denials come from the injector's queue and the engine's).
-- Held as the Mac holds it (Wave 11): a press or release changes the held
+  everything lets go of it.
+- Held as the Mac holds it: a press or release changes the held
   state only once Quartz posted it, so a release that didn't post stays
   held; the release of everything keeps whatever it couldn't let go of for
   the next cleanup. A release that didn't post is also retried, three times
-  at most (50, 150 and 400 ms on, on the steps' queue, or `encodeQueue`
-  inline), for the very press it was for: each held press has a token, and a
+  at most (50, 150 and 400 ms on), for the very press it was for: each held
+  press has a token, and a
   newer press of the same key or button, or a cleanup that let go of it,
   cancels the retry (darko-display's input lease already forgot the press,
   so nothing else would let go of it while the session goes on). One retry
   a press: the release of everything retries what it couldn't let go of
   too, unless that press's retry already waits; a key pressed again while
   its release is retried is a fresh press (a new token), not a repeat.
-`HostInputInjectorTests` drive it with a recording poster, one post held
-stuck across a resize, an invalidation, a view-only switch and a reconnect.
 
 **Engine knobs** (Host, engine queue, set per engine — a rebuilt engine
 starts with upstream's defaults, so the app re-applies them, below):
@@ -3518,6 +3070,10 @@ starts with upstream's defaults, so the app re-applies them, below):
 - `regionQuietFloorTicks` (default nil): a floor under the region's
   adaptive quiet limit (§4.6), bounded to an hour; the wall-time dissolve
   scales from the same limit.
+- `videoBitrateCeiling` (default nil): the most a region's encoder is given,
+  bits/s, under the link's own cap (`applyVideoBitrateCap`): darko-display's
+  Compressed mode and relayed paths. It reaches the live region at once; the
+  rate controller keeps the link's cap.
 
 **Packet paths** (§6.10). `PacketTransport`, `PacketPathInfo` and
 `PacketAdmission`; `QUICTransport.connect(path:fingerprint:identity:queue:)`,
@@ -3535,6 +3091,8 @@ and `onDarkoBulkStreamReset` reports its loss.
 `ViewerController.onPicturePresented` reports every flip the present path
 passes to `recordGlassToGlass`: the frame's capture timestamps (the Host's
 clock) and the Viewer's time at the flip.
+- `ViewerEngine.onLosslessKeyframe` (apply queue): after each lossless
+  keyframe applied (§4.7).
 - `ViewerSession.transportRTT` (any thread): QUIC's smoothed and minimum RTT
   (RFC 9002); `ViewerController.transportRTTMedianUS` is the smoothed one,
   the running central estimate the transport keeps (it keeps no true
@@ -3545,6 +3103,8 @@ clock) and the Viewer's time at the flip.
 - `ViewerEngine.hasPendingPresent` / `ViewerController.hasPendingPresent`
   (any thread, lock-free): changes wait for the present path (§5's idle
   check, which adds the presenter's own debt through `wantsBlit`).
+  `ViewerEngine.armPresentPending` (any thread) asks for one
+  `ViewerController.onPresentPending` (main) at the next change.
 - Readiness events instead of polling, main thread:
   `ViewerSession.onConfigured` / `ViewerController.onConfigured` with the
   grid when the HELLO configures the canvas (once a connection, after
@@ -3574,10 +3134,12 @@ clock) and the Viewer's time at the flip.
   `ViewerSession.onGridAnnounced` (main) hands it over right after the
   `onConfigured` / `onGeometryChanged` that announced the grid, as
   `ViewerController.announcedGridEpoch`.
-- The session log's stall probe and telemetry are main-queue
-  `DispatchSource` timers, which fire in every run-loop mode: a default-mode
-  `Timer` waited out an open menu and logged it as a 2 s stall. The
-  clipboard and subtitle timers run in the common modes.
+- The session log's telemetry is a main-queue
+  `DispatchSource` timer, which fires in every run-loop mode, and its stall
+  counters (`main_stall_max_ms` …) time each of main's run-loop passes with
+  a common-modes observer, which costs an idle main thread no wakes: a
+  default-mode `Timer` waited out an open menu and logged it as a 2 s stall.
+  The clipboard and subtitle timers run in the common modes.
 - A flip's glass-to-glass samples are only appended on main
   (`ViewerController.recordGlassToGlass`); the 5 s stats line summarizes
   the interval's (`g2g_p50_ms` …) and `session_end` the session's. The 2 s
@@ -3625,13 +3187,14 @@ and nil by default, which is upstream's behaviour):
   and scrolls always go (a dropped release could leave a button down on the
   host). Drops count in `inputsDroppedForLeftGrid`; the input counts as sent
   for `held`.
-- `HostEngine.onFilterInput` (engine queue): each INPUT, once the handshake
-  gate (§13) passed it, with its wire values (`kind` with its flags); false
-  drops it before `onInput` injects it, and it doesn't open an input →
-  update latency measurement. `onFilterInputAt` and `onDarkoExtensionAt` are
-  the same hooks with the message's arrival, `arrivedUS`: the `nowUS` its
+- `HostEngine.onFilterInputAt` (engine queue): each INPUT, once the handshake
+  gate (§13) passed it, with its wire values (`kind` with its flags) and its
+  arrival, `arrivedUS`: the `nowUS` its
   `handleControl` got, which the Host stamps on the transport's queue before
-  the hop to the engine queue. Set, each is asked instead of its plain hook.
+  the hop to the engine queue. False
+  drops it before `onInput` injects it, and it doesn't open an input →
+  update latency measurement. `onDarkoExtensionAt` gets a DARKO_EXT with its
+  arrival the same way.
 - `HostControls.injectSyntheticRelease(kind:x:y:a:b:)`, below.
 
 **Apps.** The apps stay upstream's sources; a fork adds behaviour through
@@ -3652,8 +3215,8 @@ thread: `hostDidLaunch(_:)` once, at the end of
 `statusMenuItems()`, the status menu's Options section, each time it
 opens; and `session`, its `HostSessionExtension`, read once at launch.
 `HostController.liveSnapshot` (main) is a read-only `HostLiveSnapshot` of
-the Host now (listening, its key and where it's kept, the session's key,
-the capture target, the last status line, counts) for a status report.
+the Host now (listening, its key and where it's kept, whether a session is
+live, the capture target, the last status line, counts) for a status report.
 The session half, each hook on the queue it names:
 - `sessionBegan(transport:)` (main) at the transport's `.ready`, where the
   Host reads the peer for AgentAccess, so `transport.peerCertificate` (an
@@ -3666,8 +3229,6 @@ The session half, each hook on the queue it names:
   before that engine's `start` (its HELLO). An engine made before `.ready`
   is configured at the `.ready` hop, one made after as it is made. Flags
   and callbacks don't carry over from the engine it replaces.
-- `wrapEncoder(_:)` (encodeQueue): each video encoder as the engine makes
-  it, chained through every extension; returns the encoder the engine uses.
 - `allowsAutoScale()` (main): every extension must allow link pressure's
   halved capture (§4.9) before the rung comes down.
 - `captureTargetChanged(_:)` (main): what capture shows changed, coalesced
@@ -3680,7 +3241,7 @@ The session half, each hook on the queue it names:
 `HostControls`, what an extension may ask of the Host (`HostController`
 conforms):
 - `encodeQueue` (any thread): the queue the engines are confined to, where
-  `configure` and `wrapEncoder` run.
+  `configure` runs.
 - `baseRateLimit` (any thread): Options › Bandwidth as a `RateLimit`; each
   engine has it before `configure`. Changing the setting in session sets
   the running engine's `rateLimit` to it directly (stored first, as the
@@ -3703,20 +3264,14 @@ conforms):
   display's new mode. Each change is followed by an engine rebuild, so an
   extension may re-read it after each `configure`.
 - `injectSyntheticRelease(kind:x:y:a:b:)` (encodeQueue, synchronous, so
-  from `onFilterInput` or a timer there it lands ahead of the next input):
+  from `onFilterInputAt` or a timer there it lands ahead of the next input):
   releases one key (kind 6, `x` the key code) or mouse button (kind 3, `b`
   the button, at canvas `(x, y)`, mapped and clamped as the Viewer's own
   release would be) that this session's input pressed and hasn't released,
-  bypassing `onFilterInput`; anything else is a no-op, so nothing the person
-  at the Mac holds is lifted. (With the input queue below, it is that
-  queue's next step, and whether it holds is decided in its turn, after
-  every input asked before it.) darko-display's input lease releases the
+  bypassing `onFilterInputAt`; anything else is a no-op, so nothing the person
+  at the Mac holds is lifted. darko-display's input lease releases the
   session's held keys and buttons once, at the last accepted pointer
   position, when a lease generation expires.
-- `invalidateQueuedInput()` (encodeQueue): the input lease started a new
-  generation; input the Host queued and hasn't posted yet posts nothing but
-  its releases of what the session holds (§15 "Input injection",
-  fencing). darko-display calls it before the generation's releases.
 - `attachRemotePath(_:)` (main): hands an ICE path to the listener's server
   as `.remotePinnedOnly` (§13: approved non-agent keys, `glassact-2` only, no
   prompt, no sign-in); the server owns it from there. Without a server it's

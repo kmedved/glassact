@@ -51,8 +51,7 @@ extension HostEngine {
             guard received && !batches[batchIdx].confirmed[d] else { continue }
             if !confirmedNew {
                 confirmedNew = true
-                // (not an express batch's: it left behind two open batches, its wait unmodelled)
-                if batchIdx != Self.expressSlot { samplePathDelay(batchIndex: batchIdx, datagram: d) }
+                samplePathDelay(batchIndex: batchIdx, datagram: d)
             }
             batches[batchIdx].confirmed[d] = true
             batches[batchIdx].confirmedCnt += 1
@@ -135,7 +134,7 @@ extension HostEngine {
         var newlyConfirmed = 0, maxNewlyConfirmed = 0
         for d in 0..<batches[batchIdx].dgramCnt {
             guard (bitmap[d >> 3] >> UInt8(d & 7)) & 1 == 1, !batches[batchIdx].confirmed[d] else { continue }
-            if newlyConfirmed == 0 && batchIdx != Self.expressSlot { samplePathDelay(batchIndex: batchIdx, datagram: d) }
+            if newlyConfirmed == 0 { samplePathDelay(batchIndex: batchIdx, datagram: d) }
             batches[batchIdx].confirmed[d] = true
             batches[batchIdx].confirmedCnt += 1
             newlyConfirmed += 1
@@ -171,15 +170,10 @@ extension HostEngine {
             let stackLost = stackLostSinceSend(batchIndex: i)
             observePace(batchIndex: i, lost: unconfirmed, stackLost: stackLost)
             // The governor's loss event too: a stall's batches are late, not
-            // lost (§4.9), and halving on each took a LAN to its floor. (Not an express
-            // batch's: a few tiles sent behind two open batches; Wave 10B.)
-            if i != Self.expressSlot {
-                governor.noteTimeout(datagrams: batches[i].dgramCnt,
-                                     lost: PaceController.corroboratedLoss(unconfirmed: unconfirmed, stackLost: stackLost),
-                                     sentUS: batches[i].sendTimeUS, nowUS: nowUS)
-            } else {
-                stats.expressTimeouts += 1
-            }
+            // lost (§4.9), and halving on each took a LAN to its floor.
+            governor.noteTimeout(datagrams: batches[i].dgramCnt,
+                                 lost: PaceController.corroboratedLoss(unconfirmed: unconfirmed, stackLost: stackLost),
+                                 sentUS: batches[i].sendTimeUS, nowUS: nowUS)
             // INV-5: lost pixels are never retransmitted; affected tiles are
             // re-encoded from the current capture.
             //
@@ -287,7 +281,6 @@ extension HostEngine {
         // ACKs land here and are correctly ignored.
         guard ledger.commit(idx, seq: batches[batchIndex].frameSeq, hash: tileEntry.hash) else { return }
         noteExactCopyConfirmed(idx, seq: batches[batchIndex].frameSeq)
-        if thinBackground[idx] { clearThinBackground(idx) } // (a dissolve's repaint landed)
         traceTile(idx, "host commitAck seq=\(batches[batchIndex].frameSeq) hash=\(String(tileEntry.hash, radix: 16))")
         // The viewer verifiably applied these pixels — promote them into
         // the ACKed shadow canvas.
@@ -309,7 +302,7 @@ extension HostEngine {
     }
 
     /// A small change to an idle region went by the record batch `seq` sent for `tile`, and it is
-    /// lost (Wave 10B, `idleRegionLossless`: timed out, or received but not applied, DELTA_NACK): no
+    /// lost (timed out, or received but not applied, DELTA_NACK): no
     /// frame carried the change, so the Viewer shows the tile older than the screen (its canvas,
     /// or an old frame's video), and nothing else would send it before the dissolve. Its cold
     /// repaint goes by the tile path now, owed as a handoff record (absolute, newer than any
@@ -332,7 +325,7 @@ extension HostEngine {
     /// tile re-qualifies as an absolute record, and clear the in-flight slot
     /// under the INV-9 seq guard so the bitmap ACK for the same send is
     /// treated as stale instead of promoting the never-applied hash. A
-    /// small change to an idle region that record carried (Wave 10B) is
+    /// small change to an idle region that record carried is
     /// repainted at once, as a lost one is (`repairLostRoutedRecord`), unless
     /// a newer send owns the tile.
     func repairAfterDeltaNack(frameSeq: UInt32, tiles: [UInt16]) {

@@ -1,9 +1,8 @@
 import Testing
 @testable import glassact_bench
 
-/// The replay loop's settle episodes (SettleEpisodes), the video frames the Viewer never showed
-/// (ReplayVideoScore.framesSummary), and where the --quic-sender model's stack pacer took its
-/// thin-link burst (StackPacer.activeMinBurst, ThinBurstLog).
+/// The replay loop's settle episodes (SettleEpisodes) and the video frames the Viewer never showed
+/// (ReplayVideoScore.framesSummary).
 @Suite struct ReplaySettleTests {
     typealias Counters = SettleEpisodes.Counters
 
@@ -107,60 +106,5 @@ import Testing
         s.decoded([240, 0], pixels: nil, bytesPerRow: 0, decoder: "test")
         #expect(s.framesSummary == "  video frames: submitted 241 · shown 2 (timed 1) · never shown 239 "
             + "(failed encodes 0, dropped at stop 0, never delivered 0, encoded but never decoded 239)")
-    }
-
-    // MARK: The stack pacer's thin-link burst
-
-    @Test func theActiveMinimumBurstIsTheThinLinkOnesPastStartup() {
-        var p = QUICSenderLink.StackPacer()
-        p.thinLink = true
-        p.update(nowUS: 0, rate: 500_000, controllerRate: 500_000, startup: true)
-        #expect(p.activeMinBurst == 16 * 1024)
-        p.update(nowUS: 1_000, rate: 500_000, controllerRate: 500_000, startup: false) // 4 Mbit/s: 6 ms of it
-        #expect(p.activeMinBurst == 3_000)
-        p.update(nowUS: 2_000, rate: 500_000, controllerRate: 2_000_000, startup: false) // (the controller's rate, not the paced one)
-        #expect(p.activeMinBurst == 16 * 1024)
-        var off = QUICSenderLink.StackPacer()
-        off.update(nowUS: 1_000, rate: 500_000, controllerRate: 500_000, startup: false)
-        #expect(off.activeMinBurst == 16 * 1024)
-    }
-
-    @Test func theLogKeepsEachCrossingAndTheTimeThin() {
-        var log = ThinBurstLog()
-        let fast = 16 * 1024
-        log.note(nowUS: 0, startup: true, minBurst: fast, pacingRate: 88_000) // the first look
-        log.note(nowUS: 500_000, startup: true, minBurst: fast, pacingRate: 1_500_000) // the rate goes fast
-        log.note(nowUS: 1_000_000, startup: false, minBurst: 3_000, pacingRate: 600_000) // out of startup: both thin
-        log.note(nowUS: 3_000_000, startup: false, minBurst: 3_000, pacingRate: 500_000) // (no crossing)
-        log.note(nowUS: 4_000_000, startup: false, minBurst: fast, pacingRate: 1_400_000) // both fast
-        #expect(log.engaged)
-        #expect(log.crossingCount == 3 && log.crossings.count == 4)
-        #expect(log.summary(nowUS: 5_000_000) == "  stack pacer thin-link burst: engaged yes · thin 3.0 s of 4.0 s past startup (left it at 1.0 s) · "
-            + "min burst 2.9–16.0 KB · pacing rate 4.00–11.20 Mbit/s past startup · 3 crossings: "
-            + "0.0 s min burst 16.0 KB fast, rate 0.70 Mbit/s thin → 0.5 s min burst 16.0 KB fast, rate 12.00 Mbit/s fast → "
-            + "1.0 s min burst 2.9 KB thin, rate 4.80 Mbit/s thin → 4.0 s min burst 16.0 KB fast, rate 11.20 Mbit/s fast")
-    }
-
-    @Test func aFastLinkNeverEngages() {
-        var log = ThinBurstLog()
-        log.note(nowUS: 0, startup: true, minBurst: 16 * 1024, pacingRate: 2_000_000)
-        log.note(nowUS: 1_000_000, startup: false, minBurst: 16 * 1024, pacingRate: 2_000_000)
-        #expect(!log.engaged)
-        #expect(log.summary(nowUS: 2_000_000) == "  stack pacer thin-link burst: engaged no · thin 0.0 s of 1.0 s past startup (left it at 1.0 s) · "
-            + "min burst 16.0–16.0 KB · pacing rate 16.00–16.00 Mbit/s past startup · 0 crossings: 0.0 s min burst 16.0 KB fast, rate 16.00 Mbit/s fast")
-        var never = ThinBurstLog()
-        never.note(nowUS: 0, startup: true, minBurst: 16 * 1024, pacingRate: 88_000)
-        #expect(never.summary(nowUS: 1_000_000) == "  stack pacer thin-link burst: engaged no · thin 0.0 s of 0.0 s past startup (never left it) · "
-            + "min burst - · pacing rate - past startup · 0 crossings: 0.0 s min burst 16.0 KB fast, rate 0.70 Mbit/s thin")
-    }
-
-    @Test func theLogKeepsTheFirstCrossings() {
-        var log = ThinBurstLog()
-        for i in 0..<40 {
-            log.note(nowUS: UInt64(i) * 100_000, startup: false, minBurst: i % 2 == 0 ? 3_000 : 16 * 1024, pacingRate: 500_000)
-        }
-        #expect(log.crossingCount == 39 && log.crossings.count == ThinBurstLog.keep)
-        #expect(log.summary(nowUS: 4_000_000).hasSuffix(" → …"))
-        #expect(log.summary(nowUS: 4_000_000).contains("thin 2.0 s of 4.0 s past startup"))
     }
 }

@@ -1,4 +1,5 @@
 import CoreMedia
+import CoreVideo
 import Foundation
 import Testing
 import GlassActSync
@@ -132,7 +133,7 @@ import GlassActTestSupport
                                              config: [3, 1, 0, 9], width: width, height: height))
     }
 
-    /// `startAsync` (a generation skip's replacement, Wave 7.4B) doesn't hold the engine's queue:
+    /// `startAsync` (a rescale's new encoder) doesn't hold the engine's queue:
     /// called on it, it returns before the session is made, and the answer comes later on that
     /// queue (the encoder's callback queue). The encoder then works as one `start` started: its
     /// first frame, an IDR with the parameter sets, comes back on that queue too.
@@ -171,67 +172,8 @@ import GlassActTestSupport
         queue.sync { encoder.stop() }
     }
 
-    /// A hardware HEVC stream of `makeFrames`' pictures: (frames, [(data, sync, config)]).
-    static func encodeHEVC(width: Int, height: Int, count: Int) -> ([[UInt8]], [([UInt8], Bool, [UInt8]?)])? {
-        let encoder = VTHEVCRegionEncoder(callbackQueue: DispatchQueue(label: "test.vt.yuv"))
-        let delivered = Mutex<[([UInt8], Bool, [UInt8]?)]>([])
-        let allArrived = DispatchSemaphore(value: 0)
-        guard encoder.start(width: width, height: height, onFrame: { data, sync, config in
-            if delivered.withLock({ $0.append((data, sync, config)); return $0.count }) == count { allArrived.signal() }
-        }) else { return nil }
-        let frames = makeFrames(width: width, height: height, count: count)
-        for (i, frame) in frames.enumerated() {
-            frame.withUnsafeBytes { encoder.encode(bgra: $0, forceSync: i == 0, timeUS: UInt64(i) * 16_667) }
-        }
-        defer { encoder.stop() }
-        guard allArrived.wait(timeout: .now() + 15) == .success else { return nil }
-        return (frames, delivered.withLock { $0 })
-    }
-
-    /// Native 4:2:0 decode (Wave 8.2, `RuntimeToggle.viewerNativeYUVDecode`): the same stream
-    /// decoded to '420v' and converted by vImage shows what VideoToolbox's own BGRA shows, to
-    /// within rounding and the chroma filter, as packed opaque BGRA at the region's size.
-    @Test func nativeYUVDecodeMatchesVideoToolboxBGRA() throws {
-        let width = 640, height = 384, count = 12
-        let (frames, stream) = try #require(Self.encodeHEVC(width: width, height: height, count: count))
-        let config = try #require(stream.first?.2)
-        let bgra = VTRegionDecoder(nativeYUV: false)
-        let yuv = VTRegionDecoder(nativeYUV: true)
-        #expect(bgra.start(codec: VideoCodec.hevc, config: config, width: width, height: height))
-        #expect(yuv.start(codec: VideoCodec.hevc, config: config, width: width, height: height))
-        #expect(!bgra.decodesNativeYUV)
-        #expect(yuv.decodesNativeYUV, "an 8-bit 4:2:0 HEVC stream decodes natively when asked")
-        var compared = 0
-        for (i, (data, sync, _)) in stream.enumerated() {
-            var reference: [UInt8] = []
-            bgra.decode(data, sync: sync) { reference = tightPixels($0, bytesPerRow: $1, width: width, height: height) }
-            var native: [UInt8] = []
-            var stride = 0
-            yuv.decode(data, sync: sync) { pixels, bytesPerRow in
-                stride = bytesPerRow
-                native = tightPixels(pixels, bytesPerRow: bytesPerRow, width: width, height: height)
-            }
-            guard !reference.isEmpty, !native.isEmpty else { continue }
-            compared += 1
-            #expect(stride == width * 4, "packed BGRA at the region's size")
-            #expect(Swift.stride(from: 3, to: native.count, by: 4).allSatisfy { native[$0] == 255 }, "opaque")
-            // Against VideoToolbox's BGRA, outside the noise band: the same colours.
-            var sum = 0, n = 0
-            for p in Swift.stride(from: 0, to: native.count, by: 4) where !(40..<104).contains((p / 4) / width) {
-                for c in 0..<3 { sum += abs(Int(native[p + c]) - Int(reference[p + c])); n += 1 }
-            }
-            let meanDiff = Double(sum) / Double(n)
-            #expect(meanDiff < 2.0, "frame \(i): mean |Δ| \(meanDiff) against VideoToolbox's BGRA")
-            let (psnrNative, psnrVT) = (Self.psnr(frames[i], native, width: width), Self.psnr(frames[i], reference, width: width))
-            #expect(psnrNative > 30 && psnrNative > psnrVT - 1.5, "frame \(i): \(psnrNative) dB against VideoToolbox's \(psnrVT)")
-        }
-        #expect(compared == count)
-        bgra.stop()
-        yuv.stop()
-    }
-
-    /// Only 8-bit 4:2:0 streams decode natively: 4:4:4 would lose chroma, 10-bit precision.
-    @Test func nativeYUVIsOnlyForEightBit420Streams() {
+    /// Only 8-bit 4:2:0 streams give native frames: 4:4:4 would lose chroma, 10-bit precision.
+    @Test func nativeFramesAreOnlyForEightBit420Streams() {
         func hvcC(chroma: UInt8, lumaBits: UInt8 = 8, chromaBits: UInt8 = 8) -> Data {
             var record = [UInt8](repeating: 0, count: 23)
             record[0] = 1
@@ -240,20 +182,10 @@ import GlassActTestSupport
             record[18] = 0xF8 | (chromaBits - 8)
             return Data(record)
         }
-        #expect(VTRegionDecoder.isEightBit420(hvcC: hvcC(chroma: 1), av1C: nil))
-        #expect(!VTRegionDecoder.isEightBit420(hvcC: hvcC(chroma: 3), av1C: nil), "HEVC 4:4:4")
-        #expect(!VTRegionDecoder.isEightBit420(hvcC: hvcC(chroma: 2), av1C: nil), "HEVC 4:2:2")
-        #expect(!VTRegionDecoder.isEightBit420(hvcC: hvcC(chroma: 1, lumaBits: 10, chromaBits: 10), av1C: nil), "Main 10")
-        #expect(VTRegionDecoder.isEightBit420(hvcC: nil, av1C: Data(VTRegionDecoder.probeAV1C)), "the libaom 4:2:0 record")
-        var av1 = VTRegionDecoder.probeAV1C
-        av1[2] = 0x00
-        #expect(!VTRegionDecoder.isEightBit420(hvcC: nil, av1C: Data(av1)), "AV1 4:4:4")
-        av1[2] = 0x4C
-        #expect(!VTRegionDecoder.isEightBit420(hvcC: nil, av1C: Data(av1)), "AV1 10-bit")
-        av1[2] = 0x1C
-        #expect(!VTRegionDecoder.isEightBit420(hvcC: nil, av1C: Data(av1)), "AV1 monochrome")
-        #expect(!VTRegionDecoder.isEightBit420(hvcC: nil, av1C: nil))
-        #expect(!VTRegionDecoder.isEightBit420(hvcC: Data([1, 2, 3]), av1C: nil), "a short record")
+        #expect(VTRegionDecoder.isEightBit420(hvcC: hvcC(chroma: 1)))
+        #expect(!VTRegionDecoder.isEightBit420(hvcC: hvcC(chroma: 3)), "HEVC 4:4:4")
+        #expect(!VTRegionDecoder.isEightBit420(hvcC: hvcC(chroma: 2)), "HEVC 4:2:2")
+        #expect(!VTRegionDecoder.isEightBit420(hvcC: hvcC(chroma: 1, lumaBits: 10, chromaBits: 10)), "Main 10")
     }
 
     /// Sync detection reads NotSync's value. The Apple silicon encoder omits
@@ -293,6 +225,49 @@ import GlassActTestSupport
         #expect(encoder.maxFrameQP == VTHEVCRegionEncoder.defaultMaxFrameQP)
         #expect(encoder.maxFrameQPAccepted)
         encoder.stop()
+    }
+
+    /// A pool buffer comes back holding an earlier frame: with the engine's change maps only what
+    /// changed since goes into it, and it holds the whole new frame.
+    @Test func aReusedPixelBufferHoldsEveryPixelOfTheFrame() {
+        let width = 500, height = 300, cols = 8, rows = 5
+        let encoder = VTHEVCRegionEncoder(callbackQueue: DispatchQueue(label: "test.vt.fill"))
+        #expect(encoder.start(width: width, height: height) { _, _, _ in })
+        defer { encoder.stop() }
+        let buffers = (0..<3).map { _ in
+            var buffer: CVPixelBuffer?
+            CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA,
+                                [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary, &buffer)
+            return buffer!
+        }
+        var rng = SplitMix64(seed: 73)
+        var frame = rng.bytes(width * height * 4)
+        for n in 0..<60 {
+            var changed = [UInt8](repeating: 0, count: cols * rows)
+            for _ in 0..<rng.int(0..<4) {
+                let block = rng.int(0..<cols * rows)
+                changed[block] = 1
+                let x = block % cols * 64, y = block / cols * 64
+                for row in y..<min(height, y + 64) {
+                    let start = (row * width + x) * 4, count = min(width - x, 64) * 4
+                    frame.replaceSubrange(start..<start + count, with: rng.bytes(count))
+                }
+            }
+            if n % 20 == 0 { // the first, and a frame whose changes aren't known
+                frame = rng.bytes(width * height * 4)
+                encoder.noteChanges(nil)
+            } else {
+                changed.withUnsafeBufferPointer { encoder.noteChanges($0) }
+            }
+            let buffer = buffers[rng.int(0..<buffers.count)]
+            frame.withUnsafeBytes { encoder.fill(buffer, from: $0.baseAddress!) }
+            CVPixelBufferLockBaseAddress(buffer, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            let held = UnsafeRawBufferPointer(start: CVPixelBufferGetBaseAddress(buffer),
+                                              count: CVPixelBufferGetDataSize(buffer))
+            #expect(tightPixels(held, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer), width: width, height: height) == frame,
+                    "frame \(n)")
+        }
     }
 
     /// `glassact-bench encodercold`'s probe (Wave 11.5): each encode stamps its stages in order, the

@@ -4,7 +4,7 @@ import GlassActCore
 import GlassActTestSupport
 import GlassActWire
 
-/// DESIGN §15 — `HostEngine.onFilterInput`: the Host's one input boundary a
+/// DESIGN §15 — `HostEngine.onFilterInputAt`: the Host's one input boundary a
 /// fork may guard (darko-display's input freshness lease). Nil passes every
 /// input as upstream does; false drops one before `onInput` injects it.
 @Suite struct DarkoInputFilterTests {
@@ -37,7 +37,7 @@ import GlassActWire
         let host = openHost()
         var seen: [[Int64]] = []
         var injected: [Int] = []
-        host.onFilterInput = { kind, x, y, a, b in
+        host.onFilterInputAt = { kind, x, y, a, b, _ in
             seen.append([Int64(kind), Int64(x), Int64(y), Int64(a), Int64(b)])
             return kind & InputFlags.kindMask != 2 && kind & InputFlags.kindMask != 5 // drop downs
         }
@@ -55,11 +55,11 @@ import GlassActWire
         let host = openHost()
         var events: [String] = []
         var lease: UInt8 = 0
-        host.onDarkoExtension = { sub, body in
+        host.onDarkoExtensionAt = { sub, body, _ in
             events.append("ext \(sub)")
             lease = body.first ?? 0
         }
-        host.onFilterInput = { kind, _, _, _, _ in
+        host.onFilterInputAt = { kind, _, _, _, _, _ in
             events.append("filter \(kind) lease \(lease)")
             return lease == 9
         }
@@ -72,13 +72,10 @@ import GlassActWire
     }
 
     /// The `…At` hooks get each message's arrival (`handleControl`'s `nowUS`, the owner's stamp
-    /// on the transport queue), not the time the engine queue reached it. Set, they're asked
-    /// instead of the plain hooks; the plain ones are untouched when they're nil.
-    @Test func timestampedHooksSeeArrivalAndReplaceThePlainOnes() {
+    /// on the transport queue), not the time the engine queue reached it.
+    @Test func theHooksSeeEachMessagesArrival() {
         let host = openHost()
         var events: [String] = []
-        host.onDarkoExtension = { sub, _ in events.append("plain ext \(sub)") }
-        host.onFilterInput = { kind, _, _, _, _ in events.append("plain filter \(kind)"); return true }
         host.onDarkoExtensionAt = { sub, body, arrivedUS in events.append("ext \(sub) \(body) at \(arrivedUS)") }
         host.onFilterInputAt = { kind, x, _, _, _, arrivedUS in
             events.append("filter \(kind) x \(x) at \(arrivedUS)")
@@ -90,13 +87,5 @@ import GlassActWire
         host.handleControl(Data(bytes), nowUS: 7_000)
         host.handleControl(Data(ControlMessage.input(kind: 3, x: 5, y: 1, a: 1, b: 0).encoded()), nowUS: 9_000)
         #expect(events == ["ext 64 [9] at 7000", "filter 2 x 4 at 7000", "filter 3 x 5 at 9000", "inject 3"])
-
-        host.onDarkoExtensionAt = nil
-        host.onFilterInputAt = nil
-        events = []
-        bytes = ControlMessage.darkoExtension(sub: 0x41, body: []).encoded()
-        bytes += ControlMessage.input(kind: 2, x: 4, y: 1, a: 1, b: 0).encoded()
-        host.handleControl(Data(bytes), nowUS: 11_000)
-        #expect(events == ["plain ext 65", "plain filter 2", "inject 2"], "nil falls back to the plain hooks")
     }
 }

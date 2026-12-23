@@ -36,6 +36,7 @@ import GlassActWire
         var overlaySeq: ContiguousArray<UInt32> = [0, 0, 0, 0]
         var overlayOn: ContiguousArray<Bool> = [false, false, false, false]
         var dirty = DirtyTiles()
+        var tileSource: ContiguousArray<UInt8> = []
         let decoder = ScriptedDecoder()
         var table: VideoRegionTable
 
@@ -52,8 +53,9 @@ import GlassActWire
         func frame(region: Int = 0, generation: UInt32 = 1, stamp: UInt32 = 5,
                    claims: VideoClaims = .all, nowUS: UInt64 = 0) -> VideoRegionTable.FrameResult {
             table.applyFrame(region: region, generation: generation, stamp: stamp, sync: true,
-                             claims: claims, data: [0], nowUS: nowUS, overlay: overlay, grid: grid,
-                             tileSeq: tileSeq, dirty: &dirty, overlaySeq: &overlaySeq, overlayOn: &overlayOn)
+                             claims: claims, data: [0], nowUS: nowUS, overlay: { [overlay] in overlay }, grid: grid,
+                             tileSeq: tileSeq, dirty: &dirty, overlaySeq: &overlaySeq, overlayOn: &overlayOn,
+                             gpu: nil, tileSource: &tileSource)
         }
 
         // Class-method wrappers: `#expect` can't call a mutating member.
@@ -104,6 +106,25 @@ import GlassActWire
         #expect(h.overlayOn == [false, true, true, false])
         #expect(h.overlaySeq == [0, 7, 7, 0])
         #expect(h.pixel(0, 0) == 0xCD && h.pixel(64, 64) == 0xCD, "unclaimed tiles still refresh")
+    }
+
+    /// A frame dirties what it changes on screen: the tiles it claims, and those already showing
+    /// video. A tile showing its canvas copy that the frame doesn't claim isn't presented again.
+    @Test func aFrameDirtiesOnlyClaimedTilesAndThoseShowingVideo() {
+        let h = Harness()
+        #expect(h.start(region: 0, generation: 1, x: 0, y: 0, w: 128, h: 128, codec: 1))
+        h.decoder.pixels = [UInt8](repeating: 0xCD, count: 128 * 128 * 4)
+        var drained: [Int] = []
+        _ = h.frame(stamp: 7, claims: .runs([.init(start: 1, count: 1)]))
+        h.dirty.drain(into: &drained)
+        #expect(drained == [1])
+        _ = h.frame(stamp: 8, claims: .runs([.init(start: 2, count: 1)]))
+        h.dirty.drain(into: &drained)
+        #expect(drained == [1, 2], "tile 1 still shows video, and its pixels refreshed")
+        h.tileSeq[1] = 9 // a newer record took it back; a later frame claims nothing
+        _ = h.frame(stamp: 10, claims: .runs([]))
+        h.dirty.drain(into: &drained)
+        #expect(drained == [2])
     }
 
     @Test func undecodableStreakEscalatesAfterTheLimitAndSuccessResetsIt() {

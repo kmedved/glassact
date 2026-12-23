@@ -82,6 +82,7 @@ import GlassActTestSupport
     /// `reclaimOverlaidTile`, nothing ever replaced the video there.
     @Test func tilesThatRevertAfterTheDissolveLeaveTheVideo() {
         var (h, rng) = settled(seed: 6601)
+        h.host.twoTickVideoForm = false // (one burst forms the region here)
         let boxTiles = tiles(Self.box, cols: 20)
         let acked = formOnTheBox(h, &rng, boxTiles: boxTiles)
         h.host.dissolveRegion(nowUS: h.now)
@@ -102,6 +103,7 @@ import GlassActTestSupport
         // Everything but the box (rows 2–7, columns 2–7): 336 tiles, over the VP8L tick limit.
         let motion = [DirtyRect(x: 0, y: 512, width: 1280, height: 768), DirtyRect(x: 512, y: 0, width: 768, height: 512)]
         var (h, rng) = settled(seed: 6602)
+        h.host.twoTickVideoForm = false // (one burst forms the region here)
         let boxTiles = tiles(Self.box, cols: 20)
         let acked = formOnTheBox(h, &rng, boxTiles: boxTiles)
         h.host.dissolveRegion(nowUS: h.now)
@@ -186,6 +188,7 @@ import GlassActTestSupport
         faults.latencyMaxUS = 60_000
         var rng = SplitMix64(seed: 6605)
         let h = Harness(width: 2048, height: 1024, faults: faults, video: true, fastLink: true)
+        h.host.twoTickVideoForm = false // (one burst forms the region here)
         paint(h, offset: 0)
         h.encodeFrame()
         #expect(h.settle(maxSimMS: 120_000))
@@ -229,6 +232,7 @@ import GlassActTestSupport
     /// shows it until its handoff; the region doesn't hold its cold repaint off unclaimed.
     @Test func aScrollRepairClaimsAnUnclaimedRegionTile() {
         var (h, rng) = settled(seed: 6604)
+        h.host.twoTickVideoForm = false // (one burst forms the region here)
         move(h, Self.box, &rng)
         h.run(untilUS: h.now + 30_000)
         #expect(h.host.activeVideoRegionCount == 1 && !h.host.videoShown[0], "setup: tile 0 still, unclaimed")
@@ -307,6 +311,7 @@ import GlassActTestSupport
     @Test func aLateScrollKeepsItsTilesOnVideoThroughTheHandoff() {
         var rng = SplitMix64(seed: 6606)
         let h = Harness(width: 2048, height: 1024, video: true, fastLink: true)
+        h.host.twoTickVideoForm = false // (one burst forms the region here)
         let (scrolled, release) = scrollHeldBack(h)
         #expect(!scrolled.isEmpty)
         // 64 tiles: enough motion to keep the full-screen region (under 32 changed tiles a frame counts
@@ -332,6 +337,7 @@ import GlassActTestSupport
     /// SCROLL whenever it arrives.
     @Test func aDissolveBeforeTheScrollLandsRepaintsItsTiles() {
         let h = Harness(width: 2048, height: 1024, video: true, fastLink: true)
+        h.host.twoTickVideoForm = false // (one burst forms the region here)
         let (scrolled, release) = scrollHeldBack(h)
         #expect(!scrolled.isEmpty)
         h.run(untilUS: h.now + 50_000)

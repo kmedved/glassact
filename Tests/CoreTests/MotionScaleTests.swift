@@ -369,27 +369,21 @@ import GlassActWire
     }
 
     struct RoundTrip: Sendable, CustomStringConvertible {
-        let width: Int, height: Int, percent: Int, nativeYUV: Bool, gpu: Bool
-        var description: String { "\(width)×\(height) @ \(percent) % \(nativeYUV ? (gpu ? "420v metal" : "420v vImage") : "BGRA")" }
+        let width: Int, height: Int, percent: Int
+        var description: String { "\(width)×\(height) @ \(percent) %" }
     }
 
     /// The real thing, end to end: VideoToolbox's HEVC coded smaller than its region, decoded by the
-    /// Viewer's decoder at the region's size — BGRA, native 4:2:0 through vImage, and native 4:2:0 on
-    /// the GPU (the product's path, where Metal runs) — close to the source: a smooth picture a
+    /// Viewer's decoder at the region's size, close to the source: a smooth picture a
     /// downscale round trip keeps. Sizes that aren't multiples of 16, and one whose reduction is
     /// under 16 px (80 × 80 at 50 % codes the 64 × 64 floor).
     @Test(arguments: [
-        RoundTrip(width: 512, height: 256, percent: 50, nativeYUV: false, gpu: false),
-        RoundTrip(width: 512, height: 256, percent: 50, nativeYUV: true, gpu: false),
-        RoundTrip(width: 512, height: 256, percent: 50, nativeYUV: true, gpu: true),
-        RoundTrip(width: 510, height: 254, percent: 67, nativeYUV: true, gpu: true),
-        RoundTrip(width: 510, height: 254, percent: 67, nativeYUV: false, gpu: false),
-        RoundTrip(width: 80, height: 80, percent: 50, nativeYUV: true, gpu: true),
-        RoundTrip(width: 80, height: 80, percent: 50, nativeYUV: false, gpu: false),
+        RoundTrip(width: 512, height: 256, percent: 50),
+        RoundTrip(width: 510, height: 254, percent: 67),
+        RoundTrip(width: 80, height: 80, percent: 50),
     ])
     func aReducedStreamDecodesAtTheRegionsSize(_ c: RoundTrip) throws {
         let (width, height) = (c.width, c.height)
-        let gpuHere = c.gpu && NativeYUVConverter.loadKernel()
         var source = [UInt8](repeating: 0, count: width * height * 4)
         for y in 0..<height {
             for x in 0..<width {
@@ -422,7 +416,7 @@ import GlassActWire
         let config = try #require(first.2)
         #expect(first.1, "a sync frame first")
 
-        let decoder = VTRegionDecoder(nativeYUV: c.nativeYUV, conversion: c.gpu ? .automatic : .vImage)
+        let decoder = VTRegionDecoder()
         #expect(decoder.start(codec: VideoCodec.hevc, config: config, width: width, height: height))
         #expect(decoder.scalesToRegion, "coded at half size: the session outputs the region's size")
         var worst = 0.0
@@ -445,11 +439,6 @@ import GlassActWire
                 worst = max(worst, se / n)
             }
             #expect(ok && wellFormed)
-        }
-        if c.nativeYUV {
-            #expect(decoder.lastConversion == (gpuHere ? .metal : .vImage), "\(String(describing: decoder.lastConversion))")
-        } else {
-            #expect(decoder.lastConversion == .bgra)
         }
         decoder.stop()
         #expect(delivered == 3)
@@ -639,23 +628,11 @@ import GlassActWire
         #expect(h.host.stats.videoMotionRescales == 1 && h.host.regionMotionScalePercent == 50)
         h.run(untilUS: h.now + 600_000)
         #expect(h.host.stats.videoFramesSent == framesBefore, "nothing sent while paused")
-        #expect(h.host.generationSkipSyncOwed && !h.host.regionStartSent, "the sync frame is owed")
+        #expect(h.host.syncFrameOwed && !h.host.regionStartSent, "the sync frame is owed")
         h.viewer.setContentPaused(false)
         h.run(untilUS: h.now + 100_000)
         Self.move(h, &rng, ticks: 2)
         #expect(h.host.regionStartSent && h.host.stats.videoFramesSent > framesBefore, "sent on resume")
-    }
-
-    /// A generation skip's new encoder keeps the motion scale the region runs at.
-    @Test func aGenerationSkipKeepsTheMotionScale() {
-        let log = SizedEncoder.Log()
-        var rng = SplitMix64(seed: 10_03)
-        let h = Self.makeThin(ladder: false, relief: false, viewerOffers: true, bottleneck: false, ceiling: 50, log: log)
-        Self.move(h, &rng, ticks: 10)
-        #expect(h.host.activeVideoRegionCount == 1 && log.scales == [50], "setup: the region at 50 %: \(log.scales)")
-        h.host.beginGenerationSkip(nowUS: h.now)
-        #expect(log.scales == [50, 50], "the skip's encoder starts at 50 % too: \(log.scales)")
-        h.host.genSkipPrep = nil
     }
 
     /// A region forming 10 s after the last one ended starts the ladder over at full size.
@@ -938,6 +915,7 @@ import GlassActWire
             var rng = SplitMix64(seed: 11_51)
             let h = Self.makeThin(ladder: true, relief: true, viewerOffers: true, bytesPerSecond: bytesPerSecond,
                                   fullBytes: fullBytes, log: log)
+            h.host.idleRegionLossless = false // (the small change goes by video here)
             Self.move(h, &rng, ticks: burstTicks)
             for i in 0..<60 {
                 if i == 10 { log.fullBytes = 2_000 }
@@ -955,34 +933,6 @@ import GlassActWire
         #expect(lasting.downs >= 1, "15 Mbit/s: motion that lasts steps: \(lasting)")
         let thin = run(bytesPerSecond: 750_000, fullBytes: 480_000, burstTicks: 38)
         #expect(thin.downs >= 1, "6 Mbit/s: one far-over window steps: \(thin)")
-    }
-
-    /// Wave 11, `thinLinkHoldVideo`: on a measured link under 20 Mbit/s a region waits ~5 s past its
-    /// motion before the lossless settle (Compressed's held settle, in any mode); without it, or on a
-    /// fast link, the region settles as before.
-    @Test func theHeldSettleWaitsOnAThinLinkOnly() {
-        func stillToDissolveUS(hold: Bool, bottleneck: Bool) -> (us: UInt64, on: Int) {
-            let log = SizedEncoder.Log()
-            var rng = SplitMix64(seed: 11_02)
-            let h = Self.makeThin(ladder: false, relief: false, viewerOffers: true, bottleneck: bottleneck, log: log)
-            h.host.thinLinkHoldVideo = hold
-            Self.move(h, &rng, ticks: 25 * 6)
-            #expect(h.host.activeVideoRegionCount == 1, "setup: a live region")
-            let still = h.now
-            var waited: UInt64 = 0
-            while h.host.activeVideoRegionCount == 1 && waited < 20_000_000 {
-                h.run(untilUS: h.now + 100_000)
-                h.host.tick(nowUS: h.now)
-                waited = h.now - still
-            }
-            return (waited, h.host.stats.thinLinkHoldVideoOn)
-        }
-        let held = stillToDissolveUS(hold: true, bottleneck: true)
-        let plain = stillToDissolveUS(hold: false, bottleneck: true)
-        let lan = stillToDissolveUS(hold: true, bottleneck: false)
-        #expect(held.on >= 1 && plain.on == 0 && lan.on == 0, "in force on the thin link only")
-        #expect(held.us >= 4_500_000, "held ~5 s past the motion: \(held.us / 1000) ms")
-        #expect(plain.us < held.us && lan.us < held.us, "plain \(plain.us / 1000) ms, LAN \(lan.us / 1000) ms")
     }
 
     /// Fable: the LAN guard reads the link's best in the last minute. Live home Wi-Fi's queued
@@ -1036,36 +986,7 @@ import GlassActWire
         #expect(e.deliveredPeakBytesPerSecond(nowUS: t) == 0)
     }
 
-    /// Astra, Sol: the held settle needs the link itself measured lately — a receiver's capacity
-    /// reading or a backlogged window's drain. A backoff on the queue's delay alone (Wi-Fi jitter:
-    /// no backlog, a 200 ms queue) sets the rate controller's rate with neither: nothing held.
-    @Test func aDelayOnlyBackoffHoldsNothing() {
-        let h = Harness(width: 256, height: 256, video: true)
-        h.host.thinLinkHoldVideo = true
-        var c = VideoRateController()
-        var now: UInt64 = 1_000_000
-        for _ in 0..<120 {
-            now += 16_667
-            c.noteHanded(450)
-            _ = c.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 200_000)
-        }
-        #expect(c.rate > 0 && c.lastLinkMeasurementUS == 0, "setup: a delay-only backoff, no drain measured")
-        h.host.videoRate = c
-        h.host.updateThinLinkHoldVideo(nowUS: now)
-        #expect(!h.host.thinLinkHoldVideoActive && h.host.stats.thinLinkHoldVideoOn == 0, "Wi-Fi jitter holds nothing")
-        // A backlogged window measures the drain: now it holds (the capacity is the cap, under 20 Mbit/s).
-        for _ in 0..<120 {
-            now += 16_667
-            c.noteHanded(20_000)
-            _ = c.observe(nowUS: now, backlogBytes: 400_000, networkQueueUS: 10_000)
-        }
-        #expect(c.lastLinkMeasurementUS != 0, "setup: a drain measured")
-        h.host.videoRate = c
-        h.host.updateThinLinkHoldVideo(nowUS: now)
-        #expect(h.host.thinLinkHoldVideoActive, "a measured link under 20 Mbit/s: held")
-    }
-
-    /// Off, without the Viewer's bit (even with an app's ceiling: an older Viewer would show a reduced    /// Off, without the Viewer's bit (even with an app's ceiling: an older Viewer would show a reduced
+    /// Off, without the Viewer's bit (even with an app's ceiling: an older Viewer would show a reduced
     /// stream at its coded size), or on a link without a bottleneck: every region at full size.
     @Test func neverWithoutTheToggleTheViewersBitOrAThinLink() {
         for (ladder, offers, bottleneck) in [(false, true, true), (true, false, true), (true, true, false)] {
@@ -1078,17 +999,10 @@ import GlassActWire
     }
 
     /// Relief: over budget on a link with no room, the encoder gets the 50 ms stamp-gap cap and QP 38;
-    /// once the motion stops (1 s still) both go back. Off: neither.
-    @Test(arguments: [true, false])
-    func reliefWhileOverBudgetAndBackOnceStill(_ on: Bool) {
+    /// once the motion stops (1 s still) both go back.
+    @Test func reliefWhileOverBudgetAndBackOnceStill() {
         let log = SizedEncoder.Log()
-        let h = Self.runThin(ladder: false, relief: on, viewerOffers: true, seconds: 6, log: log)
-        guard on else {
-            #expect(h.host.stats.videoMotionReliefOn == 0 && !h.host.motionReliefActive)
-            #expect(!log.qps.contains(HostEngine.motionReliefMaxFrameQP))
-            #expect(!log.gapCaps.contains(HostEngine.motionReliefPTSGapCapUS))
-            return
-        }
+        let h = Self.runThin(ladder: false, relief: true, viewerOffers: true, seconds: 6, log: log)
         #expect(h.host.motionReliefActive && h.host.stats.videoMotionReliefOn == 1)
         #expect(log.qps.last == HostEngine.motionReliefMaxFrameQP, "\(log.qps)")
         #expect(log.gapCaps.last == HostEngine.motionReliefPTSGapCapUS, "\(log.gapCaps)")
@@ -1098,5 +1012,15 @@ import GlassActWire
         #expect(!h.host.motionReliefActive && h.host.stats.videoMotionReliefOff == 1)
         #expect(log.qps.last == .some(nil) || h.host.activeVideoRegionCount == 0, "\(log.qps)")
         #expect(log.gapCaps.last == .some(nil) || h.host.activeVideoRegionCount == 0, "\(log.gapCaps)")
+    }
+}
+
+private extension MotionScaleLadder {
+    /// `count` frames to the encoder and back, `bytes` each.
+    mutating func noteSubmittedFrames(_ count: Int, bytes: Int) {
+        for _ in 0..<count {
+            noteSubmitted()
+            noteFrame(bytes: bytes)
+        }
     }
 }

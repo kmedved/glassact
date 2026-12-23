@@ -129,20 +129,6 @@ import GlassActTestSupport
         return f.tightTile(idx)
     }
 
-    // MARK: - The toggle
-
-    /// On by default since Wave 9 (live-proven in Build 8).
-    @Test func theToggleIsAnOnByDefaultHostExperiment() {
-        let toggle = RuntimeToggle.hostFastFocusSettle
-        #expect(toggle.defaultsKey == "glassact.host.fastFocusSettle")
-        #expect(toggle.environmentVariable == "GLASSACT_HOST_FAST_FOCUS_SETTLE")
-        #expect(toggle.defaultOn)
-        #expect(RuntimeToggle.hostExperiments.contains(toggle))
-        #expect(RuntimeToggle.logLine(RuntimeToggle.hostExperiments).contains("glassact.host.fastFocusSettle="))
-        let (host, _) = makeRunningHost(width: 128, height: 128)
-        #expect(host.fastFocusSettle == toggle.isOn, "the engine reads it when it is made")
-    }
-
     // MARK: - When the handoff starts
 
     /// Motion stops on a clean fast path: with the toggle on, the handoff (the free REVEALs and the
@@ -247,10 +233,10 @@ import GlassActTestSupport
         let cols = h.host.grid.cols
         for (n, kind) in ([1, 2, 3, 4, 7, 8] as [UInt8]).enumerated() {
             let x = 64 * (n + 1) + 5, y = 64 * 2 + 5
-            h.host.noteFocusPointer(kind: kind, x: x, y: y, nowUS: h.now)
+            h.host.noteFocusPointer(kind: kind, x: x, y: y)
             #expect(h.host.focusPointerTile == 2 * cols + (n + 1), "kind \(kind)")
         }
-        h.host.noteFocusPointer(kind: 5, x: 0, y: 0, nowUS: h.now)
+        h.host.noteFocusPointer(kind: 5, x: 0, y: 0)
         #expect(h.host.focusPointerTile == 2 * cols + 6, "a key leaves it")
     }
 
@@ -265,27 +251,6 @@ import GlassActTestSupport
         #expect(Set(firstSeq.keys) == Set(Self.tiles(box)), "the box's tiles, by record")
         #expect(Set(firstSeq.values).count >= 2, "in waves")
         expectFocusFirst(firstSeq, focus: (12, 9))
-        driveStill(h, ms: 4_000)
-        #expect(h.canvasMatchesFrame())
-    }
-
-    /// With the thin-link settle budget on (§4.6; on a path it doesn't measure thin, so only its
-    /// focus rule): a pointer parked 3 s before the motion stops gives way to the latest change —
-    /// watching motion with the pointer parked aside, the records go nearest the motion (the
-    /// box's middle, as with no pointer) — while one that moved within 3 s still leads.
-    @Test(arguments: [true, false])
-    func aParkedPointerGivesWayToTheMotion(parked: Bool) {
-        var (h, rng, _) = session(seed: 7310, fast: true)
-        h.host.thinLinkSettleBudget = true
-        let box = DirtyRect(x: 512, y: 384, width: 512, height: 384)
-        pointer(h, x: 20, y: 140) // tile (0, 2)
-        if parked { h.run(untilUS: h.now + HostEngine.focusPointerParkedUS) }
-        formThenMove(h, &rng, area: box)
-        let (firstSeq, _, _) = recordOrder(h, ms: 1_000)
-        #expect(h.host.thinLinkCapacity() == nil, "setup: not a thin link")
-        #expect(Set(firstSeq.keys) == Set(Self.tiles(box)), "the box's tiles, by record")
-        #expect(Set(firstSeq.values).count >= 2, "in waves")
-        expectFocusFirst(firstSeq, focus: parked ? (12, 9) : (0, 2))
         driveStill(h, ms: 4_000)
         #expect(h.canvasMatchesFrame())
     }
@@ -357,6 +322,7 @@ import GlassActTestSupport
     @Test func aLateScrollKeepsItsTilesOnVideoThroughTheFastSettle() {
         let width = 2048, height = 1024, cols = 32
         let h = Harness(width: width, height: height, video: true, fastLink: true)
+        h.host.twoTickVideoForm = false // (one burst forms the region here)
         h.link.bottleneck = Self.clean
         h.host.fastFocusSettle = true
         func paint(offset: Int) {
@@ -495,6 +461,7 @@ import GlassActTestSupport
     /// the settle still ends exact.
     @Test func videoWaitingHoldsTheNextWaveBack() {
         var (h, rng, _) = session(seed: 7310, fast: true)
+        h.host.idleRegionLossless = false // (the small change goes by video here)
         formThenMove(h, &rng)
         let settles = h.host.stats.fastFocusSettles
         driveStill(h, ms: 260)

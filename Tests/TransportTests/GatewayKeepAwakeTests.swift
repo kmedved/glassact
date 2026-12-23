@@ -1,9 +1,10 @@
+#if os(macOS)
 import Foundation
 import Testing
 import GlassActSync
 @testable import GlassActTransport
 
-/// The gateway keep-awake (darko-display Wave 6A-1): first-hop datagrams that
+/// The Host's gateway keep-awake (darko-display): first-hop datagrams that
 /// keep a Mac's Wi-Fi radio out of power save, only on a verified, unmetered
 /// infrastructure Wi-Fi path, only while a session is in use.
 @Suite struct GatewayKeepAwakeTests {
@@ -36,32 +37,28 @@ import GlassActSync
     }
 
     @Test func thePolicyArmsOnlyALiveVisibleSessionInUse() {
-        var p = KeepAwakePolicy(idleTimeoutUS: KeepAwakePolicy.hostIdleTimeoutUS)
+        var p = KeepAwakePolicy()
         let path = wifi()
         p.sessionLive = true
         p.lastActivityUS = 1_000_000
-        #expect(!p.armed(nowUS: 1_000_000, path: path), "off unless the toggle is on")
-        p.enabled = true
         #expect(p.armed(nowUS: 1_000_000, path: path))
         #expect(!p.armed(nowUS: 1_000_000, path: .none), "an ineligible path")
         #expect(p.armed(nowUS: 10_999_999, path: path))
         #expect(!p.armed(nowUS: 11_000_000, path: path), "asleep 10 s after the last activity")
         for change: (inout KeepAwakePolicy) -> Void in [{ $0.sessionLive = false }, { $0.paused = true },
-                                                        { $0.foreground = false }, { $0.onBattery = true },
-                                                        { $0.lastActivityUS = 0 }] {
+                                                        { $0.onBattery = true }, { $0.lastActivityUS = 0 }] {
             var q = p
             change(&q)
             #expect(!q.armed(nowUS: 1_000_000, path: path))
         }
     }
 
-    /// Wave 10B-2 review: off for the battery alone, it waits for power (asking the power source
+    /// Off for the battery alone, it waits for power (asking the power source
     /// again); off for anything else as well, there's nothing to wait for. Activity needn't be
     /// fresh: plugged back in, the next activity arms it.
     @Test func onlyTheBatteryHoldingItOffWaitsForPower() {
-        var p = KeepAwakePolicy(idleTimeoutUS: KeepAwakePolicy.viewerIdleTimeoutUS)
+        var p = KeepAwakePolicy()
         let path = wifi()
-        p.enabled = true
         p.sessionLive = true
         p.lastActivityUS = 1_000_000
         #expect(!p.waitsForPower(nowUS: 1_000_000, path: path), "on AC: armed, nothing to wait for")
@@ -72,8 +69,7 @@ import GlassActSync
         noActivity.lastActivityUS = 0
         #expect(noActivity.waitsForPower(nowUS: 1_000_000, path: path))
         #expect(!p.waitsForPower(nowUS: 1_000_000, path: .none), "an ineligible path too")
-        for change: (inout KeepAwakePolicy) -> Void in [{ $0.enabled = false }, { $0.sessionLive = false },
-                                                        { $0.paused = true }, { $0.foreground = false }] {
+        for change: (inout KeepAwakePolicy) -> Void in [{ $0.sessionLive = false }, { $0.paused = true }] {
             var q = p
             change(&q)
             #expect(!q.waitsForPower(nowUS: 1_000_000, path: path))
@@ -84,8 +80,7 @@ import GlassActSync
     /// or the timer) is fresh: a wrapping `now - stamp` read it as ~2^64 µs old and put the keep-awake
     /// to sleep on fresh activity.
     @Test func activityNewerThanTheClockReadIsFresh() {
-        var p = KeepAwakePolicy(idleTimeoutUS: KeepAwakePolicy.hostIdleTimeoutUS)
-        p.enabled = true
+        var p = KeepAwakePolicy()
         p.sessionLive = true
         p.lastActivityUS = 5_000_100
         #expect(p.armed(nowUS: 5_000_000, path: wifi()), "stamped 100 µs after now was read")
@@ -140,7 +135,7 @@ import GlassActSync
     @Test func itSendsOnlyWhileArmedAndFollowsThePath() {
         let receiver = Receiver()
         let now = Atomic<UInt64>(5_000_000)
-        let keep = GatewayKeepAwake(role: .viewer, enabled: true, port: receiver.port, monitorsPath: false,
+        let keep = GatewayKeepAwake(port: receiver.port, monitorsPath: false,
                                     clock: { now.load(ordering: .relaxed) })
         keep.injectPath(loopback())
         keep.setSessionLive(true)
@@ -165,7 +160,7 @@ import GlassActSync
         #expect(!receiver.drain().isEmpty)
         #expect(keep.currentStats.sockets == 2)
 
-        now.store(now.load(ordering: .relaxed) + KeepAwakePolicy.viewerIdleTimeoutUS, ordering: .relaxed)
+        now.store(now.load(ordering: .relaxed) + KeepAwakePolicy.idleTimeoutUS, ordering: .relaxed)
         usleep(30_000) // the next tick sees the idle timeout
         _ = receiver.drain()
         usleep(100_000)
@@ -195,15 +190,13 @@ import GlassActSync
         #expect(receiver.drain().isEmpty, "nothing after the session ends")
     }
 
-    /// Wave 10B-2: the battery check covers both roles. Plugged in, a Viewer's (and a Host's)
-    /// keep-awake sends; unplugged at the start it never arms, and unplugged mid-session it stops by
+    /// Plugged in, the keep-awake sends; unplugged at the start it never arms, and unplugged mid-session it stops by
     /// the next check (`batteryCheckIntervalUS`), so a laptop on battery never spins the 10 ms timer.
-    @Test(arguments: [GatewayKeepAwake.Role.viewer, .host])
-    func itRunsOnlyOnACPowerForEitherRole(role: GatewayKeepAwake.Role) {
+    @Test func itRunsOnlyOnACPower() {
         let receiver = Receiver()
         let now = Atomic<UInt64>(5_000_000)
         let battery = Atomic<Bool>(true)
-        let keep = GatewayKeepAwake(role: role, enabled: true, port: receiver.port, monitorsPath: false,
+        let keep = GatewayKeepAwake(port: receiver.port, monitorsPath: false,
                                     clock: { now.load(ordering: .relaxed) },
                                     onBattery: { battery.load(ordering: .relaxed) })
         keep.injectPath(loopback())
@@ -234,17 +227,16 @@ import GlassActSync
         keep.stop()
     }
 
-    /// Wave 10B-2 review: a live session on a laptop unplugged and plugged back in. Off for the
+    /// A live session on a laptop unplugged and plugged back in. Off for the
     /// battery alone, it asks the power source again (every `powerRecheckUS` here; the system's
     /// power-source notification asks at once in the app) and resumes with nothing else
     /// happening: no activity, no setter, the clock still. It stops asking once it's on, and
     /// once the session ends.
-    @Test(arguments: [GatewayKeepAwake.Role.viewer, .host])
-    func pluggedBackInItResumesForTheLiveSession(role: GatewayKeepAwake.Role) {
+    @Test func pluggedBackInItResumesForTheLiveSession() {
         let receiver = Receiver()
         let now = Atomic<UInt64>(5_000_000)
         let battery = Atomic<Bool>(true)
-        let keep = GatewayKeepAwake(role: role, enabled: true, port: receiver.port, monitorsPath: false,
+        let keep = GatewayKeepAwake(port: receiver.port, monitorsPath: false,
                                     clock: { now.load(ordering: .relaxed) },
                                     onBattery: { battery.load(ordering: .relaxed) }, powerRecheckUS: 20_000)
         keep.injectPath(loopback())
@@ -277,3 +269,4 @@ import GlassActSync
         #expect(receiver.drain().isEmpty && !keep.currentStats.armed, "no session, plugged in: still off")
     }
 }
+#endif

@@ -151,6 +151,7 @@ public final class ViewerSession: @unchecked Sendable {
 
     private let transport: QUICTransport
     private var tickTimer: (any DispatchSourceTimer)?
+    private var ticksFast = true // queue
     /// Connect deadline + host liveness. `queue`.
     private var watchdog = ViewerSessionWatchdog(dialStartUS: MonotonicClock.nowUS)
     // `queue`. `stopped` is set by a deliberate stop(), ahead of the
@@ -226,10 +227,8 @@ public final class ViewerSession: @unchecked Sendable {
         viewerFingerprint = identity.flatMap { try? QUICIdentity.fingerprint(of: $0) } ?? ""
         self.target = target
         transport = makeTransport(queue)
-        // (the zero-copy GPU composite, darko-display Wave 10C-2: read as each session's engine is made)
         engine = ViewerEngine(transport: transport, videoDecoders: options.video ? options.videoDecoders : nil,
-                              advertiseCursor: options.cursorMetadata,
-                              gpuComposite: options.video && RuntimeToggle.viewerZeroCopyGPUComposite.isOn)
+                              advertiseCursor: options.cursorMetadata)
         engine.deviceName = options.deviceName
     }
 
@@ -333,11 +332,13 @@ public final class ViewerSession: @unchecked Sendable {
         transport.onControl = { [weak engine] data in
             engine?.handleControl(data, nowUS: MonotonicClock.nowUS)
         }
-        transport.onDatagram = { [weak engine] data in
+        transport.onDatagram = { [weak self, weak engine] data in
             engine?.handleDatagram(data, nowUS: MonotonicClock.nowUS)
+            if engine?.needsFastTick == true { self?.setTicksFast(true) }
         }
-        transport.onVideo = { [weak engine] data in
+        transport.onVideo = { [weak self, weak engine] data in
             engine?.handleVideo(data, nowUS: MonotonicClock.nowUS)
+            if engine?.needsFastTick == true { self?.setTicksFast(true) }
         }
         transport.onVideoReset = { [weak engine] in
             engine?.resetVideoStream()
@@ -359,12 +360,10 @@ public final class ViewerSession: @unchecked Sendable {
         transport.onPathChange = { [weak self] info in
             DispatchQueue.main.async { self?.onPathChange?(info) }
         }
-        // Wave 8.3 (`RuntimeToggle.fastColdConnect`): the handshake geometry goes out as
-        // EARLY_GEOMETRY as soon as it's set (before `start`, or after it as the iPad sets it),
-        // held by the transport until the host opens the control stream.
-        if RuntimeToggle.fastColdConnect.isOn {
-            queue.async { [weak engine] in engine?.sendsEarlyGeometry = true }
-        }
+        // The handshake geometry goes out as EARLY_GEOMETRY as soon as it's set (before `start`,
+        // or after it as the iPad sets it), held by the transport until the host opens the
+        // control stream.
+        queue.async { [weak engine] in engine?.sendsEarlyGeometry = true }
         // All transport callbacks fire on `queue`.
         transport.onState = { [weak self] state in
             guard let self else { return }
@@ -408,7 +407,7 @@ public final class ViewerSession: @unchecked Sendable {
         transport.start()
 
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(4)) // ACK cadence resolution (§3.5)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(4))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             let now = MonotonicClock.nowUS
@@ -425,9 +424,20 @@ public final class ViewerSession: @unchecked Sendable {
                               + "\(ViewerSessionWatchdog.livenessTimeoutUS / 1_000_000) s) — reconnecting")
                 self.closeTransport(bye: ViewerBye.hostUnresponsive)
             }
+            self.setTicksFast(self.engine.needsFastTick)
         }
-        timer.resume()
         tickTimer = timer
+        timer.resume()
+    }
+
+    /// `queue`: the tick at the ACK cadence's resolution (§3.5, 4 ms) while the engine has something
+    /// due that soon, else every 40 ms, which keeps its 100 ms re-ACK under 150: a still picture, or
+    /// one that is all video, wakes the device 25 times a second, not 250.
+    private func setTicksFast(_ fast: Bool) {
+        guard fast != ticksFast, let tickTimer else { return }
+        ticksFast = fast
+        let interval = DispatchTimeInterval.milliseconds(fast ? 4 : 40)
+        tickTimer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(fast ? 0 : 5))
     }
 
     /// Deliberate end of the session: no onConnectionFailed. Any thread.

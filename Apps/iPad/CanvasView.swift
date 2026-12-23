@@ -6,10 +6,7 @@ import UIKit
 /// §5 present path on the iPad, and the session's input. Like the Mac's
 /// CanvasView: each display-link tick starts at most one present on the
 /// engine's queue (`SurfacePresenter`, through `PresentLoop`), and the main
-/// thread only flips the content layer when it lands. With the zero-copy GPU
-/// composite (`ViewerEngine.gpuCompositeRequested`; opt-in on iPadOS) the
-/// presenter is the three-surface ring and the queue doesn't wait for the
-/// Metal pass: the frame lands when it completes (darko-display Wave 11.5).
+/// thread only flips the content layer when it lands.
 ///
 /// The picture is fit to the view, and pinching zooms it locally (the host
 /// isn't asked for anything). Input, in canvas pixels:
@@ -60,10 +57,8 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     init(controller: ViewerController, grid: TileGrid) {
         self.controller = controller
         self.grid = grid
-        // The surfaces made during the handshake (Wave 8.3): the GPU composite's whole ring when the
-        // session asked for it (Wave 11).
-        presenter = SurfacePresenter(grid: grid, reusing: controller.takePreparedSurfaces(for: grid),
-                                     gpuComposite: controller.engine.gpuCompositeRequested)
+        // The surfaces made during the handshake.
+        presenter = SurfacePresenter(grid: grid, reusing: controller.takePreparedSurfaces(for: grid))
         super.init(frame: .zero)
         backgroundColor = .black
         clipsToBounds = true
@@ -100,8 +95,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     /// until it completes) lands, freeing the next, and isn't shown.
     func reconfigure(grid newGrid: TileGrid) {
         grid = newGrid
-        presenter = SurfacePresenter(grid: newGrid, reusing: controller.takePreparedSurfaces(for: newGrid),
-                                     gpuComposite: controller.engine.gpuCompositeRequested)
+        presenter = SurfacePresenter(grid: newGrid, reusing: controller.takePreparedSurfaces(for: newGrid))
         presents.supersede()
         layoutContent()
         updateCursorLayer()
@@ -143,7 +137,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         let flippedUS = SurfacePresenter.uptimeUS()
         controller.recordPresent(blitUS: frame.blitUS,
                                  flipDelayUS: flippedUS > frame.completedUptimeUS ? flippedUS - frame.completedUptimeUS : 0,
-                                 gpuUS: frame.gpuUS) // (the GPU composite's pass, Wave 10C-2)
+                                 gpuUS: frame.gpuUS) // (the GPU composite's pass)
         if !frame.captureTimestampsUS.isEmpty {
             controller.recordGlassToGlass(captureTimestampsUS: frame.captureTimestampsUS, presentedUS: MonotonicClock.nowUS)
         }

@@ -14,8 +14,9 @@
 # run's matrix (env; words are space-separated):
 #   ROWS    rows (default: hotspot-quic cell-12m-5g cell-8m-5g derp-6m lte-4m lte-2m); a -quic suffix is optional
 #   TRACES  traces (default: panel-4k typing-4k desk-4k flick-4k)
-#   ARMS    arms (default: off on); see `rows`. <arm>@<tag> runs the arm on bin/glassact-bench-<tag>
-#           (a `build` of another tree), interleaved with the rest: before and after under the same load
+#   ARMS    arms (default: default, the binary's own defaults). <arm>@<tag> runs the arm on
+#           bin/glassact-bench-<tag> (a `build` of another tree), interleaved with the rest: before and
+#           after under the same load
 #   VIDEO   vt | mock | tiles, or several (default vt)
 #   REPS    runs per cell, s<seed>.r<n> (default: s1.r1 s1.r2: VideoToolbox isn't deterministic)
 #   JOBS    runs at a time (default 4; VideoToolbox rows move with the machine's load, so compare arms
@@ -25,8 +26,6 @@
 #               pacer and Wave 7.1's 16 KB burst, as every Wave 9–11.5 entry ran)
 #   EXTRA   added to every run (e.g. --timeline)
 #
-# Since Wave 11.6 (1d72e82) hostMotionScaleLadder and hostThinLinkMotionRelief are on by default, so an
-# arm sets every toggle it names explicitly, whatever the binary's defaults (env beats UserDefaults).
 # The rows and traces are BENCHMARKS.md's (Wave 1 "A cellular rig", Wave 3, Wave 10A, Wave 11, Wave
 # 11.5 "The rig's torture rows"), flag for flag as bench-w115.sh ran them.
 set -euo pipefail
@@ -67,25 +66,16 @@ row_flags() { # row -> replay flags (the rows that only ever ran through the QUI
     esac
 }
 
-# --- arms: each names every toggle it depends on ---
-ARM_NAMES="off on C default"
+# --- arms: an A/B's arm sets its toggles explicitly, whatever the binary's defaults (env beats UserDefaults) ---
+ARM_NAMES="default"
 arm_env() { # arm[@tag] -> VAR=value words
     case "${1%@*}" in
-        off)     echo "GLASSACT_HOST_MOTION_SCALE_LADDER=0 GLASSACT_HOST_THIN_LINK_MOTION_RELIEF=0 GLASSACT_HOST_THIN_LINK_HOLD_VIDEO=0" ;;
-        on|B)    echo "GLASSACT_HOST_MOTION_SCALE_LADDER=1 GLASSACT_HOST_THIN_LINK_MOTION_RELIEF=1 GLASSACT_HOST_THIN_LINK_HOLD_VIDEO=0" ;;
-        C)       echo "GLASSACT_HOST_MOTION_SCALE_LADDER=1 GLASSACT_HOST_THIN_LINK_MOTION_RELIEF=1 GLASSACT_HOST_THIN_LINK_HOLD_VIDEO=1" ;;
-        default) echo "" ;;  # the binary's defaults, whatever they are
-        *) echo "unknown arm '$1' (off, on/B, C, default)" >&2; return 1 ;;
+        default) echo "" ;;
+        *) echo "unknown arm '$1' (default)" >&2; return 1 ;;
     esac
 }
 arm_desc() {
-    local d=""
-    case "${1%@*}" in
-        off) d="stock, the toggles off: ladder 0, relief 0, hold-video 0 (pre-Wave 11.6 defaults)" ;;
-        on|B) d="Wave 11.6 defaults, spelled out: ladder 1, relief 1, hold-video 0" ;;
-        C) d="B + the thin-link held settle: ladder 1, relief 1, hold-video 1" ;;
-        default) d="no toggle env: the binary's own defaults" ;;
-    esac
+    local d="no toggle env: the binary's own defaults"
     if [[ $1 == *@* ]]; then d="$d; on glassact-bench-${1#*@}"; fi
     echo "$d"
 }
@@ -188,7 +178,7 @@ cmd_run() {
                 for rep in ${REPS:-s1.r1 s1.r2}; do
                     seed=${rep#s}; seed=${seed%%.*}
                     # interleaved: a cell's arms run side by side, under the same load
-                    for arm in ${ARMS:-off on}; do
+                    for arm in ${ARMS:-default}; do
                         arm_env "$arm" >/dev/null
                         arm_bench "$arm" >/dev/null
                         # (no trailing blank: BSD xargs -L joins such a line to the next)
@@ -206,7 +196,7 @@ cmd_run() {
         echo "machine: $(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) cores, macOS $(sw_vers -productVersion)"
         echo "load at start: $(sysctl -n vm.loadavg)"
         echo "runs: $(wc -l < "$out/jobs.txt" | tr -d ' '), ${JOBS:-4} at a time; QUIC_EXTRA: $QUIC_EXTRA; EXTRA: ${EXTRA:-(none)}"
-        for arm in ${ARMS:-off on}; do echo "arm $arm: $(arm_desc "$arm") [$(arm_env "$arm")] (md5 $(md5 -q "$(arm_bench "$arm")"))"; done
+        for arm in ${ARMS:-default}; do echo "arm $arm: $(arm_desc "$arm") [$(arm_env "$arm")] (md5 $(md5 -q "$(arm_bench "$arm")"))"; done
     } > "$out/meta.txt"
     cat "$out/meta.txt"
     local t0; t0=$(date +%s)

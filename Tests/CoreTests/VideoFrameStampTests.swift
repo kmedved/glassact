@@ -72,6 +72,5 @@ import GlassActTestSupport
             if case let .message(.frame(_, _, _, _, captureUS, _, _)) = event { stamps.append(captureUS) }
         }
         #expect(stamps == captures, "frames stamped \(stamps), captured \(captures)")
-        #expect(h.host.lastVideoFrameStages.captureUS == captures[2])
     }
 }

@@ -1,5 +1,6 @@
 import Testing
 @testable import GlassActCore
+import GlassActSync
 
 /// What an agent's `wait_for_change` rests on: which tiles changed after a version it was given.
 @Suite struct DirtyTilesTests {
@@ -40,5 +41,29 @@ import Testing
         var dirty = DirtyTiles()
         dirty.reset(tileCount: 4)
         #expect(dirty.anyChanged(since: dirty.version + 1, rows: 0..<1, columns: 0..<1, stride: 2))
+    }
+
+    /// The present path's wake-up: silent until armed, one call for a change however many tiles it
+    /// marks, and again only once drained and re-armed.
+    @Test func theFirstMarkIsToldOncePerArming() {
+        var dirty = DirtyTiles()
+        var told = 0, drained: [Int] = []
+        dirty.onArmedMark = { told += 1 }
+        dirty.reset(tileCount: 4)
+        dirty.mark(0)
+        dirty.armed.store(true, ordering: .relaxed)
+        dirty.mark(1)
+        #expect(told == 0 && dirty.pending.load(ordering: .relaxed), "a change already waiting")
+        dirty.drain(into: &drained)
+        dirty.mark(2)
+        dirty.mark(3)
+        #expect(told == 1)
+        dirty.drain(into: &drained)
+        dirty.mark(0)
+        #expect(told == 1, "not armed again")
+        dirty.armed.store(true, ordering: .relaxed)
+        dirty.reset(tileCount: 9)
+        dirty.mark(8)
+        #expect(told == 2, "a new canvas's first mark")
     }
 }

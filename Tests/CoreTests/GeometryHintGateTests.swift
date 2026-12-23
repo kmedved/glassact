@@ -275,7 +275,7 @@ import GlassActWire
         old.modeSwitchSkipped = true
         let r12 = old.line(runningUS: 900_000, hellos: 1, viewerSentHint: false)
         #expect(r12
-                == "connect stages: hellos=2 early_geometry=off viewer_hint=0 ready_ms=- hint_ms=-"
+                == "connect stages: hellos=2 early_geometry=none viewer_hint=0 ready_ms=- hint_ms=-"
                 + " mode_switch_ms=skipped capture_start_ms=- hello_ms=- running_ms=900")
     }
 
@@ -294,83 +294,39 @@ import GlassActWire
         let unknownLine = unknown.line(runningUS: 500_000, hellos: 2, viewerSentHint: true)
         #expect(unknownLine?.hasSuffix(" hint_wait_ms=150 hint_peer=new") == true)
     }
-
-    // MARK: - Toggle
-
-    /// On by default since Wave 9 (live-proven in Build 8), on iOS/iPadOS too since Wave 13A.
-    @Test func theToggleIsOnByDefaultAndLoggedOnBothSides() {
-        let toggle = RuntimeToggle.fastColdConnect
-        #expect(toggle.defaultsKey == "glassact.transport.fastColdConnect")
-        #expect(toggle.environmentVariable == "GLASSACT_FAST_COLD_CONNECT")
-        #expect(toggle.defaultOn)
-        #expect(RuntimeToggle.hostExperiments.contains(toggle))
-        #expect(RuntimeToggle.viewerExperiments.contains(toggle))
-    }
 }
 
-/// Wave 8.3: the Viewer's flip pair made during the handshake, taken by the presenter of the
-/// grid it was made for, never by another; Wave 11: the GPU composite's whole ring of three.
+/// The Viewer's present surfaces made during the handshake, taken by the presenter of the grid they
+/// were made for, never by another.
 @Suite struct SurfacePresenterPreparedTests {
-    @Test func aMatchingPairIsTakenAndPresents() {
+    /// The presenter's ring is exactly the prepared three (no `IOSurfaceCreate` on main at first
+    /// picture): its first three presents, each surface's first full composite, show them.
+    @Test func aMatchingSetIsTakenAndPresents() {
         let grid = TileGrid(width: 200, height: 130)
         let prepared = SurfacePresenter.PreparedSurfaces(grid: grid)
+        #expect(prepared.surfaces.count == 3)
         for surface in prepared.surfaces {
             surface.lock(options: .readOnly, seed: nil)
             let bytes = UnsafeRawBufferPointer(start: surface.baseAddress, count: surface.allocationSize)
             #expect(bytes.allSatisfy { $0 == 0 }, "black, as a fresh surface reads")
             surface.unlock(options: .readOnly, seed: nil)
         }
-        let presenter = SurfacePresenter(grid: grid, reusing: prepared)
-        #expect(presenter.reusedPreparedSurfaces)
-
-        // It presents what the canvas holds, as a presenter with its own surfaces does.
-        let (viewer, _) = makeRunningViewer(width: 200, height: 130)
-        let frame = presenter.blit(from: viewer)
-        #expect(frame != nil)
-        #expect(frame.map { $0.surface === prepared.surfaces[0] || $0.surface === prepared.surfaces[1] } == true)
-    }
-
-    /// Wave 11: with the GPU composite the presenter's ring is three surfaces, and all three are
-    /// prepared — a presenter given them makes none (no `IOSurfaceCreate` on main at first
-    /// picture), and its ring is exactly them. A set prepared for the other kind of presenter is
-    /// still taken: the missing surface made, or the first two used.
-    @Test func theGPUCompositesRingIsPreparedWhole() {
-        let grid = TileGrid(width: 200, height: 130)
-        let ring = SurfacePresenter.PreparedSurfaces(grid: grid, gpuComposite: true)
-        #expect(ring.surfaces.count == 3)
-        for surface in ring.surfaces {
-            surface.lock(options: .readOnly, seed: nil)
-            let bytes = UnsafeRawBufferPointer(start: surface.baseAddress, count: surface.allocationSize)
-            #expect(bytes.allSatisfy { $0 == 0 }, "black, as a fresh surface reads")
-            surface.unlock(options: .readOnly, seed: nil)
-        }
-        let presenter = SurfacePresenter(grid: grid, reusing: ring, gpuComposite: true)
-        #expect(presenter.reusedPreparedSurfaces)
-        #expect(presenter.madeSurfaces == 0, "every surface the ring uses was prepared")
-        // Its first three presents (each surface's first, a full composite) are the prepared three.
-        let (viewer, _) = makeRunningViewer(width: 200, height: 130)
-        let shown = (0..<3).compactMap { _ in presenter.blit(from: viewer)?.surface }
-        #expect(shown.count == 3)
-        #expect(Set(shown.map(ObjectIdentifier.init)) == Set(ring.surfaces.map(ObjectIdentifier.init)))
-
-        // The flip pair, prepared for a presenter without the composite: the ring makes its third.
-        #expect(SurfacePresenter(grid: grid, reusing: SurfacePresenter.PreparedSurfaces(grid: grid),
-                                 gpuComposite: true).madeSurfaces == 1)
-        // A ring's three for a flip-pair presenter (the iPad's): it takes two, makes none.
-        let pair = SurfacePresenter(grid: grid, reusing: SurfacePresenter.PreparedSurfaces(grid: grid, gpuComposite: true))
-        #expect(pair.reusedPreparedSurfaces && pair.madeSurfaces == 0)
-        // Nothing prepared: all its own.
-        #expect(SurfacePresenter(grid: grid, gpuComposite: true).madeSurfaces == 3)
-        #expect(SurfacePresenter(grid: grid).madeSurfaces == 2)
-        #expect(SurfacePresenter.surfaceCount(gpuComposite: true) == 3 && SurfacePresenter.surfaceCount(gpuComposite: false) == 2)
+        #expect(shown(SurfacePresenter(grid: grid, reusing: prepared)) == Set(prepared.surfaces.map(ObjectIdentifier.init)))
     }
 
     @Test func anotherSizeMakesItsOwn() {
-        let prepared = SurfacePresenter.PreparedSurfaces(grid: TileGrid(width: 3024, height: 1964))
-        let presenter = SurfacePresenter(grid: TileGrid(width: 2880, height: 1800), reusing: prepared)
-        #expect(!presenter.reusedPreparedSurfaces)
-        #expect(!SurfacePresenter(grid: TileGrid(width: 64, height: 64)).reusedPreparedSurfaces)
-        #expect(prepared.matches(TileGrid(width: 3024, height: 1964)))
-        #expect(!prepared.matches(TileGrid(width: 3024, height: 1962)))
+        let prepared = SurfacePresenter.PreparedSurfaces(grid: TileGrid(width: 200, height: 132))
+        #expect(prepared.matches(TileGrid(width: 200, height: 132)))
+        #expect(!prepared.matches(TileGrid(width: 200, height: 130)))
+        let own = shown(SurfacePresenter(grid: TileGrid(width: 200, height: 130), reusing: prepared))
+        #expect(own.isDisjoint(with: prepared.surfaces.map(ObjectIdentifier.init)))
+    }
+
+    /// The surfaces of a 200×130 presenter's first three presents.
+    private func shown(_ presenter: SurfacePresenter) -> Set<ObjectIdentifier> {
+        let (viewer, _) = makeRunningViewer(width: 200, height: 130)
+        let surfaces = (0..<3).compactMap { _ in presenter.blit(from: viewer)?.surface }
+        #expect(surfaces.count == 3)
+        return Set(surfaces.map(ObjectIdentifier.init))
     }
 }

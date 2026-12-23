@@ -1,4 +1,3 @@
-import GlassActTransport
 import GlassActWire
 
 /// What a Viewer decodes video regions with, and the video caps it offers for them in HELLO_OK
@@ -31,17 +30,14 @@ public struct ViewerVideoDecoders: Sendable {
     /// Glass Act's encoder's only. With neither, HEVC alone. Reduced frames (`videoReducedFrames`)
     /// with VideoToolbox's AV1, and with `glassActAV1` where it shows them for less than a
     /// full-size frame (`glassActReducedFrames`: `OwnAV1RegionDecoder.showsReducedFramesCheaply`).
-    /// HEVC 4:4:4 (`WireCaps.videoHEVC444`) when `hevc444` (`offerHEVC444`): `hardware` decodes it.
-    /// HEVC coded smaller than its region (`WireCaps.videoReducedHEVC`, darko-display Wave 10A)
+    /// HEVC coded smaller than its region (`WireCaps.videoReducedHEVC`)
     /// when `reducedHEVC`: `hardware` scales such a stream up to its region (`VTRegionDecoder`).
     public static func offer(av1: Bool, hardwareAV1: Bool,
                              hardware: @escaping @Sendable () -> any VideoRegionDecoder,
                              glassActAV1: (@Sendable () -> any VideoRegionDecoder)?,
-                             glassActReducedFrames: Bool = false, hevc444: Bool = false,
-                             reducedHEVC: Bool = false) -> ViewerVideoDecoders {
+                             glassActReducedFrames: Bool = false, reducedHEVC: Bool = false) -> ViewerVideoDecoders {
         let av1Decoder: (@Sendable () -> any VideoRegionDecoder)? = !av1 ? nil : hardwareAV1 ? hardware : glassActAV1
         var caps = WireCaps.videoHEVC
-        if hevc444 { caps |= WireCaps.videoHEVC444 }
         if reducedHEVC { caps |= WireCaps.videoReducedHEVC }
         if av1Decoder != nil { caps |= WireCaps.videoAV1GlassAct }
         // reduced frames: VideoToolbox scales them for free (8.8 ms a 5K frame against 10.1 at
@@ -59,24 +55,9 @@ public struct ViewerVideoDecoders: Sendable {
     }
 
     /// VideoToolbox alone: HEVC, and AV1 when the user opted in and this Mac or iPad decodes it in
-    /// hardware. What a Viewer without Glass Act's decoder offers. Starts loading native 4:2:0's GPU
-    /// conversion where the toggle is on (`VTRegionDecoder.prepareNativeYUV`).
+    /// hardware. What a Viewer without Glass Act's decoder offers.
     public static func videoToolbox(av1: Bool) -> ViewerVideoDecoders {
-        VTRegionDecoder.prepareNativeYUV()
-        return offer(av1: av1, hardwareAV1: VTRegionDecoder.canDecodeAV1, hardware: { VTRegionDecoder() }, glassActAV1: nil,
-              hevc444: offerHEVC444, reducedHEVC: true)
-    }
-
-    /// Whether the next dial offers HEVC 4:4:4 (darko-display Wave 7.5, `WireCaps.videoHEVC444`):
-    /// the Viewer's toggle (`RuntimeToggle.viewerVideoHEVC444`) and hardware 4:4:4 decode here
-    /// (`VTRegionDecoder.canDecodeHEVC444`). Read at each dial; the probe runs only with the toggle on.
-    public static var offerHEVC444: Bool {
-        offersHEVC444(optIn: RuntimeToggle.viewerVideoHEVC444.isOn, canDecode: VTRegionDecoder.canDecodeHEVC444)
-    }
-
-    /// `offerHEVC444` with the toggle and the probe given (tests): both, and `canDecode` only asked
-    /// when opted in.
-    public static func offersHEVC444(optIn: Bool, canDecode: @autoclosure () -> Bool) -> Bool {
-        optIn && canDecode()
+        offer(av1: av1, hardwareAV1: VTRegionDecoder.canDecodeAV1, hardware: { VTRegionDecoder() }, glassActAV1: nil,
+              reducedHEVC: true)
     }
 }

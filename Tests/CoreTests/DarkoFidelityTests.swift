@@ -231,7 +231,7 @@ import GlassActTestSupport
         var viewerSaw: [(UInt8, [UInt8])] = []
         var hellos: [UInt32] = []
         let h = DarkoHarness(width: 320, height: 240, configure: { host in
-            host.onDarkoExtension = { [weak host] sub, body in
+            host.onDarkoExtensionAt = { [weak host] sub, body, _ in
                 guard let host else { return }
                 hostSaw.append((sub, body, host.state, host.sessionOpen))
                 if sub == 2, body.first == 1 { Self.strict(host) }

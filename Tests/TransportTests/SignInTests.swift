@@ -203,11 +203,11 @@ import GlassActTestSupport
     }
 
     func exchange(_ request: SignInRequest, _ h: Harness, identity: SecIdentity?,
-                  pin: String? = nil) -> SignInClient.Outcome? {
+                  pin: String? = nil, keyProofOnly: Bool = false) -> SignInClient.Outcome? {
         let done = DispatchSemaphore(value: 0)
         let box = Mutex<SignInClient.Outcome?>(nil)
         SignInClient.send(request, host: "127.0.0.1", port: h.port, pinnedFingerprint: pin ?? h.hostFingerprint,
-                          identity: identity, timeout: 8) { outcome in
+                          identity: identity, keyProofOnly: keyProofOnly, timeout: 8) { outcome in
             box.withLock { $0 = outcome }
             done.signal()
         }
@@ -328,6 +328,20 @@ import GlassActTestSupport
                 socket.cancel()
             }
         }
+    }
+
+    /// A key proof ends with the handshake: the host's key and no answer; another key at the
+    /// address still reads as a mismatch.
+    @Test func aKeyProofReportsTheHostsKeyWithoutAsking() throws {
+        let (h, _) = try makeServer()
+        defer { h.server.cancel() }
+        let (viewerID, _) = try QUICLoopbackTests.makeTestIdentity()
+        let proof = exchange(SignInRequest(op: .query), h, identity: viewerID, keyProofOnly: true)
+        #expect(proof?.hostFingerprint == h.hostFingerprint && proof?.hostKeyMismatch == false)
+        #expect(proof?.response == nil && proof?.error == nil)
+        let (_, otherFP) = try QUICLoopbackTests.makeTestIdentity()
+        let other = exchange(SignInRequest(op: .query), h, identity: viewerID, pin: otherFP, keyProofOnly: true)
+        #expect(other?.hostKeyMismatch == true)
     }
 
     @Test func hostWithoutSignInRefusesTheALPN() throws {

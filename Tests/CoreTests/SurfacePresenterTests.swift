@@ -2,12 +2,12 @@ import CoreGraphics
 import Foundation
 import IOSurface
 import Testing
-import GlassActCore
+@testable import GlassActCore
 import GlassActTestSupport
 
 /// SurfacePresenter: whichever surface a blit hands back must equal the
-/// canvas exactly — the buffer-age union (this drain + the previous one)
-/// has to cover everything the back surface missed two flips ago.
+/// canvas exactly — the buffer-age union (this drain + the previous two)
+/// has to cover everything the surface missed since it was last written.
 @Suite struct SurfacePresenterTests {
     private func matches(_ frame: SurfacePresenter.Frame, _ h: Harness) -> Bool {
         let s = frame.surface
@@ -39,14 +39,15 @@ import GlassActTestSupport
             }
         }
         #expect(presented > 10)
-        // Idle: nothing new, nothing to flip (after both surfaces caught up).
+        // Idle: nothing new, nothing to flip (after all three surfaces caught up).
+        _ = presenter.blit(from: h.viewer)
         _ = presenter.blit(from: h.viewer)
         #expect(presenter.blit(from: h.viewer) == nil)
     }
 
     /// `wantsBlit` is false exactly when `blit` has nothing: idle, the
-    /// display link makes no hop; after a change, it asks until both
-    /// surfaces have caught up.
+    /// display link makes no hop; after a change, it asks until all
+    /// three surfaces have caught up.
     @Test func wantsBlitIsFalseOnlyWhenBlitHasNothing() {
         var rng = SplitMix64(seed: 78)
         let h = Harness(width: 320, height: 256)
@@ -54,10 +55,10 @@ import GlassActTestSupport
         h.encodeFrame()
         #expect(h.settle())
         let presenter = SurfacePresenter(grid: TileGrid(width: 320, height: 256))
-        #expect(presenter.wantsBlit(from: h.viewer))
-        #expect(presenter.blit(from: h.viewer) != nil)
-        #expect(presenter.wantsBlit(from: h.viewer), "a new presenter owes its other surface too")
-        #expect(presenter.blit(from: h.viewer) != nil)
+        for _ in 0..<3 {
+            #expect(presenter.wantsBlit(from: h.viewer), "a new presenter owes each of its surfaces")
+            #expect(presenter.blit(from: h.viewer) != nil)
+        }
         #expect(!presenter.wantsBlit(from: h.viewer) && !h.viewer.hasPendingPresent)
         #expect(presenter.blit(from: h.viewer) == nil)
         var changes = 0
@@ -66,9 +67,9 @@ import GlassActTestSupport
             h.encodeFrame()
             h.run(untilUS: h.now + 16_000)
             if h.viewer.hasPendingPresent { changes += 1 }
-            // Ask, then blit, as each display tick would (the third tick
-            // finds both surfaces caught up).
-            for _ in 0..<3 {
+            // Ask, then blit, as each display tick would (the fourth tick
+            // finds all three surfaces caught up).
+            for _ in 0..<4 {
                 let wanted = presenter.wantsBlit(from: h.viewer)
                 #expect(wanted == (presenter.blit(from: h.viewer) != nil))
             }
@@ -121,7 +122,8 @@ import GlassActTestSupport
         let s = frame.surface
         s.lock(options: .readOnly, seed: nil)
         defer { s.unlock(options: .readOnly, seed: nil) }
-        return h.viewer.withPresentSources { canvas, overlay, shows -> (Bool, Int) in
+        return h.viewer.withCompositeSources { canvas, overlay, _, source -> (Bool, Int) in
+            func shows(_ t: Int) -> Bool { source(t) == SurfacePresenter.fromOverlay }
             var mixed = 0
             for row in 0..<grid.rows {
                 let first = shows(row * grid.cols)
@@ -129,7 +131,7 @@ import GlassActTestSupport
             }
             for t in 0..<grid.count {
                 let (x, y, tw, th) = grid.rect(of: t)
-                let src = overlay != nil && shows(t) ? overlay! : canvas
+                let src = shows(t) ? overlay! : canvas
                 for r in y..<(y + th)
                 where memcmp(s.baseAddress.advanced(by: r * s.bytesPerRow + x * 4),
                              src.baseAddress!.advanced(by: (r * grid.width + x) * 4), tw * 4) != 0 {
@@ -165,7 +167,8 @@ import GlassActTestSupport
         let presenter = SurfacePresenter(grid: TileGrid(width: 5120, height: 2880))
         _ = presenter.blit(from: h.viewer) // surface A: full (first touch)
         _ = presenter.blit(from: h.viewer) // surface B: full (first touch)
-        // Both surfaces now warm; force another full-screen change.
+        _ = presenter.blit(from: h.viewer) // surface C: full (first touch)
+        // Every surface now warm; force another full-screen change.
         var rng = SplitMix64(seed: 5)
         h.frame.fillRandom(&rng)
         h.encodeFrame()

@@ -34,26 +34,26 @@ extension HostEngine {
     /// A scroll passes the start of the tiles it appended: the rest of the
     /// worklist was hashed earlier this tick, from the same frame.
     func hashCandidates(frame: UnsafeRawBufferPointer, bytesPerRow: Int, from start: Int = 0) {
-        let count = worklist.count - start
-        guard count > 0 else { return }
-        worklist.withUnsafeBufferPointer { all in
-            hashResults.withUnsafeMutableBufferPointer { allResults in
-                let candidates = UnsafeBufferPointer(rebasing: all[start...])
-                let results = UnsafeMutableBufferPointer(rebasing: allResults[start..<(start + count)])
-                if count >= Self.parallelHashThreshold {
-                    let job = HashJob(frame: frame, bytesPerRow: bytesPerRow, grid: grid,
-                                      candidates: candidates, results: results,
-                                      chunkSize: Self.hashChunkSize)
-                    let chunks = (count + Self.hashChunkSize - 1) / Self.hashChunkSize
-                    DispatchQueue.concurrentPerform(iterations: chunks) { job.run($0) }
-                } else {
-                    for i in 0..<count {
-                        let (x, y, tw, th) = grid.rect(of: Int(candidates[i]))
-                        results[i] = XXH64.hashRows(frame: frame, bytesPerRow: bytesPerRow,
-                                                    x: x, y: y, tw: tw, th: th)
-                    }
-                }
+        guard worklist.count > start else { return }
+        worklist.withUnsafeBufferPointer { tiles in
+            hashResults.withUnsafeMutableBufferPointer { results in
+                hashTiles(UnsafeBufferPointer(rebasing: tiles[start...]), frame: frame, bytesPerRow: bytesPerRow,
+                          into: UnsafeMutableBufferPointer(rebasing: results[start...]))
             }
+        }
+    }
+
+    /// Hashes each of `tiles` in `frame` into `results` at the same index, on
+    /// all cores from `parallelHashThreshold` tiles up.
+    func hashTiles(_ tiles: UnsafeBufferPointer<Int32>, frame: UnsafeRawBufferPointer, bytesPerRow: Int,
+                   into results: UnsafeMutableBufferPointer<UInt64>) {
+        let job = HashJob(frame: frame, bytesPerRow: bytesPerRow, grid: grid,
+                          candidates: tiles, results: results, chunkSize: Self.hashChunkSize)
+        let chunks = (tiles.count + Self.hashChunkSize - 1) / Self.hashChunkSize
+        if tiles.count >= Self.parallelHashThreshold {
+            DispatchQueue.concurrentPerform(iterations: chunks) { job.run($0) }
+        } else {
+            for chunk in 0..<chunks { job.run(chunk) }
         }
     }
 

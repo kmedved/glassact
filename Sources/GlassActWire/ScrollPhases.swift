@@ -1,4 +1,4 @@
-/// Trackpad scroll phases (darko-display Wave 8.1; §3.8 INPUT kind 8, §15).
+/// Trackpad scroll phases (darko-display; §3.8 INPUT kind 8, §15).
 ///
 /// A trackpad or Magic Mouse scroll is a gesture: macOS tags each of its events with the fingers'
 /// phase (`NSEvent.phase`: may begin, began, changed, ended, cancelled) and, once they lift, the
@@ -9,7 +9,7 @@
 extension WireCaps {
     /// Host → viewer in HELLO: the host posts INPUT kind 8 (`PhasedScroll`) as a gesture scroll,
     /// with its phases. Only the host's bit matters: a viewer sends kind 8 only when the host's
-    /// HELLO carries it (and, darko-display Wave 8.1, `RuntimeToggle.viewerScrollPhases` is on).
+    /// HELLO carries it .
     /// A fork bit (§15): 24 is darko-display's own, 27 this one.
     public static let scrollPhases: UInt32 = 1 << 27
 }

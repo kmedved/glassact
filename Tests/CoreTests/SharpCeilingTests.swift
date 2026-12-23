@@ -119,9 +119,7 @@ import GlassActWire
         #expect(h.host.sharpCeiling)
 
         // Let the region dissolve on a quiet screen, then move everything.
-        // (Settling 200 RAW tiles at this governor's rate is costly, so the
-        // still region is held, §4.6: wait out the hold.)
-        h.run(untilUS: h.now + HostEngine.settleHoldUS + 1_000_000)
+        h.run(untilUS: h.now + 31_000_000)
         #expect(h.host.activeVideoRegionCount == 0, "setup: the region dissolved")
         for _ in 0..<4 {
             h.frame.fillRandom(&rng)

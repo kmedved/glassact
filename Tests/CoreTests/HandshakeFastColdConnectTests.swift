@@ -150,7 +150,7 @@ import GlassActWire
         // An older host (no `earlyGeometry` bit): today's flow, asking for what it wants now.
         viewer.handleControl(Self.hello(6016, 3384, caps: 0), nowUS: 1)
         #expect(Self.messages(capture.sentControl).last
-                == .helloOK(ver: WireVersion.current, caps: WireCaps.cursor | WireCaps.hostDisplaySize | WireCaps.videoArrivalReports | WireCaps.earlyGeometry,
+                == .helloOK(ver: WireVersion.current, caps: WireCaps.cursor | WireCaps.hostDisplaySize | WireCaps.earlyGeometry,
                             geoMode: GeometryMode.clientResolution, geoWidth: 1512, geoHeight: 982, geoScale: 2))
         #expect(viewer.state == .awaitingHello)
         #expect(viewer.milestones.earlyGeometryField == "sent")
@@ -216,7 +216,7 @@ import GlassActWire
         viewer.handleControl(Self.hello(3840, 2160, caps: WireCaps.geometryFinal), nowUS: 1)
         #expect(viewer.state == .running)
         #expect(Self.messages(capture.sentControl).last
-                == .helloOK(ver: WireVersion.current, caps: WireCaps.cursor | WireCaps.hostDisplaySize | WireCaps.videoArrivalReports | WireCaps.earlyGeometry,
+                == .helloOK(ver: WireVersion.current, caps: WireCaps.cursor | WireCaps.hostDisplaySize | WireCaps.earlyGeometry,
                             geoMode: 0, geoWidth: 0, geoHeight: 0, geoScale: 0))
         #expect(viewer.milestones.earlyGeometryField == "sent")
     }
@@ -230,7 +230,7 @@ import GlassActWire
         viewer.handleControl(Data(FastColdConnect.invitation.encoded()), nowUS: 1)
         #expect(capture.sentControl.isEmpty)
         viewer.handleControl(Self.hello(6016, 3384, caps: 0), nowUS: 2)
-        let expected = ControlMessage.helloOK(ver: WireVersion.current, caps: WireCaps.cursor | WireCaps.hostDisplaySize | WireCaps.videoArrivalReports,
+        let expected = ControlMessage.helloOK(ver: WireVersion.current, caps: WireCaps.cursor | WireCaps.hostDisplaySize,
                                               geoMode: GeometryMode.clientResolution, geoWidth: 1470, geoHeight: 956,
                                               geoScale: 2).encoded()
         #expect(capture.sentControl.map { [UInt8]($0) } == [expected])

@@ -302,146 +302,8 @@ import Testing
         #expect(RuntimeToggle.resolve(environment: "maybe", defaults: true), "an unknown word is ignored")
     }
 
-    /// Every Host toggle is in its session's `experiments` line, the Wave 7 ones included.
-    @Test func theHostExperimentsLineNamesEveryToggle() {
-        let line = RuntimeToggle.logLine(RuntimeToggle.hostExperiments)
-        #expect(line.contains("glassact.transport.wifiTightPacerBurst=\(RuntimeToggle.wifiTightPacerBurst.isOn ? "on" : "off")"))
-        #expect(RuntimeToggle.wifiTightPacerBurst.environmentVariable == "GLASSACT_WIFI_TIGHT_PACER_BURST")
-        #expect(line.split(separator: " ").count == RuntimeToggle.hostExperiments.count)
-        let viewer = RuntimeToggle.logLine(RuntimeToggle.viewerExperiments)
-        #expect(viewer.contains("glassact.viewer.gatewayKeepAwake=off"))
-        #expect(viewer.split(separator: " ").count == RuntimeToggle.viewerExperiments.count)
-    }
-
-    /// Wave 10A's thin-link pacer burst: a transport toggle each side reads for its own connection,
-    /// named as documented, off by default, in both sides' `experiments` lines.
-    @Test func theThinLinkPacerBurstIsInBothExperimentsLines() {
-        let toggle = RuntimeToggle.thinLinkPacerBurst
-        #expect(toggle.defaultsKey == "glassact.transport.thinLinkPacerBurst")
-        #expect(toggle.environmentVariable == "GLASSACT_THIN_LINK_PACER_BURST")
-        #expect(!toggle.defaultOn)
-        #expect(RuntimeToggle.hostExperiments.contains(toggle) && RuntimeToggle.viewerExperiments.contains(toggle))
-        let field = "glassact.transport.thinLinkPacerBurst=\(toggle.isOn ? "on" : "off")"
-        #expect(RuntimeToggle.logLine(RuntimeToggle.hostExperiments).contains(field))
-        #expect(RuntimeToggle.logLine(RuntimeToggle.viewerExperiments).contains(field))
-    }
-
-    /// Wave 10C-2's zero-copy GPU composite: a Viewer toggle, named as documented, on by default on
-    /// Apple-silicon Macs since Wave 11 and physical iPhones and iPads since Wave 13A (as
-    /// `viewerNativeYUVDecode`; not Intel Macs or the iOS Simulator), in the Viewer's `experiments`
-    /// line only.
-    @Test func theZeroCopyGPUCompositeIsAViewerToggleOnByDefaultOnAppleSilicon() {
-        let toggle = RuntimeToggle.viewerZeroCopyGPUComposite
-        #expect(toggle.defaultsKey == "glassact.viewer.zeroCopyGPUComposite")
-        #expect(toggle.environmentVariable == "GLASSACT_VIEWER_ZERO_COPY_GPU_COMPOSITE")
-        #if (os(macOS) || (os(iOS) && !targetEnvironment(simulator))) && arch(arm64)
-        #expect(toggle.defaultOn)
-        #else
-        #expect(!toggle.defaultOn)
-        #endif
-        #expect(toggle.defaultOn == RuntimeToggle.viewerNativeYUVDecode.defaultOn, "the same platforms")
-        #expect(RuntimeToggle.viewerExperiments.contains(toggle) && !RuntimeToggle.hostExperiments.contains(toggle))
-        #expect(RuntimeToggle.logLine(RuntimeToggle.viewerExperiments)
-            .contains("glassact.viewer.zeroCopyGPUComposite=\(toggle.isOn ? "on" : "off")"))
-    }
-
-    /// Wave 9's defaults: the macOS live-proven toggles are on; forward-OWD steering and telemetry
-    /// stay off until sparse/stall/ambient-delay qualification passes, and Wave 10A's thin-link
-    /// pacer burst until it's benched. Wave 11 turns Wave 10C-2's zero-copy GPU composite on where
-    /// `viewerNativeYUVDecode` is (Apple-silicon Macs); Intel Macs hold those two opt-in. Wave 11.6
-    /// turns the motion scale and thin-link motion relief on everywhere (live Wi-Fi and 5G Slice 3).
-    /// Wave 13A turns `fastColdConnect` and `viewerScrollPhases` on on iOS/iPadOS (scroll phases stay
-    /// off on macOS), and native 4:2:0 decode and the GPU composite on physical iPhones and iPads (the
-    /// Simulator holds them opt-in). Either way the environment or UserDefaults still turns each one
-    /// off or on for an A/B.
-    @Test func theLiveProvenTogglesAreOnByDefaultAndTheRestOff() {
-        #if os(macOS) && arch(arm64)
-        let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
-                                   .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec,
-                                   .viewerNativeYUVDecode, .viewerZeroCopyGPUComposite,
-                                   .hostMotionScaleLadder, .hostThinLinkMotionRelief]
-        let off: [RuntimeToggle] = [.viewerGatewayKeepAwake, .wifiVideoServiceType, .hostLosslessScrollLease,
-                                    .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
-                                    .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases, .thinLinkPacerBurst,
-                                    .hostThinLinkSettleBudget, .hostThinLinkHoldVideo,
-                                    .hostVideoBurstBound,
-                                    .hostVideoSessionReuse,
-                                    .hostTwoTickVideoForm, .hostIdleRegionLossless,
-                                    .hostExpressTileSlot,
-                                    .hostInputInjectionQueue, .hostVideoIdleStamps]
-        #elseif os(macOS)
-        let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
-                                   .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec,
-                                   .hostMotionScaleLadder, .hostThinLinkMotionRelief]
-        let off: [RuntimeToggle] = [.viewerGatewayKeepAwake, .wifiVideoServiceType, .hostLosslessScrollLease,
-                                    .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
-                                    .hostVideoHEVC444, .viewerVideoHEVC444, .viewerScrollPhases,
-                                    .viewerNativeYUVDecode, .thinLinkPacerBurst, .hostThinLinkSettleBudget, .hostThinLinkHoldVideo,
-                                    .viewerZeroCopyGPUComposite,
-                                    .hostVideoBurstBound,
-                                    .hostVideoSessionReuse,
-                                    .hostTwoTickVideoForm, .hostIdleRegionLossless,
-                                    .hostExpressTileSlot,
-                                    .hostInputInjectionQueue, .hostVideoIdleStamps]
-        #elseif os(iOS) && !targetEnvironment(simulator) && arch(arm64)
-        let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
-                                   .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec,
-                                   .viewerNativeYUVDecode, .viewerZeroCopyGPUComposite, .viewerScrollPhases,
-                                   .hostMotionScaleLadder, .hostThinLinkMotionRelief]
-        let off: [RuntimeToggle] = [.viewerGatewayKeepAwake, .wifiVideoServiceType, .hostLosslessScrollLease,
-                                    .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
-                                    .hostVideoHEVC444, .viewerVideoHEVC444, .thinLinkPacerBurst,
-                                    .hostThinLinkSettleBudget, .hostThinLinkHoldVideo,
-                                    .hostVideoBurstBound,
-                                    .hostVideoSessionReuse,
-                                    .hostTwoTickVideoForm, .hostIdleRegionLossless,
-                                    .hostExpressTileSlot,
-                                    .hostInputInjectionQueue, .hostVideoIdleStamps]
-        #else  // the iOS Simulator
-        let on: [RuntimeToggle] = [.hostGatewayKeepAwake, .probedPMTU1452, .wifiTightPacerBurst, .hostFastFocusSettle,
-                                   .hostLANHeadroomUnlock, .fastColdConnect, .hostHotTileFastCodec, .viewerScrollPhases,
-                                   .hostMotionScaleLadder, .hostThinLinkMotionRelief]
-        let off: [RuntimeToggle] = [.viewerGatewayKeepAwake, .wifiVideoServiceType, .hostLosslessScrollLease,
-                                    .hostVideoGenerationSkip, .hostForwardOWDQueueControl, .hostForwardOWDTelemetry,
-                                    .hostVideoHEVC444, .viewerVideoHEVC444,
-                                    .viewerNativeYUVDecode, .thinLinkPacerBurst, .hostThinLinkSettleBudget, .hostThinLinkHoldVideo,
-                                    .viewerZeroCopyGPUComposite,
-                                    .hostVideoBurstBound,
-                                    .hostVideoSessionReuse,
-                                    .hostTwoTickVideoForm, .hostIdleRegionLossless,
-                                    .hostExpressTileSlot,
-                                    .hostInputInjectionQueue, .hostVideoIdleStamps]
-        #endif
-        for toggle in on { #expect(toggle.defaultOn, "\(toggle.defaultsKey)") }
-        for toggle in off { #expect(!toggle.defaultOn, "\(toggle.defaultsKey)") }
-        let listed = Set((RuntimeToggle.hostExperiments + RuntimeToggle.viewerExperiments).map(\.defaultsKey))
-        #expect(listed == Set((on + off).map(\.defaultsKey)), "every A/B toggle has its default decided here")
-    }
-
-    /// Wave 8.2 + 9.2's Viewer toggle: on by default on Apple-silicon Macs and (Wave 13A) physical
-    /// iPhones and iPads (off on Intel Macs and the iOS Simulator), named as documented, and in the
-    /// Viewer's `experiments` line. (Wave 9 removed the other two, pre-tick prep and the playout pacer.)
-    @Test func theViewerExperimentsLineNamesTheWave82Toggles() {
-        let viewer = RuntimeToggle.logLine(RuntimeToggle.viewerExperiments)
-        let toggles: [(RuntimeToggle, String, String)] = [
-            (.viewerNativeYUVDecode, "glassact.viewer.nativeYUVDecode", "GLASSACT_VIEWER_NATIVE_YUV_DECODE"),
-        ]
-        #if (os(macOS) || (os(iOS) && !targetEnvironment(simulator))) && arch(arm64)
-        let expectedDefault = true
-        let expectedField = "on"
-        #else
-        let expectedDefault = false
-        let expectedField = "off"
-        #endif
-        for (toggle, key, variable) in toggles {
-            #expect(toggle.defaultsKey == key && toggle.environmentVariable == variable && toggle.defaultOn == expectedDefault)
-            #expect(viewer.contains("\(key)=\(expectedField)"))
-        }
-        #expect(!viewer.contains("preTickPrep") && !viewer.contains("motionPlayoutDelay"))
-    }
-
-    /// Wave 7.1's timer: under the tight burst a pacing wake a few ms out keeps a 200 µs slide and at
-    /// most 250 µs of leeway; anything else (or the toggle off) as before.
+    /// Under the tight burst a pacing wake a few ms out keeps a 200 µs slide and at
+    /// most 250 µs of leeway; anything else as without it.
     @Test func theTightBurstKeepsShortPacingWakesApart() {
         #expect(RustQUICConnection.timerSlack(deltaUS: 900, tightBurst: false) == (2_000, 225))
         #expect(RustQUICConnection.timerSlack(deltaUS: 900, tightBurst: true) == (200, 112))
@@ -451,18 +313,9 @@ import Testing
                 "a PTO or idle deadline: as before")
         #expect(RustQUICConnection.timerSlack(deltaUS: 50_000_000, tightBurst: true) == (2_000, 1_000))
     }
-
-    @Test func theVideoServiceTypeMarksASocket() {
-        let fd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
-        #expect(fd >= 0)
-        defer { close(fd) }
-        #expect(UDPSocket.serviceType(of: fd) == NET_SERVICE_TYPE_BE, "best effort unless marked")
-        #expect(UDPSocket.markVideoServiceType(fd))
-        #expect(UDPSocket.serviceType(of: fd) == NET_SERVICE_TYPE_VI)
-    }
 }
 
-/// Path MTU probing's socket side (`RuntimeToggle.probedPMTU1452`): "don't fragment", so a probe too
+/// Path MTU probing's socket side: "don't fragment", so a probe too
 /// big for the route fails to send instead of leaving in fragments.
 @Suite struct DontFragmentTests {
     @Test func bothFamiliesTakeIt() {

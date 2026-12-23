@@ -14,6 +14,11 @@ struct DirtyTiles {
     /// after a drain (and by the engine for capture timestamps alone),
     /// cleared by the drain.
     let pending = Atomic<Bool>(false)
+    /// Asks for one `onArmedMark`: set from any thread, cleared as it's taken.
+    let armed = Atomic<Bool>(false)
+    /// The first mark after a drain, once per `armed`. Runs inside `mark`,
+    /// so it must not touch the engine.
+    var onArmedMark: (() -> Void)?
     /// Bumped on every mark (and geometry reset): "has anything on screen
     /// changed since I last looked" for readers other than the present
     /// path, which owns `drain` (an agent waiting for the screen to settle).
@@ -42,9 +47,16 @@ struct DirtyTiles {
         stamps[tile] = version
         if !flags[tile] {
             flags[tile] = true
-            if count == 0 { pending.store(true, ordering: .relaxed) }
+            if count == 0 { firstMark() }
             count += 1
         }
+    }
+
+    private func firstMark() {
+        pending.store(true, ordering: .relaxed)
+        guard armed.load(ordering: .relaxed) else { return }
+        armed.store(false, ordering: .relaxed)
+        onArmedMark?()
     }
 
     /// Tiles marked after `since` (a `version` read earlier).

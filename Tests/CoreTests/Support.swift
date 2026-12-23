@@ -249,9 +249,6 @@ final class Harness {
     private var hostCodecPref: [UInt8]
     private var hostAV1FromGlassAct: Bool
     private var hostClock: (@Sendable () -> UInt64)?
-    private var hostHEVC444: Bool
-    private var hostForwardOWD: Bool
-    private var hostForwardOWDControl: Bool
 
     var now: UInt64 { link.nowUS }
 
@@ -265,15 +262,8 @@ final class Harness {
          fastLink: Bool = false,
          sendClock: Bool = false,
          encodeTimer: (@Sendable () -> UInt64)? = nil,
-         viewerQualityPolicy: (floor: Int, preferSharpness: Bool, preferSmoothness: Bool)? = nil,
-         hostHEVC444: Bool = false,
-         hostForwardOWD: Bool = false,
-         hostForwardOWDControl: Bool = false,
-         viewerUnawareOfHostCaps: UInt32 = 0) {
+         viewerQualityPolicy: (floor: Int, preferSharpness: Bool, preferSmoothness: Bool)? = nil) {
         frame = TestFrame(width: width, height: height)
-        self.hostHEVC444 = hostHEVC444
-        self.hostForwardOWD = hostForwardOWD
-        self.hostForwardOWDControl = hostForwardOWDControl
         let link = InProcLink(faults: faults)
         self.link = link
         // sendClock: the host stamps sends with the link's clock at hand-off
@@ -294,9 +284,6 @@ final class Harness {
                           clock: hostClock,
                           encodeTimer: encodeTimer)
         if fastLink { host.assumeFastLinkForTests() }
-        host.videoHEVC444 = hostHEVC444
-        host.forwardOWDTelemetry = hostForwardOWD
-        host.forwardOWDQueueControl = hostForwardOWDControl
         if let viewerDecoders {
             viewer = ViewerEngine(transport: link.b, videoDecoders: video ? viewerDecoders : nil)
         } else {
@@ -313,26 +300,6 @@ final class Harness {
             guard let self else { return }
             self.viewer.handleControl(data, nowUS: self.link.nowUS)
         }
-        if viewerUnawareOfHostCaps != 0 {
-            // An older Viewer: it never sees these bits in a HELLO (as one that doesn't know them
-            // ignores them), so it answers as before them.
-            var deframer = ControlDeframer()
-            link.b.onControl = { [weak self] data in
-                guard let self else { return }
-                deframer.append(data)
-                var out: [UInt8] = []
-                while let event = deframer.next() {
-                    guard case let .message(m) = event else { continue }
-                    if case let .hello(ver, width, height, tileSize, pixfmt, caps) = m {
-                        out += ControlMessage.hello(ver: ver, width: width, height: height, tileSize: tileSize,
-                                                    pixfmt: pixfmt, caps: caps & ~viewerUnawareOfHostCaps).encoded()
-                    } else {
-                        out += m.encoded()
-                    }
-                }
-                if !out.isEmpty { self.viewer.handleControl(Data(out), nowUS: self.link.nowUS) }
-            }
-        }
         link.b.onDatagram = { [weak self] data in
             guard let self else { return }
             self.viewer.handleDatagram(data, nowUS: self.link.nowUS)
@@ -340,10 +307,6 @@ final class Harness {
         link.b.onVideo = { [weak self] data in
             guard let self else { return }
             self.viewer.handleVideo(data, nowUS: self.link.nowUS)
-        }
-        // A host's video stream restart (the generation skip), as ViewerSession wires QUICTransport's.
-        link.b.onVideoReset = { [weak self] in
-            self?.viewer.resetVideoStream()
         }
         host.start(nowUS: 0)
         run(untilUS: 300_000) // complete the handshake (control latency ≤ 50 ms/way)
@@ -367,9 +330,6 @@ final class Harness {
                           startFrameSeq: seed,
                           clock: hostClock)
         host.continueSession(from: previous)
-        host.videoHEVC444 = hostHEVC444
-        host.forwardOWDTelemetry = hostForwardOWD
-        host.forwardOWDQueueControl = hostForwardOWDControl
         link.a.onControl = { [weak self] data in
             guard let self else { return }
             self.host.handleControl(data, nowUS: self.link.nowUS)

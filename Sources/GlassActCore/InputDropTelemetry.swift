@@ -1,7 +1,6 @@
-// darko-display Wave 11 (DESIGN §15 "Input drops and feature activity in the logs"): how the session logs tell a
-// click that was dropped from one that never painted, and which A/B features fired. Formatting and the immediate
-// line's rate limit only: every counter stays where its drop happens (plain integers), and strings are made at log
-// time, never per input or per frame.
+// How the session logs tell a click that was dropped from one that never painted, and which adaptive features
+// fired (DESIGN §15 "Input drops and feature activity in the logs"). Formatting and the immediate line's rate limit
+// only: strings are made at log time, never per input or per frame.
 
 /// `key=value` fields for one log line, only the non-zero ones, in the order added: a reason's
 /// `in_drop_<reason>=N`, an interval's deltas, a state read at the line. Built at log time.
@@ -95,53 +94,35 @@ public struct InputDropLineLimiter: Sendable, Equatable {
     }
 }
 
-/// Which of the Host's A/B features fired over one interval of its status line: the `ab` group, `name=value` each,
-/// only what fired (nothing at all: ""). The single place a feature's activity joins the line: a counter's delta is
-/// one `f.delta` below, a state read at the line one `f.add`. An extension's own features come from
-/// `HostSessionExtension.featureActivityFields` (the Host app), appended to the same group.
+/// Which of the Host's adaptive features fired over one interval of its status line: the `ab` group, `name=value`
+/// each, only what fired (nothing at all: "").
 public enum HostFeatureActivity {
     /// `now` against `before` (the last line's `HostStats`), with what the engine reads now: its live region's
     /// motion scale (`HostEngine.regionMotionScalePercent`) and thin-link relief (`motionReliefActive`).
     public static func fields(now s: HostStats, before p: HostStats, motionScalePercent: Int,
                               motionReliefActive: Bool) -> String {
         var f = TelemetryFields()
-        // The motion scale (Wave 10A, `motionScaleLadder`): the live region's percent while below full size, and
-        // its steps down and up the ladder.
+        // The motion scale: the live region's percent while below full size, and its steps down and up the ladder.
         if motionScalePercent < 100 { f.add("vscale", motionScalePercent) }
         f.delta("vscale_dn", s.videoMotionScaleDowns, p.videoMotionScaleDowns)
         f.delta("vscale_up", s.videoMotionScaleUps, p.videoMotionScaleUps)
-        // The link-fit rule (Wave 11): motion windows judged over budget against the measured link.
+        // The link-fit rule: motion windows judged over budget against the measured link.
         f.delta("vscale_fit", s.videoMotionOverBudgetWindows, p.videoMotionOverBudgetWindows)
-        // Thin-link motion relief (Wave 10A, `thinLinkMotionRelief`): in force now, and its starts and ends.
+        // Thin-link motion relief: in force now, and its starts and ends.
         if motionReliefActive { f.add("relief", 1) }
         f.delta("relief_on", s.videoMotionReliefOn, p.videoMotionReliefOn)
         f.delta("relief_off", s.videoMotionReliefOff, p.videoMotionReliefOff)
-        // A small change to an idle region by records (Wave 10B, `idleRegionLossless`): captures, their tiles,
-        // and those tiles' records' wire bytes as packed (Wave 11.5).
+        // A small change to an idle region by records (`idleRegionLossless`): captures, their tiles, and those
+        // tiles' records' wire bytes as packed.
         f.delta("idle_ll", s.idleRegionLosslessTicks, p.idleRegionLosslessTicks)
         f.delta("idle_ll_tiles", s.idleRegionLosslessTiles, p.idleRegionLosslessTiles)
         f.delta("idle_ll_bytes", s.idleRegionLosslessBytes, p.idleRegionLosslessBytes)
-        // Why a change to an idle region stayed on video (Wave 11's byte bound): over the budget, or motion.
+        // Why a change to an idle region stayed on video: over the budget, or motion.
         f.delta("idle_ll_over", s.idleRegionOverBudget, p.idleRegionOverBudget)
         f.delta("idle_ll_motion", s.idleRegionMotionOnVideo, p.idleRegionMotionOnVideo)
-        // Two ticks of churn (Wave 10B, `twoTickVideoForm`): formations put off a tick.
+        // Two ticks of churn (`twoTickVideoForm`): formations put off a tick.
         f.delta("two_tick", s.videoFormsDeferred, p.videoFormsDeferred)
-        // Session reuse (Wave 10B, `videoSessionReuse`): regions that restarted a parked encoder.
-        f.delta("reuse", s.videoSessionsReused, p.videoSessionsReused)
-        // The express slot (Wave 10B, `expressTileSlot`): batches sent and their tiles.
-        f.delta("express", s.expressBatches, p.expressBatches)
-        f.delta("express_tiles", s.expressTiles, p.expressTiles)
-        // The burst bound (Wave 10B, `videoBurstBound`): headroom held back from motion too small for it.
-        f.delta("burst_bound", s.videoHeadroomWithheld, p.videoHeadroomWithheld)
-        // The thin-link settle budget (Wave 10A, `thinLinkSettleBudget`): repaint tiles held for a later tick,
-        // dissolves judged costly, formations held off.
-        f.delta("settle_deferred", s.thinLinkDeferredTiles, p.thinLinkDeferredTiles)
-        f.delta("settle_costly", s.thinLinkCostlyDissolves, p.thinLinkCostlyDissolves)
-        f.delta("settle_held", s.thinLinkReformsHeld, p.thinLinkReformsHeld)
-        // The thin-link held settle (Wave 11, `thinLinkHoldVideo`): regions formed under it, and its starts.
-        f.delta("hold_video", s.thinLinkHoldVideoRegions, p.thinLinkHoldVideoRegions)
-        f.delta("hold_video_on", s.thinLinkHoldVideoOn, p.thinLinkHoldVideoOn)
-        // Drains of the retained frame whose churn cast no formation vote (Wave 10B).
+        // Drains of the retained frame whose churn cast no formation vote.
         f.delta("drain_ignored", s.videoDrainVotesIgnored, p.videoDrainVotesIgnored)
         return f.text
     }

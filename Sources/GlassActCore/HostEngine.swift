@@ -18,8 +18,6 @@ public struct HostStats: Sendable {
     /// more than its limit; §4.3 step 1): the Host's `send-busy-skips`. Not ScreenCaptureKit's own
     /// drops (the app's latest slot superseding an unprocessed frame, its `superseded` count).
     public var batchesDropped = 0
-    /// `batchesDropped` by its log name (darko-display Wave 10B).
-    public var sendBusySkips: Int { batchesDropped }
     public var lastTickQualifiedTiles = 0
     public var acksReceived = 0
     public var webpProbes = 0
@@ -28,26 +26,14 @@ public struct HostStats: Sendable {
     /// Of those, formed on a tick INV-4 dropped (both batches open), §4.6.
     public var videoSaturatedForms = 0
     /// Still periods under a live region judged costly to settle (§4.6):
-    /// handoff records from 1 s; of those, the ones whose region was also
-    /// held instead of dissolved (only with `HostEngine.settleHold`).
+    /// handoff records from 1 s.
     public var videoSettlesCostly = 0
-    public var videoSettlesHeld = 0
     /// The fast focus settle (§4.6, `HostEngine.fastFocusSettle`): still
     /// periods it engaged for, the handoff records its waves scheduled, and
     /// the waves its gate held back (a queue, or video waiting to send).
     public var fastFocusSettles = 0
     public var fastFocusRecords = 0
     public var fastFocusWavesBlocked = 0
-    /// The thin-link settle budget (§4.6, `HostEngine.thinLinkSettleBudget`): background repaint
-    /// tiles it held for a later tick, the bytes of background tiles sent while it paced them,
-    /// dissolves it judged costly on a thin link (each arms the re-form hold), the holds that put
-    /// a formation off (each once, however many ticks it held), and the holds heavy motion ended
-    /// early (`thinLinkHoldBreakTicks`).
-    public var thinLinkDeferredTiles = 0
-    public var thinLinkBackgroundBytes = 0
-    public var thinLinkCostlyDissolves = 0
-    public var thinLinkReformsHeld = 0
-    public var thinLinkHoldsBroken = 0
     /// Tiles a dissolve sent again (its repaint; ~0 once records settled).
     public var videoDissolveRepaintTiles = 0
     public var videoRegionsDissolved = 0
@@ -78,10 +64,9 @@ public struct HostStats: Sendable {
     public var inputUpdateUSSum: UInt64 = 0
     public var inputUpdateCount = 0
     public var inputUpdateMaxUS: UInt64 = 0
-    /// The same split by the path that carried that first update (darko-display Wave 10B, the
-    /// stage probe; `InputUpdatePath`): tile datagrams; a video frame of a region formed after
-    /// the input arrived (its sync frame: the formation's cost); a frame of a region already live
-    /// then. Sums and counts as above; their counts add up to `inputUpdateCount`.
+    /// The same split by the path that carried that first update (`InputUpdatePath`): tile
+    /// datagrams; a video frame of a region formed after the input arrived (its sync frame: the
+    /// formation's cost); a frame of a region already live then.
     public var inputUpdateLosslessUSSum: UInt64 = 0
     public var inputUpdateLosslessCount = 0
     public var inputUpdateVideoFormUSSum: UInt64 = 0
@@ -91,8 +76,6 @@ public struct HostStats: Sendable {
     /// Regions formed on another codec because the link had no room for the
     /// preferred AV1 (`LinkRoomPolicy`).
     public var videoRegionsWithoutAV1 = 0
-    /// Regions formed HEVC Main 4:4:4 (Wave 7.5, `HostEngine.regionChroma`).
-    public var videoRegionsHEVC444 = 0
     /// Live regions moved to a codec the link came to allow ahead of theirs
     /// (`upgradeRegionCodec`: AV1 once the link has room or its encoder is ready).
     public var videoCodecUpgrades = 0
@@ -136,15 +119,6 @@ public struct HostStats: Sendable {
     /// awaits its SCROLL_ACK (`scrollUnconfirmed`).
     public var scrollUnconfirmedHandoffWaits = 0
     public var scrollUnconfirmedDissolveRepaints = 0
-    /// The lossless scroll lease: scrolls that granted (or renewed) it, the
-    /// formations it held off, and its releases — a search that found no
-    /// scroll, residual work piling up (deferred tiles, a saturated tick, a
-    /// residual over budget), or a SCROLL_ACK needing a large repair.
-    public var scrollLeasesGranted = 0
-    public var scrollLeaseFormationsHeld = 0
-    public var scrollLeaseReleasesMiss = 0
-    public var scrollLeaseReleasesResidual = 0
-    public var scrollLeaseReleasesRepair = 0
     /// Encode ticks skipped because the viewer paused content.
     public var ticksPaused = 0
     public var keyframesSent = 0
@@ -161,22 +135,19 @@ public struct HostStats: Sendable {
     public var sharpCeilingOff = 0
     public var smoothFloorOn = 0
     public var smoothFloorOff = 0
-    /// The LAN headroom unlock (§4.9, `lanHeadroomUnlock`): times it went on, and times a queue
+    /// The LAN headroom unlock (§4.9): times it went on, and times a queue
     /// spike or pressure took it off again.
     public var videoHeadroomOn = 0
     public var videoHeadroomOff = 0
-    /// Wave 10B (`videoBurstBound`): stretches in which the unlock held but the region's motion was
-    /// too small for its encoder side (counted once each).
-    public var videoHeadroomWithheld = 0
     /// Region encoders handed the stamp-gap cap (`videoPTSGapCapUS`): the
     /// link had room.
     public var videoPTSGapCapOn = 0
-    /// The motion scale (darko-display Wave 10A, `motionScaleLadder`): steps down and up the
+    /// The motion scale (`motionScaleLadder`): steps down and up the
     /// ladder, regions formed below full size, and in-place rescales of a live region.
     public var videoMotionScaleDowns = 0
     public var videoMotionScaleUps = 0
     public var videoRegionsScaled = 0
-    /// Regions whose formation stepped the ladder down on a thin link (Wave 12B, `formThin`).
+    /// Regions whose formation stepped the ladder down on a thin link (`formThin`).
     public var videoRegionsFormedThin = 0
     public var videoMotionRescales = 0
     /// Rescale encoders that started after the region had moved on (dissolved, another
@@ -185,49 +156,28 @@ public struct HostStats: Sendable {
     /// Thin-link motion relief (`thinLinkMotionRelief`) put in force and ended.
     public var videoMotionReliefOn = 0
     public var videoMotionReliefOff = 0
-    /// The express slot (Wave 10B, `expressTileSlot`): express batches sent, their tiles, and their
-    /// timeouts (each tile then repainted cold, as any batch's).
-    public var expressBatches = 0
-    public var expressTiles = 0
-    public var expressTimeouts = 0
-    /// Express batches packed but not sent: over the governor's tokens, or too long on the link at
-    /// its rate (`HostEngine.expressFits`).
-    public var expressRefusedQueue = 0
-    /// Two ticks of churn (Wave 10B, `twoTickVideoForm`): ticks whose churn would have formed a
-    /// region, put off to the next tick (their tiles went as records).
+    /// Two ticks of churn (`twoTickVideoForm`): ticks whose churn would have formed a region, put
+    /// off to the next tick (their tiles went as records).
     public var videoFormsDeferred = 0
-    /// Motion-scale windows judged over budget by the link-fit rule (Wave 11), session-long.
+    /// Motion-scale windows judged over budget by the link-fit rule, session-long.
     public var videoMotionOverBudgetWindows = 0
-    /// Times the thin-link held settle came into force (`thinLinkHoldVideo`), and regions formed under it.
-    public var thinLinkHoldVideoOn = 0
-    public var thinLinkHoldVideoRegions = 0
-    /// Drains of the retained frame whose churn cast no formation vote (two ticks of churn or a
-    /// thin-link hold in force: `encodeTick`'s `retainedFrameDrain`).
+    /// Drains of the retained frame whose churn cast no formation vote (two ticks of churn in
+    /// force: `encodeTick`'s `retainedFrameDrain`).
     public var videoDrainVotesIgnored = 0
-    /// Small changes to an idle region (Wave 10B, `idleRegionLossless`): captures that sent theirs by
-    /// records, the region tiles those carried, and the frames that saved (no other change, no
-    /// forced sync).
+    /// Small changes to an idle region (`idleRegionLossless`): captures that sent theirs by records,
+    /// the region tiles those carried, and the frames that saved.
     public var idleRegionLosslessTicks = 0
     public var idleRegionLosslessTiles = 0
     public var idleRegionFramesSaved = 0
-    /// The wire bytes of those tiles' records as packed (Wave 11.5): each fragment's record, its
-    /// header and payload (`DatagramPacker.recordSize`), not the datagram headers they share
-    /// (`routedRecordBytes`). Against `idleRegionLosslessTiles`, what a routed tile really cost.
+    /// The wire bytes of those tiles' records as packed, without the datagram headers they share
+    /// (`routedRecordBytes`).
     public var idleRegionLosslessBytes = 0
-    /// Changes to an idle region within `idleRegionLosslessMaxTiles` that went as a frame anyway
-    /// (Wave 11): their records over the byte budget (`idleRegionRecordsFit`), or a second change of
-    /// 32 tiles or more within `idleRegionLosslessUS` (motion).
+    /// Changes to an idle region within `idleRegionLosslessMaxTiles` that went as a frame anyway:
+    /// their records over the byte budget (`idleRegionRecordsFit`), or motion (`lastLargeIdleRouteUS`).
     public var idleRegionOverBudget = 0
     public var idleRegionMotionOnVideo = 0
-    /// Frames stamped one frame past the last after an idle spell (Wave 11.5, `videoIdleStamps`).
+    /// Frames stamped one frame past the last after an idle spell (`videoIdleStamps`).
     public var videoIdleStamps = 0
-    /// Session reuse (Wave 10B, `videoSessionReuse`): encoders a quiet dissolve parked, regions
-    /// that restarted one, reused streams whose first frame failed and got a new encoder at once,
-    /// and parked encoders stopped unused (another region formed, or `videoSessionParkUS` passed).
-    public var videoSessionsParked = 0
-    public var videoSessionsReused = 0
-    public var videoSessionReuseRecreated = 0
-    public var videoSessionsReleased = 0
     public var governorDeferredTiles = 0
     /// RECEIVED reports whose path read queued while the host held back, not
     /// counted as capacity readings: the stack had over half its window
@@ -248,16 +198,6 @@ public struct HostStats: Sendable {
     public var videoEncoderFailures = 0
     /// Regions dissolved because the transport lost the video stream.
     public var videoChannelResets = 0
-    /// The skip-to-now generation restart (§4.6, `videoGenerationSkip`): skips; restarts the
-    /// transport refused (no more tries that session); and tiles a skip unrevealed again (for its
-    /// new generation's first frame to claim) because a REVEAL the viewer may not have got went
-    /// with the old stream.
-    public var videoGenerationSkips = 0
-    public var videoGenerationSkipsRefused = 0
-    public var videoGenerationSkipReclaims = 0
-    /// Replacement encoders that started, by when the skip was no longer due or the region had
-    /// moved on (`generationSkipPrepared`): stopped, nothing changed.
-    public var videoGenerationSkipsAbandoned = 0
     /// SYNC_REQUESTs for the live region (§4.6), sync frames sent in answer
     /// (requests coalesce: at most one every `syncRequestMinIntervalUS`), and
     /// requests ignored (no live region, or a stale generation).
@@ -297,14 +237,12 @@ public struct HostStats: Sendable {
     /// counted in batchesDropped).
     public var pacerBacklogSkips = 0
     public var videoColdStarts = 0
-    /// INPUT and TEXT_INPUT that arrived before the session opened (HELLO_OK) and were dropped by the
-    /// handshake gate (§13; ups and key ups pass it): an in-session rebuild's new engine drops what the
-    /// Viewer sent before it answered the new HELLO (darko-display Wave 11, `in_drop_pre_handshake`).
+    /// INPUT and TEXT_INPUT dropped by the handshake gate (§13; ups and key ups pass it): an
+    /// in-session rebuild's new engine drops what the Viewer sent before it answered the new HELLO.
     public var inputsDroppedBeforeHandshake = 0
 }
 
-/// Which path carried the first update after an input (`HostStats.inputUpdate*`, darko-display
-/// Wave 10B).
+/// Which path carried the first update after an input (`HostStats.inputUpdate*`).
 public enum InputUpdatePath: Sendable, Equatable {
     /// Tile datagrams (lossless records).
     case lossless
@@ -415,8 +353,7 @@ public final class HostEngine: @unchecked Sendable {
     let transport: any GlassActTransport
     /// §4.2 per-tile bookkeeping + owed-send queues (TileLedger).
     var ledger: TileLedger
-    /// The two regular batch slots (INV-4), and the express slot (`expressSlot`, Wave 10B).
-    var batches = [OpenBatch(), OpenBatch(), OpenBatch()]
+    var batches = [OpenBatch(), OpenBatch()]
     var nextFrameSeq: UInt32 = 1
     private var deframer = ControlDeframer()
     let tileScratch: UnsafeMutableRawBufferPointer
@@ -524,38 +461,12 @@ public final class HostEngine: @unchecked Sendable {
     var policyPreferSmoothness = false
     var smoothFloor = false
     static let smoothMaxFrameQP = 38
-    /// The LAN headroom unlock (darko-display Wave 7.4, an A/B: `RuntimeToggle.hostLANHeadroomUnlock`,
-    /// off by default; read when the engine is made): on a clean link carrying video at
-    /// `VideoRateController.maxRate`, the video ceiling rises to 80 Mbit/s
-    /// (`VideoRateController.headroom`), the encoder's base bitrate to `headroomBitrateCeiling`,
-    /// and its frame-QP ceiling tightens to `headroomMaxFrameQP`; all three drop back at once on
-    /// the first queue spike or pressure (§4.9). Off: nothing changes.
-    public var lanHeadroomUnlock = RuntimeToggle.hostLANHeadroomUnlock.isOn
-    /// The unlock as the live encoder has it (`applyVideoHeadroom`).
+    /// The LAN headroom unlock (§4.9) as the live encoder has it (`applyVideoHeadroom`): on a
+    /// clean link carrying video at `VideoRateController.maxRate`, the video ceiling rises to
+    /// 80 Mbit/s (`VideoRateController.headroom`), the encoder's base bitrate to
+    /// `headroomBitrateCeiling`, and its frame-QP ceiling tightens to `headroomMaxFrameQP`; all
+    /// three drop back at once on the first queue spike or pressure.
     var headroomApplied = false
-    /// darko-display Wave 10B, Wi-Fi typing over video (an A/B: `RuntimeToggle.hostVideoBurstBound`,
-    /// off by default; read when the engine is made): the LAN headroom unlock's encoder side (its
-    /// 80 Mbit/s base ceiling and frame-QP 27) goes only to a region with large sustained motion
-    /// (`largeMotion`: at least half its tiles changing, smoothed over half a second), so a
-    /// video playing in a window under typing keeps the normal ceilings while a full-screen scroll
-    /// still gets the unlock; and HEVC bounds its bursts with no link cap too
-    /// (`VTHEVCRegionEncoder.boundsUncappedBursts`, read from the same toggle). Off: nothing changes.
-    public var videoBurstBound = RuntimeToggle.hostVideoBurstBound.isOn
-    /// The share of the region's tiles a serviced capture changed, over the captures that changed
-    /// it, time-weighted over `largeMotionWindowUS` (`noteRegionMotion`); the last capture that
-    /// changed at least `largeMotionOnShare` of them (a large change); and large motion, on at
-    /// `largeMotionOnShare` on the second large change within the window, off under
-    /// `largeMotionOffShare`. Kept across regions while motion goes on (a region re-formed
-    /// mid-scroll keeps it); a still window expires it all (`expireRegionMotion`).
-    var regionMotionShare = 0.0
-    var regionMotionShareAtUS: UInt64 = 0
-    var regionLargeChangeUS: UInt64 = 0
-    var largeMotion = false
-    /// The unlock held while small motion kept its encoder side off (counted once a stretch).
-    var headroomWithheld = false
-    static let largeMotionWindowUS: UInt64 = 500_000
-    static let largeMotionOnShare = 0.5
-    static let largeMotionOffShare = 0.35
     static let headroomMaxFrameQP = 27
     static let headroomBitrateCeiling = 80_000_000
     static let sharpHealthyWindowsMin = 4
@@ -572,6 +483,11 @@ public final class HostEngine: @unchecked Sendable {
     // as churn for the whole ACK round trip — the region re-forms from its
     // own repaint, dissolves, re-colds, and the session livelocks.
     var lastObservedHash: ContiguousArray<UInt64>
+    /// `lastObservedHash` has every tile as it is in the last tick's frame, and `regionPixels` the
+    /// region: a drain of that same frame (`retainedFrameDrain`, 30 a second) doesn't hash or
+    /// compare it again. Only a look at all of it sets them, not one at a capture's dirty rects.
+    var observedHoldsFrame = false
+    var regionHoldsFrame = false
     var inRegion: ContiguousArray<Bool>
     // Repaint tiles volunteered into THIS tick's worklist (the drain empties
     // the ledger's repaint queue, so the settle-drain probe widening below
@@ -585,9 +501,11 @@ public final class HostEngine: @unchecked Sendable {
     var regionStartSent = false
     var regionFrameSeq: UInt32 = 0
     var regionPixels: UnsafeMutableRawBufferPointer?
-    var regionScratch: UnsafeMutableRawBufferPointer?
+    /// A paused tick's capture never reached `regionPixels`: the region's next look is at all of
+    /// it. Unlooked at, it would go stale and a dissolve's reveal would trust it.
+    var regionMissedCapture = false
     /// Per 64×64 of the region's frame (raster, `(w + 63) / 64` a row): changed since the frame
-    /// last passed to `regionEncoder`, from `diffRegionTiles` (exact, not dirty rects). Passed
+    /// last passed to `regionEncoder`, from `updateRegionPixels` (exact, not dirty rects). Passed
     /// with each frame (`encode(…changed:)`) when `regionChangesKnown`: since that encoder's first.
     var regionChanged: UnsafeMutableBufferPointer<UInt8>?
     var regionChangesKnown = false
@@ -619,33 +537,15 @@ public final class HostEngine: @unchecked Sendable {
     /// Experiment (the bench's `--no-codec-upgrade`): false keeps a live region's codec until it
     /// dissolves, as before 26.11.3.
     public var upgradesLiveRegions = true
-    /// The skip-to-now generation restart (darko-display Wave 7.4, an A/B:
-    /// `RuntimeToggle.hostVideoGenerationSkip`, off by default; read when the engine is made):
-    /// after a stall that left the video stream head-of-line blocked behind stale frames, the
-    /// live region moves to its next generation on a new stream, from the newest capture
-    /// (`HostEngine+GenerationSkip`, §4.6). Off: nothing changes.
-    public var videoGenerationSkip = RuntimeToggle.hostVideoGenerationSkip.isOn
-    /// The motion scale (darko-display Wave 10A, an A/B: `RuntimeToggle.hostMotionScaleLadder`, off
-    /// by default; read when the engine is made): with a Viewer that shows reduced HEVC
-    /// (`reducedHEVCNegotiated`), a moving region whose HEVC overshoots a thin link's cap is coded
-    /// at a fraction of its size (`MotionScaleLadder`), formed so or rescaled in place
-    /// (`rescaleRegion`), and back up as the link allows (§4.6). Off: every region at full size.
-    public var motionScaleLadder = RuntimeToggle.hostMotionScaleLadder.isOn
-    /// Thin-link motion relief (darko-display Wave 10A, an A/B: `RuntimeToggle.hostThinLinkMotionRelief`,
-    /// off by default): while the live region is over budget on a link with no room, a 50 ms
-    /// stamp-gap cap and a looser frame-QP ceiling (`motionReliefActive`), until the motion stops
-    /// or the link has room. Off: nothing changes.
-    public var thinLinkMotionRelief = RuntimeToggle.hostThinLinkMotionRelief.isOn
-    /// Compressed's held settle on a thinner link (Wave 11, an A/B: `RuntimeToggle.hostThinLinkHoldVideo`,
-    /// off by default): while the link's measured capacity (`motionFitCapacityBps`) is under
-    /// `thinLinkHoldVideoMaxBps`, a region's quiet limit has the floor `thinLinkHoldVideoFloorTicks`
-    /// (as `regionQuietFloorTicks`), so its lossless settle waits ~5 s past the motion.
-    public var thinLinkHoldVideo = RuntimeToggle.hostThinLinkHoldVideo.isOn
-    static let thinLinkHoldVideoMaxBps = 20_000_000
-    /// Compressed's `holdVideoQuietFloorTicks` (darko-display): ~5 s by the wall-time rule.
-    static let thinLinkHoldVideoFloorTicks = 215
-    /// `thinLinkHoldVideo` in force now (`updateThinLinkHoldVideo`).
-    var thinLinkHoldVideoActive = false
+    /// The motion scale: with a Viewer that shows reduced HEVC (`reducedHEVCNegotiated`), a moving
+    /// region whose HEVC overshoots a thin link's cap is coded at a fraction of its size
+    /// (`MotionScaleLadder`), formed so or rescaled in place (`rescaleRegion`), and back up as the
+    /// link allows (§4.6). Off only in tests, to isolate the relief.
+    var motionScaleLadder = true
+    /// Thin-link motion relief: while the live region is over budget on a link with no room, a
+    /// 50 ms stamp-gap cap and a looser frame-QP ceiling (`motionReliefActive`), until the motion
+    /// stops or the link has room. Off only in tests, to isolate the ladder.
+    var thinLinkMotionRelief = true
     /// The motion budget's judgement and the scale's level (`MotionScaleLadder`), session-long.
     var motionLadder = MotionScaleLadder()
     /// The ladder's level, percent each way (the next region forms at it; 100: full size).
@@ -671,8 +571,14 @@ public final class HostEngine: @unchecked Sendable {
             guard motionScaleCeilingPercent != oldValue, regionActive,
                   regionCodec == VideoCodec.hevc,
                   regionEncoder?.motionScalePercent != effectiveMotionScalePercent else { return }
-            rescaleRegion(nowUS: lastEncodeNowUS)
+            rescaleRegion()
         }
+    }
+    /// The most a region's encoder may spend, bits/s (nil: the link's cap alone): an app's fixed choice
+    /// (darko-display's Compressed mode). Only what the encoder is given is clamped; the rate controller
+    /// keeps its own cap. A change reaches the live region at once.
+    public var videoBitrateCeiling: Int? {
+        didSet { if videoBitrateCeiling != oldValue { applyVideoBitrateCap() } }
     }
     /// The relief's stamp-gap cap: frames after a run of gate skips get at most this much time's
     /// bits (50 ms: 20 frames a second's worth), not the skipped seconds'.
@@ -684,13 +590,6 @@ public final class HostEngine: @unchecked Sendable {
     /// The relief ends once the region has been still this long: what's left on screen settles
     /// sharp (records, re-sharpen or the dissolve's lossless repaint).
     static let motionReliefStillUS: UInt64 = 1_000_000
-    /// Its judgement: the stream's progress, its frames' ages, the cooldown.
-    var genSkip = VideoGenerationSkip()
-    /// The transport refused a restart: no more skips this session.
-    var videoRestartRefused = false
-    /// A skip's replacement encoder while it starts (`VideoRegionEncoder.startAsync`, off the
-    /// engine's queue for VideoToolbox): at most one; nil when none.
-    var genSkipPrep: GenerationSkipPrep?
     /// A motion-scale step's encoder while it starts (`rescaleRegion`): at most one; nil when none.
     var rescalePrep: RescalePrep?
     /// Inside `submitRegionFrame` (an inline rescale owes its sync frame instead of nesting a submit).
@@ -698,19 +597,9 @@ public final class HostEngine: @unchecked Sendable {
     /// When `tick` last tried an owed sync frame on a still screen, and how often it may.
     var owedSyncRetryAtUS: UInt64 = 0
     static let owedSyncRetryUS: UInt64 = 250_000
-    /// A skip's new generation hasn't had a frame go to its encoder yet: the next serviced
-    /// capture sends one, changed or not.
-    var generationSkipSyncOwed = false
-    /// Video bytes handed to the transport (`sendVideoMessage`), across streams: the offsets
-    /// the skip reads against the transport's unacknowledged count.
-    var videoHandedBytes: UInt64 = 0
-    /// `videoHandedBytes` once the live generation's START was handed.
-    var regionStartOffset: UInt64 = 0
-    /// When a serviced capture last found the live region changed.
-    var regionDemandUS: UInt64 = 0
-    /// Per tile (grid-sized): `videoHandedBytes` once the last REVEAL that included it was
-    /// handed (with `videoGenerationSkip`; 0: none).
-    var revealStreamOffset = ContiguousArray<UInt64>()
+    /// A new generation (a rescale's, a codec upgrade's) hasn't had a frame go to its encoder yet:
+    /// the next serviced capture sends one, changed or not.
+    var syncFrameOwed = false
     /// An encoder stopped answering (engine queue): its codec, and whether
     /// video goes on with another (false: lossless tiles from now on).
     public var onVideoEncoderStalled: ((_ codec: UInt8, _ videoContinues: Bool) -> Void)?
@@ -723,10 +612,6 @@ public final class HostEngine: @unchecked Sendable {
     /// encode-straddled frames as up to a tick younger on the Viewer's g2g).
     var regionCaptureUS = [UInt64](repeating: 0, count: HostEngine.videoPendingFramesCap)
     var regionSubmitHead = 0
-    /// The last delivered frame's stages (telemetry): its capture, submit,
-    /// encoder return and hand-off to the transport (engine clock; 0 unknown).
-    /// When it leaves the wire is the stack's pacer's (not seen here).
-    public internal(set) var lastVideoFrameStages = VideoFrameStages()
     /// Whether the link has room for AV1, judged once a second.
     var linkRoom = LinkRoomPolicy()
     /// The encoder `videoPTSGapCapUS` was last applied to, and what it was.
@@ -780,13 +665,12 @@ public final class HostEngine: @unchecked Sendable {
     /// Still and owed a lossless record: the tile path may send it although
     /// it lies in the region.
     var handoffDue = ContiguousArray<Bool>()
-    /// The batch that carried a tile's small change to an idle region as a record (Wave 10B,
-    /// `idleRegionLossless`): lost, its tile is owed a handoff record at once (no frame carried
+    /// The batch that carried a tile's small change to an idle region as a record
+    /// (`idleRegionLossless`): lost, its tile is owed a handoff record at once (no frame carried
     /// the change, so the Viewer shows the tile older than the screen, canvas or video).
     var routedRecordSeq = ContiguousArray<UInt32>()
-    /// The record bytes this tick's batch packed for a tile, on a tick that routes a change to an
-    /// idle region (`tickRoutesRegionChange`; written only then, read only for a tile the region's
-    /// diff confirms the batch carried, `idleRegionLosslessBytes`).
+    /// The record bytes this tick's batch packed for a tile, written only on a tick that routes a
+    /// change to an idle region (`tickRoutesRegionChange`).
     var routedRecordBytes = ContiguousArray<Int32>()
     /// The tile's content hash, taken once it went still (0 = not yet).
     var stillHash = ContiguousArray<UInt64>()
@@ -796,121 +680,21 @@ public final class HostEngine: @unchecked Sendable {
     /// changing) doubles it — the record was bytes thrown away.
     var recordHandoffUS = ContiguousArray<UInt64>()
     var handoffBackoffUS = ContiguousArray<UInt64>()
-    /// Selective initial claims (§4.6, Wave 6B): a region formed mid-session
+    /// Selective initial claims (§4.6): a region formed mid-session
     /// claims, with its first frame, only the tiles not already exact on the
     /// viewer's canvas (`computeFormationClaims`), and a codec upgrade's new
     /// stream only what the old one still shows or owes (`collectUpgradeClaims`);
     /// one formed at cold start claims them all. Off: every first frame
-    /// claims the whole region, as before.
+    /// claims the whole region.
     public var selectiveInitialClaims = true
-    /// The lossless scroll lease (A/B, `RuntimeToggle.hostLosslessScrollLease`,
-    /// off by default): a verified scroll that explains ≥ 70 % of the fresh
-    /// damage, its residual within one or two refreshes of the tile budget,
-    /// holds video formation off for `scrollLeaseUS` (renewed by each such
-    /// scroll): the uncovered strip ships as lossless tiles and the scrolled
-    /// text stays exact, instead of the strip's ≥ 32 tiles forming the
-    /// full-screen region on the first tick. It ends — video forms on the
-    /// next tick that would form it — on a search that finds no scroll,
-    /// residual work piling up, or a SCROLL_ACK needing a large repair. Read
-    /// from the toggle when the engine is made.
-    public var losslessScrollLease = RuntimeToggle.hostLosslessScrollLease.isOn
-    /// The forward one-way delay of video frames (Wave 7.2, §4.9): VIDEO_ARRIVAL
-    /// reports matched to each frame's hand-off. Asked for
-    /// (`WireCaps.videoArrivalReports` in HELLO) only with `forwardOWDTelemetry`
-    /// or `forwardOWDQueueControl` on, and logged whenever the viewer reports.
-    var forwardOWD = ForwardOWDEstimator()
-    /// A/B (`RuntimeToggle.hostForwardOWDTelemetry`, off by default): ask for
-    /// the reports for their telemetry alone. With it and the control both off
-    /// (the baseline), HELLO doesn't carry the bit and no VIDEO_ARRIVAL is sent.
-    /// Set before `start` (read from the toggle when the engine is made).
-    public var forwardOWDTelemetry = RuntimeToggle.hostForwardOWDTelemetry.isOn
-    /// HELLO's `videoArrivalReports`, when either asks for the reports, and
-    /// with it `videoArrivalFirstByte` (Wave 9.1): this host reads a first
-    /// byte's arrival when the viewer echoes the bit.
-    var arrivalReportsCaps: UInt32 {
-        forwardOWDTelemetry || forwardOWDQueueControl ? WireCaps.videoArrivalReports | WireCaps.videoArrivalFirstByte : 0
-    }
-    /// A/B (`RuntimeToggle.hostForwardOWDQueueControl`, off by default): while
-    /// fresh, the forward standing queue, not the transport's RTT queue, is
-    /// the video rate's queue signal, in real µs against its own bands
-    /// (`VideoRateController.forwardQueueHighUS` 15 ms / `LowUS` 7.5 ms), and
-    /// the tile path's queue reading doesn't clamp it. A reverse path that
-    /// holds ACKs (the Viewer's radio dozing) inflates the RTT, not this.
-    /// Only with `arrivalFirstByteNegotiated` (Wave 9.1): a last byte's
-    /// arrival carries the frame's own serialization. Stale or unnegotiated:
-    /// the RTT signal, as before. Read from the toggle when the engine is made.
-    public var forwardOWDQueueControl = RuntimeToggle.hostForwardOWDQueueControl.isOn
-    /// The viewer's VIDEO_ARRIVAL stamps a frame's first byte: this host's
-    /// HELLO offered `WireCaps.videoArrivalFirstByte` and its HELLO_OK echoed
-    /// it (Wave 9.1, §4.9). Without it a report is the frame's last byte, so
-    /// every frame reads its own bytes over the path's rate as queue (100 KB
-    /// at 40 Mbit/s: 20 ms, over the 15 ms cut band): the forward signal is
-    /// telemetry alone then, and the video rate keeps the RTT's. Set at the
-    /// handshake.
-    public internal(set) var arrivalFirstByteNegotiated = false
-
-    /// The forward one-way delay's standing queue now, and the newest frame's
-    /// (nil before any frame's arrival was matched, or once stale): telemetry.
-    public var forwardOWDStandingUS: UInt64? { forwardOWD.standingQueueUS(nowUS: max(lastEncodeNowUS, lastControlNowUS)) }
-    public var forwardOWDLatestUS: UInt64? { forwardOWD.samples > 0 ? forwardOWD.latestQueueUS : nil }
-    public var forwardOWDSamples: Int { forwardOWD.samples }
-    /// HEVC 4:4:4 (A/B, `RuntimeToggle.hostVideoHEVC444`, off by default; darko-display Wave 7.5,
-    /// §4.6, §15): HELLO offers `WireCaps.videoHEVC444` with HEVC, and when the Viewer's HELLO_OK
-    /// offers it too (`hevc444Negotiated`) an HEVC region asks its encoder for Main 4:4:4 at
-    /// formation if the link has proven the headroom (`HEVC444Headroom`); otherwise, or if the
-    /// encoder refuses, 4:2:0 as before. Set before `start` (read from the toggle when the engine is
-    /// made).
-    public var videoHEVC444 = RuntimeToggle.hostVideoHEVC444.isOn
-    /// darko-display Wave 10B, session reuse (an A/B: `RuntimeToggle.hostVideoSessionReuse`, off by
-    /// default; read when the engine is made; §4.6 "Session reuse"): a region that dissolves
-    /// quietly parks its encoder (`VideoRegionEncoder.parkStream`) when the encoder can keep its
-    /// session, and the next region of the same codec, size, motion scale and chroma restarts it
-    /// (`restartStream`) instead of making a new one (VideoToolbox: no session to create through the
-    /// encoder service, ~50 ms at 5K on the engine's queue). Off: every region makes its own.
-    public var videoSessionReuse = RuntimeToggle.hostVideoSessionReuse.isOn
-    struct ParkedEncoder {
-        let encoder: any VideoRegionEncoder
-        let codec: UInt8
-        let width: Int, height: Int
-        /// The motion scale it was asked for (100: none) and whether it codes 4:4:4.
-        let scale: Int
-        let chroma444: Bool
-        let sinceUS: UInt64
-    }
-    /// The encoder a quiet dissolve kept (`videoSessionReuse`), at most one; stopped once a region
-    /// forms on another, or after `videoSessionParkUS` unused.
-    var parkedEncoder: ParkedEncoder?
-    /// The live region's stream restarted a parked session: until its START goes, an empty
-    /// delivery (`kVTInvalidSessionErr` after a sleep, any error) or one that isn't a sync frame
-    /// replaces it with a new encoder at once (`recreateReusedRegionEncoder`) instead of counting
-    /// toward the dissolve.
-    var regionStreamReused = false
-    /// What the live region's encoder was asked for at its formation (or its last rescale): its
-    /// motion scale (100: none) and 4:4:4.
-    var regionRequestedScale = 100
-    var regionRequested444 = false
-    static let videoSessionParkUS: UInt64 = 30_000_000
-    /// `videoHEVC444` and the Viewer's HELLO_OK bit, with HEVC negotiated. Set at the handshake.
-    public internal(set) var hevc444Negotiated = false
-    /// The live (or last) region's chroma and why (`HEVC444Choice.logField`): `.off` unless
-    /// `videoHEVC444`; set when a region forms, `.off` again for a codec upgrade's stream (never
-    /// HEVC: the upgrade only moves up from it). Engine queue, like `onVideoCodecChanged`, which
-    /// fires right after it's set.
-    public internal(set) var regionChroma: HEVC444Choice = .off
-    /// The fast focus settle (Wave 7.3, A/B `RuntimeToggle.hostFastFocusSettle`,
-    /// off by default; §4.6 "Fast focus settle"): on a path with proven clean
+    /// The fast focus settle (§4.6 "Fast focus settle"): on a path with proven clean
     /// headroom a still region's handoff starts `fastSettleStillUS` after its
     /// motion stops instead of `handoffStillUS`, its records in waves nearest
-    /// the viewer's pointer first. Read from the toggle when the engine is made.
-    public var fastFocusSettle = RuntimeToggle.hostFastFocusSettle.isOn
+    /// the viewer's pointer first. Off only in tests, to isolate the plain settle.
+    var fastFocusSettle = true
     /// The tile under the viewer's pointer, from the last INPUT that carried
-    /// it (a move, click or scroll; -1: none this session), and when (engine time).
+    /// it (a move, click or scroll; -1: none this session).
     var focusPointerTile = -1
-    var focusPointerUS: UInt64 = 0
-    /// With the thin-link settle budget on: the latest fresh tile that changed on a tick answering
-    /// input (`noteFocusChange`; -1: none), and when — the focus once the pointer is parked.
-    var focusChangeTile = -1
-    var focusChangeUS: UInt64 = 0
     /// The fast settle's scratch, sized from the grid at init: the region's
     /// tiles nearest its focus first (`fastSettleOrder`, built by a counting
     /// sort over squared tile distances, whose histogram is
@@ -920,51 +704,13 @@ public final class HostEngine: @unchecked Sendable {
     var fastSettleKeyCounts = ContiguousArray<Int32>()
     var fastSettleWave = ContiguousArray<Int32>()
     var fastSettleMarks = ContiguousArray<Bool>()
-    /// The thin-link settle budget (Wave 10A, A/B `RuntimeToggle.hostThinLinkSettleBudget`, off by
-    /// default; §4.6 "Thin-link settle budget", `HostEngine+ThinLinkSettle`): on a link the viewer
-    /// measured thinner than the tile governor's rate, the background repaint is paced under the
-    /// link while input or video is recent, goes nearest the pointer first, and a costly
-    /// dissolve's repaint holds off a re-formation. Off: nothing changes. Read from the toggle
-    /// when the engine is made.
-    public var thinLinkSettleBudget = RuntimeToggle.hostThinLinkSettleBudget.isOn
-    /// When the last INPUT (any kind, a move too) or text arrived (engine time; 0: none).
-    var lastInputUS: UInt64 = 0
-    /// Per tile: owed as a dissolve's repaint (set by `noteThinLinkDissolve`, cleared once a
-    /// copy is confirmed); with `handoffDue`, what the budget counts as background. And how many.
-    var thinBackground = ContiguousArray<Bool>()
-    var thinBackgroundCount = 0
-    /// The background budget's bucket (bytes, may run into bounded debt), its cap, and its last
-    /// refill (0: not pacing).
-    var thinBudgetTokens = 0
-    var thinBudgetCap = 0
-    var thinBudgetRefillUS: UInt64 = 0
-    /// What a background tile costs, as the budget's packed tiles measured it (0: none yet, the
-    /// governor's estimate stands in): a repaint's tiles can be far smaller than the session's
-    /// mean, which admitted a twentieth of the budget's bytes.
-    var thinTileEstimate = 0
-    /// Scratch for ordering a tick's owed tiles nearest the focus (`orderOwedNearestFocus`):
-    /// worklist positions by squared tile distance, and the counting sort's histogram (all zero
-    /// between uses). Sized from the grid at init.
-    var thinOwedOrder = ContiguousArray<Int32>()
-    var thinOwedKeyCounts = ContiguousArray<Int32>()
-    /// No region forms before this (engine time; 0: no hold) while the costly dissolve's repaint
-    /// is unconfirmed. The video tick (`videoTickCounter`) of the hold's last heavy tick and how
-    /// many in a row (`thinLinkHoldsReform`), and whether the hold has put a formation off yet.
-    var thinReformHoldUntilUS: UInt64 = 0
-    var thinHoldHeavyTick = Int.min / 2
-    var thinHoldHeavyStreak = 0
-    var thinHoldCounted = false
-    /// This tick's candidates came from a full scan (`collectCandidates` with no rects, or not yet
-    /// trusting them): all fresh, the background repaint's too (`demoteUnchangedThinBackground`).
-    var tickFullScan = false
     var regionSelectiveClaims = false
     /// The formation's claims (ascending tile indices), and the scratch its
-    /// hashes go through: settled tiles to hash, their hashes, and each by
-    /// tile. Sized from the grid at init.
+    /// hashes (and a dissolve's) go through: the tiles to hash and their
+    /// hashes. Sized from the grid at init.
     var formationClaims = ContiguousArray<Int32>()
     var formationHashTiles = ContiguousArray<Int32>()
     var formationHashes = ContiguousArray<UInt64>()
-    var formationHashByTile = ContiguousArray<UInt64>()
     /// Changed since the last submitted frame: claims ride the next one.
     var claimPending = ContiguousArray<Bool>()
     var claimPendingTiles = ContiguousArray<Int32>()
@@ -1014,14 +760,6 @@ public final class HostEngine: @unchecked Sendable {
     /// the still tiles' repaint at the tile path's rate, a re-formation's
     /// keyframe at video's (0: unknown), and that tile rate (bytes/s).
     public internal(set) var lastSettleJudgement: (repaintUS: UInt64, reformUS: UInt64, tileRate: Int) = (0, 0, 0)
-    /// Whether a costly still period holds its region, and re-sharpens it
-    /// (§4.6 "Settling a still region"). Off: on the hotspot rig (BENCHMARKS,
-    /// Wave 2b) the held region's re-sharpen and its records under live video
-    /// settled the InProc rows later than a dissolve's repaint (panel vt
-    /// 1.55 s → 5.9 s held, 3.2 s not; after4 1.55 s), and the held region
-    /// fired the thin-link rung on 15 Mbit/s (desk vt 2/3 runs, 0/3 not).
-    /// Its records, gate and backoff cap run either way. Tests turn it on.
-    var settleHold = false
     /// A full-screen region is media browsing until proven otherwise: it
     /// starts with gap-surviving patience (measured: starting at a 30-tick
     /// limit leaves ~800 MB of uncovered transitions on the photos trace
@@ -1042,47 +780,15 @@ public final class HostEngine: @unchecked Sendable {
     static let videoReformWindowUS: UInt64 = 2_000_000
     var regionQuietLimit = HostEngine.videoQuietTicksLimit
     var videoTickCounter = 0
-    /// Video ticks that were captures: their own dirty rects, or motion a full scan found
-    /// (`videoTickCounter` counts the quiet full-scan drain ticks too). The thin-link hold's heavy
-    /// streak counts captures, so a 100 ms drain between two heavy captures neither counts nor
-    /// breaks it (Wave 10B review).
-    var freshCaptureCounter = 0
     var lastDissolveTick = Int.min / 2
     var lastDissolveUS: UInt64 = 0
-    /// darko-display Wave 10B, the express slot (an A/B: `RuntimeToggle.hostExpressTileSlot`, off by
-    /// default; read when the engine is made; §1 INV-4's extension, §4.3 step 1): on a tick INV-4
-    /// skips because both regular batches are open (the pacer not holding back), a few fresh tiles
-    /// — at most `expressMaxTiles`, every one under this capture's own dirty rects, nothing in
-    /// flight on them (INV-9), at most `expressMaxBytes` coded, within the governor's tokens and
-    /// `expressMaxQueueUS` of the link as packed — go at once as one express batch
-    /// in a slot of their own (`expressSlot`, at most one open), strictly newer than every batch,
-    /// charged to the governor. The pace controller never reads it (no pace stamped), nor do the
-    /// governor's path-delay samples and loss events; a loss times out into the usual cold
-    /// repaint (INV-5). A keystroke then lands while a power-saving radio holds both batches'
-    /// ACKs. Off: the tick waits, as before.
-    public var expressTileSlot = RuntimeToggle.hostExpressTileSlot.isOn
-    static let expressSlot = 2
-    static let expressMaxTiles = 8
-    static let expressMaxBytes = 24 * 1024
-    /// The longest an express batch may take on the link at the tile path's rate: 24 KB is 98 ms at
-    /// 2 Mbit/s (655 ms at 0.3), ahead of whatever comes next on a cellular link, and 3 ms on a LAN.
-    static let expressMaxQueueUS: UInt64 = 20_000
-
-    /// Whether an express batch of `packedBytes` (its datagrams, headers and all) may go: the
-    /// governor's `tokens` cover it, and at `rate` (bytes/s, the tile path's: the governor's) it
-    /// takes at most `expressMaxQueueUS` on the link.
-    static func expressFits(packedBytes: Int, tokens: Int, rate: Int) -> Bool {
-        guard packedBytes <= tokens, rate > 0 else { return false }
-        return UInt64(packedBytes) &* 1_000_000 <= UInt64(rate) &* expressMaxQueueUS
-    }
-    /// darko-display Wave 10B, two ticks of churn (an A/B: `RuntimeToggle.hostTwoTickVideoForm`, off
-    /// by default; read when the engine is made; §4.6 Formation): a region forms only on the
-    /// second capture in a row whose fresh candidates churn on ≥ `pinnedFormMinTiles` tiles (a
-    /// normal tick's rule or a saturated tick's look), within `twoTickFormWindowUS` of the first;
-    /// the first one's tiles go out as lossless records meanwhile. A capture with rects that
-    /// doesn't churn starts the run over; a full scan (nil rects: a drain tick) neither counts nor
-    /// breaks it. Large fresh churn (> `webpTileLimit`, a saturated tick's by its sample) and the
-    /// cold start still form at once. Off: the first such capture forms.
+    /// Two ticks of churn (A/B, `RuntimeToggle.hostTwoTickVideoForm`, on by default; §4.6
+    /// Formation): a region forms only on the second capture in a row whose fresh candidates churn
+    /// on ≥ `pinnedFormMinTiles` tiles (a normal tick's rule or a saturated tick's look), within
+    /// `twoTickFormWindowUS` of the first; the first one's tiles go out as lossless records
+    /// meanwhile. A capture with rects that doesn't churn starts the run over; a full scan (nil
+    /// rects: a drain tick) neither counts nor breaks it. Large fresh churn (> `webpTileLimit`, a
+    /// saturated tick's by its sample) and the cold start still form at once.
     public var twoTickVideoForm = RuntimeToggle.hostTwoTickVideoForm.isOn
     /// When the last capture that churned enough to form came without forming (engine time; 0:
     /// none since a quiet capture or a formation), `twoTickVideoForm`.
@@ -1090,43 +796,35 @@ public final class HostEngine: @unchecked Sendable {
     /// How soon after a churning capture the next must come to form (`twoTickVideoForm`): two
     /// clicks seconds apart on a quiet screen are two first captures, never a region.
     static let twoTickFormWindowUS: UInt64 = 150_000
-    /// darko-display Wave 10B, byte-bounded in Wave 11 (an A/B: `RuntimeToggle.hostIdleRegionLossless`,
-    /// off by default; read when the engine is made; §4.6 "Small changes to an idle region"): a
-    /// capture whose dirty rects touch at most `idleRegionLosslessMaxTiles` tiles of a live region
-    /// no frame went to for `idleRegionLosslessUS`, whose records the tile path's rate carries
-    /// within `idleRegionLosslessBudgetUS` (`idleRegionRecordsFit`), sends them as lossless records
-    /// in its own batch (`tickRoutesRegionChange`), not as a frame from an idle encoder; their
-    /// tiles go unclaimed, and a frame is submitted only for what else changed (or a forced sync).
-    /// One of `pinnedFormMinTiles` tiles or more goes so only if no other did within
-    /// `idleRegionLosslessUS` (`lastLargeIdleRouteUS`: a second is motion). Off: a frame.
+    /// Small changes to an idle region (A/B, `RuntimeToggle.hostIdleRegionLossless`, on by default;
+    /// §4.6): a capture whose dirty rects touch at most `idleRegionLosslessMaxTiles` tiles of a
+    /// live region no frame went to for `idleRegionLosslessUS`, whose records the tile path's rate
+    /// carries within `idleRegionLosslessBudgetUS` (`idleRegionRecordsFit`), sends them as lossless
+    /// records in its own batch (`tickRoutesRegionChange`), not as a frame from an idle encoder;
+    /// their tiles go unclaimed, and a frame is submitted only for what else changed (or a forced
+    /// sync). One of `pinnedFormMinTiles` tiles or more goes so only if no other did within
+    /// `idleRegionLosslessUS` (`lastLargeIdleRouteUS`: a second is motion).
     public var idleRegionLossless = RuntimeToggle.hostIdleRegionLossless.isOn
     static let idleRegionLosslessUS: UInt64 = 200_000
-    /// The most region tiles one change sends by records (`idleRegionLossless`, Wave 11): a
-    /// megapixel (a menu, a popup, a dialog; more is a window's or a page's change), and
-    /// `webpTileLimit` (320) less a fifth for the tick's other fresh and owed tiles, so the change
-    /// keeps VP8L (the tick's gate is all-or-nothing, and LZ4 is ~3× the bytes on text) at ~6 ms
-    /// of fanned-out encode.
+    /// The most region tiles one change sends by records: a megapixel (a menu, a popup, a dialog;
+    /// more is a window's or a page's change), and `webpTileLimit` (320) less a fifth for the
+    /// tick's other tiles, so the change keeps VP8L (the tick's gate is all-or-nothing, and LZ4 is
+    /// ~3× the bytes on text).
     static let idleRegionLosslessMaxTiles = 256
     /// The records of a change to an idle region must leave within this much of the tile path's
-    /// rate (`idleRegionRecordsFit`, Wave 11): about what a cold frame takes to show (live, Studio ↔
-    /// Air Wi-Fi: a 48-tile box's p50 was 124 ms by video, 65 ms by records; ~40 ms of the frame's
-    /// is its encode). Past it (a thin link, tiles the governor knows as costly; on a constrained
-    /// link, `idleRegionThinLinkTileFloor` a tile at least) the frame shows first, and its handoff
+    /// rate (`idleRegionRecordsFit`): about what a cold frame takes to show (Wi-Fi: a 48-tile box's
+    /// p50 was 124 ms by video, 65 ms by records). Past it the frame shows first, and its handoff
     /// records follow it anyway.
     static let idleRegionLosslessBudgetUS: UInt64 = 100_000
-    /// On a constrained link the byte bound charges each tile at least this (`idleRegionTileCharge`,
-    /// Wave 11.5; Fable, Sol): right after typing the governor's estimate is what text costs (a few
-    /// hundred bytes a tile), so one noisy capture — a photo popup, a video thumbnail — of up to
-    /// 256 tiles would pass at it and burst many times the 100 ms on a thin link before the
-    /// estimate learned. 2 KB is four times what a tile of text or UI costs by VP8L (381–501 B on
-    /// the `dumptiles` corpora, BENCHMARKS 2026-11-17), under a photo tile's 3.3 KB; a noisy tile
-    /// is RAW, 16 KB. So at 16 Mbit/s a 48-tile click box (96 KB of 200 KB) still goes by records
-    /// and a 150-tile popup (300 KB) is a frame, whatever the typing taught.
+    /// On a constrained link the byte bound charges each tile at least this (`idleRegionTileCharge`):
+    /// right after typing the governor's estimate is what text costs, so one noisy capture (a photo
+    /// popup) of up to 256 tiles would pass at it and burst many times the 100 ms before the
+    /// estimate learned. 2 KB is four times what a tile of text or UI costs by VP8L (381–501 B),
+    /// under a photo tile's 3.3 KB; a noisy tile is RAW, 16 KB.
     static let idleRegionThinLinkTileFloor = 2_048
-    /// The governor's rate (or the user's cap) under which the link is constrained: 20 Mbit/s
-    /// (2.5 MB/s, 250 KB in the 100 ms budget: 122 tiles at the floor). At or over it (a LAN, good
-    /// Wi-Fi) the learned estimate stands: the floor would put a 150-tile dialog of UI (300 KB)
-    /// over the budget there, and such a link carries its real ~75 KB in 30 ms.
+    /// The governor's rate (or the user's cap) under which the link is constrained: 20 Mbit/s. At or
+    /// over it the learned estimate stands: the floor would put a 150-tile dialog of UI (300 KB)
+    /// over the budget, and such a link carries its real ~75 KB in 30 ms.
     static let idleRegionConstrainedRate = 2_500_000
     /// When a change of `pinnedFormMinTiles` region tiles or more last went by records
     /// (`idleRegionLossless`, engine time; 0: none). Another within `idleRegionLosslessUS` is motion
@@ -1134,18 +832,13 @@ public final class HostEngine: @unchecked Sendable {
     var lastLargeIdleRouteUS: UInt64 = 0
     /// When the live region's encoder last got a frame (`submitRegionFrame`, engine time).
     var lastRegionSubmitUS: UInt64 = 0
-    /// darko-display Wave 11.5 (an A/B: `RuntimeToggle.hostVideoIdleStamps`, off by default; read
-    /// when the engine is made; §4.6 "Stamps after an idle spell"): an HEVC frame that ends an idle
-    /// spell — at least `VideoIdleStamps.minGapUS` since the region's encoder last got a frame, none
-    /// refused meanwhile (`regionFrameRefused`: the send gate, a full encoder) — and isn't forced is
-    /// stamped `VideoIdleStamps.gapUS` past the frame before it instead of at its capture time, and
-    /// every stamp after it runs that much further behind capture time (`idleStamps`). VideoToolbox
-    /// spends its average bitrate over presentation time and reads the frame rate from it: given an
-    /// idle spell's seconds, a click under an idle 4K region came back 190–355 KB and took 45–50 ms
-    /// (p50) to code (M5 Max, clicks 250 ms–2 s apart; the Studio's live `venc` 36–43 ms), against ~15 KB
-    /// and 15–17 ms stamped a frame on (`glassact-bench encodercold`). A forced frame (a re-sharpen, a sync
-    /// answer, a stream's first) keeps its time's bits, and so does a frame after a refused one (a thin
-    /// link's gate skips: the capture-time rule, `setPTSGapCap`). Off: capture time, as before.
+    /// Stamps after an idle spell (A/B, `RuntimeToggle.hostVideoIdleStamps`, on by default; §4.6):
+    /// an HEVC frame that ends an idle spell — at least `VideoIdleStamps.minGapUS` since the
+    /// region's encoder last got a frame, none refused meanwhile (`regionFrameRefused`) — and isn't
+    /// forced is stamped `VideoIdleStamps.gapUS` past the frame before it instead of at its capture
+    /// time (why: `VideoIdleStamps`). A forced frame (a re-sharpen, a sync answer, a stream's first)
+    /// keeps its time's bits, and so does a frame after a refused one (a thin link's gate skips: the
+    /// capture-time rule, `setPTSGapCap`).
     public var videoIdleStamps = RuntimeToggle.hostVideoIdleStamps.isOn
     /// The stamps the region's encoders get (`videoIdleStamps`; capture time while it's off).
     var idleStamps = VideoIdleStamps()
@@ -1257,11 +950,6 @@ public final class HostEngine: @unchecked Sendable {
     /// heavy ticks whose probe found no verified shift, the backoff they
     /// earned, and until when the probe is skipped. When the last heavy tick
     /// was (a new burst of motion after a pause resets the backoff).
-    /// The lossless scroll lease (`HostEngine+Scroll`): until when a
-    /// verified scroll holds off video formation (0: none), and whether this
-    /// tick's search emitted one.
-    var scrollLeaseUntilUS: UInt64 = 0
-    var scrollEmittedThisTick = false
     var scroll2DMisses = 0
     var scroll2DBackoffUS: UInt64 = 0
     var scroll2DSkipUntilUS: UInt64 = 0
@@ -1322,16 +1010,13 @@ public final class HostEngine: @unchecked Sendable {
     /// maps canvas→display and injects CGEvents (needs Accessibility TCC).
     public var onInput: ((Int, Int, Int, Int, Int) -> Void)?
     /// Engine queue: return false to drop a stale/rejected input BEFORE `onInput` injects it
-    /// (darko-display, DESIGN §15). Wire values: `kind` with its flags. Default nil allows all.
-    public var onFilterInput: ((_ kind: UInt8, _ x: Int32, _ y: Int32, _ a: Int32, _ b: Int32) -> Bool)?
-    /// `onFilterInput` with the input's arrival (darko-display, DESIGN §15): `arrivedUS` is the
-    /// `nowUS` its `handleControl` got, the owner's stamp on the transport's queue, before the hop
-    /// to the engine queue (`MonotonicClock`). Asked instead of `onFilterInput` when set.
+    /// (darko-display, DESIGN §15). Wire values: `kind` with its flags. `arrivedUS` is the `nowUS`
+    /// its `handleControl` got, the owner's stamp on the transport's queue, before the hop to the
+    /// engine queue (`MonotonicClock`). Default nil allows all.
     public var onFilterInputAt: ((_ kind: UInt8, _ x: Int32, _ y: Int32, _ a: Int32, _ b: Int32,
                                   _ arrivedUS: UInt64) -> Bool)?
     /// Engine queue: a mouse button's down (`kind` with its flags, `b` the button) the handshake
-    /// gate dropped because it came before the session opened (`HostStats.inputsDroppedBeforeHandshake`;
-    /// darko-display Wave 11: the Host's immediate drop line). Default nil.
+    /// gate dropped (`HostStats.inputsDroppedBeforeHandshake`), for the Host's log.
     public var onInputDroppedBeforeHandshake: ((_ kind: UInt8, _ b: Int32) -> Void)?
     /// Clipboard sync (bidirectional): fired on inbound; the app applies.
     public var onClipboard: ((_ format: UInt8, _ data: [UInt8]) -> Void)?
@@ -1499,10 +1184,6 @@ public final class HostEngine: @unchecked Sendable {
     private let cachePrefix = UnsafeMutableRawBufferPointer.allocate(byteCount: 16, alignment: 8)
 
     public var openBatchCount: Int {
-        regularOpenBatchCount + (batches[Self.expressSlot].active ? 1 : 0)
-    }
-    /// The regular slots open: INV-4's gate (an express batch isn't one of them).
-    var regularOpenBatchCount: Int {
         (batches[0].active ? 1 : 0) + (batches[1].active ? 1 : 0)
     }
 
@@ -1555,7 +1236,6 @@ public final class HostEngine: @unchecked Sendable {
         videoClaimSeq = ContiguousArray(repeating: 0, count: grid.count)
         overlayUnrevealed = ContiguousArray(repeating: false, count: grid.count)
         scrollUnconfirmed = ContiguousArray(repeating: 0, count: grid.count)
-        revealStreamOffset = ContiguousArray(repeating: 0, count: grid.count)
         claimMarks = ContiguousArray(repeating: false, count: grid.count)
         handoffDue = ContiguousArray(repeating: false, count: grid.count)
         routedRecordSeq = ContiguousArray(repeating: 0, count: grid.count)
@@ -1567,7 +1247,6 @@ public final class HostEngine: @unchecked Sendable {
         formationClaims.reserveCapacity(grid.count)
         formationHashTiles.reserveCapacity(grid.count)
         formationHashes = ContiguousArray(repeating: 0, count: grid.count)
-        formationHashByTile = ContiguousArray(repeating: 0, count: grid.count)
         claimPendingTiles = ContiguousArray()
         claimPendingTiles.reserveCapacity(grid.count)
         diffBandScratch = ContiguousArray(repeating: false, count: grid.cols)
@@ -1576,9 +1255,6 @@ public final class HostEngine: @unchecked Sendable {
                                               + (grid.rows - 1) * (grid.rows - 1) + 1)
         fastSettleWave.reserveCapacity(grid.count)
         fastSettleMarks = ContiguousArray(repeating: false, count: grid.count)
-        thinBackground = ContiguousArray(repeating: false, count: grid.count)
-        thinOwedOrder = ContiguousArray(repeating: 0, count: grid.count)
-        thinOwedKeyCounts = ContiguousArray(repeating: 0, count: fastSettleKeyCounts.count)
         encodeWorkers = (0..<max(2, min(12, ProcessInfo.processInfo.activeProcessorCount - 2))).map { _ in EncodeWorker() }
         qualTiles.reserveCapacity(grid.count)
         qualHashes.reserveCapacity(grid.count)
@@ -1595,7 +1271,6 @@ public final class HostEngine: @unchecked Sendable {
         retention = [
             .allocate(byteCount: grid.count * Self.tileBytes, alignment: 64),
             .allocate(byteCount: grid.count * Self.tileBytes, alignment: 64),
-            .allocate(byteCount: Self.expressMaxTiles * Self.tileBytes, alignment: 64), // (the express slot's)
         ]
         scrollSatisfied = ContiguousArray(repeating: false, count: grid.count)
         scrollQualified = ContiguousArray(repeating: false, count: grid.count)
@@ -1622,20 +1297,15 @@ public final class HostEngine: @unchecked Sendable {
         for r in retention { r.deallocate() }
         regionChanged?.deallocate()
         regionPixels?.deallocate()
-        regionScratch?.deallocate()
         kfPixels?.deallocate()
         kfOut?.deallocate()
     }
 
     // MARK: - darko-display extensions (§15)
 
-    /// DARKO_EXT (0xDA) from the viewer: (sub-op, payload), on the engine
-    /// queue. Not held for the handshake (`waitsForHandshake`): a viewer
-    /// sends its mode ahead of HELLO_OK, so it applies before the first
-    /// encode tick.
-    public var onDarkoExtension: ((_ sub: UInt8, _ body: [UInt8]) -> Void)?
-    /// `onDarkoExtension` with the message's arrival, `arrivedUS` (as `onFilterInputAt`'s).
-    /// Called instead of `onDarkoExtension` when set.
+    /// DARKO_EXT (0xDA) from the viewer: (sub-op, payload) and its arrival (as `onFilterInputAt`'s),
+    /// on the engine queue. Not held for the handshake (`waitsForHandshake`): a viewer sends its
+    /// mode ahead of HELLO_OK, so it applies before the first encode tick.
     public var onDarkoExtensionAt: ((_ sub: UInt8, _ body: [UInt8], _ arrivedUS: UInt64) -> Void)?
     /// DARKO_EXT to the viewer, once this engine's HELLO went out. A stock
     /// viewer skips the type by its length.
@@ -1664,7 +1334,7 @@ public final class HostEngine: @unchecked Sendable {
     /// `regionQuietFloorTicks`, bounded (an hour at 20 fps) so the wall-time
     /// scaling can't overflow.
     var regionQuietFloor: Int {
-        max(min(max(regionQuietFloorTicks ?? 0, 0), 72_000), thinLinkHoldVideoActive ? Self.thinLinkHoldVideoFloorTicks : 0)
+        min(max(regionQuietFloorTicks ?? 0, 0), 72_000)
     }
 
     // MARK: - Control plane
@@ -1678,8 +1348,7 @@ public final class HostEngine: @unchecked Sendable {
                            width: UInt16(grid.width), height: UInt16(grid.height),
                            tileSize: UInt8(TileGrid.tileSize),
                            pixfmt: PixelFormat.bgra8sRGB,
-                           caps: extraHelloCaps | videoCaps | deliveryReportsCaps | WireCaps.smoothnessPreference
-                               | arrivalReportsCaps))
+                           caps: extraHelloCaps | videoCaps | deliveryReportsCaps | WireCaps.smoothnessPreference))
     }
 
     public func handleControl(_ data: Data, nowUS: UInt64) {
@@ -1731,13 +1400,10 @@ public final class HostEngine: @unchecked Sendable {
                                 && !stalledVideoCodecs.contains($0)
                         }
                     videoNegotiated = !negotiatedVideoCodecs.isEmpty
-                    hevc444Negotiated = Self.negotiatesHEVC444(hostOffers: hevc444Offered, viewerCaps: caps,
-                                                              negotiatedCodecs: negotiatedVideoCodecs)
                     cursorNegotiated = caps & WireCaps.cursor != 0
                     reducedFramesNegotiated = videoAV1FromGlassAct && caps & WireCaps.videoReducedFrames != 0
                     reducedHEVCNegotiated = caps & WireCaps.videoReducedHEVC != 0
                     viewerSentEarlyGeometry = caps & WireCaps.earlyGeometry != 0
-                    arrivalFirstByteNegotiated = arrivalReportsCaps & caps & WireCaps.videoArrivalFirstByte != 0
                     // The handshake round trip seeds SRTT so the first batch
                     // timeout and tile-governor start are already RTT-aware.
                     // (An arrival stamp can predate a re-offered HELLO's
@@ -1798,11 +1464,8 @@ public final class HostEngine: @unchecked Sendable {
                 onResizeRequested?(Int(mode), Int(width), Int(height), Int(scale))
             case let .input(kind, x, y, a, b):
                 // A dropped input opens no input → update measurement.
-                if let filter = onFilterInputAt {
-                    if !filter(kind, Int32(x), Int32(y), a, b, nowUS) { break }
-                } else if let filter = onFilterInput, !filter(kind, Int32(x), Int32(y), a, b) { break }
-                noteFocusPointer(kind: kind & 0x7F, x: Int(x), y: Int(y), nowUS: nowUS)
-                lastInputUS = max(nowUS, 1)
+                if let filter = onFilterInputAt, !filter(kind, Int32(x), Int32(y), a, b, nowUS) { break }
+                noteFocusPointer(kind: kind & 0x7F, x: Int(x), y: Int(y))
                 // Moves don't count: the viewer draws the pointer itself.
                 // Downs, scrolls and key-downs are what change the screen.
                 switch kind & 0x7F {
@@ -1828,7 +1491,6 @@ public final class HostEngine: @unchecked Sendable {
                 onViewerLog?(name, offset, total, data)
             case let .textInput(text):
                 noteInputArrived(nowUS: nowUS)
-                lastInputUS = max(nowUS, 1)
                 onTextInput?(text)
             case let .agentState(active, label):
                 onAgentState?(active, label)
@@ -1860,16 +1522,10 @@ public final class HostEngine: @unchecked Sendable {
                                           limitedSinceUS: limitedSinceUS, stallEndedUS: stallEndedUS)
             case let .syncRequest(region, generation):
                 noteSyncRequest(region: region, generation: generation)
-            case let .videoArrival(captureUS, arrivalUS):
-                forwardOWD.noteArrival(captureUS: captureUS, arrivalUS: arrivalUS, nowUS: nowUS)
             case let .darkoExtension(sub, body):
-                if let handler = onDarkoExtensionAt {
-                    handler(sub, body, nowUS)
-                } else {
-                    onDarkoExtension?(sub, body)
-                }
+                onDarkoExtensionAt?(sub, body, nowUS)
             case .earlyGeometry:
-                // Wave 8.3: the hint is the app's, read before this engine exists (§4.10); one
+                // The hint is the app's, read before this engine exists (§4.10); one
                 // that reaches an engine came after its HELLO and changes nothing.
                 break
             case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice, .hostDisplay, .displayList, .displaySelected:
@@ -1948,10 +1604,7 @@ public final class HostEngine: @unchecked Sendable {
         }
     }
 
-    /// Messages that act on this Mac, held back until `sessionOpen`.
-    /// Releases pass, so nothing held down stays down.
-    /// An input the handshake gate dropped (darko-display Wave 11): counted, and a button's down
-    /// reported (`onInputDroppedBeforeHandshake`) for the Host's immediate drop line.
+    /// An input the handshake gate dropped: counted, and a button's down reported.
     private func noteDroppedBeforeHandshake(_ message: ControlMessage) {
         switch message {
         case let .input(kind, _, _, _, b):
@@ -1964,6 +1617,8 @@ public final class HostEngine: @unchecked Sendable {
         }
     }
 
+    /// Messages that act on this Mac, held back until `sessionOpen`.
+    /// Releases pass, so nothing held down stays down.
     static func waitsForHandshake(_ message: ControlMessage) -> Bool {
         switch message {
         case let .input(kind, _, _, _, _):
@@ -2004,21 +1659,16 @@ public final class HostEngine: @unchecked Sendable {
     public func tick(nowUS: UInt64) {
         resolveTimeouts(nowUS: nowUS)
         updateMotionRelief(nowUS: nowUS)  // (ends once the motion stopped; applies the stamp cap)
-        // A new generation's sync frame the gate refused (a rescale's, an upgrade's, a skip's) on a
-        // screen that stopped moving: no capture comes to send it, so the tick does once the gate
-        // allows, and the Viewer isn't left on a stream that ended.
-        // At most every `owedSyncRetryUS`, on the engine's clock moved up to now (the send gate's
-        // budget refills on it; nothing else does while no capture comes).
-        if generationSkipSyncOwed, regionActive, !regionStartSent, state == .running, !contentPaused,
+        // A new generation's sync frame the gate refused, on a screen that stopped moving: no
+        // capture comes to send it, so the tick does, on the engine's clock moved up to now (the
+        // send gate's budget refills on it).
+        if syncFrameOwed, regionActive, !regionStartSent, state == .running, !contentPaused,
            Self.elapsedUS(nowUS, since: owedSyncRetryAtUS) >= Self.owedSyncRetryUS {
             owedSyncRetryAtUS = nowUS
             lastEncodeNowUS = max(lastEncodeNowUS, nowUS)
             submitRegionFrame(forceSync: true)
         }
         applyVideoPTSGapCap()
-        if let parked = parkedEncoder, Self.elapsedUS(nowUS, since: parked.sinceUS) >= Self.videoSessionParkUS {
-            releaseParkedEncoder()
-        }
         // An input nothing followed (it changed nothing on screen).
         if inputPendingSinceUS != 0, nowUS &- inputPendingSinceUS > Self.inputUpdateGiveUpUS { inputPendingSinceUS = 0 }
         checkEncoderStall(nowUS: nowUS)
@@ -2026,9 +1676,6 @@ public final class HostEngine: @unchecked Sendable {
         if regionQuietDue(nowUS: nowUS) {
             dissolveRegion(nowUS: nowUS)
         }
-        // After the quiet dissolve: a skip never spends its restart on a region this tick
-        // tears down.
-        checkGenerationSkip(nowUS: nowUS)
         // No application keepalive datagrams (INV-10 holds exactly): QUIC's
         // own keepalive on both tunnels (QUICTransport.keepAliveS) keeps an
         // idle flow — pinned mode can idle it for minutes — alive through
@@ -2055,15 +1702,18 @@ public final class HostEngine: @unchecked Sendable {
     /// The live region has been quiet for its wall-time limit: `tick` dissolves it.
     /// Video: captures may stop entirely (video paused on an otherwise-static
     /// screen) — quiescence dissolve must not depend on encode ticks.
-    /// Scaled by the same adaptive patience as the tick-based limit: an
-    /// unscaled 700 ms would fire in every Photos page gap (~2 s between
-    /// pages) and silently bypass the anti-thrash escalation.
     /// contentPaused: quiet is expected (nothing is fed to the encoder) —
     /// dissolving would queue a settle repaint for a window nobody sees.
     func regionQuietDue(nowUS: UInt64) -> Bool {
-        let quietUS = Self.videoQuietUSLimit
-            &* UInt64(regionQuietLimit) / UInt64(Self.videoQuietTicksLimit)
-        return regionActive && !contentPaused && nowUS &- regionLastChangeUS >= quietUS
+        regionActive && !contentPaused && nowUS &- regionLastChangeUS >= regionQuietWallUS
+    }
+
+    /// The wall time `regionQuietLimit` ticks stand for.
+    /// Scaled by the same adaptive patience as the tick-based limit: an
+    /// unscaled 700 ms would fire in every Photos page gap (~2 s between
+    /// pages) and silently bypass the anti-thrash escalation.
+    var regionQuietWallUS: UInt64 {
+        Self.videoQuietUSLimit &* UInt64(regionQuietLimit) / UInt64(Self.videoQuietTicksLimit)
     }
 
     // MARK: - Auto-scale pressure (thin links)
@@ -2225,17 +1875,14 @@ public final class HostEngine: @unchecked Sendable {
     /// path read queued and the host was holding back (§4.9, #144), and
     /// some of what it held was on the path: not when the stack had over
     /// half its congestion window free (`stack`: its window and bytes in
-    /// flight; nil, a transport that keeps none, leaves the rule as before)
+    /// flight; nil: a transport that keeps none)
     /// while nothing of ours waited anywhere — no video backlog, nothing in
     /// the datagram pacer, the batch slots not both open. Then the delay the
     /// path showed isn't a queue we built: a radio dozing between sparse
-    /// sends delays every round trip by its wakes. Live (2026-12-06, a cold
-    /// LAN connect over 6 GHz Wi-Fi): srtt 114–176 ms with 0–5 KB in flight
-    /// of a 99–144 KB window; what arrived (the governor's own starved rate)
-    /// read as the link's capacity, 1.56–3.4 Mbit/s, and the rung halved a
-    /// 4K capture 10 s in. A saturated thin link keeps its window full
-    /// (300 kbit/s–2 Mbit/s cellular: a 4.9–10 KB window, all in flight) or
-    /// its video backed up, and its readings stand.
+    /// sends delays every round trip by its wakes, and what arrives is the
+    /// governor's own starved rate (on a cold 6 GHz LAN it read as 1.56–3.4
+    /// Mbit/s, and the rung halved a 4K capture). A saturated thin link keeps
+    /// its window full or its video backed up, and its readings stand.
     static func receivedSpanQueued(pathQueued: Bool, hostLimited: Bool,
                                    stack: (cwnd: Int, bytesInFlight: Int)?, videoBacklogBytes: Int,
                                    queuedDatagramBytes: Int, openBatches: Int) -> Bool {
@@ -2262,7 +1909,7 @@ public final class HostEngine: @unchecked Sendable {
             governorRateBytesPerSecond: governor.rate(rateLimit), barBitsPerSecond: barBitsPerSecond)
     }
 
-    /// The motion scale (Wave 10A) stepped within `motionScaleSettleUS`, or a step's encoder is
+    /// The motion scale stepped within `motionScaleSettleUS`, or a step's encoder is
     /// starting: the resolution rung's capacity rules wait for it to take effect.
     func motionScaleSettling(nowUS: UInt64) -> Bool {
         rescalePrep != nil || (lastMotionStepUS != 0 && Self.elapsedUS(nowUS, since: lastMotionStepUS) < Self.motionScaleSettleUS)
@@ -2312,9 +1959,9 @@ public final class HostEngine: @unchecked Sendable {
     }
 
     /// `retainedFrameDrain`: the tick re-scans the frame already captured (the app's drain while
-    /// captures are quiet, `dirtyRects` nil), not a new capture. Whatever it finds is no motion: it
-    /// is never a capture for the thin-link hold's heavy streak (`freshCaptureCounter`) and, with two
-    /// ticks of churn or a thin-link hold in force, casts no formation vote (Wave 10B review).
+    /// captures are quiet, `dirtyRects` nil), not a new capture. `frame` must be the last tick's: once
+    /// looked at in full, it isn't again (`observedHoldsFrame`). Whatever it finds is no motion: with
+    /// two ticks of churn (`twoTickVideoForm`) it casts no formation vote.
     public func encodeTick(
         frame: UnsafeRawBufferPointer,
         bytesPerRow: Int,
@@ -2329,6 +1976,10 @@ public final class HostEngine: @unchecked Sendable {
         let encodeStartUS = encodeTimer?()
         let encodeIntervalUS = lastEncodeNowUS == 0 ? 0 : Self.elapsedUS(nowUS, since: lastEncodeNowUS)
         lastEncodeNowUS = nowUS
+        if !retainedFrameDrain {
+            observedHoldsFrame = false
+            regionHoldsFrame = false
+        }
         defer {
             if let encodeStartUS, let encodeTimer {
                 governor.noteEncode(durationUS: Self.elapsedUS(encodeTimer(), since: encodeStartUS),
@@ -2355,6 +2006,7 @@ public final class HostEngine: @unchecked Sendable {
         if contentPaused {
             stats.ticksPaused += 1
             noteSkippedRects(dirtyRects)
+            regionMissedCapture = true
             return
         }
         currentCaptureUS = captureTimestampUS
@@ -2373,7 +2025,7 @@ public final class HostEngine: @unchecked Sendable {
         applyPace(nowUS: nowUS) // the stack's rate moves per ACK
         let pacerBacklogged = transport.pacesDatagrams
             && transport.queuedDatagramBytes > Self.pacerBacklogLimitBytes(pace: transportPace)
-        guard regularOpenBatchCount < 2 && !pacerBacklogged else {
+        guard openBatchCount < 2 && !pacerBacklogged else {
             stats.batchesDropped += 1
             if pacerBacklogged {
                 stats.pacerBacklogSkips += 1
@@ -2387,15 +2039,6 @@ public final class HostEngine: @unchecked Sendable {
             // batches) — and motion under this capture's own dirty rects
             // can form one (`formOnSaturatedTick`, §4.6). No batch goes out
             // either way.
-            // Both batches open or the pacer backed up: residual work piles
-            // up under a lossless scroll — let video form.
-            releaseScrollLease(.residual)
-            // The express slot (Wave 10B, `expressTileSlot`): both slots open, the pacer not
-            // holding back, a few fresh tiles may go at once (INV-4's extension).
-            if expressTileSlot && !pacerBacklogged, let rects = dirtyRects {
-                sendExpressBatch(frame: frame, bytesPerRow: bytesPerRow, rects: rects,
-                                 captureTimestampUS: captureTimestampUS, nowUS: nowUS)
-            }
             if videoNegotiated {
                 videoSaturatedTick(frame: frame, bytesPerRow: bytesPerRow,
                                    dirtyRects: dirtyRects, nowUS: nowUS)
@@ -2421,7 +2064,11 @@ public final class HostEngine: @unchecked Sendable {
         // writes per candidate, so wide candidate sets fan out across cores;
         // encodeTick itself stays synchronous on the encode queue (§8.8 —
         // this is data parallelism, not actors/await).
-        hashCandidates(frame: frame, bytesPerRow: bytesPerRow)
+        if observedHoldsFrame {
+            for i in 0..<worklist.count { hashResults[i] = lastObservedHash[Int(worklist[i])] }
+        } else {
+            hashCandidates(frame: frame, bytesPerRow: bytesPerRow)
+        }
 
         // Cold start with video (§4.3 step 3): the first paint
         // IS the video stream — form the full-screen region on the very
@@ -2493,10 +2140,8 @@ public final class HostEngine: @unchecked Sendable {
                 let seen = lastObservedHash[idx]
                 if seen != 0 && h != seen && h != ledger[idx].ackedHash { freshChurning += 1 }
             }
-            if freshDemand > Self.webpTileLimit && freshChurning >= Self.pinnedFormMinTiles
-                && !thinLinkHoldsReform(nowUS: nowUS, demand: freshDemand, tick: freshCaptureCounter + 1) {
+            if freshDemand > Self.webpTileLimit && freshChurning >= Self.pinnedFormMinTiles {
                 videoTickCounter += 1
-                freshCaptureCounter += 1
                 formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
                 if regionActive {
                     for i in 0..<worklist.count {
@@ -2510,7 +2155,6 @@ public final class HostEngine: @unchecked Sendable {
                     return
                 }
                 videoTickCounter -= 1
-                freshCaptureCounter -= 1
             }
         }
 
@@ -2550,7 +2194,6 @@ public final class HostEngine: @unchecked Sendable {
         // owed tiles — a dissolve's cold repaint, governor-starved carry —
         // could re-form the region from its own repaint.
         var freshDemand = 0
-        var freshDeferred = 0
         let estimate = governor.admissionEstimate
         qualTiles.removeAll(keepingCapacity: true)
         qualHashes.removeAll(keepingCapacity: true)
@@ -2565,49 +2208,26 @@ public final class HostEngine: @unchecked Sendable {
         // within each pass.
         var exhaustedAt = -1
         let owedCap = max(estimate, governor.rate(rateLimit) * Self.owedBurstUS / 1_000_000)
-        // The thin-link settle budget (§4.6, off unless `thinLinkSettleBudget`): on a thin link
-        // the owed pass goes nearest the focus first, and while input or video is recent (then
-        // relaxing, while its repaint is unconfirmed) its background tiles (a dissolve's repaint,
-        // handoff records) spend a bucket of their own, refilled at `thinLinkBackgroundShare` of
-        // the link. Fresh tiles never wait on it; a full scan's unchanged background tiles aren't
-        // fresh.
-        let thinCapacity = thinLinkCapacity()
-        let thinOrdered = thinCapacity != nil
-        let thinRate = thinLinkBudgetRate(capacity: thinCapacity, nowUS: nowUS)
-        if thinRate != nil && tickFullScan { demoteUnchangedThinBackground() }
-        var thinBudget = refillThinBudget(rate: thinRate, nowUS: nowUS, estimate: estimate)
-        let thinCharge = thinTileEstimate > 0 ? thinTileEstimate : estimate
-        var thinDeferred = 0
-        var qualFresh = 0
         for pass in 0..<2 {
-        if pass == 1 { qualFresh = qualTiles.count }
         let lo = pass == 0 ? 0 : worklistFresh
         let span = (pass == 0 ? worklistFresh : worklist.count) - lo
         guard span > 0 else { continue }
-        let ordered = pass == 1 && thinOrdered
-        if ordered { orderOwedNearestFocus(lo: lo, count: span, nowUS: nowUS) }
         var start = 0
-        if governor.rotor > 0 && !ordered {
+        if governor.rotor > 0 {
             while start < span && Int(worklist[lo + start]) < governor.rotor { start += 1 }
             if start == span { start = 0 }
         }
         let passBudgetStart = governorBudget
         for n in 0..<span {
-            let i = ordered ? Int(thinOwedOrder[n]) : lo + (start + n) % span
+            let i = lo + (start + n) % span
             let idx = Int(worklist[i])
             let h = hashResults[i]
             reclaimOverlaidTile(idx, hash: h)
-            if !ledger.qualifies(idx, hash: h) {
-                // (a dissolve's repaint tile already exact: nothing of it left to land)
-                if thinLinkSettleBudget && thinBackground[idx] && ledger[idx].inflightSeq == 0 {
-                    clearThinBackground(idx)
-                }
-            } else {
+            if ledger.qualifies(idx, hash: h) {
                 if pass == 0 { freshDemand += 1 }
                 let owedSpent = passBudgetStart - governorBudget
                 guard governorBudget > 0, pass == 0 || owedSpent < owedCap else {
                     governorDeferred += 1
-                    if pass == 0 { freshDeferred += 1 }
                     if exhaustedAt < 0 { exhaustedAt = idx }
                     // A deferred tile is owed a send that dirty rects may
                     // never volunteer again: capture only reports tiles whose
@@ -2625,34 +2245,19 @@ public final class HostEngine: @unchecked Sendable {
                     deferQualifiedTile(idx)
                     continue
                 }
-                if pass == 1 && thinRate != nil && isThinBackground(idx) {
-                    // Not the governor's deferral: the governor isn't the limit here, and
-                    // counted as one its growth and the link's capacity readings would read
-                    // the budget's own pace back (§4.9 `hostLimited`).
-                    guard thinBudget > 0 else {
-                        thinDeferred += 1
-                        deferQualifiedTile(idx)
-                        continue
-                    }
-                    thinBudget -= thinCharge
-                }
                 governorBudget -= estimate
                 qualTiles.append(worklist[i])
                 qualHashes.append(h)
             }
         }
         }
-        stats.thinLinkDeferredTiles += thinDeferred
         governor.rotor = exhaustedAt >= 0 ? exhaustedAt : 0
         if governorDeferred > 0 {
             governor.noteDeferred()
             noteLimited(nowUS: nowUS)
+            lastGovernorDeferUS = max(nowUS, 1)
         }
-        if governorDeferred > 0 { lastGovernorDeferUS = max(nowUS, 1) }
         stats.governorDeferredTiles += governorDeferred
-        // Fresh tiles the governor couldn't take: the lossless scroll's
-        // residual is piling up — video carries the motion from here.
-        if freshDeferred > 0 { releaseScrollLease(.residual) }
         let qualCount = qualTiles.count
 
         // Per-tile codec choice (§4.3 step 6): parallel per-tile payload
@@ -2692,13 +2297,8 @@ public final class HostEngine: @unchecked Sendable {
                 // An ACKed cache entry holds this content (a repeating
                 // animation frame, a revert): it becomes a REF at packing,
                 // so no codec runs on it — LZ4, VP8L and DELTA trials all
-                // lose to an 11-byte REF anyway (Diag 4, 2026-12-06: VP8L
-                // was 22 % of an idle desktop's encode, 25–30 % of its tiles
-                // cache hits).
+                // lose to an 11-byte REF anyway.
                 let changed = qualHashes[q] != lastObservedHash[idx]
-                if changed && thinLinkSettleBudget && q < qualFresh && inputPendingSinceUS != 0 {
-                    noteFocusChange(idx, nowUS: nowUS) // (§4.6: where the user is looking, the pointer parked)
-                }
                 let hot = changed ? noteTileChange(idx, nowUS: nowUS) : tileIsHot(idx, nowUS: nowUS)
                 let (_, _, tw, th) = grid.rect(of: idx)
                 if tw == TileGrid.tileSize && th == TileGrid.tileSize && cache.hasStored(hash: qualHashes[q]) {
@@ -2766,7 +2366,6 @@ public final class HostEngine: @unchecked Sendable {
 
         // Pack (§4.3 step 7): serial fragmentation + packing (arena order matters).
         var capDeferred = 0
-        var thinBytes = 0, thinTiles = 0 // (the background tiles' real bytes: what the thin budget is charged)
         for q in 0..<qualCount {
             // dgram_cnt is a u16 and one tile can span up to 255 datagrams:
             // stop admitting before the count could overflow (a 6K/8K screen
@@ -2852,10 +2451,6 @@ public final class HostEngine: @unchecked Sendable {
             let logicalLen = prefixLen + body.count
             let fragCnt = max(1, (logicalLen + maxFragPayload - 1) / maxFragPayload)
             precondition(fragCnt <= 255, "tile payload cannot exceed 255 fragments")
-            if thinRate != nil && q >= qualFresh && isThinBackground(idx) {
-                thinBytes += logicalLen + fragCnt * Self.thinLinkRecordOverheadBytes
-                thinTiles += 1
-            }
             var firstDgram = Int32(-1)
             var lastDgram = Int32(-1)
             var offset = 0
@@ -2871,7 +2466,6 @@ public final class HostEngine: @unchecked Sendable {
                 offset += fragLen
                 recordBytes += DatagramPacker.recordSize(payloadLength: fragLen)
             }
-            // (Wave 11.5: what a routed change to an idle region really cost, `idleRegionLosslessBytes`)
             if tickRoutesRegionChange { routedRecordBytes[idx] = Int32(recordBytes) }
 
             batches[slot].tiles.append(BatchTile(tileIdx: UInt16(idx), hash: hash,
@@ -2885,7 +2479,6 @@ public final class HostEngine: @unchecked Sendable {
             qualified += 1
             stats.tilesSent += 1
         }
-        if thinRate != nil { settleThinBudget(bytes: thinBytes, tiles: thinTiles) }
         if tickRoutesRegionChange { routedRegionSeq = qualified > 0 ? frameSeq : 0 }
 
         // Video (§4.6): formation, region service
@@ -2901,7 +2494,7 @@ public final class HostEngine: @unchecked Sendable {
             noteObservedHashes()
         }
 
-        stats.lastTickQualifiedTiles = qualified + governorDeferred + capDeferred + thinDeferred
+        stats.lastTickQualifiedTiles = qualified + governorDeferred + capDeferred
         guard qualified > 0 else { return } // INV-10: idle = zero bytes
 
         let dgramCnt = packer.finish(frameSeq: frameSeq, captureTimestampUS: captureTimestampUS)
@@ -3010,8 +2603,7 @@ public final class HostEngine: @unchecked Sendable {
     /// `tileEffort`, and with `hotTileFastCodec` the burst effort too while
     /// the sustained tile rate stays past `vp8lSustainedTilesPerSecond`: 60
     /// small ticks a second each at effort 4 cost what one burst's do at 1
-    /// (Diag 4, 2026-12-06: an idle desktop's ~1,000 animating tiles a
-    /// second, 15–20 a tick — VP8L at effort 4 the most of its encode).
+    /// (an idle desktop animates ~1,000 tiles a second, 15–20 a tick).
     func tileEffortNow(qualifiedTiles: Int) -> Int32 {
         if vp8lEffort == nil, hotTileFastCodec, sustainedTileRate > Self.vp8lSustainedTilesPerSecond {
             return Self.vp8lBurstEffort
@@ -3021,15 +2613,13 @@ public final class HostEngine: @unchecked Sendable {
     static let vp8lSustainedTilesPerSecond = 300.0
     static let sustainedRateWindowUS: UInt64 = 500_000
 
-    /// Hot tiles (A/B, `RuntimeToggle.hostHotTileFastCodec`, on by default):
-    /// a tile that changed `hotChanges` times within `hotWindowUS` skips VP8L
+    /// Hot tiles: a tile that changed `hotChanges` times within `hotWindowUS` skips VP8L
     /// — full-tile and a DELTA's sub-rect alike — and ships LZ4, LZBITMAP
     /// or their DELTAs (and REFs: `webpTryCacheCandidate`): a spinner, a
     /// progress bar or an animating ad recodes 20–60 times a second, and a
     /// ~240 µs VP8L encode a time is the bill. All lossless: nothing is
-    /// re-sent later (an LZ4 tile is byte-exact; a VP8L copy would cost the
-    /// bytes again for nothing). Read from the toggle when the engine is made.
-    public var hotTileFastCodec = RuntimeToggle.hostHotTileFastCodec.isOn
+    /// re-sent later. Off only in tests, to isolate the routing memory.
+    var hotTileFastCodec = true
     static let hotChanges = 4
     static let hotWindowUS: UInt64 = 500_000
 
@@ -3313,8 +2903,7 @@ public final class HostEngine: @unchecked Sendable {
             ptsGapCapEncoder = nil
             return
         }
-        // Relief first (Wave 11: relief no longer waits for a link with no room, and its 50 ms cap is
-        // the tighter one), then room's 70 ms.
+        // Relief's 50 ms first (the tighter one), then room's 70 ms.
         let want: UInt64? = motionReliefActive ? Self.motionReliefPTSGapCapUS
             : linkRoom.hasRoom ? Self.videoPTSGapCapUS : nil
         let id = ObjectIdentifier(encoder)
@@ -3356,7 +2945,7 @@ public final class HostEngine: @unchecked Sendable {
     /// Extra caps bits for the outgoing HELLO (the app sets geometryFinal
     /// after applying a handshake geometry request).
     public var extraHelloCaps: UInt32 = 0
-    /// Wave 8.3: the viewer's HELLO_OK said it sent EARLY_GEOMETRY (`WireCaps.earlyGeometry`).
+    /// The viewer's HELLO_OK said it sent EARLY_GEOMETRY (`WireCaps.earlyGeometry`).
     /// Informational, for the app's connect log.
     public private(set) var viewerSentEarlyGeometry = false
     /// HELLOs this engine sent (`start`, `reofferHelloFinal`): the app's connect log sums them.
@@ -3379,8 +2968,7 @@ public final class HostEngine: @unchecked Sendable {
                            width: UInt16(grid.width), height: UInt16(grid.height),
                            tileSize: UInt8(TileGrid.tileSize),
                            pixfmt: PixelFormat.bgra8sRGB,
-                           caps: extraHelloCaps | videoCaps | deliveryReportsCaps | WireCaps.smoothnessPreference
-                               | arrivalReportsCaps))
+                           caps: extraHelloCaps | videoCaps | deliveryReportsCaps | WireCaps.smoothnessPreference))
     }
     private var deliveryReportsCaps: UInt32 { requestDeliveryReports ? WireCaps.deliveryReports : 0 }
 
@@ -3391,19 +2979,6 @@ public final class HostEngine: @unchecked Sendable {
         videoEncoderFactory == nil ? 0
             : videoCodecPreference.reduce(0) { $0 | WireCaps.viewerBits(forVideoCodec: $1, glassActAV1: videoAV1FromGlassAct) }
                 | (videoAV1FromGlassAct ? WireCaps.videoReducedFrames : 0)
-                | (hevc444Offered ? WireCaps.videoHEVC444 : 0)
-    }
-    /// HELLO offers `WireCaps.videoHEVC444`: the toggle, and HEVC among the codecs (the rig's mock
-    /// HEVC stand-in included).
-    var hevc444Offered: Bool {
-        videoHEVC444 && videoEncoderFactory != nil
-            && videoCodecPreference.contains { WireCaps.bit(forVideoCodec: $0) == WireCaps.videoHEVC }
-    }
-    /// 4:4:4 regions are in play: this Host offered them, the Viewer's HELLO_OK offers them, and
-    /// HEVC (or the rig's stand-in for it) was negotiated.
-    static func negotiatesHEVC444(hostOffers: Bool, viewerCaps: UInt32, negotiatedCodecs: [UInt8]) -> Bool {
-        hostOffers && viewerCaps & WireCaps.videoHEVC444 != 0
-            && negotiatedCodecs.contains { WireCaps.bit(forVideoCodec: $0) == WireCaps.videoHEVC }
     }
     /// Reduced frames (§4.6): the Viewer shows them and the AV1 is Glass Act's, so its regions may
     /// code video smaller than the region (`VideoRegionEncoder.setReducedFrames`).
@@ -3461,23 +3036,50 @@ public final class HostEngine: @unchecked Sendable {
 
     // MARK: - Candidate selection
 
-    private func collectCandidates(dirtyRects: [DirtyRect]?) {
-        worklist.removeAll(keepingCapacity: true)
-        tickRoutesRegionChange = false
+    /// Unmarks every tile (`candidateMark`).
+    func nextCandidateEpoch() {
         candidateEpoch &+= 1
         if candidateEpoch == 0 {
             candidateEpoch = 1
             for i in 0..<candidateMark.count { candidateMark[i] = 0 }
         }
+    }
+
+    /// The tiles `r` touches, clamped to the canvas (inclusive); nil for none.
+    @inline(__always)
+    func tileBox(_ r: DirtyRect) -> (c0: Int, r0: Int, c1: Int, r1: Int)? {
+        guard r.width > 0 && r.height > 0 else { return nil }
+        let ts = TileGrid.tileSize
+        let c0 = max(0, r.x) / ts
+        let c1 = min(grid.width - 1, r.x + r.width - 1) / ts
+        let r0 = max(0, r.y) / ts
+        let r1 = min(grid.height - 1, r.y + r.height - 1) / ts
+        guard c0 <= c1 && r0 <= r1 && c0 < grid.cols && r0 < grid.rows else { return nil }
+        return (c0, r0, c1, r1)
+    }
+
+    /// `body` for each tile each of `rects` touches (overlapping rects repeat one).
+    @inline(__always)
+    func forEachTile(in rects: [DirtyRect], _ body: (Int) -> Void) {
+        for rect in rects {
+            guard let (c0, r0, c1, r1) = tileBox(rect) else { continue }
+            for row in r0...r1 {
+                for col in c0...c1 { body(row * grid.cols + col) }
+            }
+        }
+    }
+
+    private func collectCandidates(dirtyRects: [DirtyRect]?) {
+        worklist.removeAll(keepingCapacity: true)
+        tickRoutesRegionChange = false
+        nextCandidateEpoch()
         // First frame after connect scans all tiles (cold start; ackedHash == 0
         // guarantees send). Dirty rects are hints and only trusted after that.
         // Skipped ticks' damage is this tick's damage too (missedDirty).
         let scanAll = missedScanAll
         missedScanAll = false
         tickMissedDamage = scanAll || !missedDirtyTiles.isEmpty
-        tickFullScan = false
         guard let rects = dirtyRects, firstBatchSent, !scanAll else {
-            tickFullScan = true
             clearMissedDirty()
             for i in 0..<grid.count where !videoHolds(i) {
                 candidateMark[i] = candidateEpoch
@@ -3487,32 +3089,13 @@ public final class HostEngine: @unchecked Sendable {
             drainPendingRepaint()
             return
         }
-        // A damage rect covering the whole screen (ScreenCaptureKit reports one for a full-screen
-        // change, a keystroke among it) is a full scan too: the thin-link settle budget then keeps
-        // its unchanged background tiles background (`demoteUnchangedThinBackground`).
-        tickFullScan = rects.contains { r in
-            Int(r.x) <= 0 && Int(r.y) <= 0 && Int(r.x) + Int(r.width) >= grid.width && Int(r.y) + Int(r.height) >= grid.height
-        }
-        let ts = TileGrid.tileSize
-        // (Wave 10B, `idleRegionLossless`: a small change to an idle region goes by records)
         let routed = idleRegionLossless && !tickMissedDamage ? idleRegionChangeTiles(rects) : 0
         let route = routed > 0
-        for r in rects {
-            guard r.width > 0 && r.height > 0 else { continue }
-            let c0 = max(0, r.x) / ts
-            let c1 = min(grid.width - 1, r.x + r.width - 1) / ts
-            let r0 = max(0, r.y) / ts
-            let r1 = min(grid.height - 1, r.y + r.height - 1) / ts
-            guard c0 <= c1 && r0 <= r1 && c0 < grid.cols && r0 < grid.rows else { continue }
-            for row in r0...r1 {
-                for col in c0...c1 {
-                    let idx = row * grid.cols + col
-                    if candidateMark[idx] != candidateEpoch
-                        && (!videoHolds(idx) || route && scrollUnconfirmed[idx] == 0) {
-                        candidateMark[idx] = candidateEpoch
-                        worklist.append(Int32(idx))
-                    }
-                }
+        forEachTile(in: rects) { idx in
+            if candidateMark[idx] != candidateEpoch
+                && (!videoHolds(idx) || route && scrollUnconfirmed[idx] == 0) {
+                candidateMark[idx] = candidateEpoch
+                worklist.append(Int32(idx))
             }
         }
         if route {
@@ -3544,22 +3127,10 @@ public final class HostEngine: @unchecked Sendable {
             clearMissedDirty()
             return
         }
-        let ts = TileGrid.tileSize
-        for r in rects {
-            guard r.width > 0 && r.height > 0 else { continue }
-            let c0 = max(0, r.x) / ts
-            let c1 = min(grid.width - 1, r.x + r.width - 1) / ts
-            let r0 = max(0, r.y) / ts
-            let r1 = min(grid.height - 1, r.y + r.height - 1) / ts
-            guard c0 <= c1 && r0 <= r1 && c0 < grid.cols && r0 < grid.rows else { continue }
-            for row in r0...r1 {
-                for col in c0...c1 {
-                    let idx = row * grid.cols + col
-                    if !missedDirty[idx] {
-                        missedDirty[idx] = true
-                        missedDirtyTiles.append(Int32(idx))
-                    }
-                }
+        forEachTile(in: rects) { idx in
+            if !missedDirty[idx] {
+                missedDirty[idx] = true
+                missedDirtyTiles.append(Int32(idx))
             }
         }
     }
@@ -3581,40 +3152,26 @@ public final class HostEngine: @unchecked Sendable {
         }
     }
 
-    /// A small change to an idle region (Wave 10B, `idleRegionLossless`; byte-bounded, Wave 11): the
-    /// live region's START went, no frame went to its encoder for `idleRegionLosslessUS` and none
-    /// is still in it (so no claim can land after this tick's records, newer than them), no sync
-    /// frame is owed or asked for, and `rects` touch at least one and at most
-    /// `idleRegionLosslessMaxTiles` of its tiles, whose records fit the byte budget
-    /// (`idleRegionRecordsFit`); 32 or more (`pinnedFormMinTiles`), only if no change that large
-    /// went by records within `idleRegionLosslessUS` (`lastLargeIdleRouteUS`). Its tiles then go as
-    /// this tick's records over the overlay, newer than any claim. Returns how many (0: a frame).
+    /// A small change to an idle region (`idleRegionLossless`): the live region's START went, no
+    /// frame went to its encoder for `idleRegionLosslessUS` and none is still in it (so no claim
+    /// can land after this tick's records), no sync frame is owed or asked for, and `rects` touch
+    /// between one and `idleRegionLosslessMaxTiles` of its tiles, whose records fit the byte budget
+    /// (`idleRegionRecordsFit`); 32 or more, only if no change that large went by records within
+    /// `idleRegionLosslessUS`. Its tiles then go as this tick's records over the overlay, newer than
+    /// any claim. Returns how many (0: a frame).
     func idleRegionChangeTiles(_ rects: [DirtyRect]) -> Int {
         guard regionActive, regionStartSent, handoffActive, firstBatchSent, regionFramesPending == 0,
-              !generationSkipSyncOwed, !syncRequestPending,
+              !syncFrameOwed, !syncRequestPending,
               Self.elapsedUS(lastEncodeNowUS, since: lastRegionSubmitUS) >= Self.idleRegionLosslessUS
         else { return 0 }
-        let ts = TileGrid.tileSize
         let (bc0, br0, bc1, br1) = regionTileBox
         var count = 0
-        candidateEpoch &+= 1  // (a scratch pass over `candidateMark`; the caller's epoch is this one)
-        if candidateEpoch == 0 {
-            candidateEpoch = 1
-            for i in 0..<candidateMark.count { candidateMark[i] = 0 }
-        }
-        defer {
-            candidateEpoch &+= 1
-            if candidateEpoch == 0 {
-                candidateEpoch = 1
-                for i in 0..<candidateMark.count { candidateMark[i] = 0 }
-            }
-        }
-        for r in rects {
-            guard r.width > 0 && r.height > 0 else { continue }
-            let c0 = max(max(0, r.x) / ts, bc0)
-            let c1 = min(min(grid.width - 1, r.x + r.width - 1) / ts, bc1)
-            let r0 = max(max(0, r.y) / ts, br0)
-            let r1 = min(min(grid.height - 1, r.y + r.height - 1) / ts, br1)
+        nextCandidateEpoch()  // (a scratch pass over `candidateMark`: the caller gets its own epoch back)
+        defer { nextCandidateEpoch() }
+        for rect in rects {
+            guard let box = tileBox(rect) else { continue }
+            let c0 = max(box.c0, bc0), c1 = min(box.c1, bc1)
+            let r0 = max(box.r0, br0), r1 = min(box.r1, br1)
             guard c0 <= c1 && r0 <= r1 else { continue }
             if (c1 - c0 + 1) * (r1 - r0 + 1) > Self.idleRegionLosslessMaxTiles { return 0 }
             for row in r0...r1 {
@@ -3641,10 +3198,9 @@ public final class HostEngine: @unchecked Sendable {
         return count
     }
 
-    /// The byte bound on a change to an idle region (Wave 11, `idleRegionLossless`): its records,
-    /// at `idleRegionTileCharge` each, leave within `idleRegionLosslessBudgetUS` at the governor's
-    /// rate (the link's as the governor follows it, or the user's cap). A thin link or costly
-    /// tiles: the frame.
+    /// The byte bound on a change to an idle region: its records, at `idleRegionTileCharge` each,
+    /// leave within `idleRegionLosslessBudgetUS` at the governor's rate (the link's as the governor
+    /// follows it, or the user's cap).
     func idleRegionRecordsFit(tiles: Int) -> Bool {
         let rate = governor.rate(rateLimit)
         let budget = rate * Int(Self.idleRegionLosslessBudgetUS) / 1_000_000
@@ -3652,9 +3208,8 @@ public final class HostEngine: @unchecked Sendable {
     }
 
     /// What `idleRegionRecordsFit` charges a tile at the governor's `rate`: the governor's per-tile
-    /// estimate (`admissionEstimate`: what the tile path's records have been costing, RAW-sized
-    /// until it learns; the charge they'll be admitted at), and on a constrained link (under
-    /// `idleRegionConstrainedRate`) at least `idleRegionThinLinkTileFloor` (Wave 11.5).
+    /// estimate (the charge they'll be admitted at), and on a constrained link (under
+    /// `idleRegionConstrainedRate`) at least `idleRegionThinLinkTileFloor`.
     func idleRegionTileCharge(rate: Int) -> Int {
         let estimate = governor.admissionEstimate
         return rate < Self.idleRegionConstrainedRate ? max(estimate, Self.idleRegionThinLinkTileFloor) : estimate
@@ -3703,184 +3258,5 @@ public final class HostEngine: @unchecked Sendable {
         let (x, y, tw, th) = grid.rect(of: idx)
         return XXH64.hashRows(frame: UnsafeRawBufferPointer(shadow),
                               bytesPerRow: grid.width * 4, x: x, y: y, tw: tw, th: th)
-    }
-}
-
-// MARK: - The express slot (darko-display Wave 10B)
-
-extension HostEngine {
-    /// The express batch (`expressTileSlot`, INV-4's extension): on a tick INV-4 skips because both
-    /// regular slots are open while the pacer holds nothing back, the fresh tiles under this
-    /// capture's own dirty rects (no missed damage, no owed tiles) — at most `expressMaxTiles` of
-    /// them outside any region, every one changed from its ACKed copy with nothing in flight
-    /// (INV-9: one in-flight slot each, so this send is a tile's only one), at most
-    /// `expressMaxBytes` coded, their datagrams (as packed, headers and all) within the governor's
-    /// tokens and at most `expressMaxQueueUS` on the link at its rate (`expressFits`: on a thin
-    /// cellular link a burst would hold up what comes next, on Wi-Fi it goes) — go as one batch in
-    /// the express slot, its seq strictly newer than every batch's (INV-2), absolute payloads only
-    /// (no DELTA, no cache). Anything short of that and nothing goes: the tick waits as before, its
-    /// damage carried (`missedDirty`). The capture's damage is carried either way; the tiles sent
-    /// are in flight with this content and don't qualify again unless they change. No pace is
-    /// stamped (the pace controller never reads it), its ACKs give the governor no path-delay
-    /// sample and its timeout no loss event; it times out into the usual cold repaint (INV-5).
-    func sendExpressBatch(frame: UnsafeRawBufferPointer, bytesPerRow: Int, rects: [DirtyRect],
-                          captureTimestampUS: UInt64, nowUS: UInt64) {
-        let slot = Self.expressSlot
-        guard firstBatchSent, !batches[slot].active, !rects.isEmpty else { return }
-        // This capture's own tiles, at most one over the cap (that many and nothing goes).
-        worklist.removeAll(keepingCapacity: true)
-        candidateEpoch &+= 1
-        if candidateEpoch == 0 {
-            candidateEpoch = 1
-            for i in 0..<candidateMark.count { candidateMark[i] = 0 }
-        }
-        let ts = TileGrid.tileSize
-        for r in rects {
-            guard r.width > 0 && r.height > 0 else { continue }
-            let c0 = max(0, r.x) / ts, c1 = min(grid.width - 1, r.x + r.width - 1) / ts
-            let r0 = max(0, r.y) / ts, r1 = min(grid.height - 1, r.y + r.height - 1) / ts
-            guard c0 <= c1 && r0 <= r1 && c0 < grid.cols && r0 < grid.rows else { continue }
-            for row in r0...r1 {
-                for col in c0...c1 {
-                    let idx = row * grid.cols + col
-                    guard candidateMark[idx] != candidateEpoch else { continue }
-                    candidateMark[idx] = candidateEpoch
-                    if videoHolds(idx) { continue }
-                    worklist.append(Int32(idx))
-                    if worklist.count > Self.expressMaxTiles { return }
-                }
-            }
-        }
-        worklistFresh = worklist.count
-        guard !worklist.isEmpty else { return }
-        hashCandidates(frame: frame, bytesPerRow: bytesPerRow)
-        qualTiles.removeAll(keepingCapacity: true)
-        qualHashes.removeAll(keepingCapacity: true)
-        for i in 0..<worklist.count {
-            let idx = Int(worklist[i])
-            let h = hashResults[i]
-            // (one in flight: a regular send decides it; it goes with the carried damage)
-            guard ledger.qualifies(idx, hash: h), ledger[idx].inflightSeq == 0 else { continue }
-            qualTiles.append(worklist[i])
-            qualHashes.append(h)
-        }
-        let count = qualTiles.count
-        guard count > 0 else { return }
-        governor.refill(nowUS: nowUS, limit: rateLimit)
-        let estimate = governor.admissionEstimate
-        guard governor.tokens >= estimate * count else { return }
-        for q in 0..<count {
-            deltaBases[q] = 0
-            webpTryFlags[q] = Self.webpTryProbe
-        }
-        qualTiles.withUnsafeBufferPointer { tilesBuf in
-            encodeMeta.withUnsafeMutableBufferPointer { metaBuf in
-                webpTryFlags.withUnsafeBufferPointer { flagsBuf in
-                    deltaBases.withUnsafeBufferPointer { basesBuf in
-                        PayloadEncodeJob(frame: frame, bytesPerRow: bytesPerRow, grid: grid, tiles: tilesBuf,
-                                         retentionBase: retention[slot].baseAddress!, outBase: encodeOut.baseAddress!,
-                                         meta: metaBuf, count: count, workers: encodeWorkers, webpTry: flagsBuf,
-                                         deltaBases: basesBuf, shadow: UnsafeRawBufferPointer(shadow),
-                                         canvasWidth: grid.width, vp8lEffort: tileEffort(qualifiedTiles: count))
-                            .runSerially()
-                    }
-                }
-            }
-        }
-        var coded = 0
-        for q in 0..<count { coded += Int(encodeMeta[q].length) }
-        guard coded <= Self.expressMaxBytes else { return }
-
-        let frameSeq = nextFrameSeq
-        let maxFragPayload = budget - DatagramHeader.byteSize - 8
-        packer.reset()
-        batches[slot].tiles.removeAll(keepingCapacity: true)
-        for q in 0..<count {
-            let idx = Int(qualTiles[q])
-            let meta = encodeMeta[q]
-            let body = UnsafeRawBufferPointer(
-                start: meta.opcode == Opcode.raw
-                    ? retention[slot].baseAddress!.advanced(by: q * Self.tileBytes)
-                    : encodeOut.baseAddress!.advanced(by: q * Self.tileBytes),
-                count: Int(meta.length))
-            let fragCnt = max(1, (body.count + maxFragPayload - 1) / maxFragPayload)
-            var firstDgram = Int32(-1), lastDgram = Int32(-1), offset = 0
-            for frag in 0..<fragCnt {
-                let fragLen = min(maxFragPayload, body.count - offset)
-                let d = packer.append(opcode: meta.opcode, tileIdx: UInt16(idx), fragIdx: UInt8(frag), fragCnt: UInt8(fragCnt),
-                                      prefix: UnsafeRawBufferPointer(start: nil, count: 0),
-                                      body: body, logicalOffset: offset, length: fragLen, budget: budget)
-                if firstDgram < 0 { firstDgram = d }
-                lastDgram = d
-                offset += fragLen
-            }
-            batches[slot].tiles.append(BatchTile(tileIdx: UInt16(idx), hash: qualHashes[q],
-                                                 firstDgram: firstDgram, lastDgram: lastDgram, remaining: 0))
-        }
-        let dgramCnt = packer.finish(frameSeq: frameSeq, captureTimestampUS: captureTimestampUS)
-        // What actually goes, headers and all: within the governor's tokens, and a short wait on
-        // the link at the tile path's rate (`expressFits`), or nothing goes (nothing marked yet).
-        var packedBytes = 0
-        for i in 0..<dgramCnt { packedBytes += packer.datagram(i).count }
-        guard Self.expressFits(packedBytes: packedBytes, tokens: governor.tokens, rate: governor.rate(rateLimit)) else {
-            batches[slot].tiles.removeAll(keepingCapacity: true)
-            stats.expressRefusedQueue += 1
-            return
-        }
-        for q in 0..<count {
-            let idx = Int(qualTiles[q])
-            ledger.markInflight(idx, hash: qualHashes[q], seq: frameSeq)
-            traceTile(idx, "host send express seq=\(frameSeq) hash=\(String(qualHashes[q], radix: 16)) op=\(encodeMeta[q].opcode)")
-            stats.tilesSent += 1
-        }
-        for i in 0..<batches[slot].tiles.count {
-            batches[slot].tiles[i].remaining = batches[slot].tiles[i].lastDgram - batches[slot].tiles[i].firstDgram + 1
-        }
-        var batchBytes = 0
-        outgoingDatagrams.removeAll(keepingCapacity: true)
-        for i in 0..<dgramCnt {
-            let datagram = packer.datagram(i)
-            outgoingDatagrams.append(Data(datagram))
-            stats.datagramsSent += 1
-            if i == 0 { noteUpdateSent(nowUS: lastEncodeNowUS, path: .lossless) }
-            stats.bytesOut += datagram.count
-            stats.tileBytesOut += datagram.count
-            batchBytes += datagram.count
-        }
-        let queuedAhead = transport.queuedDatagramBytes
-        let firstDatagramIndex = datagramsHanded
-        datagramsHanded &+= UInt64(outgoingDatagrams.count)
-        transport.sendDatagrams(outgoingDatagrams)
-        outgoingDatagrams.removeAll(keepingCapacity: true)
-        governor.settle(batchBytes: batchBytes, tilesSent: count)
-
-        let serializationRate = transport.pacesDatagrams ? transportPace : DatagramPacing.bytesPerSecond
-        batches[slot].active = true
-        batches[slot].frameSeq = frameSeq
-        batches[slot].sendTimeUS = sendStampUS(nowUS)
-        batches[slot].aheadUS = UInt64(queuedAhead) &* 1_000_000 / UInt64(serializationRate)
-        batches[slot].ownUS = UInt64(batchBytes) &* 1_000_000 / UInt64(serializationRate)
-        batches[slot].serializationUS = batches[slot].aheadUS &+ batches[slot].ownUS
-        batches[slot].burstCreditUS = 0
-        batches[slot].paceRate = 0  // (never read by the pace controller)
-        batches[slot].paceGeneration = pace.generation
-        batches[slot].stackLostAtSend = transport.stackLostPackets ?? -1
-        batches[slot].firstDatagramIndex = firstDatagramIndex
-        noteStretch(firstIndex: firstDatagramIndex, sendUS: batches[slot].sendTimeUS, nothingInFlight: false)
-        batches[slot].byteSize = batchBytes
-        batches[slot].dgramCnt = dgramCnt
-        batches[slot].confirmed.removeAll(keepingCapacity: true)
-        batches[slot].confirmed.append(contentsOf: repeatElement(false, count: dgramCnt))
-        batches[slot].confirmedCnt = 0
-        batches[slot].dgramFirstTile.removeAll(keepingCapacity: true)
-        batches[slot].dgramFirstTile.append(contentsOf: repeatElement(-1, count: dgramCnt))
-        for t in stride(from: batches[slot].tiles.count - 1, through: 0, by: -1) {
-            let tile = batches[slot].tiles[t]
-            for d in Int(tile.firstDgram)...Int(tile.lastDgram) { batches[slot].dgramFirstTile[d] = Int32(t) }
-        }
-        stats.expressBatches += 1
-        stats.expressTiles += count
-        nextFrameSeq &+= 1
-        if nextFrameSeq == 0 { nextFrameSeq = 1 }
     }
 }

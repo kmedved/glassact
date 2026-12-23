@@ -134,10 +134,9 @@ RTT, Wi-Fi power save on the Host) a video frame or keyframe left as a 150–230
   200–400 µs), while scheduling and ACK batching keep the effective RTT at 0.1–2 ms; without the
   floor a 16.8 MB loopback stream took 0.170 s against 0.152 s unpaced, with it 0.138 s. No WAN
   path is under 500 µs.
-- `gq_path_stats` (pacing rate, burst, paced count, bandwidth, cwnd, in flight, losses),
-  `gq_set_pacing` and `gq_set_max_pacing_rate` (an application ceiling, e.g. a receiver's buffer
-  on a gigabit LAN; what it holds back doesn't age the bandwidth estimate) are in the C API,
-  additively.
+- `gq_path_stats` (pacing rate, burst, paced count, bandwidth, cwnd, in flight, losses) and
+  `gq_set_max_pacing_rate` (an application ceiling, e.g. a receiver's buffer on a gigabit LAN;
+  what it holds back doesn't age the bandwidth estimate) are in the C API, additively.
 
 Measured in the simulator's model of the path (`sim::run_wan`, `examples/wan.rs`; 5 seeds, 20 s;
 capacity ±50 % over 10–50 ms epochs, through which a paced 15 Mbit/s stream still loses nothing):

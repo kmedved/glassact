@@ -4,11 +4,11 @@ import Testing
 /// `glassact-bench encodercold` (darko-display Wave 11.5): its command line is checked as it parses,
 /// before any encoder starts.
 @Suite struct EncoderColdTests {
-    @Test func theDefaultsAreBothSizesFourGapsFourCases() throws {
+    @Test func theDefaultsAreBothSizesFourGapsThreeCases() throws {
         let plan = try EncoderColdPlan(Options([], for: encoderColdCommand))
         #expect(plan.sizes.map(\.width) == [3840, 1920] && plan.sizes.map(\.height) == [2160, 1080])
         #expect(plan.gaps == [0, 500, 2000, 10_000])
-        #expect(plan.cases == [.live, .liveidr, .restart, .fresh])
+        #expect(plan.cases == [.live, .liveidr, .fresh])
         #expect(plan.reps == 16 && plan.warm == 6)
         #expect(plan.poolAge == nil && plan.ptsGapCapUS == nil && !plan.idleStamps, "the product's pool and capture-time stamps")
         #expect(plan.expectedFPS == nil && !plan.lowLatency)

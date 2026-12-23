@@ -66,7 +66,6 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                               hostPowerSave: hostWake.map { (UInt64($0.lo) * 1000, UInt64($0.hi) * 1000) },
                               stackPaces: opts.has("quic-pacer"),
                               stackMaxBurst: opts.int("quic-pace-burst-kb", 0) * 1024,
-                              stackThinLinkBurst: opts.has("quic-pace-burst-adaptive"),
                               stalls: opts.span("stall-ms").map { stall in
                                   let every = opts.span("stall-every-ms") ?? (1500, 6000)
                                   return QUICSenderLink.Stalls(
@@ -743,14 +742,6 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     tiles deferred \(host.stats.governorDeferredTiles)
       settled: \(settled)   canvas byte-identical: \(identical)
     """)
-    // The thin-link settle budget (§4.6), when the engine read its toggle on
-    // (`GLASSACT_HOST_THIN_LINK_SETTLE_BUDGET`): off, nothing is printed.
-    if host.thinLinkSettleBudget {
-        print("  thin-link settle budget: on  deferred \(host.stats.thinLinkDeferredTiles)  "
-              + "background \(formatBytes(host.stats.thinLinkBackgroundBytes))  "
-              + "costly dissolves \(host.stats.thinLinkCostlyDissolves)  re-forms held \(host.stats.thinLinkReformsHeld)  "
-              + "holds broken \(host.stats.thinLinkHoldsBroken)")
-    }
     // What a bandwidth experiment compares: where the bytes went, how deep
     // the bottleneck queued, and how long a still screen took to be exact.
     let videoDeltaBytes = host.stats.videoBytesSent - host.stats.videoSyncBytesSent
@@ -813,10 +804,9 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     let w10b = host.stats
     print("  wave 10B: forms deferred \(w10b.videoFormsDeferred) · idle-region records \(w10b.idleRegionLosslessTicks) ticks "
           + "\(w10b.idleRegionLosslessTiles) tiles \(w10b.idleRegionLosslessBytes) B, frames saved \(w10b.idleRegionFramesSaved) "
-          + "(on video: over budget \(w10b.idleRegionOverBudget), motion \(w10b.idleRegionMotionOnVideo)) · sessions parked \(w10b.videoSessionsParked) "
-          + "reused \(w10b.videoSessionsReused) recreated \(w10b.videoSessionReuseRecreated) released \(w10b.videoSessionsReleased) · "
-          + "headroom withheld \(w10b.videoHeadroomWithheld) on \(w10b.videoHeadroomOn) off \(w10b.videoHeadroomOff) · "
-          + "send-busy skips \(w10b.sendBusySkips)")
+          + "(on video: over budget \(w10b.idleRegionOverBudget), motion \(w10b.idleRegionMotionOnVideo)) · "
+          + "headroom on \(w10b.videoHeadroomOn) off \(w10b.videoHeadroomOff) · "
+          + "send-busy skips \(w10b.batchesDropped)")
     for line in settleEpisodes.lines { print(line) }
     let exact = exactAfterUS.sorted()
     let exactP50 = exact.isEmpty ? "-" : "\(exact[exact.count / 2] / 1000) ms"
@@ -870,10 +860,6 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         print("  \(videoMode!): \(vtPipeline.submits) submits took \(ms(vtPipeline.submitNS)) of host encode  "
               + "waited \(ms(vtPipeline.waitNS)) for output (max \(ms(vtPipeline.maxWaitNS)) at one step)  "
               + "stalls \(vtPipeline.stalls)")
-        // (the engine's queue waits on each start, Wave 10B's session reuse restarts instead)
-        func each(_ ns: UInt64, _ n: Int) -> String { n == 0 ? "-" : String(format: "%.1f ms", Double(ns) / 1e6 / Double(n)) }
-        print("  \(videoMode!) sessions: \(vtPipeline.starts) started (\(each(vtPipeline.startNS, vtPipeline.starts)) each, "
-              + "max \(ms(vtPipeline.maxStartNS))) · \(vtPipeline.restarts) restarted (\(each(vtPipeline.restartNS, vtPipeline.restarts)) each)")
     }
     if opts.has("golden") && !(settled && identical) {
         throw BenchError("golden check FAILED" + (viewerFailure.map { " (viewer failed: \($0))" } ?? ""))
@@ -911,12 +897,6 @@ final class BenchVTPipeline {
     /// part of the host's encode time.
     fileprivate(set) var submitNS: UInt64 = 0
     fileprivate(set) var submits = 0
-    /// Real time in the encoders' starts (the engine's queue waits on each: a session made through
-    /// the encoder service) and their restarts (Wave 10B's session reuse).
-    fileprivate(set) var startNS: UInt64 = 0, maxStartNS: UInt64 = 0
-    fileprivate(set) var starts = 0
-    fileprivate(set) var restartNS: UInt64 = 0
-    fileprivate(set) var restarts = 0
     /// What the Viewer was given (`ReplayVideoScore`).
     var score: ReplayVideoScore?
     static let stallLimitNS: UInt64 = 5_000_000_000
@@ -962,23 +942,11 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
 
     var codecID: UInt8 { inner.codecID }
     var maxPendingFrames: Int { inner.maxPendingFrames }
-    var supportsConcurrentReplacement: Bool { inner.supportsConcurrentReplacement }
 
     func start(width: Int, height: Int,
                onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
         (self.width, self.height) = (width, height)
-        let t0 = DispatchTime.now().uptimeNanoseconds
-        let ok = inner.start(width: width, height: height, onFrame: counted(onFrame))
-        let took = DispatchTime.now().uptimeNanoseconds &- t0
-        pipeline.startNS &+= took
-        pipeline.maxStartNS = max(pipeline.maxStartNS, took)
-        pipeline.starts += 1
-        return ok
-    }
-
-    /// Each delivery against its submit (`drain`), then the engine's.
-    private func counted(_ onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> ([UInt8], Bool, [UInt8]?) -> Void {
-        { [weak self] data, sync, config in
+        return inner.start(width: width, height: height) { [weak self] data, sync, config in
             if let self, self.pending > 0 {
                 self.pending -= 1
                 self.pipeline.outstanding = max(0, self.pipeline.outstanding - 1)
@@ -987,31 +955,6 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
             }
             onFrame(data, sync, config)
         }
-    }
-
-    /// Session reuse (Wave 10B), forwarded as the Host's wrapper forwards it: a parked stream's
-    /// frames still in the encoder never deliver, so they're dropped from the count here (as at
-    /// `stop`), and a restarted stream counts afresh, its rate state a new encoder's.
-    var canReuseSession: Bool { inner.canReuseSession }
-    func parkStream() {
-        dropPending()
-        inner.parkStream()
-    }
-    func restartStream(onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
-        dropPending()
-        level = 0
-        cap = nil
-        let t0 = DispatchTime.now().uptimeNanoseconds
-        let ok = inner.restartStream(onFrame: counted(onFrame))
-        pipeline.restartNS &+= DispatchTime.now().uptimeNanoseconds &- t0
-        if ok { pipeline.restarts += 1 }
-        return ok
-    }
-    private func dropPending() {
-        pipeline.outstanding = max(0, pipeline.outstanding - pending)
-        for _ in 0..<pending { pipeline.score?.dropped() }
-        submittedNS = []
-        pending = 0
     }
 
     func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
@@ -1049,7 +992,10 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
 
     /// The stopped encoder drops deliveries still queued.
     func stop() {
-        dropPending()
+        pipeline.outstanding = max(0, pipeline.outstanding - pending)
+        for _ in 0..<pending { pipeline.score?.dropped() }
+        submittedNS = []
+        pending = 0
         inner.stop()
     }
 }

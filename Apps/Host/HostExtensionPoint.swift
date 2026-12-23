@@ -41,9 +41,6 @@ protocol HostSessionExtension: AnyObject, Sendable {
     /// encodeQueue, before `start` and after `sessionBegan`: set the engine's
     /// flags and callbacks (they don't carry over from the engine it replaces).
     func configure(engine: HostEngine, transport: QUICTransport, controls: any HostControls)
-    /// encodeQueue: each video encoder as the engine makes it (e.g. to cap
-    /// its bitrate). Returns the encoder the engine uses.
-    func wrapEncoder(_ encoder: any VideoRegionEncoder) -> any VideoRegionEncoder
     /// Main thread: a viewer's session is up — its transport ready, its peer
     /// known (`transport.peerCertificate`, `remoteAddress`) — before its
     /// engine starts (its HELLO). `configure` for that engine comes after.
@@ -58,24 +55,16 @@ protocol HostSessionExtension: AnyObject, Sendable {
     /// encodeQueue, once per status line (every ~2 s while it encodes):
     /// input the extension dropped since its last answer, by reason, as
     /// `in_drop_<reason>=N` fields (only the non-zero ones; "" for none).
-    /// darko-display Wave 11.
     func inputDropFields() -> String
-    /// encodeQueue, once per status line: which of the extension's own A/B
-    /// features fired since its last answer, as `name=value` fields (only
-    /// what fired; "" for none), joined to the line's `ab` group after the
-    /// engine's (`HostFeatureActivity`). darko-display Wave 11.
-    func featureActivityFields() -> String
 }
 
 extension HostSessionExtension {
     func configure(engine: HostEngine, transport: QUICTransport, controls: any HostControls) {}
-    func wrapEncoder(_ encoder: any VideoRegionEncoder) -> any VideoRegionEncoder { encoder }
     @MainActor func sessionBegan(transport: QUICTransport) {}
     @MainActor func sessionEnded() {}
     @MainActor func allowsAutoScale() -> Bool { true }
     @MainActor func captureTargetChanged(_ target: HostCaptureTarget) {}
     func inputDropFields() -> String { "" }
-    func featureActivityFields() -> String { "" }
 }
 
 /// What capture shows.
@@ -96,7 +85,7 @@ struct HostCaptureTarget: Equatable, Sendable {
 /// What an extension may ask of the Host. `HostController` conforms.
 protocol HostControls: AnyObject, Sendable {
     /// Any thread: the queue the engines are confined to, where `configure`
-    /// and `wrapEncoder` run.
+    /// runs.
     var encodeQueue: DispatchQueue { get }
     /// Any thread: the Host's own bandwidth setting (Options › Bandwidth) as
     /// an engine rate limit; each engine has it before `configure`.
@@ -116,20 +105,14 @@ protocol HostControls: AnyObject, Sendable {
 
     // Input.
 
-    /// encodeQueue (where `HostEngine.onFilterInput` runs), synchronously:
+    /// encodeQueue (where `HostEngine.onFilterInputAt` runs), synchronously:
     /// release one key (kind 6, `x` its key code, `a` its flags) or mouse
     /// button (kind 3, `b` the button, at canvas `(x, y)`, `a` the click
     /// count) that this session's input pressed and hasn't released, as the
-    /// Viewer's own release would, past `onFilterInput`. Anything else (another
+    /// Viewer's own release would, past `onFilterInputAt`. Anything else (another
     /// kind, or what the session doesn't hold) is a no-op, so nothing the
     /// person here holds is lifted.
     func injectSyntheticRelease(kind: UInt8, x: Int32, y: Int32, a: Int32, b: Int32)
-    /// encodeQueue: the session's input generation changed (an input lease's new generation: a
-    /// display or window switch, an engine rebuild, a wake, a blackout). Input already asked to
-    /// post (`HostInputInjector`) and not posted yet posts nothing when its turn comes, except a
-    /// release of what this session holds; releases asked after this (`injectSyntheticRelease`)
-    /// go in order after it.
-    func invalidateQueuedInput()
 
     // Remote paths (DESIGN §6.10, §13).
 

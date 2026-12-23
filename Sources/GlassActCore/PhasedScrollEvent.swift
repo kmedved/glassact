@@ -3,7 +3,7 @@ public import CoreGraphics
 #endif
 public import GlassActWire
 
-/// The Host's side of INPUT kind 8 (§3.8, darko-display Wave 8.1): the Quartz scroll fields a
+/// The Host's side of INPUT kind 8 (§3.8, darko-display): the Quartz scroll fields a
 /// phased scroll posts with. Plain numbers here, so the mapping builds (and is tested) wherever the
 /// package does; `makeCGEvent` sets them on a real event on macOS.
 extension PhasedScroll {
@@ -46,35 +46,3 @@ extension PhasedScroll {
     }
     #endif
 }
-
-#if os(macOS)
-/// The Host's phased scrolls (INPUT kind 8): each posted as its event, and the gesture they leave
-/// open remembered, so a session that ends mid-gesture (a dropped connection never sends the end;
-/// a key made view only has it refused) ends it instead of leaving the Mac's apps tracking a gesture
-/// that won't end. Encode queue, beside the Host's held keys and buttons.
-public struct PhasedScrollPoster {
-    public private(set) var gesture = ScrollGestureState()
-
-    public init() {}
-
-    /// Posts `scroll` through `post` (the Host's: to the HID tap); nothing if Quartz can't make it.
-    public mutating func post(_ scroll: PhasedScroll, through post: (CGEvent) -> Void) {
-        guard let event = scroll.makeCGEvent() else { return }
-        post(event)
-        gesture.note(scroll)
-    }
-
-    /// The session ended: posts the end of whatever gesture is open (the fingers' cancelled, the
-    /// momentum ended, no delta), and nothing is open after. How many events it posted.
-    @discardableResult
-    public mutating func endOpenGesture(through post: (CGEvent) -> Void) -> Int {
-        var posted = 0
-        for scroll in gesture.close() {
-            guard let event = scroll.makeCGEvent() else { continue }
-            post(event)
-            posted += 1
-        }
-        return posted
-    }
-}
-#endif

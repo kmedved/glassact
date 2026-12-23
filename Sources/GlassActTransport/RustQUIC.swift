@@ -319,7 +319,7 @@ final class UDPSocket: @unchecked Sendable {
     private var started = false
     private var closed = false
     private let connected: Bool
-    /// "Don't fragment" is set on it (`RuntimeToggle.probedPMTU1452`): a packet too big for the route
+    /// "Don't fragment" is set on it: a packet too big for the route
     /// fails to send (`EMSGSIZE`) instead of leaving in fragments, so a path MTU probe proves the path.
     let dontFragment: Bool
     /// Sends the kernel refused (`send`/`sendto` < 0), by kind. Nothing is
@@ -380,23 +380,6 @@ final class UDPSocket: @unchecked Sendable {
                 }
             }
         }
-        // A/B (`RuntimeToggle.wifiVideoServiceType`, off by default): Wi-Fi's
-        // WMM video access category for every packet of the session — the
-        // Host's shared listener and the Viewer's dialed socket alike. Ahead
-        // of best-effort traffic on the Mac's own radio (Diag 3, 2026-12-06:
-        // one-way p95 38.7 → 21.1 ms under a competing TCP stream at 40
-        // Mbit/s); its shorter transmit opportunities may cap a 4K stream's
-        // throughput, unmeasured at 80–120 Mbit/s. Inside a VPN tunnel only
-        // the inner packets carry it.
-        if RuntimeToggle.wifiVideoServiceType.isOn { markVideoServiceType(fd) }
-    }
-
-    /// Puts `fd`'s packets in Wi-Fi's WMM video access category
-    /// (`SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI`); true if the kernel took it.
-    @discardableResult
-    static func markVideoServiceType(_ fd: Int32) -> Bool {
-        var serviceType: Int32 = NET_SERVICE_TYPE_VI
-        return setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &serviceType, socklen_t(MemoryLayout<Int32>.size)) == 0
     }
 
     /// Sets "don't fragment" on `fd` for its family: `IPV6_DONTFRAG` on an IPv6 socket (a dual-stack
@@ -423,16 +406,6 @@ final class UDPSocket: @unchecked Sendable {
             : getsockopt(fd, IPPROTO_IP, ipDontFrag, &value, &len)
         return rc == 0 && value != 0
     }
-
-    /// The socket's `SO_NET_SERVICE_TYPE` (`NET_SERVICE_TYPE_BE`, 0, unless set).
-    static func serviceType(of fd: Int32) -> Int32 {
-        var value: Int32 = -1
-        var len = socklen_t(MemoryLayout<Int32>.size)
-        return getsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &value, &len) == 0 ? value : -1
-    }
-
-    /// This socket's `SO_NET_SERVICE_TYPE` (tests, logs).
-    var serviceType: Int32 { Self.serviceType(of: fd) }
 
     /// Dual-stack (`[::]` with `IPV6_V6ONLY = 0`) UDP listener accepting both IPv4 and IPv6.
     static func listen(port: UInt16, queue: DispatchQueue) throws -> UDPSocket {
@@ -475,8 +448,8 @@ final class UDPSocket: @unchecked Sendable {
             Darwin.close(fd)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
-        // A/B (`RuntimeToggle.probedPMTU1452`): "don't fragment", so a path MTU probe proves the path.
-        let dontFragment = RuntimeToggle.probedPMTU1452.isOn && setDontFragment(fd, family: AF_INET6)
+        // "Don't fragment", so a path MTU probe proves the path.
+        let dontFragment = setDontFragment(fd, family: AF_INET6)
         return UDPSocket(fd: fd, boundPort: UInt16(bigEndian: actual.sin6_port), connected: false, queue: queue,
                          dontFragment: dontFragment)
     }
@@ -501,7 +474,7 @@ final class UDPSocket: @unchecked Sendable {
         }
         let host = address.hostString
         let peer = host.contains(":") ? "[\(host)]:\(address.port)" : "\(host):\(address.port)"
-        let dontFragment = RuntimeToggle.probedPMTU1452.isOn && setDontFragment(fd, family: Int32(address.family))
+        let dontFragment = setDontFragment(fd, family: Int32(address.family))
         return UDPSocket(fd: fd, boundPort: 0, connected: true, queue: queue, peerDescription: peer,
                          dontFragment: dontFragment)
     }
@@ -821,9 +794,7 @@ final class RustQUICConnection: @unchecked Sendable {
             }
         }
         guard let ptr else { return nil }
-        let conn = RustQUICConnection(raw: ptr, queue: queue, egress: .path(path))
-        if RuntimeToggle.thinLinkPacerBurst.isOn { conn.useThinLinkPacerBurst() }
-        return conn
+        return RustQUICConnection(raw: ptr, queue: queue, egress: .path(path))
     }
 
     /// `presenting`: tests only — a certificate sent in place of `identity`'s,
@@ -871,8 +842,7 @@ final class RustQUICConnection: @unchecked Sendable {
         }
         guard let ptr else { return nil }
         let conn = RustQUICConnection(raw: ptr, queue: queue, egress: egress)
-        if RuntimeToggle.wifiTightPacerBurst.isOn { conn.useTightPacerBurst() }
-        if RuntimeToggle.thinLinkPacerBurst.isOn { conn.useThinLinkPacerBurst() }
+        conn.useTightPacerBurst()
         return conn
     }
 
@@ -955,7 +925,7 @@ final class RustQUICConnection: @unchecked Sendable {
         return v > 0 ? v : nil
     }
 
-    /// The packet size a path MTU probe tries (`RuntimeToggle.probedPMTU1452`): a 1500-byte link's,
+    /// The packet size a path MTU probe tries: a 1500-byte link's,
     /// for IPv6 and IPv4 alike.
     static let probedMaxPacket = 1452
     private var mtuProbeStarted = false
@@ -971,8 +941,7 @@ final class RustQUICConnection: @unchecked Sendable {
     /// hole, RFC 8899 §4.3) is found by rust/quic itself: full-size packets lost while base-size ones
     /// are acknowledged → back to 1232, and 1452 probed again 30 s later (DESIGN, "Path MTU probe").
     private func probeMTUIfEligible() {
-        guard let raw, !mtuProbeStarted, egressSocket?.dontFragment == true,
-              RuntimeToggle.probedPMTU1452.isOn else { return }
+        guard let raw, !mtuProbeStarted, egressSocket?.dontFragment == true else { return }
         mtuProbeStarted = gq_probe_mtu(raw, Self.probedMaxPacket)
     }
 
@@ -1000,44 +969,23 @@ final class RustQUICConnection: @unchecked Sendable {
         return gq_path_stats(raw, &s) ? s : nil
     }
 
-    /// The stack paces 1-RTT packets by default; false sends as the window allows (A/B only).
-    func setPacing(_ enabled: Bool) {
-        guard let raw else { return }
-        gq_set_pacing(raw, enabled)
-    }
-
     /// A ceiling on the stack's pacing rate (bytes/s; 0: none, at least 16 KB/s).
     func setMaxPacingRate(bytesPerSecond: UInt64) {
         guard let raw else { return }
         gq_set_max_pacing_rate(raw, bytesPerSecond)
     }
 
-    /// The Host's burst ceiling (A/B `RuntimeToggle.wifiTightPacerBurst`, Wave 7.1).
+    /// The Host's burst ceiling: larger bursts at the same rate overflow a Wi-Fi link's buffer
+    /// (100 Mbit/s: 0.0 % loss at 16 KB, 18.7 % at 48 KB). It holds once the controller leaves
+    /// startup, the rate untouched, and `updateTimer` keeps the ~1 ms half-burst wakes that takes
+    /// from coalescing back into one large burst.
     static let tightPaceBurstBytes: UInt64 = 16 * 1024
-    /// Live 4K, Studio → Air on 6 GHz (Build 7): at 8.6–10.1 MB/s the pacer's 4 ms bursts were
-    /// 33–39 KB and the path queued (srtt 113–139 ms); Probe B's paced sender passed 16 KB bursts
-    /// at 100 Mbit/s with no loss where 48 KB ones lost 18.7 %. With this on, the stack bursts at
-    /// most 16 KB once its controller leaves startup (its rate untouched), and `updateTimer` keeps
-    /// the ~1 ms half-burst wakes that takes from coalescing back into one large burst.
     private(set) var tightPacerBurst = false
 
     func useTightPacerBurst() {
         guard let raw else { return }
         tightPacerBurst = true
         gq_set_max_pace_burst(raw, Self.tightPaceBurstBytes)
-    }
-
-    /// The thin-link burst (A/B `RuntimeToggle.thinLinkPacerBurst`, Wave 10A), either side: past
-    /// startup, a path the controller paces under 11 Mbit/s bursts under 16 KB, down to 6 ms of its
-    /// rate (at least 2 packets) at 8 Mbit/s and under; faster paths, the rate and the tight burst's
-    /// ceiling are as before. `updateTimer` needs nothing new: a late wake sends at most the
-    /// (smaller) burst, the bucket's capacity.
-    private(set) var thinLinkPacerBurst = false
-
-    func useThinLinkPacerBurst() {
-        guard let raw else { return }
-        thinLinkPacerBurst = true
-        gq_set_thin_link_pace_burst(raw, true)
     }
 
     // MARK: - Stream & datagram operations

@@ -23,7 +23,7 @@ public struct SessionMilestones: Sendable {
     public var firstVideoAppliedUS: UInt64 = 0
     public var firstTileUS: UInt64 = 0
     public var firstKeyframeUS: UInt64 = 0
-    /// Wave 8.3: when this viewer sent EARLY_GEOMETRY (0: it didn't), and what became of it:
+    /// When this viewer sent EARLY_GEOMETRY (0: it didn't), and what became of it:
     /// the HELLO the canvas was configured from answered it (`earlyGeometryUsed`), or answered
     /// it after the viewer had come to want another geometry, which it then asked for in
     /// HELLO_OK as before (`earlyGeometryStale`).
@@ -63,7 +63,7 @@ public struct ViewerStats: Sendable {
     public var videoStops = 0
     public var videoFramesApplied = 0
     /// The capture time (the Host's clock) of the newest video frame the overlay took (blitted);
-    /// 0 before one. The bench's event → shown reads it (darko-display Wave 10B).
+    /// 0 before one. The bench's event → shown reads it (darko-display).
     public var lastVideoCaptureUS: UInt64 = 0
     public var videoDropped = 0
     public var keyframesApplied = 0
@@ -76,7 +76,7 @@ public struct ViewerStats: Sendable {
     /// the app samples this for the title-bar bandwidth readout.
     public var bytesIn = 0
     /// INPUT not sent because the engine wasn't running (before its first HELLO, or failed):
-    /// `sendInput`'s drops (darko-display Wave 11, the stats line's `in_drop_not_running`).
+    /// `sendInput`'s drops (darko-display: the stats line's `in_drop_not_running`).
     public var inputsDroppedNotRunning = 0
 }
 
@@ -113,21 +113,6 @@ public final class ViewerEngine: @unchecked Sendable {
     /// Datagram and video-stream bytes received, for RECEIVED (§3.5). Not
     /// control: a PING alone mustn't make an idle session report (INV-10).
     private var deliveredBytes = 0
-    /// The newest video frame received since the last VIDEO_ARRIVAL report
-    /// (its FRAME's `captureUS`, and this clock's arrival), and when that report
-    /// went (`WireCaps.videoArrivalReports`, Wave 7.2). The arrival is the
-    /// FRAME's first byte to a host whose HELLO carries
-    /// `WireCaps.videoArrivalFirstByte` (Wave 9.1, §4.9), else its last.
-    private var pendingArrival: (captureUS: UInt64, arrivalUS: UInt64)?
-    /// When the video message being deframed began to arrive: the `nowUS` of
-    /// the chunk that carried its first byte (Wave 9.1). One value is enough:
-    /// between chunks the deframer holds at most one message's start
-    /// (`handleVideo` drains every whole one).
-    private var videoMessageStartUS: UInt64 = 0
-    /// HELLO_OK's `videoArrivalFirstByte`: echoed to a host that offers it.
-    private var arrivalFirstByteCaps: UInt32 { hostCaps & WireCaps.videoArrivalFirstByte }
-    private var lastArrivalReportUS: UInt64 = 0
-    static let arrivalReportIntervalUS: UInt64 = 50_000
     /// Cursor as metadata (§5): fired on the engine's confining queue; the app
     /// composites at present time (canvas untouched — INV-8).
     public var onCursorPos: ((Int, Int, Bool) -> Void)?
@@ -285,20 +270,16 @@ public final class ViewerEngine: @unchecked Sendable {
     private var overlay: UnsafeMutableRawBufferPointer?
     private var overlaySeq = ContiguousArray<UInt32>()
     private var overlayOn = ContiguousArray<Bool>()
-    // The zero-copy GPU composite (§5 "Zero-copy GPU composite", darko-display Wave 10C-2): a
-    // native region's frames stay in `gpuSources` as decoded, and a tile that shows one names its
-    // entry here instead of holding pixels in `overlay` (0: the overlay's pixels, as ever). Empty
-    // unless `gpuCompositeRequested`.
+    // The zero-copy GPU composite (§5 "Zero-copy GPU composite", darko-display): a native region's
+    // frames stay in `gpuSources` as decoded, and a tile that shows one names its entry here
+    // instead of holding pixels in `overlay` (0: the overlay's pixels).
     private var tileSource = ContiguousArray<UInt8>()
     private var gpuSources: VideoGPUSources?
-    /// Asked for when the engine was made (`RuntimeToggle.viewerZeroCopyGPUComposite`): a
-    /// presenter for this engine composites its native frames on the GPU (any thread).
-    public let gpuCompositeRequested: Bool
     /// Where the GPU composite stands (engine queue).
     public enum GPUCompositeState: Sendable, Equatable {
-        /// Not asked for.
+        /// No video here (no decoders).
         case off
-        /// Asked for, its kernel not loaded yet: regions start as BGRA meanwhile.
+        /// Its kernel isn't loaded yet: regions start as BGRA meanwhile.
         case pending
         /// Native regions' frames composite on the GPU.
         case active
@@ -328,6 +309,8 @@ public final class ViewerEngine: @unchecked Sendable {
     /// `dirty.pending`, held apart so a reader off the engine's queue never
     /// touches `dirty` itself (`hasPendingPresent`).
     private let presentPending: Atomic<Bool>
+    /// `dirty.armed`, held apart likewise (`armPresentPending`).
+    private let presentArmed: Atomic<Bool>
     private var reassembler = TileReassembler()
     private var tileCache = ViewerTileCache()
     private var keyframes = KeyframeApplier()
@@ -336,8 +319,6 @@ public final class ViewerEngine: @unchecked Sendable {
     /// Video caps for HELLO_OK: one bit per codec this viewer decodes (`ViewerVideoDecoders`),
     /// none without decoders (headless agents run video-less).
     private let videoCaps: UInt32
-    /// The video caps this viewer offers in HELLO_OK (any thread: fixed when the engine is made).
-    public var offeredVideoCaps: UInt32 { videoCaps }
     /// Codec of the (first) active video region, nil when none is live.
     /// Engine-queue confined, like everything else here.
     public var activeVideoCodec: UInt8? {
@@ -369,6 +350,16 @@ public final class ViewerEngine: @unchecked Sendable {
     /// A display link reads it before hopping to the engine's queue, so an
     /// idle picture costs no hops (`SurfacePresenter.wantsBlit`).
     public var hasPendingPresent: Bool { presentPending.load(ordering: .relaxed) }
+    /// Engine queue: tiles began to wait for the present path, told once after
+    /// each `armPresentPending`. Called from inside the apply, so it only hops
+    /// elsewhere; the present it leads to runs once the apply is done.
+    public var onPresentPending: (() -> Void)? {
+        get { dirty.onArmedMark }
+        set { dirty.onArmedMark = newValue }
+    }
+    /// Any thread, lock-free: call `onPresentPending` at the next change. A
+    /// change already waiting (`hasPendingPresent`) calls nothing.
+    public func armPresentPending() { presentArmed.store(true, ordering: .relaxed) }
     /// `nowUS` of the datagram being applied (tile milestones).
     private var rxNowUS: UInt64 = 0
     private var videoDeframer = VideoDeframer()
@@ -389,16 +380,15 @@ public final class ViewerEngine: @unchecked Sendable {
         didSet { sendEarlyGeometryIfDue(nowUS: 0) }
     }
 
-    /// Wave 8.3 fast cold connect (`RuntimeToggle.fastColdConnect`, set by the session before the
-    /// HELLO lands): send `requestedGeometry` as EARLY_GEOMETRY (0xD1) as soon as it's known, ahead
-    /// of the first HELLO. Off, nothing is sent and the handshake is byte for byte as before.
+    /// Fast cold connect (set by the session before the HELLO lands): send `requestedGeometry` as
+    /// EARLY_GEOMETRY (0xD1) as soon as it's known, ahead of the first HELLO.
     public var sendsEarlyGeometry = false {
         didSet { sendEarlyGeometryIfDue(nowUS: 0) }
     }
     /// The EARLY_GEOMETRY this connection sent (at most one), as requested then.
     public private(set) var sentEarlyGeometry: (mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int)?
 
-    /// Wave 8.3: send the hint once, before the first HELLO, when it's on and a geometry is
+    /// Send the hint once, before the first HELLO, when it's on and a geometry is
     /// set. The transport holds it until the host opens the control stream (its invitation,
     /// or an older host's HELLO), so it leaves as early as the stream allows. `invited`: the
     /// host's invitation is here and nothing went yet; with no geometry (single-window mode)
@@ -416,7 +406,7 @@ public final class ViewerEngine: @unchecked Sendable {
     /// What a first HELLO's HELLO_OK asks for (nil: take the HELLO's geometry). A HELLO with
     /// `geometryFinal` is taken as is, as before — unless it answers this viewer's
     /// EARLY_GEOMETRY (`WireCaps.earlyGeometry`) and the viewer has come to want another
-    /// geometry since it hinted, which it then asks for as if the HELLO weren't final (Wave 8.3).
+    /// geometry since it hinted, which it then asks for as if the HELLO weren't final.
     /// A virtual display goes only to a host that offers one; Client Resolution otherwise.
     public static func handshakeGeometryRequest(
         want: (mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int)?, hostCaps: UInt32,
@@ -444,30 +434,26 @@ public final class ViewerEngine: @unchecked Sendable {
     public convenience init(transport: any GlassActTransport,
                             videoDecoderFactory: (() -> any VideoRegionDecoder)? = nil,
                             supportedVideoCodecs: [UInt8] = [VideoCodec.hevc],
-                            advertiseCursor: Bool = true, extraVideoCaps: UInt32 = 0, gpuComposite: Bool = false) {
+                            advertiseCursor: Bool = true, extraVideoCaps: UInt32 = 0) {
         let caps = supportedVideoCodecs.reduce(extraVideoCaps) { $0 | WireCaps.bit(forVideoCodec: $1) }
         self.init(transport: transport, videoCaps: videoDecoderFactory == nil ? 0 : caps,
-                  decoders: videoDecoderFactory.map { f in { _ in f() } }, advertiseCursor: advertiseCursor,
-                  gpuComposite: gpuComposite)
+                  decoders: videoDecoderFactory.map { f in { _ in f() } }, advertiseCursor: advertiseCursor)
     }
 
-    /// A decoder a codec, and the caps `videoDecoders` offers (nil: no video). `gpuComposite`: the
-    /// zero-copy GPU composite (Wave 10C-2, `RuntimeToggle.viewerZeroCopyGPUComposite`).
+    /// A decoder a codec, and the caps `videoDecoders` offers (nil: no video).
     public convenience init(transport: any GlassActTransport, videoDecoders: ViewerVideoDecoders?,
-                            advertiseCursor: Bool = true, gpuComposite: Bool = false) {
+                            advertiseCursor: Bool = true) {
         self.init(transport: transport, videoCaps: videoDecoders?.caps ?? 0,
-                  decoders: videoDecoders.map { d in { d.decoder(forCodec: $0) } }, advertiseCursor: advertiseCursor,
-                  gpuComposite: gpuComposite)
+                  decoders: videoDecoders.map { d in { d.decoder(forCodec: $0) } }, advertiseCursor: advertiseCursor)
     }
 
     private init(transport: any GlassActTransport, videoCaps: UInt32,
-                 decoders: ((UInt8) -> (any VideoRegionDecoder)?)?, advertiseCursor: Bool, gpuComposite: Bool) {
+                 decoders: ((UInt8) -> (any VideoRegionDecoder)?)?, advertiseCursor: Bool) {
         self.transport = transport
         self.advertiseCursor = advertiseCursor
-        gpuCompositeRequested = gpuComposite
-        if gpuComposite {
+        if decoders != nil {
             // The kernel compiles off the engine's queue; until it's loaded, regions start as BGRA.
-            if MetalYUVKernel.hasUnifiedMemoryDevice {
+            if MetalCompositeKernel.hasUnifiedMemoryDevice {
                 gpuCompositeState = .pending
                 MetalCompositeKernel.prepare()
             } else {
@@ -479,6 +465,7 @@ public final class ViewerEngine: @unchecked Sendable {
         let tiles = DirtyTiles()
         dirty = tiles
         presentPending = tiles.pending
+        presentArmed = tiles.armed
         // One spare byte: the Compression framework returns dst.count for a
         // stream that decodes to MORE than fits, so with an exactly-sized
         // buffer an oversize LZ4/LZBITMAP payload would pass the `== tightLen`
@@ -525,6 +512,8 @@ public final class ViewerEngine: @unchecked Sendable {
     public var onHello: ((_ hostCaps: UInt32) -> Void)?
     /// DARKO_EXT (0xDA) from the host: (sub-op, payload), on the apply queue.
     public var onDarkoExtension: ((_ sub: UInt8, _ body: [UInt8]) -> Void)?
+    /// After each lossless keyframe applied, on the apply queue.
+    public var onLosslessKeyframe: (() -> Void)?
     /// DARKO_EXT to the host. A stock host skips the type by its length.
     public func sendDarkoExtension(sub: UInt8, body: [UInt8]) {
         sendControl(.darkoExtension(sub: sub, body: body))
@@ -573,8 +562,7 @@ public final class ViewerEngine: @unchecked Sendable {
                     // Accept unconditionally in-session (geoMode 0): window mode
                     // is host-authoritative — no geometry to negotiate.
                     sendControl(.helloOK(ver: WireVersion.current,
-                                         caps: (advertiseCursor ? WireCaps.cursor : 0) | videoCaps | WireCaps.hostDisplaySize
-                                             | WireCaps.videoArrivalReports | arrivalFirstByteCaps,
+                                         caps: (advertiseCursor ? WireCaps.cursor : 0) | videoCaps | WireCaps.hostDisplaySize,
                                          geoMode: GeometryMode.none, geoWidth: 0, geoHeight: 0, geoScale: 0))
                     break
                 }
@@ -593,7 +581,7 @@ public final class ViewerEngine: @unchecked Sendable {
                 // without the virtual-display SPI can't make one); otherwise
                 // the closest thing, Client Resolution. A final HELLO that
                 // answers our EARLY_GEOMETRY stands only while we still want
-                // what we hinted (Wave 8.3).
+                // what we hinted.
                 let geo = Self.handshakeGeometryRequest(want: requestedGeometry, hostCaps: hostCaps,
                                                         sentHint: sentEarlyGeometry)
                     .map { (mode: $0.mode, w: $0.widthPoints, h: $0.heightPoints, s: $0.scale) }
@@ -604,7 +592,6 @@ public final class ViewerEngine: @unchecked Sendable {
                 // both sides then fail symmetrically.
                 sendControl(.helloOK(ver: WireVersion.current,
                                      caps: (advertiseCursor ? WireCaps.cursor : 0) | videoCaps | WireCaps.hostDisplaySize
-                                             | WireCaps.videoArrivalReports | arrivalFirstByteCaps
                                              | (sentEarlyGeometry != nil ? WireCaps.earlyGeometry : 0),
                                      geoMode: geo?.mode ?? GeometryMode.none,
                                      geoWidth: UInt16(clamping: geo?.w ?? 0),
@@ -681,12 +668,12 @@ public final class ViewerEngine: @unchecked Sendable {
             case let .darkoExtension(sub, body):
                 onDarkoExtension?(sub, body)
             case .earlyGeometry:
-                // Wave 8.3: a host's invitation, which opened the control stream. A hint
+                // A host's invitation, which opened the control stream. A hint
                 // queued already went as the transport took the stream; else answer now.
                 sendEarlyGeometryIfDue(nowUS: nowUS, invited: true)
             case .helloOK, .ack, .pong, .scrollAck, .pauseHint, .keyframeAck, .deltaNack,
                  .resize, .input, .quality, .windowSelect, .viewerLog, .textInput, .agentState, .uiTreeRequest,
-                 .viewerInfo, .syncRequest, .received, .viewerBye, .displaySelect, .videoArrival:
+                 .viewerInfo, .syncRequest, .received, .viewerBye, .displaySelect:
                 break // viewer-originated / not addressed to the viewer
             }
         }
@@ -709,17 +696,10 @@ public final class ViewerEngine: @unchecked Sendable {
         guard state == .running else { return }
         stats.bytesIn += data.count
         deliveredBytes += data.count
-        // A message that starts in this chunk began arriving now; one already
-        // under way keeps its first chunk's time (Wave 9.1, §4.9).
-        if videoDeframer.bufferedByteCount == 0 { videoMessageStartUS = nowUS }
         videoDeframer.append(data)
         // `state` re-checked per message: a region escalating to .failed
         // mid-chunk must not let a later keyframe apply and ACK.
         while state == .running, let event = videoDeframer.next() {
-            let firstByteUS = videoMessageStartUS
-            // Whatever follows it arrived in this chunk (only the message
-            // that just ended can have begun in an earlier one).
-            videoMessageStartUS = nowUS
             guard case let .message(message) = event else { continue }
             switch message {
             case let .start(region, generation, x, y, w, h, codec, config):
@@ -735,7 +715,7 @@ public final class ViewerEngine: @unchecked Sendable {
                 }
                 applyVideoFrame(region: Int(region), generation: generation,
                                 stamp: seq, sync: sync, captureUS: captureUS, claims: claims,
-                                data: frameData, nowUS: nowUS, firstByteUS: firstByteUS)
+                                data: frameData, nowUS: nowUS)
             case let .stop(region, generation, reveal):
                 applyVideoStop(region: Int(region), generation: generation, reveal: reveal)
             case let .reveal(region, generation, tiles):
@@ -788,6 +768,7 @@ public final class ViewerEngine: @unchecked Sendable {
         case .applied:
             stats.keyframesApplied += 1
             sendFrame { ControlFrames.keyframeAck(seq: seq, into: $0) }
+            onLosslessKeyframe?()
         }
     }
 
@@ -812,7 +793,7 @@ public final class ViewerEngine: @unchecked Sendable {
         onVideoCodecChanged?(codec)
     }
 
-    // MARK: - Zero-copy GPU composite (§5, darko-display Wave 10C-2)
+    // MARK: - Zero-copy GPU composite (§5)
 
     /// The sources, made at the first START that finds the kernel loaded (nil: not asked for,
     /// still loading, or given up).
@@ -853,7 +834,7 @@ public final class ViewerEngine: @unchecked Sendable {
     /// given a free entry — one no live region uses and no tile shows. Every free entry's frame
     /// goes (a stopped region's last frame, once its tiles are repainted, needn't hold a buffer).
     private func gpuEntryForStart(x: Int, y: Int, w: Int, h: Int, codec: UInt8, grid: TileGrid) -> Int {
-        guard gpuCompositeRequested, codec == VideoCodec.hevc, Self.isTileAligned(x: x, y: y, w: w, h: h, grid: grid),
+        guard codec == VideoCodec.hevc, Self.isTileAligned(x: x, y: y, w: w, h: h, grid: grid),
               let sources = gpuSourcesForStart() else { return 0 }
         var shown: UInt32 = 0
         for t in 0..<tileSource.count where tileSource[t] != 0 && overlayShows(t) { shown |= 1 << UInt32(tileSource[t]) }
@@ -924,7 +905,6 @@ public final class ViewerEngine: @unchecked Sendable {
     /// regions' decoders go back to BGRA (their next frames undecodable until a sync frame);
     /// those tiles are dirty, so the next present repaints them on the CPU. Once.
     func endGPUComposite(reason: String) {
-        guard gpuCompositeRequested else { return }
         if case .failed = gpuCompositeState { return }
         materializeGPUTiles()
         for t in 0..<tileSource.count where tileSource[t] != 0 {
@@ -996,9 +976,7 @@ public final class ViewerEngine: @unchecked Sendable {
 
     private func applyVideoFrame(region: Int, generation: UInt32, stamp: UInt32,
                                  sync: Bool, captureUS: UInt64, claims: VideoClaims,
-                                 data: [UInt8], nowUS: UInt64, firstByteUS: UInt64) {
-        // (arrived, shown or not; its first byte's time to a host that reads it so, Wave 9.1)
-        if captureUS != 0 { pendingArrival = (captureUS, arrivalFirstByteCaps != 0 ? firstByteUS : nowUS) }
+                                 data: [UInt8], nowUS: UInt64) {
         guard canvas != nil, let grid else {
             stats.videoDropped += 1
             return
@@ -1088,7 +1066,7 @@ public final class ViewerEngine: @unchecked Sendable {
         tileSeq = ContiguousArray(repeating: 0, count: g.count)
         overlaySeq = ContiguousArray(repeating: 0, count: g.count)
         overlayOn = ContiguousArray(repeating: false, count: g.count)
-        if gpuCompositeRequested { tileSource = ContiguousArray(repeating: 0, count: g.count) }
+        tileSource = ContiguousArray(repeating: 0, count: g.count)
         dirty.reset(tileCount: g.count)
         reassembler.reset(tileCount: g.count)
         scrollWrites = ContiguousArray(repeating: false, count: g.count)
@@ -1290,14 +1268,6 @@ public final class ViewerEngine: @unchecked Sendable {
             lastReceivedReportBytes = deliveredBytes
             sendControl(.received(bytes: UInt64(deliveredBytes), tUS: nowUS))
         }
-        // The newest video frame's arrival, for the host's forward one-way delay (Wave 7.2): only
-        // after a frame arrived (INV-10), at most every 50 ms.
-        if hostCaps & WireCaps.videoArrivalReports != 0, let arrival = pendingArrival,
-           nowUS &- lastArrivalReportUS >= Self.arrivalReportIntervalUS {
-            pendingArrival = nil
-            lastArrivalReportUS = nowUS
-            sendControl(.videoArrival(captureUS: arrival.captureUS, arrivalUS: arrival.arrivalUS))
-        }
         acks.tick(nowUS: nowUS) { sendAck(frameSeq: $0, dgramCnt: $1, bitmap: $2) }
         reassembler.expire(nowUS: nowUS) { tile, seq in
             stats.reasmExpired += 1
@@ -1310,6 +1280,11 @@ public final class ViewerEngine: @unchecked Sendable {
             sendFrame { ControlFrames.deltaNack(frameSeq: seq, tile: UInt16(tile), into: $0) }
         }
     }
+
+    /// Whether `tick` has something due within milliseconds: a partial ACK or a half-received
+    /// tile's expiry. Otherwise the nearest is the 100 ms re-ACK, and the session may tick far
+    /// less often.
+    public var needsFastTick: Bool { acks.owesPartialAck || reassembler.activeCount > 0 }
 
     /// Received ≠ applied (the DELTA_NACK principle, general form): the
     /// datagram carrying this record will be ACKed, and on that ACK the host
@@ -1651,16 +1626,6 @@ public final class ViewerEngine: @unchecked Sendable {
     public func withCanvas<R>(_ body: (UnsafeRawBufferPointer) -> R) -> R? {
         guard let canvas else { return nil }
         return body(UnsafeRawBufferPointer(canvas))
-    }
-
-    /// Present: the buffer each tile shows from — the overlay while it holds
-    /// newer video, else the canvas.
-    public func withPresentSources<R>(_ body: (_ canvas: UnsafeRawBufferPointer,
-                                               _ overlay: UnsafeRawBufferPointer?,
-                                               _ showsOverlay: (Int) -> Bool) -> R) -> R? {
-        guard let canvas else { return nil }
-        guard let overlay else { return body(UnsafeRawBufferPointer(canvas), nil, { _ in false }) }
-        return body(UnsafeRawBufferPointer(canvas), UnsafeRawBufferPointer(overlay)) { self.overlayShows($0) }
     }
 
     /// Drains the capture timestamps of records applied since the last call —

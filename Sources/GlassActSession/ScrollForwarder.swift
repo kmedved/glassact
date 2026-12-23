@@ -41,9 +41,8 @@ extension WireMomentumPhase {
 /// The Viewer's scroll forwarding (the Mac Viewer's `CanvasView.scrollWheel`): one scroll event
 /// in, at most one INPUT out. Main thread.
 ///
-/// Without phases (`phased` false: `RuntimeToggle.viewerScrollPhases` off, or a Host without
-/// `WireCaps.scrollPhases`) it is the Viewer's scrolling as it always was: a precise device's
-/// points as kind 7, a wheel's lines as kind 4, sub-point deltas carried to the next event
+/// Without phases (`phased` false: a Host without `WireCaps.scrollPhases`), a precise device's
+/// points go as kind 7, a wheel's lines as kind 4, sub-point deltas carried to the next event
 /// (rounding each alone drops a slow swipe), nothing sent until a whole point (or line) has
 /// built up, and nothing for an event off the picture.
 ///
@@ -63,9 +62,9 @@ public struct ScrollForwarder: Sendable {
 
     public init() {}
 
-    /// Whether a session sends phased scrolls: the toggle on and the Host's HELLO carrying the bit.
-    public static func sendsPhases(toggleOn: Bool, hostCaps: UInt32) -> Bool {
-        toggleOn && hostCaps & WireCaps.scrollPhases != 0
+    /// Whether a session sends phased scrolls: the Host's HELLO carries the bit.
+    public static func sendsPhases(hostCaps: UInt32) -> Bool {
+        hostCaps & WireCaps.scrollPhases != 0
     }
 
     /// One scroll event: `point` where it is on the canvas (nil: off the picture), AppKit's

@@ -4,8 +4,7 @@ import Testing
 import GlassActTestSupport
 import GlassActTransport
 
-/// The LAN headroom unlock (darko-display Wave 7.4, an A/B: `HostEngine.lanHeadroomUnlock`,
-/// §4.9): on a clean link carrying video at `VideoRateController.maxRate`, the ceiling rises to
+/// The LAN headroom unlock (§4.9): on a clean link carrying video at `VideoRateController.maxRate`, the ceiling rises to
 /// 80 Mbit/s, HEVC's base bitrate with it, and the frame-QP ceiling tightens to 27; the first
 /// queue spike or pressure drops all three back at once, and each drop doubles the clean run the
 /// next unlock needs.
@@ -16,10 +15,6 @@ import GlassActTransport
     struct Drive {
         var c = VideoRateController()
         var now: UInt64 = 1_000_000
-
-        init(enabled: Bool) {
-            c.headroomUnlockEnabled = enabled
-        }
 
         @discardableResult
         mutating func tick(handed: Int, backlog: Int = 0, queueUS: UInt64?, freshUS: UInt64? = nil) -> Bool {
@@ -43,10 +38,10 @@ import GlassActTransport
 
     /// Clean (a 5 ms queue), at the ceiling and in use: the unlock goes on after
     /// `headroomEnterWindowsMin` windows and the estimate grows past `maxRate`, never past
-    /// `headroomMaxRate`. Not clean (a 20 ms standing queue — growth still probes under 30), not
-    /// in use, or off: it never does, and the estimate stays at `maxRate`.
+    /// `headroomMaxRate`. Not clean (a 20 ms standing queue — growth still probes under 30), or not
+    /// in use: it never does, and the estimate stays at `maxRate`.
     @Test func raisesTheCeilingOnlyWhenClean() {
-        var d = Drive(enabled: true)
+        var d = Drive()
         d.measureAtTheCeiling()
         #expect(d.c.rate == VideoRateController.maxRate && d.c.linkMeasurements == 1, "setup: measured at the ceiling")
         d.windows(VideoRateController.headroomEnterWindowsMin - 2, bytesPerSecond: 5_000_000, queueUS: 5_000)
@@ -59,13 +54,12 @@ import GlassActTransport
         #expect(d.c.rate <= VideoRateController.headroomMaxRate)
         #expect((d.c.bitrateCap ?? 0) > VideoRateController.maxRate * 8)
 
-        for (enabled, queueUS, bytesPerSecond) in [(true, UInt64(20_000), 5_000_000), (true, UInt64(5_000), 1_500_000),
-                                                   (false, UInt64(5_000), 5_000_000)] {
-            var n = Drive(enabled: enabled)
+        for (queueUS, bytesPerSecond) in [(UInt64(20_000), 5_000_000), (UInt64(5_000), 1_500_000)] {
+            var n = Drive()
             n.measureAtTheCeiling()
             n.windows(60, bytesPerSecond: bytesPerSecond, queueUS: queueUS)
             #expect(!n.c.headroom && n.c.headroomEntries == 0,
-                    "enabled \(enabled), queue \(queueUS / 1000) ms, \(bytesPerSecond * 8 / 1_000_000) Mbit/s: no unlock")
+                    "queue \(queueUS / 1000) ms, \(bytesPerSecond * 8 / 1_000_000) Mbit/s: no unlock")
             #expect(n.c.rate <= VideoRateController.maxRate)
         }
     }
@@ -73,7 +67,7 @@ import GlassActTransport
     /// One reading over 15 ms — mid-window, not at its end — ends the unlock on that `observe`:
     /// the estimate is back at `maxRate` at once, and the next unlock needs twice the clean run.
     @Test func aQueueSpikeDropsItBackAtOnce() {
-        var d = Drive(enabled: true)
+        var d = Drive()
         d.measureAtTheCeiling()
         d.windows(VideoRateController.headroomEnterWindowsMin + 20, bytesPerSecond: 9_000_000, queueUS: 5_000)
         #expect(d.c.headroom && d.c.rate > VideoRateController.maxRate, "setup: unlocked, above the normal ceiling")
@@ -95,7 +89,7 @@ import GlassActTransport
     /// power save) doesn't.
     @Test func pressureAndBacklogEndItAJitterSpikeDoesNot() {
         func unlocked() -> Drive {
-            var d = Drive(enabled: true)
+            var d = Drive()
             d.measureAtTheCeiling()
             d.windows(VideoRateController.headroomEnterWindowsMin + 4, bytesPerSecond: 9_000_000, queueUS: 5_000)
             #expect(d.c.headroom, "setup")
@@ -122,9 +116,6 @@ import GlassActTransport
         j.tick(handed: 150_000, queueUS: 40_000)
         #expect(j.c.headroom, "a radio's wake the tile path's fastest datagram didn't wait for")
 
-        var off = VideoRateController()
-        let offEnded = off.noteHeadroomPressure()
-        #expect(!offEnded, "off: pressure notes nothing")
     }
 
     /// Records the base-bitrate and frame-QP ceilings the host asks for.
@@ -146,15 +137,13 @@ import GlassActTransport
 
     /// Through the engine: an unmeasured clean link (the in-process one: no RTT, no backlog)
     /// ramps to uncapped, and the unlock goes on: the live encoder gets the 80 Mbit/s base and
-    /// QP 27. A bottleneck that backs video up drops both back. Off, the encoder hears neither.
+    /// QP 27. A bottleneck that backs video up drops both back.
     /// (8 frames a second of a whole-screen random change: ~0.5 MB each, enough bytes a window
     /// for the ramp and the unlock, at an eighth of a 60 Hz run's mock encodes.)
-    @Test(arguments: [true, false])
-    func theEngineAppliesItAndDropsItBack(_ on: Bool) {
+    @Test func theEngineAppliesItAndDropsItBack() {
         var rng = SplitMix64(seed: 7401)
         let encoder = Recording()
         let h = Harness(width: 512, height: 256, video: true, encoderFactory: { _ in encoder })
-        h.host.lanHeadroomUnlock = on
         func frame() {
             h.frame.fillRandom(&rng)
             h.encodeFrame()
@@ -168,11 +157,6 @@ import GlassActTransport
         }
         #expect(h.host.activeVideoRegionCount == 1 && h.host.stats.videoRegionsDissolved == 0, "setup: one live region")
         #expect(h.host.videoRate.startupCap == nil, "setup: the startup ramp ran to uncapped")
-        guard on else {
-            #expect(h.host.stats.videoHeadroomOn == 0 && !h.host.videoRate.headroom)
-            #expect(encoder.bitrateCeilings.isEmpty && encoder.qpCeilings.isEmpty, "off: the encoder hears nothing")
-            return
-        }
         #expect(h.host.stats.videoHeadroomOn == 1)
         #expect(encoder.bitrateCeilings == [HostEngine.headroomBitrateCeiling])
         #expect(encoder.qpCeilings == [HostEngine.headroomMaxFrameQP])
@@ -204,14 +188,5 @@ import GlassActTransport
         encoder.setBitrateCeiling(HostEngine.headroomBitrateCeiling)
         #expect(encoder.baseBitrate == 80_000_000)
         encoder.stop()
-    }
-
-    /// On by default since Wave 9 (live-proven in Build 8).
-    @Test func theToggleIsAHostExperimentOnByDefault() {
-        let toggle = RuntimeToggle.hostLANHeadroomUnlock
-        #expect(toggle.defaultsKey == "glassact.host.lanHeadroomUnlock")
-        #expect(toggle.environmentVariable == "GLASSACT_HOST_LAN_HEADROOM_UNLOCK")
-        #expect(toggle.defaultOn)
-        #expect(RuntimeToggle.hostExperiments.contains(toggle))
     }
 }

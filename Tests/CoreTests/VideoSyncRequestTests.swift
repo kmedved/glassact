@@ -76,8 +76,8 @@ import GlassActTestSupport
     private func overlayShowsFrame(_ h: Harness, tile t: Int) -> Bool {
         let grid = TileGrid(width: h.frame.width, height: h.frame.height)
         let (x, y, tw, th) = grid.rect(of: t)
-        return h.viewer.withPresentSources { _, overlay, shows -> Bool in
-            guard shows(t), let overlay else { return false }
+        return h.viewer.withCompositeSources { _, overlay, _, source -> Bool in
+            guard source(t) == SurfacePresenter.fromOverlay, let overlay else { return false }
             for row in y..<(y + th) {
                 for i in ((row * grid.width + x) * 4)..<((row * grid.width + x + tw) * 4) {
                     let want: UInt8 = i & 3 == 3 ? 0xFF : h.frame.bytes[i] & 0xF8

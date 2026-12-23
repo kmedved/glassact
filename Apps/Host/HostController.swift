@@ -31,10 +31,6 @@ struct HostLiveSnapshot: Equatable, Sendable {
     var identityStorage: String
     /// A session is live.
     var inSession: Bool
-    /// The live session's key ID (64 hex, normalized; the caller redacts it as it needs).
-    var connectedViewerFingerprint: String?
-    var connectedViewerIsAgent: Bool
-    var connectedAt: Date?
     /// What capture shows (display or window).
     var captureTarget: HostCaptureTarget
     /// The last status line the Host logged.
@@ -249,20 +245,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var captureModified = false // display switched OR capture downscaled — restore on disconnect
     /// The Viewer's input into this Mac (`HostInputInjector`, DESIGN §15 "Input injection"): the keys
     /// and buttons this session pressed and hasn't released, the trackpad gesture its phased scrolls
-    /// left open, and every post. On a serial queue of its own with Wave 10B's
-    /// `RuntimeToggle.hostInputInjectionQueue` (read at launch), in arrival order, each at the
-    /// mapping `encodeQueue` had when it arrived (`inputMapping`); without it inline on
-    /// `encodeQueue`, as before. Called from `encodeQueue` only.
-    private lazy var inputInjector = HostInputInjector(queue: inputQueue, retryQueue: encodeQueue, poster: self)
-    /// The injector's own queue (nil: inline on `encodeQueue`), fixed at launch.
-    private let inputQueue: DispatchQueue? = RuntimeToggle.hostInputInjectionQueue.isOn
-        ? DispatchQueue(label: "glassact.host.input", qos: .userInteractive) : nil
+    /// left open, and every post. `encodeQueue` only.
+    private lazy var inputInjector = HostInputInjector(retryQueue: encodeQueue, poster: self)
     /// The source of every key event the Host posts: a private one, with its
     /// own key-state table, as macOS Screen Sharing's agent posts from. The
     /// events are what a nil source gives (the keyboard type included), but
     /// the Host's keys don't mix into the session's combined state.
     private let keySource = CGEventSource(stateID: .privateState)
-    // The injector's posting context (its queue, or `encodeQueue` inline): one-time warnings.
+    // encodeQueue (the injector's posts): one-time warnings.
     private var warnedNoAccessibility = false
     private var loggedFirstInject = false // one-time "input works" log line
     // Single-window mode (main-thread). The viewer drives the pick: it asks
@@ -300,12 +290,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// is up right now.
     private var pendingLock: DispatchWorkItem?
     private var viewerSessionLive = false
-    /// A/B (`RuntimeToggle.hostGatewayKeepAwake`, off by default): keeps
-    /// this Mac's Wi-Fi radio out of power save while a session is live, by
+    /// Keeps this Mac's Wi-Fi radio out of power save while a session is live, by
     /// 28-byte datagrams to the router every 10 ms (`GatewayKeepAwake`).
     /// One for the app's life (touched from main, capture and engine
     /// queues; thread-safe); each session turns it on and off.
-    private let keepAwake = GatewayKeepAwake(role: .host, enabled: false)
+    private let keepAwake = GatewayKeepAwake()
     /// main-thread: the current session's VIEWER_BYE reason, if it said one.
     private var viewerBye: UInt8?
     /// main-thread: the screen was locked when the current run of viewer
@@ -332,7 +321,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     // Video telemetry snapshot (encodeQueue-confined): transition lines fire
     // the moment a region forms or dissolves; rates ride the 2 s heartbeat.
     private var telePrevStats = HostStats()
-    /// The injector's drops at the last status line (encodeQueue; darko-display Wave 11).
+    /// The injector's drops at the last status line (encodeQueue).
     private var telePrevInjectorDrops = HostInputInjector.Drops()
     /// The immediate input-drop line's rate limit (any queue: the injector's, `encodeQueue`).
     private let inputDropLimiter = OSAllocatedUnfairLock(initialState: InputDropLineLimiter())
@@ -370,6 +359,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var lastCursorX = Int.min
     private var lastCursorY = Int.min
     private var lastCursorVisible = false
+    private var lastPointerMoveUS: UInt64 = 0
     /// A UI tree read is running (encode queue).
     private var uiTreeBusy = false
     private var cursorMetadataActive = false // showsCursor turned off + image timer running
@@ -381,8 +371,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var viewerConnectedUS: UInt64 = 0 // encodeQueue-confined: this connection's start
     private var frameWidth = 0 // encodeQueue: size of the latest captured frame
     private var frameHeight = 0
-    // Wave 8.3 fast cold connect (`RuntimeToggle.fastColdConnect`, read as each session's
-    // transport is adopted; DESIGN §4.10). encodeQueue unless noted. A cold session invites the
+    // Fast cold connect (DESIGN §4.10). encodeQueue unless noted. A cold session invites the
     // viewer's EARLY_GEOMETRY, holds its first engine (its HELLO) for it (`earlyGate`), keeps
     // the control bytes that come ahead of that engine (`earlyInbox`), and starts capture at the
     // hinted geometry, so its one HELLO is final.
@@ -395,15 +384,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var heldFrameUS: UInt64 = 0
     /// The next HELLO answers the viewer's hint (`WireCaps.earlyGeometry`), until the session runs.
     private var helloAnswersEarlyGeometry = false
-    /// Where this session's connect time went (logged with or without the toggle).
+    /// Where this session's connect time went.
     private var coldStages = ColdConnectStages(startUS: 0)
-    /// Wave 10B-2: viewer keys known to send EARLY_GEOMETRY (their invitation waits up to 350 ms,
+    /// Viewer keys known to send EARLY_GEOMETRY (their invitation waits up to 350 ms,
     /// `FastColdConnect.hintWaitUS`), loaded at the first invitation; each session's handshake
     /// updates it from its HELLO_OK.
     private var earlyGeometryPeers: EarlyGeometryPeers?
-    /// Main thread: this session runs the fast cold connect (applyResize skips a switch the
-    /// display is already in), and a hint that came before capture started, for `start`.
-    private var fastColdConnectSession = false
+    /// Main thread: a hint that came before capture started, for `start`.
     private var pendingEarlyGeometry: EarlyGeometryHint?
 
     // MARK: - Identity (self-signed, made on first run; §13)
@@ -1170,7 +1157,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                                          Int(filter.contentRect.height * scale))
         pixelScale = scale * size.factor
         let shared = displayID ?? Self.display(containing: filter.contentRect)
-        // Wave 8.3: the viewer's geometry came before capture did: switch the display first if
+        // The viewer's geometry came before capture did: switch the display first if
         // it asks that, and start capture once, at that geometry (the first engine waits for it).
         if let hint = pendingEarlyGeometry {
             pendingEarlyGeometry = nil
@@ -1312,7 +1299,6 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         pendingDisplayRestore?.cancel() // a queued restore would restart capture
         pendingDisplayRestore = nil
         pendingEarlyGeometry = nil
-        fastColdConnectSession = false
         lastFilter = nil
         captureModified = false
         lastScaleRequest = nil
@@ -1395,7 +1381,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             self.acceptsFrames = false
             self.autoScaleRecovery = nil
             self.lastFrame = nil
-            self.heldFrame = nil // a stopped stream's frame makes no engine (Wave 8.3)
+            self.heldFrame = nil // a stopped stream's frame makes no engine
             self.frameWidth = 0
             self.frameHeight = 0
         }
@@ -1449,18 +1435,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
 
     /// Main thread: what this Host is doing now, read-only (darko-display's status report).
     @MainActor var liveSnapshot: HostLiveSnapshot {
-        let peer = viewerSessionLive ? transport?.peerCertificate : nil
-        return HostLiveSnapshot(listening: isListening,
-                                identityFingerprint: fingerprint,
-                                identityStorage: identityStorage,
-                                inSession: viewerSessionLive,
-                                connectedViewerFingerprint: peer.map { QUICIdentity.normalize($0.fingerprint) },
-                                connectedViewerIsAgent: peer?.isAgent ?? false,
-                                connectedAt: viewerConnectedAt,
-                                captureTarget: captureTarget,
-                                lastStatusLine: lastStatus.withLock { $0 },
-                                sessionsSinceLaunch: sessionsSinceLaunch,
-                                approvedViewerCount: authorizedViewers.count)
+        HostLiveSnapshot(listening: isListening,
+                         identityFingerprint: fingerprint,
+                         identityStorage: identityStorage,
+                         inSession: viewerSessionLive,
+                         captureTarget: captureTarget,
+                         lastStatusLine: lastStatus.withLock { $0 },
+                         sessionsSinceLaunch: sessionsSinceLaunch,
+                         approvedViewerCount: authorizedViewers.count)
     }
 
     // MARK: - Clipboard sync (main thread)
@@ -1592,7 +1574,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// typing does.
     func postText(_ text: String) {
         guard ensureAccessibility() else { return }
-        noteRemoteInputIfLockedFromInjector()
+        noteRemoteInputIfLocked()
         func press(_ code: CGKeyCode) {
             for down in [true, false] {
                 CGEvent(keyboardEventSource: keySource, virtualKey: code, keyDown: down)?.post(tap: .cghidEventTap)
@@ -1739,16 +1721,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             // viewer would get the whole host desktop scaled down, not
             // Client Resolution.
             let current = CGDisplayCopyDisplayMode(display)
-            // Wave 8.3 (`fastColdConnect`): the same check, points and pixels both, and a display
-            // already in the mode skips the WindowServer switch even when capture must rebuild.
-            let plan = fastColdConnectSession
-                ? ClientResolutionFit.plan(target: Self.modeSize(target), current: current.map(Self.modeSize),
-                                           captureWidth: captureWidth, captureHeight: captureHeight)
-                : nil
-            let alreadyThere = plan.map { !$0.switchDisplay && !$0.rebuildCapture }
-                ?? (target.pixelWidth == captureWidth && target.pixelHeight == captureHeight
-                    && current?.width == target.width && current?.height == target.height)
-            if alreadyThere {
+            // A display already in the mode skips the WindowServer switch even when capture must
+            // rebuild.
+            let plan = ClientResolutionFit.plan(target: Self.modeSize(target), current: current.map(Self.modeSize),
+                                                captureWidth: captureWidth, captureHeight: captureHeight)
+            if !plan.switchDisplay && !plan.rebuildCapture {
                 // Still switched if this is a kept Client Resolution (a
                 // reconnect behind the lock): restore must stay armed.
                 captureModified = originalDisplayMode != nil
@@ -1759,7 +1736,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
             let pw = target.pixelWidth
             let ph = target.pixelHeight
-            if let plan, !plan.switchDisplay {
+            if !plan.switchDisplay {
                 captureModified = originalDisplayMode != nil
                 onStatus("resize: display already \(target.width)×\(target.height) — capture → \(pw)×\(ph) px, "
                          + "no mode switch")
@@ -1887,7 +1864,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             if let engine = self.engine {
                 engine.reofferHelloFinal(nowUS: MonotonicClock.nowUS)
             } else if self.fastSession, self.earlyGate.isHolding {
-                // Wave 8.3: the viewer's hint left capture as it was: no HELLO is out yet, so the
+                // The viewer's hint left capture as it was: no HELLO is out yet, so the
                 // first engine's own HELLO is the final one, from the frames capture has.
                 self.releaseEarlyGate(nowUS: MonotonicClock.nowUS)
             }
@@ -2233,7 +2210,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // hidden, minimized or only covered would stream pixels (the
         // desktop-independent filter captures it anyway) while routing clicks
         // and scrolls to whatever sits over its frame. `isOnScreen` is true
-        // for a window wholly behind another (Wave 13A, live: ChatGPT picked
+        // for a window wholly behind another (live: ChatGPT picked
         // behind another window streamed while every tap, click and scroll
         // went to the window in front, 0 Kbps for 24 s). Unhide/activate
         // before AX resolution so the element lookup and frame snapshot see
@@ -2788,7 +2765,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         if engineAwaitsFrame != nil, engine == nil {
             // The session's first frame (capture started as its viewer connected): the
             // engine at the size capture delivers, its HELLO now if the transport is up —
-            // unless a fast cold connect holds it for the viewer's geometry (Wave 8.3), which
+            // unless a fast cold connect holds it for the viewer's geometry, which
             // keeps the frame in case the screen then goes still.
             if earlyGate.admits(width: width, height: height, nowUS: nowUS) {
                 makeAwaitedEngine(width: width, height: height)
@@ -2801,17 +2778,19 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                rects: rects ?? [], nowUS: captureUS)
         guard let engine, engine.grid.width == width, engine.grid.height == height else { return }
         changeHotspots.note(rects, verdict: lastRectsVerdict) // only while a session reports (bounded tally)
+        // Before the tick, so the previous surface is ScreenCaptureKit's again meanwhile: a tick
+        // longer than a frame would otherwise leave it one free buffer of three.
+        lastFrame = sampleBuffer
         engine.encodeTick(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: rects,
                           captureTimestampUS: captureUS, nowUS: nowUS)
         reportTelemetry(engine, nowUS: nowUS)
-        lastFrame = sampleBuffer
         lastCaptureUS = nowUS
     }
 
-    /// encodeQueue only (10 ms cadence). Position rides the control tunnel —
+    /// encodeQueue only (the session's timer). Position rides the control tunnel —
     /// measured to stay snappy even with the datagram path saturated — so
     /// the composited pointer moves at control latency, ahead of frames.
-    private func publishCursorState(_ engine: HostEngine) {
+    private func publishCursorState(_ engine: HostEngine, nowUS: UInt64) {
         guard engine.cursorNegotiated else { return }
         if !cursorMetadataActive {
             cursorMetadataActive = true
@@ -2827,6 +2806,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             lastCursorX = x
             lastCursorY = y
             lastCursorVisible = visible
+            lastPointerMoveUS = nowUS
             engine.publishCursor(x: max(0, x), y: max(0, y), visible: visible)
         }
     }
@@ -2929,9 +2909,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// captures are quiet but the engine still has deliverable work. A full
     /// scan (`dirtyRects: nil`) on purpose: `[]` (no damage since the last
     /// capture) would be as true of the retained frame, but the scan also
-    /// re-volunteers any differing tile no owed queue holds. Every tile is
-    /// fresh to it, so the thin-link settle budget moves the scan's unchanged
-    /// background repaint back to the owed pass (DESIGN §4.6).
+    /// re-volunteers any differing tile no owed queue holds.
     private func drainPendingWhileStatic(nowUS: UInt64) {
         guard let engine, engine.state == .running,
               nowUS &- lastCaptureUS > 100_000,          // captures have gone quiet
@@ -2980,15 +2958,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         if s.videoSettlesCostly != p.videoSettlesCostly {
             // A still region whose settle costs ≥ 0.5 s at the rates the host
             // reads now (§4.6): its tiles go exact by paced handoff records
-            // instead of waiting for the dissolve's repaint. The region is
-            // held only with `settleHold` (off by default); the cost is the
+            // instead of waiting for the dissolve's repaint. The cost is the
             // governor's and video's rate, not the link's, so a governor cut
             // on a LAN reads as costly too.
             let j = engine.lastSettleJudgement
-            let held = s.videoSettlesHeld != p.videoSettlesHeld ? "; region held" : ""
             let reform = j.reformUS > 0 ? String(format: ", re-forming %.1f s", Double(j.reformUS) / 1e6) : ""
-            onStatus(String(format: "◆ video region still — handing tiles back by records (repaint %.1f s at the tile rate %.2f MB/s%@)%@",
-                            Double(j.repaintUS) / 1e6, Double(j.tileRate) / 1e6, reform, held))
+            onStatus(String(format: "◆ video region still — handing tiles back by records (repaint %.1f s at the tile rate %.2f MB/s%@)",
+                            Double(j.repaintUS) / 1e6, Double(j.tileRate) / 1e6, reform))
         }
         if s.videoRefreshes != p.videoRefreshes {
             // Soft text that never sharpens while this never shows = the
@@ -3032,7 +3008,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
             // INV-4's skips while sending was busy (both batches open, or the pacer backed up;
             // the engine's `batchesDropped`), and apart from them the captures ScreenCaptureKit's
-            // latest slot superseded (Wave 10B: both were "capture-drops" before).
+            // latest slot superseded.
             if dropped > 0 { line += " · send-busy-skips \(dropped)" }
             let superseded = supersededFrames - min(telePrevSuperseded, supersededFrames)
             if superseded > 0 { line += " · superseded \(superseded)" }
@@ -3047,7 +3023,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             if inputs > 0 {
                 let avgMS = Double(s.inputUpdateUSSum &- p.inputUpdateUSSum) / Double(inputs) / 1000
                 line += String(format: " · input→update %.0f ms (%d", avgMS, inputs)
-                // By the path the first update took (Wave 10B): tiles, a region's formation, a live region.
+                // By the path the first update took: tiles, a region's formation, a live region.
                 for (name, n, sum) in [("tiles", s.inputUpdateLosslessCount - p.inputUpdateLosslessCount,
                                         s.inputUpdateLosslessUSSum &- p.inputUpdateLosslessUSSum),
                                        ("form", s.inputUpdateVideoFormCount - p.inputUpdateVideoFormCount,
@@ -3061,13 +3037,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             if sharpOff > 0 { line += " · sharp off (pressure)" }
             if s.smoothFloorOn > p.smoothFloorOn { line += " · smooth on (thin link)" }
             if s.smoothFloorOff > p.smoothFloorOff { line += " · smooth off (link has room)" }
-            // The LAN headroom unlock (Wave 7.4, §4.9): 80 Mbit/s and QP 27 on, back off on a spike.
+            // The LAN headroom unlock (§4.9): 80 Mbit/s and QP 27 on, back off on a spike.
             if s.videoHeadroomOn > p.videoHeadroomOn { line += " · headroom on" }
             if s.videoHeadroomOff > p.videoHeadroomOff { line += " · headroom off (queue/pressure)" }
-            // Generation skips (Wave 7.4, §4.6): a stalled video stream abandoned for a fresh one.
-            let skips = s.videoGenerationSkips - p.videoGenerationSkips
-            if skips > 0 { line += " · gen-skip \(skips) (reclaimed \(s.videoGenerationSkipReclaims - p.videoGenerationSkipReclaims))" }
-            if s.videoGenerationSkipsRefused > p.videoGenerationSkipsRefused { line += " · gen-skip refused" }
             // Still region tiles handed back to exact pixels while video runs
             // (free reveals, lossless records) — soft text with neither
             // showing means the handoff isn't firing.
@@ -3104,14 +3076,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 let sent = q.packetsSent - (prev?.packetsSent ?? 0)
                 let lost = q.lostPackets - (prev?.lostPackets ?? 0)
                 let lossPct = sent > 0 ? Double(lost) * 100 / Double(sent) : 0
-                // (The burst to a tenth of a KB: Wave 10A's thin-link burst, `thinLinkPacerBurst`, runs
-                // 2.5–16 KB, so a reader sees whether it engaged.)
                 line += String(format: " · qpace %.2f MB/s burst %.1f KB · qbw %.2f MB/s · cwnd %d KB · inflight %d KB · qloss %d/%d (%.1f%%)",
                                Double(q.pacingRate) / 1e6, Double(q.pacingBurst) / 1024, Double(q.bandwidth) / 1e6,
                                q.cwnd / 1024, q.bytesInFlight / 1024, lost, sent, lossPct)
                 // Sends the UDP socket refused since the last line (each a
                 // packet the stack will think the path lost).
-                // Path MTU probing (`RuntimeToggle.probedPMTU1452`): the size packets go out at.
+                // Path MTU probing: the size packets go out at.
                 if q.mtuState != 0 {
                     let state = ["", "probing", "validated", "failed"][min(q.mtuState, 3)]
                     line += " · mtu \(q.maxPacket) (\(state))"
@@ -3142,20 +3112,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     : String(format: "%.2f Mbps", Double(engine.videoRate.rate * 8) / 1e6)
                 let cap = engine.videoRate.bitrateCap.map { String(format: "%.2f Mbps", Double($0) / 1e6) } ?? "none"
                 line += " · vlink \(link) · vcap \(cap)"
-                // The motion scale and thin-link relief (darko-display Wave 10A): the live region
+                // The motion scale and thin-link relief (darko-display): the live region
                 // coded below full size, and the looser ceiling and stamp cap in force.
                 if engine.regionMotionScalePercent < 100 { line += " · vscale \(engine.regionMotionScalePercent) %" }
                 if engine.motionReliefActive { line += " · vrelief on" }
                 line += String(format: " · netq %.0f ms · vskips %d",
                                Double(engine.videoNetworkQueueUS ?? 0) / 1000, skips)
-                // The forward one-way delay's queue (Wave 7.2; once the Viewer reports arrivals),
-                // and which byte of a frame the Viewer stamps (Wave 9.1: only a first byte's may
-                // steer the rate).
-                if let latest = engine.forwardOWDLatestUS {
-                    line += String(format: " · fowd_q %.1f ms · fowd_min %.1f ms",
-                                   Double(latest) / 1000, Double(engine.forwardOWDStandingUS ?? 0) / 1000)
-                    line += engine.arrivalFirstByteNegotiated ? " · fowd_at first" : " · fowd_at last"
-                }
                 // The encoder's side: frames skipped because it was still
                 // busy, and its mean submit → delivery time.
                 let encoded = s.videoEncodeCount - p.videoEncodeCount
@@ -3171,26 +3133,21 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                                    Double(s.videoFrameAgeUSSum &- p.videoFrameAgeUSSum) / Double(aged) / 1000)
                 }
             }
-            // Input that never reached this Mac (darko-display Wave 11), this interval's, by reason,
-            // only the non-zero ones: the handshake gate's, the injector's (a fence, the policy,
-            // Quartz) and each extension's (darko-display's input lease).
+            // Input that never reached this Mac (darko-display), this interval's, by reason,
+            // only the non-zero ones: the handshake gate's, the injector's (the policy, Quartz) and each extension's (darko-display's input lease).
             var drops = TelemetryFields()
             drops.drop("pre_handshake", s.inputsDroppedBeforeHandshake, p.inputsDroppedBeforeHandshake)
             let injected = inputInjector.drops
-            drops.drop("stale", injected.stale, telePrevInjectorDrops.stale)
             drops.drop("refused", injected.refused, telePrevInjectorDrops.refused)
             drops.drop("post_failed", injected.postFailed, telePrevInjectorDrops.postFailed)
             telePrevInjectorDrops = injected
             for e in sessionExtensions { drops.append(e.inputDropFields()) }
             if !drops.isEmpty { line += " · " + drops.text }
-            // Which A/B features fired this interval (the `ab` group): the engine's, then each
-            // extension's (`HostFeatureActivity` is where an engine counter joins it).
-            var activity = TelemetryFields()
-            activity.append(HostFeatureActivity.fields(now: s, before: p,
-                                                       motionScalePercent: engine.regionMotionScalePercent,
-                                                       motionReliefActive: engine.motionReliefActive))
-            for e in sessionExtensions { activity.append(e.featureActivityFields()) }
-            if !activity.isEmpty { line += " · ab " + activity.text }
+            // Which A/B features fired this interval (the `ab` group).
+            let activity = HostFeatureActivity.fields(now: s, before: p,
+                                                      motionScalePercent: engine.regionMotionScalePercent,
+                                                      motionReliefActive: engine.motionReliefActive)
+            if !activity.isEmpty { line += " · ab " + activity }
             line += " · " + changeHotspots.summaryAndReset()
             onStatus(line)
             telePrevStats = s
@@ -3203,7 +3160,6 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             telePrevStats.videoRegionsDissolved = s.videoRegionsDissolved
             telePrevStats.videoDissolveRepaintTiles = s.videoDissolveRepaintTiles
             telePrevStats.videoSettlesCostly = s.videoSettlesCostly
-            telePrevStats.videoSettlesHeld = s.videoSettlesHeld
             telePrevStats.videoRefreshes = s.videoRefreshes
         }
     }
@@ -3462,9 +3418,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let encoders = HostVideoEncoders(choice: Self.av1Encoder, callbackQueue: encodeQueue)
         let engine = HostEngine(
             width: width, height: height, transport: transport,
-            videoEncoderFactory: video ? { [sessionExtensions] codec in
-                encoders.encoder(forCodec: codec).map { e in sessionExtensions.reduce(e) { $1.wrapEncoder($0) } }
-            } : nil,
+            videoEncoderFactory: video ? { encoders.encoder(forCodec: $0) } : nil,
             videoCodecPreference: encoders.preference,
             videoAV1FromGlassAct: encoders.av1FromGlassAct,
             startFrameSeq: startFrameSeq,
@@ -3514,10 +3468,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             self.onStatus("first video frame: \(bytes / 1024) KB \(sync ? "keyframe" : "delta"), encode "
                           + "\(encodeUS / 1000) ms, handed \(sinceConnect) ms after connect")
         }
-        engine.onVideoCodecChanged = { [weak self, weak engine] codec in
-            // Wave 7.5 (`RuntimeToggle.hostVideoHEVC444`): each HEVC region's chroma, and why not 4:4:4.
-            let chroma = codec == nil ? "" : engine?.regionChroma.logField ?? ""
-            self?.onStatus(codec.map { "video codec: \(VideoCodec.name($0))" + (chroma.isEmpty ? "" : " \(chroma)") }
+        engine.onVideoCodecChanged = { [weak self] codec in
+            self?.onStatus(codec.map { "video codec: \(VideoCodec.name($0))" }
                            ?? "video off — lossless tiles")
         }
         // Cursor state is SESSION-scoped, but lives on the controller: without
@@ -3536,7 +3488,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // A click that came before this engine's session opened (an in-session rebuild's new engine,
         // before the Viewer's HELLO_OK): the handshake gate drops it (`inputsDroppedBeforeHandshake`).
         engine.onInputDroppedBeforeHandshake = { [weak self] kind, b in
-            self?.logInputDrop(kind: kind, button: Int(b), reason: "pre_handshake", detail: "")
+            self?.logInputDrop(kind: kind, button: Int(b), reason: "pre_handshake")
         }
         engine.onClipboard = { [weak self] format, data in
             guard let self else { return }
@@ -3814,7 +3766,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             newEngine.continueSession(from: engine)
             coldStages.priorHellos += engine.hellosSent
         } else if fastSession, engineAwaitsFrame != nil {
-            // Wave 8.3: the viewer's hint restarted capture before any HELLO: this is the
+            // The viewer's hint restarted capture before any HELLO: this is the
             // session's first engine, and its HELLO (below) the only one.
             engineAwaitsFrame = nil
             engineStartPending = false
@@ -3849,26 +3801,19 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // At the session's adoption, before the engine's HELLO: a radio
         // dozing through the first round trips made a cold LAN connect read
         // as a thin link (Diag 4, 2026-12-06).
-        let keepAwakeOn = RuntimeToggle.hostGatewayKeepAwake.isOn
         onStatus("darko: experiments \(RuntimeToggle.logLine(RuntimeToggle.hostExperiments))")
-        keepAwake.setEnabled(keepAwakeOn)
-        if keepAwakeOn {
-            keepAwake.setStatusHandler { [weak self] line in self?.onStatus("darko: \(line)") }
-            keepAwake.setTrafficSource { [weak transport] in transport?.lastPacketSentUS ?? 0 }
-            keepAwake.setPaused(false)
-            keepAwake.start()
-            keepAwake.setSessionLive(true)
-            keepAwake.noteActivity()
-        }
-        // Wave 8.3: read once a session; its stages are timed from here (ahead of a capture
-        // that starts at once, which notes its start).
-        let fast = RuntimeToggle.fastColdConnect.isOn
-        fastColdConnectSession = fast
+        keepAwake.setStatusHandler { [weak self] line in self?.onStatus("darko: \(line)") }
+        keepAwake.setTrafficSource { [weak transport] in transport?.lastPacketSentUS ?? 0 }
+        keepAwake.setPaused(false)
+        keepAwake.start()
+        keepAwake.setSessionLive(true)
+        keepAwake.noteActivity()
         pendingEarlyGeometry = nil
+        // The connect stages are timed from here (ahead of a capture that starts at once, which
+        // notes its start).
         let adoptedUS = MonotonicClock.nowUS
         encodeQueue.async { [weak self] in
             self?.coldStages = ColdConnectStages(startUS: adoptedUS)
-            self?.coldStages.earlyGeometry = fast ? .none : .off
         }
         // Capture starts with the session (it's idle while nobody watches); a viewer back
         // within the grace finds it still running.
@@ -3888,15 +3833,15 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 self.fastSession = false
                 self.earlyInbox = nil
                 self.earlyGate = EarlyGeometryGate(enabled: false)
-                if fast { self.coldStages.earlyGeometry = .warm }
+                self.coldStages.earlyGeometry = .warm
             } else {
                 // Capture is starting: the engine is made at its first frame (drain).
                 self.engineAwaitsFrame = transport
                 self.engineStartPending = false
                 self.engineAwaitedSinceUS = MonotonicClock.nowUS
-                self.fastSession = fast
-                self.earlyInbox = fast ? EarlyControlInbox() : nil
-                self.earlyGate = EarlyGeometryGate(enabled: fast)
+                self.fastSession = true
+                self.earlyInbox = EarlyControlInbox()
+                self.earlyGate = EarlyGeometryGate(enabled: true)
             }
         }
         // Clipboard sync is session-scoped (one timer), not per engine rebuild.
@@ -3938,7 +3883,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     if let stages = self.coldStages.line(runningUS: arrivedUS, hellos: engine.hellosSent,
                                                          viewerSentHint: engine.viewerSentEarlyGeometry) {
                         self.onStatus(stages)
-                        // Once a session: whether this viewer's key sends the hint (Wave 10B-2);
+                        // Once a session: whether this viewer's key sends the hint;
                         // a session not invited to send one leaves what's known as it is.
                         if let viewer = transport.peerCertificate?.fingerprint {
                             self.noteEarlyGeometryPeer(viewer, sentHint: engine.viewerSentEarlyGeometry,
@@ -3977,13 +3922,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         transport.start()
 
         let timer = DispatchSource.makeTimerSource(queue: encodeQueue)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(10))
+        var intervalMS = 10
+        timer.schedule(deadline: .now(), repeating: .milliseconds(intervalMS), leeway: .milliseconds(1))
         // Handshake deadline + PONG liveness (package logic, tested there);
         // timer handler only, i.e. encodeQueue.
         var watchdog = HostSessionWatchdog()
-        timer.setEventHandler { [weak self, weak transport] in
+        timer.setEventHandler { [weak self, weak transport, weak timer] in
             guard let self, let transport, self.sessionTransport === transport else { return }
-            // Wave 8.3: the gate's wait ran out on a still screen: the frame it held makes the engine.
+            // The gate's wait ran out on a still screen: the frame it held makes the engine.
             if self.engine == nil, self.fastSession { self.ingestHeldFrameIfAdmitted(nowUS: MonotonicClock.nowUS) }
             guard let engine = self.engine else {
                 // Capture hasn't delivered a frame for this session (the display won't
@@ -4000,13 +3946,30 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             let now = MonotonicClock.nowUS
             engine.tick(nowUS: now)
             self.drainPendingWhileStatic(nowUS: now)
-            self.publishCursorState(engine)
+            self.publishCursorState(engine, nowUS: now)
             if case let .reset(reason) = watchdog.check(engine, nowUS: now) {
                 self.resetSessionFromTimer("\(reason) — session reset", transport: transport)
+            }
+            let wanted = self.tickIntervalMS(engine, nowUS: now)
+            if wanted != intervalMS {
+                intervalMS = wanted
+                timer?.schedule(deadline: .now() + .milliseconds(wanted), repeating: .milliseconds(wanted),
+                                leeway: .milliseconds(wanted == 10 ? 1 : 5))
             }
         }
         timer.resume()
         tickTimer = timer
+    }
+
+    /// encodeQueue: how often the session's timer need fire. 10 ms (batch timeouts, the pointer's
+    /// position) while anything is in flight or moved in the last 2 s; else 33 ms, and 100 ms while
+    /// the viewer is hidden.
+    private func tickIntervalMS(_ engine: HostEngine, nowUS: UInt64) -> Int {
+        guard engine.state == .running else { return 10 }
+        if engine.contentPaused { return 100 }
+        let busy = engine.openBatchCount > 0 || engine.pendingRepaintTiles > 0 || engine.activeVideoRegionCount > 0
+            || nowUS &- max(lastCaptureUS, lastPointerMoveUS) < 2_000_000
+        return busy ? 10 : 33
     }
 
     /// How long a new session waits for capture's first frame (under the viewer's 15 s
@@ -4091,7 +4054,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     self.coldStages.note(\.firstHelloUS, atUS: MonotonicClock.nowUS)
                 } else if self.engineAwaitsFrame != nil {
                     self.engineStartPending = true // HELLO as the first frame makes the engine
-                    // Wave 8.3: open the control stream now, ahead of the HELLO capture's frame
+                    // Open the control stream now, ahead of the HELLO capture's frame
                     // will make, so the viewer's hint can come; the first engine waits on it.
                     if self.fastSession, case .awaitingHint(nil) = self.earlyGate.phase,
                        let transport = self.sessionTransport {
@@ -4170,7 +4133,6 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         transport = nil
         ending?.cancel() // no-op if it already ended
         noteSessionEnded()
-        fastColdConnectSession = false
         pendingEarlyGeometry = nil
         encodeQueue.async { [weak self] in
             self?.extensionsConfigureEngines = false
@@ -4185,7 +4147,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
     }
 
-    // MARK: - Fast cold connect (Wave 8.3, DESIGN §4.10)
+    // MARK: - Fast cold connect (DESIGN §4.10)
 
     /// encodeQueue: the viewer keys known to send EARLY_GEOMETRY, read from the defaults once.
     private func loadedEarlyGeometryPeers() -> EarlyGeometryPeers {
@@ -4265,7 +4227,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     }
 
     /// encodeQueue: the session's first engine, at the size capture delivers, its HELLO now if
-    /// the transport is up (`drain`'s first frame, or one the Wave 8.3 gate held).
+    /// the transport is up (`drain`'s first frame, or one the cold connect's gate held).
     private func makeAwaitedEngine(width: Int, height: Int) {
         guard let waiting = engineAwaitsFrame, engine == nil else { return }
         engineAwaitsFrame = nil
@@ -4671,24 +4633,9 @@ extension HostController: HostControls {
         }
     }
 
-    /// `noteRemoteInputIfLocked` from a post (the injector's queue, or `encodeQueue` inline).
-    private func noteRemoteInputIfLockedFromInjector() {
-        if inputQueue == nil {
-            noteRemoteInputIfLocked()
-        } else {
-            encodeQueue.async { [weak self] in self?.noteRemoteInputIfLocked() }
-        }
-    }
-
     func injectSyntheticRelease(kind: UInt8, x: Int32, y: Int32, a: Int32, b: Int32) {
         dispatchPrecondition(condition: .onQueue(encodeQueue))
-        // Held or not is decided in its turn, after every input before it (`HostInputInjector`).
         inputInjector.syntheticRelease(kind: kind, x: x, y: y, a: a, b: b, mapping: inputMapping)
-    }
-
-    func invalidateQueuedInput() {
-        dispatchPrecondition(condition: .onQueue(encodeQueue))
-        inputInjector.invalidate()
     }
 
     // MARK: Remote paths (DESIGN §6.10, §13)
@@ -4891,7 +4838,7 @@ extension HostController: HostControls {
     }
 }
 
-// MARK: - Input posting (Wave 10B: `HostInputInjector`'s poster)
+// MARK: - Input posting (`HostInputInjector`'s poster)
 
 /// Quartz posting for `HostInputInjector`: on its queue, or `encodeQueue` inline (one at a time either
 /// way). The decisions — held keys and buttons, drags, repeats, modifier sides, releases — are the
@@ -4916,7 +4863,7 @@ extension HostController: HostInputPoster {
                            + (kind == 2 ? " button \(b) count \(max(1, a))" : "") + (kind == 4 || kind == 7 || kind == 8 ? " by \(by)" : ""))
         }
         guard ensureAccessibility() else { return false }
-        if kind == 2 || kind == 4 || kind == 5 || kind == 7 || (kind == 8 && !gestureEnd) { noteRemoteInputIfLockedFromInjector() }
+        if kind == 2 || kind == 4 || kind == 5 || kind == 7 || (kind == 8 && !gestureEnd) { noteRemoteInputIfLocked() }
         if !loggedFirstInject {
             loggedFirstInject = true
             onStatus("remote input active (first event kind \(kind))")
@@ -4924,7 +4871,7 @@ extension HostController: HostInputPoster {
         return true
     }
 
-    /// TEXT_INPUT in its turn (an agent's, always): refused for a key that may only watch, a
+    /// TEXT_INPUT (an agent's, always): refused for a key that may only watch, a
     /// session that ended, or agent control off or paused, as when it arrived; audited.
     func admitText(_ text: String) -> Bool {
         if let denial = agentAccess.admit(agentInput: true) {
@@ -4971,7 +4918,7 @@ extension HostController: HostInputPoster {
     func postScroll(pixels: Bool, wheel1: Int32, wheel2: Int32) -> Bool {
         guard let ev = CGEvent(scrollWheelEvent2Source: nil, units: pixels ? .pixel : .line,
                                wheelCount: 2, wheel1: wheel1, wheel2: wheel2, wheel3: 0) else { return false }
-        // Wave 13A: kind 7's pixels are a trackpad's or a touch's: continuous, as a phased
+        // Kind 7's pixels are a trackpad's or a touch's: continuous, as a phased
         // scroll's (`PhasedScroll.makeCGEvent`), so apps take them as precise deltas, not a
         // wheel's clicks. Kind 4's lines stay a wheel's.
         if pixels { ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1) }
@@ -5016,21 +4963,18 @@ extension HostController: HostInputPoster {
         onStatus("\(reason) with input held — released \(keys.count) key(s)" + (mouseButtons != 0 ? " and the mouse" : ""))
     }
 
-    /// A click's down or up the injector dropped in its turn (counted there, `drops`): the
-    /// immediate line, with the generation it arrived in and the injector's now.
-    func buttonDropped(down: Bool, button: Int, reason: HostInputInjector.DropReason, arrivedGeneration: UInt64,
-                       generation: UInt64) {
-        logInputDrop(kind: down ? 2 : 3, button: button, reason: reason.logName,
-                     detail: "arrived_gen=\(arrivedGeneration) gen=\(generation)")
+    /// A click's down or up the injector dropped (counted there, `drops`): the immediate line.
+    func buttonDropped(down: Bool, button: Int, reason: HostInputInjector.DropReason) {
+        logInputDrop(kind: down ? 2 : 3, button: button, reason: reason.logName)
     }
 
-    /// The Host's immediate line for a mouse button's down or up it dropped (darko-display Wave 11):
+    /// The Host's immediate line for a mouse button's down or up it dropped (darko-display):
     /// `input_drop side=host kind=down button=0 reason=… …`, at most
     /// `InputDropLineLimiter.linesPerWindow` a second (the rest go into the next line's
     /// `suppressed`). Any queue (the injector's, `encodeQueue`).
-    func logInputDrop(kind: UInt8, button: Int, reason: String, detail: @autoclosure () -> String) {
+    func logInputDrop(kind: UInt8, button: Int, reason: String) {
         guard let suppressed = inputDropLimiter.withLock({ $0.admit(nowUS: MonotonicClock.nowUS) }) else { return }
         onStatus("input_drop side=host " + InputDropLine.fields(kind: kind, button: button, reason: reason,
-                                                                detail: detail(), suppressed: suppressed))
+                                                                detail: "", suppressed: suppressed))
     }
 }

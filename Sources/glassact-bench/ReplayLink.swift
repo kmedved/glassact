@@ -351,44 +351,18 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     struct StackPacer {
         static let burstUS = 4_000, minBurst = 16 * 1024, maxBurst = 256 * 1024
         static let micro: Int64 = 1_000_000
-        /// rust/quic's `PACE_THIN_BURST_US`, `PACE_THIN_RATE` (8 Mbit/s), `PACE_THIN_FULL_RATE`
-        /// (11 Mbit/s) and `PACE_THIN_MIN_PACKETS` (Wave 10A).
-        static let thinBurstUS = 6_000, thinRate = 1_000_000, thinFullRate = 1_375_000, thinMinPackets = 2
         var tokens = Int64(minBurst) * micro
         var last: UInt64 = 0
         var rate = 0
         var burst = minBurst
         /// `Pacer::set_max_burst` (Wave 7.1, `--quic-pace-burst-kb`): 0 for none; applies past startup.
         var maxBurstCap = 0
-        /// `Pacer::set_thin_link_burst` (Wave 10A, `--quic-pace-burst-adaptive`): past startup, the
-        /// smallest burst is `thinLinkMinBurst` of the controller's rate, not `minBurst`.
-        var thinLink = false
-        /// The connection's largest packet (`Pacer::set_packet`), for the thin-link floor.
-        var packet = 1452
-        /// The smallest burst the last update allowed: `minBurst`, or with `thinLink` past startup
-        /// `thinLinkMinBurst` (`ThinBurstLog`).
-        private(set) var activeMinBurst = minBurst
 
-        /// rust/quic's `thin_link_min_burst`: 16 KB from 11 Mbit/s; 6 ms of `rate` at 8 Mbit/s and
-        /// under; linear in bytes between; never under 2 packets nor over 16 KB.
-        static func thinLinkMinBurst(rate: Int, packet: Int) -> Int {
-            let thin = thinRate * thinBurstUS / 1_000_000
-            let bytes = rate >= thinFullRate ? minBurst
-                : rate <= thinRate ? rate * thinBurstUS / 1_000_000
-                : thin + (rate - thinRate) * (minBurst - thin) / (thinFullRate - thinRate)
-            return min(max(bytes, thinMinPackets * packet), minBurst)
-        }
-
-        /// `rate`: what it paces at (under the application's ceiling); `controllerRate`: the
-        /// controller's, before the ceiling, which the thin-link burst reads (as `Pacer::update`).
-        mutating func update(nowUS: UInt64, rate newRate: Int, controllerRate: Int? = nil, startup: Bool = false) {
+        mutating func update(nowUS: UInt64, rate newRate: Int, startup: Bool = false) {
             if rate > 0 && nowUS > last { tokens += Int64(min(nowUS - last, 10_000_000)) * Int64(rate) }
             last = max(last, nowUS)
             rate = min(max(newRate, 1), 10_000_000_000)
-            let floor = thinLink && !startup
-                ? Self.thinLinkMinBurst(rate: max(controllerRate ?? newRate, 0), packet: packet) : Self.minBurst
-            activeMinBurst = floor
-            burst = min(max(rate * Self.burstUS / 1_000_000, floor), Self.maxBurst)
+            burst = min(max(rate * Self.burstUS / 1_000_000, Self.minBurst), Self.maxBurst)
             if maxBurstCap > 0 && !startup { burst = min(burst, maxBurstCap) }
             tokens = min(tokens, Int64(burst) * Self.micro)
         }
@@ -492,8 +466,6 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     private var tokenCredit = 0
     private var tokensAtUS: UInt64 = 0
     private var stackPacer: StackPacer?
-    /// `--quic-pace-burst-adaptive`: where the stack pacer's thin-link burst sat.
-    private var thinBurstLog: ThinBurstLog?
     private var lastWasVideo = false
     /// What the stack pacer meters packets at now (nil: `--quic-pacer` off).
     var stackPacingRate: Int? { stackPacer == nil ? nil : stackRateNow() }
@@ -580,7 +552,7 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
 
     init(faults: FaultConfig, bytesPerSecond: Int, bufferBytes: Int, fixedCwnd: Int?,
          hostPowerSave: (minUS: UInt64, maxUS: UInt64)?, stackPaces: Bool = false, stackMaxBurst: Int = 0,
-         stackThinLinkBurst: Bool = false, stalls: Stalls? = nil, steps: LinkSteps? = nil,
+         stalls: Stalls? = nil, steps: LinkSteps? = nil,
          pathLoss: PathLoss? = nil, uplink: Uplink? = nil) {
         self.faults = faults
         self.stalls = stalls
@@ -606,9 +578,6 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
         if stackPaces {
             stackPacer = StackPacer()
             stackPacer!.maxBurstCap = stackMaxBurst > 0 ? min(max(stackMaxBurst, StackPacer.minBurst), StackPacer.maxBurst) : 0
-            stackPacer!.thinLink = stackThinLinkBurst
-            stackPacer!.packet = Self.mds
-            if stackThinLinkBurst { thinBurstLog = ThinBurstLog() }
         }
         host.link = self
         viewer.link = self
@@ -698,28 +667,22 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
     /// rust/quic's `pace_update`: the stack pacer's rate from the controller, refilled to now.
     private func stackPacerUpdate() {
         guard stackPacer != nil else { return }
-        let controller = stackControllerRate()
-        let startup = !cc.filled && fixedCwnd == nil
-        stackPacer!.update(nowUS: nowUS, rate: min(controller, stackCeiling), controllerRate: controller, startup: startup)
-        thinBurstLog?.note(nowUS: nowUS, startup: startup, minBurst: stackPacer!.activeMinBurst, pacingRate: stackPacer!.rate)
+        stackPacer!.update(nowUS: nowUS, rate: stackRateNow(), startup: !cc.filled && fixedCwnd == nil)
     }
 
     /// The ceiling QUICTransport sets on the stack's pacer (`gq_set_max_pacing_rate`): the
     /// engine's pace, at least 16 KB/s.
     private var stackCeiling: Int { max(paceRate, 16 * 1024) }
 
-    /// The rate `pace_update` sets from the controller now, under QUICTransport's ceiling.
-    private func stackRateNow() -> Int { min(stackControllerRate(), stackCeiling) }
-
-    /// The controller's rate before the ceiling (what `Pacer::update` is given).
-    private func stackControllerRate() -> Int {
+    /// The rate `pace_update` sets from the controller now.
+    private func stackRateNow() -> Int {
         let srtt = Int(max(hasRTT ? smoothedRTT : 333_000, 1000))
         let w = cwnd
         let floor = w * 1_000_000 / (2 * srtt)
         let bw = cc.maxBW
         let rate = bw > 0 ? (cc.filled ? bw * 5 / 4 : bw * 289 / 100)
             : (cc.filled ? w * 1_000_000 * 5 / 4 / srtt : w * 1_000_000 * 2 / srtt)
-        return min(max(max(rate, floor), 1), 10_000_000_000)
+        return min(max(max(rate, floor), 1), 10_000_000_000, stackCeiling)
     }
 
     private var paceReady: Bool { stackPacer?.ready ?? true }
@@ -1376,7 +1339,6 @@ final class QUICSenderLink: ReplayLink, @unchecked Sendable {
             + "video message delay, handed to delivered (ms): p50 \(pct(videoDelayMS, 0.5)) p95 \(pct(videoDelayMS, 0.95)) max \(pct(videoDelayMS, 1)) (\(videoDelayMS.count) messages)"
             + (stalls.map { "\n  path " + $0.summary } ?? "")
             + (steps.map { "\n  " + $0.summary } ?? "")
-            + (thinBurstLog.map { "\n" + $0.summary(nowUS: nowUS) } ?? "")
             + pathSummary
     }
 

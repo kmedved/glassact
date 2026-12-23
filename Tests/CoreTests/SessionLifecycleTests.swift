@@ -287,6 +287,24 @@ import GlassActTestSupport
         #expect(acks(capture, seq: 10).count >= 4, "keepalive re-ACKs every 100 ms for the incomplete slot")
     }
 
+    /// The session ticks fast only while a partial ACK is owed: not idle, nor once it went, nor
+    /// for a batch that came whole.
+    @Test func onlyAnUnreportedPartialBatchNeedsFastTicks() {
+        var rng = SplitMix64(seed: 2606)
+        let (viewer, _) = makeRunningViewer(width: 256, height: 64)
+        #expect(!viewer.needsFastTick)
+        viewer.handleDatagram(makeDatagram(seq: 40, records: [(0, rng.bytes(64 * 64 * 4))]), nowUS: 0)
+        #expect(!viewer.needsFastTick, "a whole batch was ACKed as it completed")
+        viewer.handleDatagram(makeDatagram(seq: 41, dgramIdx: 0, dgramCnt: 2,
+                                           records: [(1, rng.bytes(64 * 64 * 4))]), nowUS: 1_000)
+        #expect(viewer.needsFastTick)
+        viewer.tick(nowUS: 9_000)
+        #expect(!viewer.needsFastTick, "the partial ACK went; its re-ACK is 100 ms away")
+        viewer.handleDatagram(makeDatagram(seq: 41, dgramIdx: 1, dgramCnt: 2,
+                                           records: [(2, rng.bytes(64 * 64 * 4))]), nowUS: 10_000)
+        #expect(!viewer.needsFastTick)
+    }
+
     /// With every ACK slot tracking a newer batch, a straggler from an older
     /// batch is reported on its own instead of evicting a tracked batch.
     @Test func stragglerDoesNotEvictTrackedBatches() {

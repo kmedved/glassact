@@ -10,12 +10,10 @@
 // - liverate: live, with a bitrate change just before it (`setBitrateCap`, as the engine's rate
 //   controller may make on its first submit after a quiet spell), queued on VideoToolbox's queue
 //   ahead of the encode;
-// - restart: the stream parks as the motion ends (`parkStream`); after the gap `restartStream` and
-//   a forced IDR (a region re-formed with `videoSessionReuse`, Wave 10B);
 // - fresh: the session is stopped as the motion ends; after the gap a new encoder `start`s and codes
 //   a forced IDR (a region re-formed with a new encoder).
 // `--warm 0`: no motion, so a live case's clicks come a gap apart, one after another (the live click
-// probe's cadence). Stages, each the click's own: start (session made, `start`, or `restartStream`;
+// probe's cadence). Stages, each the click's own: start (session made, `start`;
 // the bitrate change for liverate), buffer (the pool's pixel buffer), copy (the region into it), queue
 // (waiting on VideoToolbox's queue: property sets ahead of the encode), call
 // (`VTCompressionSessionEncodeFrame`), out (the call's start to the output handler: VideoToolbox and
@@ -30,12 +28,12 @@ import GlassActWire
 
 let encoderColdCommand = Command(
     name: "encodercold",
-    summary: "the hardware HEVC encoder's first frame after idle: live, restarted and fresh sessions (Wave 11.5)",
+    summary: "the hardware HEVC encoder's first frame after idle: live and fresh sessions",
     flags: [
         .string("sizes", "<WxH,…>", "region sizes, even (default 3840x2160,1920x1080)"),
         .string("gaps", "<ms,…>", "idle gaps before the measured frame (default 0,500,2000,10000)"),
         .int("reps", "<n>", 1...10_000, "trials per size, gap and case (default 16)"),
-        .string("cases", "<c,…>", "of live, liveidr, liverate, restart, fresh (default live,liveidr,restart,fresh)"),
+        .string("cases", "<c,…>", "of live, liveidr, liverate, fresh (default live,liveidr,fresh)"),
         .int("warm", "<n>", 0...600, "frames of motion at 60 Hz before each idle gap (default 6; 0: none, so a live case's clicks come a gap apart, the live click probe's cadence)"),
         .string("pool-age", "<s>", "the pixel-buffer pool's maximum buffer age, seconds (default: CoreVideo's, 1 s)"),
         .int("expected-fps", "<n>", 1...240, "kVTCompressionPropertyKey_ExpectedFrameRate at start (default: none, the product's)"),
@@ -54,8 +52,8 @@ let encoderColdCommand = Command(
     run: { opts in try runEncoderCold(EncoderColdPlan(opts), csvPath: opts.string("csv")) })
 
 enum ColdCase: String, CaseIterable {
-    case live, liveidr, liverate, restart, fresh
-    var forced: Bool { self == .liveidr || self == .restart || self == .fresh }
+    case live, liveidr, liverate, fresh
+    var forced: Bool { self == .liveidr || self == .fresh }
 }
 
 /// `encodercold`'s command line, checked as it parses.
@@ -87,7 +85,7 @@ struct EncoderColdPlan {
             return (w, h)
         }
         gaps = try list("gaps", "0,500,2000,10000", what: "ms, 0 or more") { Int($0).flatMap { $0 >= 0 ? $0 : nil } }
-        cases = try list("cases", "live,liveidr,restart,fresh",
+        cases = try list("cases", "live,liveidr,fresh",
                          what: ColdCase.allCases.map(\.rawValue).joined(separator: ", ")) { ColdCase(rawValue: String($0)) }
         reps = opts.int("reps", 16)
         warm = opts.int("warm", 6)
@@ -114,8 +112,6 @@ private struct ColdSample {
     var newBuffer = false
     var bytes = 0
     var sync = false
-    /// `restartStream` refused (a new encoder instead, as the engine makes one).
-    var refused = false
     /// `--psnr`: the click's frame as decoded against its source, whole and inside the button (dB).
     var psnrWhole = 0.0, psnrButton = 0.0
 }
@@ -175,7 +171,7 @@ private func loadLine() -> String {
 }
 
 private func runEncoderCold(_ plan: EncoderColdPlan, csvPath: String?) throws {
-    var csv = "size,gap_ms,case,rep,start,buffer,copy,queue,call,out,hop,total,new_buffer,bytes,sync,refused,psnr_whole,psnr_button,motion\n"
+    var csv = "size,gap_ms,case,rep,start,buffer,copy,queue,call,out,hop,total,new_buffer,bytes,sync,psnr_whole,psnr_button,motion\n"
     print("encodercold: \(coldCPUName()) · macOS \(ProcessInfo.processInfo.operatingSystemVersionString) · \(loadLine())"
           + " · \(plan.reps) reps · \(plan.warm) frames of motion at 60 Hz before each gap"
           + (plan.poolAge.map { String(format: " · pool buffer age %.1f s", $0) } ?? " · pool buffer age: CoreVideo's")
@@ -196,12 +192,10 @@ private func runEncoderCold(_ plan: EncoderColdPlan, csvPath: String?) throws {
                     return pad(String(format: "%.2f / %.2f / %.2f", percentile(v, 0.5), percentile(v, 0.95), v.last ?? 0), 23)
                 }
                 let bytes = samples.map { Double($0.bytes) }.sorted()
-                let refused = samples.filter(\.refused).count
                 print("  " + pad("\(gap)", 7) + pad(kind.rawValue, 10) + col(\.totalMS) + col(\.startMS) + col(\.bufferMS)
                       + col(\.copyMS) + col(\.queueMS) + col(\.callMS) + col(\.outMS) + col(\.hopMS) + col(\.motionMS)
                       + pad("\(samples.filter(\.newBuffer).count)/\(samples.count)", 9)
                       + formatBytes(Int(percentile(bytes, 0.5))) + " / " + formatBytes(Int(percentile(bytes, 0.95)))
-                      + (refused > 0 ? " · \(refused) restarts refused" : "")
                       + (plan.psnr ? String(format: " · PSNR p50 %.2f dB whole, %.2f button",
                                             percentile(samples.map(\.psnrWhole).sorted(), 0.5),
                                             percentile(samples.map(\.psnrButton).sorted(), 0.5)) : ""))
@@ -232,7 +226,7 @@ private func runSize(width: Int, height: Int, plan: EncoderColdPlan, csv: inout 
     let (gaps, reps, warm, poolAge, ptsGapCapUS) = (plan.gaps, plan.reps, plan.warm, plan.poolAge, plan.ptsGapCapUS)
     let queue = DispatchQueue(label: "encodercold.engine", qos: .userInteractive)
     let deliveries = Deliveries()
-    // The screen: gradients under text-like strokes (`yuvconvert`'s), a noise box that moves while
+    // The screen: gradients under text-like strokes (`gpucomposite`'s), a noise box that moves while
     // the region is in motion, and a button the click toggles.
     var frame = [UInt8](repeating: 255, count: width * height * 4)
     for y in 0..<height {
@@ -294,7 +288,7 @@ private func runSize(width: Int, height: Int, plan: EncoderColdPlan, csv: inout 
     func decodeDelivered(_ delivery: Deliveries.Frame, _ slot: ColdSlot) throws {
         if let config = delivery.config {
             slot.decoder?.stop()
-            let decoder = VTRegionDecoder(nativeYUV: false)
+            let decoder = VTRegionDecoder()
             guard decoder.start(codec: VideoCodec.hevc, config: config, width: width, height: height) else {
                 throw BenchError("the HEVC decoder didn't start")
             }
@@ -376,7 +370,6 @@ private func runSize(width: Int, height: Int, plan: EncoderColdPlan, csv: inout 
                 // The motion ends.
                 switch slot.kind {
                 case .live, .liveidr, .liverate: break
-                case .restart: queue.sync { warmEncoder.parkStream() }
                 case .fresh:
                     queue.sync { warmEncoder.stop() }
                     slot.encoder = nil
@@ -392,19 +385,6 @@ private func runSize(width: Int, height: Int, plan: EncoderColdPlan, csv: inout 
                     // A cap that moves the target either way past `applyBitrate`'s thresholds.
                     let cap = rep % 2 == 0 ? min(VTHEVCRegionEncoder.defaultBitrateCeiling, max(2_000_000, width * height * 12)) * 3 / 5 : nil
                     queue.sync { warmEncoder.setBitrateCap(cap) }
-                case .restart:
-                    let restarted = queue.sync {
-                        let ok = warmEncoder.restartStream(onFrame: onFrame)
-                        if ok { warmEncoder.setPTSGapCap(ptsGapCapUS) }  // (a restart clears it; the engine sets it again)
-                        return ok
-                    }
-                    if !restarted {
-                        sample.refused = true
-                        queue.sync { warmEncoder.stop() }
-                        encoder = makeEncoder(slot)
-                        try start(encoder)
-                        slot.encoder = encoder
-                    }
                 case .fresh:
                     encoder = makeEncoder(slot)
                     try start(encoder)
@@ -432,7 +412,7 @@ private func runSize(width: Int, height: Int, plan: EncoderColdPlan, csv: inout 
                 csv += "\(width)x\(height),\(gap),\(slot.kind.rawValue),\(rep),"
                     + [sample.startMS, sample.bufferMS, sample.copyMS, sample.queueMS, sample.callMS, sample.outMS,
                        sample.hopMS, sample.totalMS].map { String(format: "%.3f", $0) }.joined(separator: ",")
-                    + ",\(sample.newBuffer ? 1 : 0),\(sample.bytes),\(sample.sync ? 1 : 0),\(sample.refused ? 1 : 0)"
+                    + ",\(sample.newBuffer ? 1 : 0),\(sample.bytes),\(sample.sync ? 1 : 0)"
                     + String(format: ",%.2f,%.2f,%.3f\n", sample.psnrWhole, sample.psnrButton, sample.motionMS)
             }
         }

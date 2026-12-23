@@ -64,14 +64,6 @@ public enum WireCaps {
     /// (HOST_DISPLAY), beside its picture's when they differ (Scale Down, a halved capture). Only
     /// the viewer's bit matters: a host sends HOST_DISPLAY to a viewer whose HELLO_OK carries it.
     public static let hostDisplaySize: UInt32 = 1 << 12
-    /// darko-display fork (§15, Wave 7.5): HEVC regions may be Main 4:4:4 (full-resolution
-    /// chroma; codec 1, the same VIDEO_START and frames, its parameter sets say 4:4:4). A Viewer
-    /// advertises it only when opted in and it decodes 4:4:4 in hardware
-    /// (`VTRegionDecoder.canDecodeHEVC444`); a Host, when opted in. With both, the Host codes a
-    /// region 4:4:4 when the link has proven the headroom at its formation (`HEVC444Headroom`),
-    /// else 4:2:0 as before. Bits 24–28 are the fork's (24 is darko-display's own); upstream's
-    /// new bits run up from 13.
-    public static let videoHEVC444: UInt32 = 1 << 26
     /// Wave 8.3 fast cold connect (darko-display, §4.10, §15; the fork's bit, never upstream's
     /// sequential space). Host → viewer in HELLO: this HELLO's geometry was set from the
     /// viewer's EARLY_GEOMETRY (0xD1), so with `geometryFinal` it is final only while the
@@ -84,18 +76,8 @@ public enum WireCaps {
     /// (github.com/Stratechery/duo-desktop), taken as they encode them so its app and this Host
     /// work together; only the host's bit matters.
     public static let displayList: UInt32 = 1 << 31
-    /// darko-display Wave 7.2 (§15): both ways — the host asks for, and the viewer sends,
-    /// VIDEO_ARRIVAL reports (when its video frames arrive), for the forward one-way delay's queue.
-    /// A darko-display fork bit (24–30 are the fork's; upstream allocates from 13 up).
-    public static let videoArrivalReports: UInt32 = 1 << 25
-    /// darko-display Wave 9.1 (§4.9, §15): VIDEO_ARRIVAL's `arrivalUS` is when the FRAME's first
-    /// byte arrived, not its last. The host offers it in HELLO beside `videoArrivalReports`; a
-    /// viewer that stamps first bytes echoes it in HELLO_OK to a host whose HELLO carries it. With
-    /// both, a frame's own serialization (its bytes over the path's rate: ~20 ms for 100 KB at
-    /// 40 Mbit/s) no longer reads as forward queue, and only then may the host steer the video
-    /// rate by that queue (`HostEngine.forwardOWDQueueControl`). Without it `arrivalUS` is the
-    /// frame's last byte, as before. VIDEO_ARRIVAL's bytes are the same either way.
-    public static let videoArrivalFirstByte: UInt32 = 1 << 29
+    // The fork's bits are 24–30 (24 is darko-display's own); upstream's new ones run up from 13.
+    // 25, 26 and 29 were rejected experiments' (§3.8): never reuse them.
     /// darko-display Wave 10A (§4.6, §15): viewer → host in HELLO_OK: this viewer shows an HEVC
     /// stream whose coded size is smaller than its region (VIDEO_START's width × height), its
     /// decoder scaling every frame up to the region. With it the host may code a moving region's

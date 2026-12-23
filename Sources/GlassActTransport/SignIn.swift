@@ -249,13 +249,16 @@ public enum SignInClient {
 
     public static let timeoutSeconds = 15.0
 
-    /// `completion` fires exactly once, on `queue`.
+    /// `completion` fires exactly once, on `queue`. `keyProofOnly`: as soon as the handshake proved
+    /// the host's key (`Outcome.hostFingerprint`), sending no request, for a caller that only asks
+    /// whether this host is at that address. Pass an `identity`: the host refuses a handshake
+    /// without one, and on a fast path its refusal can land before the proof.
     public static func send(
         _ request: SignInRequest, host: String, port: UInt16, pinnedFingerprint: String,
-        identity: SecIdentity?, queue: DispatchQueue = DispatchQueue(label: "glassact.signin.client"),
+        identity: SecIdentity?, keyProofOnly: Bool = false, queue: DispatchQueue = DispatchQueue(label: "glassact.signin.client"),
         timeout: Double = timeoutSeconds, completion: @escaping @Sendable (Outcome) -> Void
     ) {
-        Exchange(request: request, host: host, port: port, pin: QUICIdentity.normalize(pinnedFingerprint),
+        Exchange(request: keyProofOnly ? nil : request, host: host, port: port, pin: QUICIdentity.normalize(pinnedFingerprint),
                  identity: identity, queue: queue, completion: completion).start(timeout: timeout)
     }
 
@@ -266,7 +269,8 @@ public enum SignInClient {
     /// One exchange's state. Confined to `queue`; it keeps itself alive
     /// through the connection's handlers until `finish`.
     private final class Exchange: @unchecked Sendable {
-        private let request: SignInRequest
+        /// Nil: prove the host's key, and ask nothing.
+        private let request: SignInRequest?
         private let pin: String
         private let queue: DispatchQueue
         private let completion: @Sendable (Outcome) -> Void
@@ -279,7 +283,7 @@ public enum SignInClient {
         private var received: [UInt8] = []
         private var finished = false
 
-        init(request: SignInRequest, host: String, port: UInt16, pin: String, identity: SecIdentity?,
+        init(request: SignInRequest?, host: String, port: UInt16, pin: String, identity: SecIdentity?,
              queue: DispatchQueue, completion: @escaping @Sendable (Outcome) -> Void) {
             self.request = request
             self.pin = pin
@@ -306,6 +310,7 @@ public enum SignInClient {
                 switch state {
                 case .ready:
                     verified = observed.value.withLock { $0 }
+                    guard let request else { return finish(nil, nil) }
                     connection.send(content: Data(request.encoded()), contentContext: .finalMessage,
                                     isComplete: true, completion: .contentProcessed { _ in })
                     receive()

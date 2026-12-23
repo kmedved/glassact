@@ -93,6 +93,7 @@ import GlassActTestSupport
     /// datagram goes out while both slots are open.
     @Test func motionUnderTwoOpenBatchesFormsARegion() {
         let rig = Rig(seed: 7101)
+        rig.host.twoTickVideoForm = false // (one burst forms the region here)
         #expect(settled(rig), "setup: the cold start's region dissolved and its repaint settled")
         rig.openTwoBatches()
         #expect(rig.host.openBatchCount == 2)
@@ -165,6 +166,7 @@ import GlassActTestSupport
     /// the re-form guard, then forms.
     @Test func dissolveThenSaturatedMotionWaitsOutTheGuard() {
         let rig = Rig(seed: 7104)
+        rig.host.twoTickVideoForm = false // (one burst forms the region here)
         #expect(settled(rig))
         rig.openTwoBatches()
         rig.moveBox()
@@ -204,6 +206,7 @@ import GlassActTestSupport
     @Test func fullScreenMotionPastTheHashCapForms() {
         let side = 1088
         let rig = Rig(side: side, seed: 7106)
+        rig.host.twoTickVideoForm = false // (one burst forms the region here)
         #expect(settled(rig))
         rig.openTwoBatches()
         let formed = rig.host.stats.videoRegionsFormed

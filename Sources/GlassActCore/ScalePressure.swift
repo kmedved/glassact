@@ -112,7 +112,7 @@ struct ScalePressure {
                              linkCapacityReadings: Int = 0, pixels: Int, measurable: Bool = true,
                              capacityRulesHeld: Bool = false) -> Bool {
         guard !constrained else { return false }
-        // The motion scale just stepped (darko-display Wave 10A, `HostEngine.motionScaleSettling`):
+        // The motion scale just stepped (`HostEngine.motionScaleSettling`):
         // the video and link rules start over once it has had its time (this second's readings
         // are consumed, not counted); the ACK-delay rule, the severe safeguard, counts on.
         if capacityRulesHeld {

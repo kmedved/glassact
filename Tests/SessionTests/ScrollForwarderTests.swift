@@ -91,32 +91,14 @@ import Testing
         #expect(WireMomentumPhase(eventPhase: Bits.began | Bits.ended) == .ended)
     }
 
-    /// The toggle: off on macOS unless turned on, on by default on iOS/iPadOS (Wave 13A), and in the
-    /// Viewer's `experiments` line.
-    @Test func theToggleIsOffByDefaultOnMacOSAndLogged() {
-        let toggle = RuntimeToggle.viewerScrollPhases
-        #expect(toggle.defaultsKey == "glassact.viewer.scrollPhases")
-        #expect(toggle.environmentVariable == "GLASSACT_VIEWER_SCROLL_PHASES")
-        #if os(iOS)
-        #expect(toggle.defaultOn)
-        #else
-        #expect(!toggle.defaultOn)
-        #endif
-        #expect(RuntimeToggle.viewerExperiments.contains(toggle))
-        #expect(!RuntimeToggle.hostExperiments.contains(toggle), "the Host always takes kind 8")
-        #expect(RuntimeToggle.logLine(RuntimeToggle.viewerExperiments).contains("glassact.viewer.scrollPhases="))
+    @Test func phasesNeedTheHostsBit() {
+        #expect(ScrollForwarder.sendsPhases(hostCaps: WireCaps.scrollPhases | WireCaps.cursor))
+        #expect(!ScrollForwarder.sendsPhases(hostCaps: 0x8000_0E71), "an older Host")
+        #expect(!ScrollForwarder.sendsPhases(hostCaps: 1 << 24 | 1 << 25 | 1 << 26 | 1 << 28))
     }
 
-    /// Phases only with the toggle on and the Host's bit.
-    @Test func phasesNeedTheToggleAndTheHostsBit() {
-        #expect(ScrollForwarder.sendsPhases(toggleOn: true, hostCaps: WireCaps.scrollPhases | WireCaps.cursor))
-        #expect(!ScrollForwarder.sendsPhases(toggleOn: false, hostCaps: WireCaps.scrollPhases))
-        #expect(!ScrollForwarder.sendsPhases(toggleOn: true, hostCaps: 0x8000_0E71), "an older Host")
-        #expect(!ScrollForwarder.sendsPhases(toggleOn: true, hostCaps: 1 << 24 | 1 << 25 | 1 << 26 | 1 << 28))
-    }
-
-    /// Without phases (the toggle off, or a Host without the bit) every event goes exactly as
-    /// before: the same kinds, positions and deltas, the phases ignored, a wheel's lines as kind 4,
+    /// Without phases (a Host without the bit) every event goes as
+    /// upstream's: the same kinds, positions and deltas, the phases ignored, a wheel's lines as kind 4,
     /// nothing off the picture — and the same bytes.
     @Test func withoutPhasesItIsTodaysScrolling() {
         var rng = SplitMix64(seed: 8101)
@@ -146,7 +128,7 @@ import Testing
         var older = ScrollForwarder()
         let began = older.scroll(at: (x: 124, y: 512), deltaX: -3.4, deltaY: 120.9, precise: true,
                                  phase: Bits.began, momentumPhase: 0,
-                                 phased: ScrollForwarder.sendsPhases(toggleOn: true, hostCaps: 0x0E71))
+                                 phased: ScrollForwarder.sendsPhases(hostCaps: 0x0E71))
         #expect(began == HeldInput.Event(kind: 7, x: 124, y: 512, a: -3, b: 120))
         #expect(older.scroll(at: (x: 1, y: 1), deltaX: 0, deltaY: 0, precise: true,
                              phase: Bits.ended, momentumPhase: 0, phased: false) == nil,

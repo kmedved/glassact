@@ -5,11 +5,11 @@ import GlassActSession
 import GlassActTransport
 
 /// §5 present path: display link via `NSView.displayLink(target:selector:)`.
-/// Each tick starts (at most) one blit on the engine's queue — the
-/// canvas's own queue — via `SurfacePresenter` (two IOSurfaces, buffer-age
-/// dirty union), and the main thread only flips the content layer's
-/// contents when it completes. Main never copies pixels or waits on apply
-/// work.
+/// Each tick, and a change to a still picture (`PresentIdle`), starts (at
+/// most) one present (`PresentLoop`) on the engine's queue — the canvas's
+/// own queue — via `SurfacePresenter` (three IOSurfaces, buffer-age dirty
+/// union), and the main thread only flips the content layer's contents when
+/// it lands. Main never copies pixels or waits on apply work.
 ///
 /// Two presentation modes share one content layer (so the cursor sublayer and
 /// input mapping are mode-agnostic):
@@ -45,11 +45,14 @@ final class CanvasView: NSView {
     private let panMode: Bool
     /// Blit state, engine-queue confined; replaced (never mutated) on main.
     private var presenter: SurfacePresenter
-    /// Bumped by `reconfigure`: a blit started for an older presenter is
-    /// dropped when it lands.
-    private var presenterGeneration = 0
-    private var blitInFlight = false
+    private var presents = PresentLoop()
     private var link: CADisplayLink?
+    private var idle = PresentIdle() {
+        didSet {
+            guard idle.resting != oldValue.resting else { return }
+            link?.preferredFrameRateRange = idle.resting ? PresentIdle.restingRate : .default
+        }
+    }
 
     // The canvas lives in its own layer so fit-scaling and panning are just its
     // frame; the cursor is a sublayer of it, positioned in canvas-point space,
@@ -88,8 +91,7 @@ final class CanvasView: NSView {
         self.controller = controller
         self.grid = grid
         self.panMode = panMode
-        presenter = SurfacePresenter(grid: grid, reusing: controller.takePreparedSurfaces(for: grid), // Wave 8.3
-                                     gpuComposite: controller.engine.gpuCompositeRequested) // Wave 10C-2
+        presenter = SurfacePresenter(grid: grid, reusing: controller.takePreparedSurfaces(for: grid))
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = true // clip the panned content to the window
@@ -240,7 +242,7 @@ final class CanvasView: NSView {
     /// still running lands nowhere.
     func clearForReuse() {
         stopPresenting()
-        presenterGeneration += 1
+        presents.supersede()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         contentLayer.contents = nil
@@ -261,9 +263,8 @@ final class CanvasView: NSView {
     /// blit still running for the old presenter is dropped when it lands.
     func reconfigure(grid newGrid: TileGrid) {
         grid = newGrid
-        presenter = SurfacePresenter(grid: newGrid, reusing: controller.takePreparedSurfaces(for: newGrid),
-                                     gpuComposite: controller.engine.gpuCompositeRequested)
-        presenterGeneration += 1
+        presenter = SurfacePresenter(grid: newGrid, reusing: controller.takePreparedSurfaces(for: newGrid))
+        presents.supersede()
         panX = 0
         panY = 0
         layoutContent()
@@ -271,9 +272,11 @@ final class CanvasView: NSView {
     }
 
     func startPresenting() {
-        let link = displayLink(target: self, selector: #selector(present))
+        idle = PresentIdle()
+        let link = displayLink(target: self, selector: #selector(displayTick))
         link.add(to: .main, forMode: .common)
         self.link = link
+        controller.onPresentPending { [weak self] in self?.pictureChanged() }
     }
 
     func stopPresenting() {
@@ -421,48 +424,39 @@ final class CanvasView: NSView {
 
     // MARK: - Present
 
-    @objc private func present() {
+    @objc private func displayTick() {
         // Auto-pan runs every tick (even without a blit) so the viewport keeps
-        // scrolling while the pointer rests near an edge.
+        // scrolling while the pointer rests near an edge; a panning view is
+        // never idle.
         if panning {
             advanceAutoPan()
             layoutContent()
             updateCursorLayer()
         }
-        // One blit at a time, started on a display tick: the surface it
-        // writes was flipped away from at least one tick earlier. Nothing
-        // new (asked lock-free): no hop to the engine's queue and back, so
-        // an idle picture costs the display link nothing.
+        let engine = controller.engine
+        if idle.tick(busy: panning || presents.inFlight || presenter.wantsBlit(from: engine)) {
+            engine.armPresentPending()
+        }
+        present()
+    }
+
+    /// The engine changed a still picture: present it now, not at the next tick.
+    private func pictureChanged() {
+        if idle.wake(), link != nil { present() }
+    }
+
+    private func present() {
+        // One blit at a time, started on a display tick or as a still picture
+        // changes: the surface it writes was flipped away from at least one
+        // tick earlier. Nothing new (asked lock-free): no hop to the engine's
+        // queue and back.
         let presenter = self.presenter
         let engine = controller.engine
-        guard !blitInFlight, presenter.wantsBlit(from: engine) else { return }
-        blitInFlight = true
-        let generation = presenterGeneration
+        guard !presents.inFlight, presenter.wantsBlit(from: engine), let generation = presents.begin() else { return }
         let controller = self.controller
-        if presenter.composesOnGPU {
-            // The zero-copy GPU composite (Wave 10C-2): the apply queue starts the present and
-            // doesn't wait; the frame lands here when its pass completes (at once, from the apply
-            // queue, when the present had no GPU tiles). The first picture is the first frame
-            // that lands for the current presenter: a failed or superseded pass doesn't take it.
-            controller.queue.async { [weak self] in
-                let first = controller.firstPictureCandidate()
-                let started = presenter.present(from: engine) { frame in
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated { self?.blitLanded(frame, generation: generation, first: first) }
-                    }
-                }
-                guard !started else { return }
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated { self?.blitLanded(nil, generation: generation, first: nil) }
-                }
-            }
-            return
-        }
         controller.queue.async { [weak self] in
-            let frame = presenter.blit(from: engine)
-            let first = frame == nil ? nil : controller.firstPictureCandidate()
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.blitLanded(frame, generation: generation, first: first) }
+            PresentLoop.run(presenter, engine: engine, controller: controller) { frame, first in
+                self?.blitLanded(frame, generation: generation, first: first)
             }
         }
     }
@@ -470,8 +464,7 @@ final class CanvasView: NSView {
     /// Main thread: flip to a finished surface. `first`: the session's first-picture milestones,
     /// if this frame may be it (logged once, as the first such frame reaches the layer).
     private func blitLanded(_ frame: SurfacePresenter.Frame?, generation: Int, first: SessionMilestones?) {
-        blitInFlight = false
-        guard generation == presenterGeneration, let frame else { return }
+        guard presents.land(generation: generation), let frame else { return }
         contentLayer.contents = frame.surface
         if let first { controller.landFirstPicture(first, presentedUS: MonotonicClock.nowUS) }
         let flippedUS = SurfacePresenter.uptimeUS()
@@ -620,7 +613,7 @@ final class CanvasView: NSView {
     /// Precise devices (trackpad, Magic Mouse) report points → input kind 7
     /// (host posts pixel units); a wheel mouse reports lines → kind 4. Sent
     /// as lines, a trackpad swipe would scroll ~10× too far. With
-    /// `RuntimeToggle.viewerScrollPhases` and a Host that takes them, a
+    /// a Host that takes them, a
     /// precise device's go as kind 8, with the gesture's phases and momentum
     /// (`ScrollForwarder`).
     override func scrollWheel(with event: NSEvent) {

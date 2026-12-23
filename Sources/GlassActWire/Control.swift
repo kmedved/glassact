@@ -374,14 +374,6 @@ public enum ControlMessage: Equatable, Sendable {
     /// a sub-op payload this package never interprets. Stock peers skip the
     /// unknown type by its length. Type 0xDA.
     case darkoExtension(sub: UInt8, body: [UInt8])
-    /// darko-display Wave 7.2 (§15), viewer → host, to a host advertising
-    /// `WireCaps.videoArrivalReports`: the newest video frame received — its
-    /// FRAME's `captureUS` (the host's clock, echoed) and when it arrived
-    /// (`arrivalUS`, the viewer's clock): its first byte with
-    /// `WireCaps.videoArrivalFirstByte` negotiated (Wave 9.1), else its last.
-    /// At most every 50 ms, and only after a frame arrived. The host turns it
-    /// into the forward one-way delay's queue (`ForwardOWDEstimator`). Type 0xD0.
-    case videoArrival(captureUS: UInt64, arrivalUS: UInt64)
     /// Single-window mode — viewer → host: a window-chrome action on the
     /// shared window:
     ///   1 fullscreen  — toggle the host window full-screen (via Accessibility);
@@ -526,7 +518,6 @@ public enum ControlMessage: Equatable, Sendable {
         case .displaySelected: 0x62
         case .earlyGeometry: 0xD1
         case .darkoExtension: 0xDA
-        case .videoArrival: 0xD0
         }
     }
 
@@ -758,9 +749,6 @@ public enum ControlMessage: Equatable, Sendable {
         case let .darkoExtension(sub, payload):
             body.writeU8(sub)
             body.writeBytes(payload)
-        case let .videoArrival(captureUS, arrivalUS):
-            body.writeU64(captureUS)
-            body.writeU64(arrivalUS)
         }
         return body.bytes
     }
@@ -994,9 +982,6 @@ public enum ControlMessage: Equatable, Sendable {
             guard let sub = r.readU8() else { return nil }
             let payload = unsafe r.readBytes(r.remaining).map { unsafe [UInt8]($0) } ?? []
             return .darkoExtension(sub: sub, body: payload)
-        case 0xD0:
-            guard let captureUS = r.readU64(), let arrivalUS = r.readU64() else { return nil }
-            return .videoArrival(captureUS: captureUS, arrivalUS: arrivalUS)
         default:
             return nil
         }
@@ -1007,7 +992,6 @@ public enum ControlMessage: Equatable, Sendable {
     public static func isKnownType(_ t: UInt8) -> Bool {
         (0x01...0x1E).contains(t) || (0x60...0x62).contains(t) // 0x60–0x62: display choice (§4.10)
             || t == 0xDA // darko-display extension (§15)
-            || t == 0xD0 // darko-display VIDEO_ARRIVAL (§15, Wave 7.2)
             || t == 0xD1 // Wave 8.3 EARLY_GEOMETRY (§3.5, §15)
     }
 }

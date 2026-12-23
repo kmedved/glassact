@@ -65,6 +65,13 @@ public final class ViewerController: @unchecked Sendable {
     /// (`ViewerEngine.hasPendingPresent`). A display link asks
     /// `SurfacePresenter.wantsBlit(from:)`, which adds the presenter's own debt.
     public var hasPendingPresent: Bool { engine.hasPendingPresent }
+    /// `change` runs on main each time the engine tells of the change a canvas armed it for
+    /// (`ViewerEngine.armPresentPending`, `PresentIdle`).
+    public func onPresentPending(_ change: @escaping @MainActor @Sendable () -> Void) {
+        queue.async { [engine] in
+            engine.onPresentPending = { DispatchQueue.main.async(execute: change) }
+        }
+    }
     /// Send the policy (presented scale + stored floor/preference). Throttled
     /// on scale so a resize storm doesn't flood the control stream.
     public func updatePresentedScale(_ pct: Int) {
@@ -105,33 +112,30 @@ public final class ViewerController: @unchecked Sendable {
     // Session-log telemetry, main thread only.
     private let sessionTarget: String
     private let cursorMode: String
-    /// Main-queue timer sources, not run-loop `Timer`s: they fire in every
+    /// A main-queue timer source, not a run-loop `Timer`: it fires in every
     /// run-loop mode (a menu's tracking, a modal panel), so an open menu is
-    /// neither a stall nor a gap in the telemetry, and they cancel safely.
+    /// no gap in the telemetry, and it cancels safely.
     private var telemetryTimer: (any DispatchSourceTimer)?
-    private var stallProbe: (any DispatchSourceTimer)?
+    private var stallObserver: CFRunLoopObserver?
+    /// Since when main's run loop has been in this pass (nil: it sleeps).
+    private var mainBusySinceUS: UInt64?
     private var telemetryLastUS: UInt64 = 0
-    private var telemetryLastStallFire: UInt64 = 0
     private var telemetryStallMaxUS: UInt64 = 0
     private var telemetryStalls50 = 0
     private var telemetryStalls250 = 0
     private var telemetryG2G: [UInt64] = []
     private var telemetryBlits: [UInt64] = []
-    /// The GPU composite's pass times this interval (Wave 10C-2; only with it asked for).
+    /// The GPU composite's pass times this interval.
     private var telemetryGPUComposite: [UInt64] = []
     private var telemetryFlipDelays: [UInt64] = []
     /// The opt-in input → changed pixel probe (`InputProbe`): nil unless the
     /// Viewer was launched with `--input-probe` / `GLASSACT_INPUT_PROBE`. Main thread.
     private var inputProbe: InputProbe?
-    /// A/B (`RuntimeToggle.viewerGatewayKeepAwake`, off by default): keeps
-    /// this device's Wi-Fi radio out of power save while its window is
-    /// visible and the session is in use (`GatewayKeepAwake`). Thread-safe.
-    private let keepAwake = GatewayKeepAwake(role: .viewer, enabled: false)
     /// Present-to-present gaps within runs of presents (`PresentGapTracker`).
     private var telemetryPresentGaps: [UInt64] = []
     private var presentGaps = PresentGapTracker()
     private var telemetryPrevStats: ViewerStats?
-    /// Input drops at the last stats line (darko-display Wave 11): the app's off-picture buttons and
+    /// Input drops at the last stats line (darko-display): the app's off-picture buttons and
     /// `leftGridDrops`, main thread; the immediate line's rate limit.
     private var telemetryPrevOffPicture = 0
     private var telemetryPrevLeftGrid = 0
@@ -146,8 +150,6 @@ public final class ViewerController: @unchecked Sendable {
 
     /// Main thread (AppKit) → engine queue. Debounced on hide, instant on show.
     public func windowVisibilityChanged(visible: Bool) {
-        keepAwake.setForeground(visible)
-        if visible { keepAwake.noteActivity() }
         queue.async { [self] in
             let newOccluded = !visible
             guard pauseEnabled, occluded != newOccluded else { return }
@@ -223,15 +225,12 @@ public final class ViewerController: @unchecked Sendable {
         engine.onHostNotice = { [weak self] code in
             DispatchQueue.main.async { self?.onHostNotice?(code) }
         }
-        // The zero-copy GPU composite gave up mid-session (once; darko-display Wave 10C-2).
+        // The zero-copy GPU composite gave up mid-session (once).
         engine.onGPUCompositeFallback = { reason in
             SessionLog.shared.write("gpu_composite", "fallback=\(reason)")
         }
         // (here, not in `start`: what the app maps input with is known however the session was started)
-        session.onGridAnnounced = { [weak self] grid, epoch in
-            self?.announcedGrid = grid
-            self?.announcedGridEpoch = epoch
-        }
+        session.onGridAnnounced = { [weak self] _, epoch in self?.announcedGridEpoch = epoch }
     }
 
     /// What the session's packet path is now (DESIGN §6.10). Any thread.
@@ -328,7 +327,6 @@ public final class ViewerController: @unchecked Sendable {
     /// later, which the host finds it doesn't hold.)
     @discardableResult
     private func prepareAndSend(_ e: HeldInput.Event) -> Bool {
-        keepAwake.noteActivity()
         let action = onPrepareInput?(e.kind, Int32(clamping: e.x), Int32(clamping: e.y),
                                      Int32(clamping: e.a), Int32(clamping: e.b)) ?? .allow
         // The grid this input was mapped in, rechecked on `queue` right before the send.
@@ -374,7 +372,7 @@ public final class ViewerController: @unchecked Sendable {
         }
     }
 
-    // MARK: - Input drops (darko-display Wave 11, DESIGN §15)
+    // MARK: - Input drops (DESIGN §15)
 
     /// Main thread, at each 5 s stats line: fields a fork adds to it (`key=value`, space-separated,
     /// only the non-zero ones; "" for none), such as the input its `onPrepareInput` dropped by reason
@@ -413,49 +411,41 @@ public final class ViewerController: @unchecked Sendable {
     public func setRequestedGeometry(mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int) {
         session.setRequestedGeometry(mode: mode, widthPoints: widthPoints, heightPoints: heightPoints, scale: scale)
         noteGeometryRequest(mode)
-        // Wave 8.3: the picture this geometry asks for, if the host makes it exactly (a virtual
+        // The picture this geometry asks for, if the host makes it exactly (a virtual
         // display does; a mode or a fit may come out smaller, and the HELLO's grid replaces it).
-        if RuntimeToggle.fastColdConnect.isOn, widthPoints > 0, heightPoints > 0, scale > 0 {
+        if widthPoints > 0, heightPoints > 0, scale > 0 {
             let m = TileGrid.maxDimension
             prepareSurfaces(for: TileGrid(width: min(m, widthPoints * scale), height: min(m, heightPoints * scale)))
         }
     }
 
-    // MARK: - Present surfaces made during the handshake (Wave 8.3)
+    // MARK: - Present surfaces made during the handshake
 
     /// Any thread: the presenter's surfaces being made (or made) ahead of the session window.
     private let preparedSurfaces = Mutex(PreparedSlot<SurfacePresenter.PreparedSurfaces>())
     /// Main thread: what the session window's presenter got (`first_picture`'s `surfaces=`).
     private var presenterSurfaces = "-"
 
-    /// Any thread (`RuntimeToggle.fastColdConnect`): make `SurfacePresenter`'s surfaces for
-    /// `grid` off main, in the handshake's shadow, replacing a set made (or being made) for
-    /// another grid. Nothing waits on it: a window that comes first makes its own. Started on
-    /// `queue` the moment the engine configures a grid (`ViewerSession.onGridConfigured`), the
-    /// first and each in-session one, so the new grid's set is under way before main hears of it.
+    /// Any thread: make `SurfacePresenter`'s surfaces for `grid` off main, in the handshake's
+    /// shadow, replacing a set made (or being made) for another grid. Nothing waits on it: a window
+    /// that comes first makes its own. Started on `queue` the moment the engine configures a grid
+    /// (`ViewerSession.onGridConfigured`), the first and each in-session one, so the new grid's set
+    /// is under way before main hears of it.
     public func prepareSurfaces(for grid: TileGrid) {
         guard let generation = preparedSurfaces.withLock({ $0.begin(grid: grid) }) else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let made = self.makePreparedSurfaces(for: grid)
+            let made = SurfacePresenter.PreparedSurfaces(grid: grid)
             self.preparedSurfaces.withLock { $0.finish(generation: generation, made) }
         }
     }
 
-    /// Any thread: as many surfaces as the views' presenters use — they're made with
-    /// `gpuComposite: engine.gpuCompositeRequested` (fixed as the engine is made), so the GPU
-    /// composite's three when the session asked for it (Wave 11: none made on main at first
-    /// picture; the iPad's too since darko-display Wave 11.5).
-    func makePreparedSurfaces(for grid: TileGrid) -> SurfacePresenter.PreparedSurfaces {
-        SurfacePresenter.PreparedSurfaces(grid: grid, gpuComposite: engine.gpuCompositeRequested)
-    }
-
-    /// Main thread: the pair made ahead for `grid`, once, or nil (none, not made yet, or for
+    /// Main thread: the surfaces made ahead for `grid`, once, or nil (none, not made yet, or for
     /// another size: the presenter then makes its own, as it always did). Either way the slot is
-    /// done: a pair still being made is dropped when it finishes, not held.
+    /// done: a set still being made is dropped when it finishes, not held.
     public func takePreparedSurfaces(for grid: TileGrid) -> SurfacePresenter.PreparedSurfaces? {
         let made = preparedSurfaces.withLock { $0.take(grid: grid) }
-        presenterSurfaces = made != nil ? "prepared" : RuntimeToggle.fastColdConnect.isOn ? "allocated" : "-"
+        presenterSurfaces = made != nil ? "prepared" : "allocated"
         return made
     }
 
@@ -497,8 +487,8 @@ public final class ViewerController: @unchecked Sendable {
     }
     private var sessionRunning = false
     /// Main thread: this session sends a trackpad's scrolls with their phases (INPUT kind 8,
-    /// `ScrollForwarder`): `RuntimeToggle.viewerScrollPhases` was on as it started running and
-    /// the Host's HELLO carries `WireCaps.scrollPhases`. False otherwise, and between sessions.
+    /// `ScrollForwarder`): the Host's HELLO carries `WireCaps.scrollPhases`. False otherwise, and
+    /// between sessions.
     public private(set) var sendsScrollPhases = false
     /// Main thread: the host ended the session on purpose (shared window
     /// closed) — show why, don't redial.
@@ -639,12 +629,10 @@ public final class ViewerController: @unchecked Sendable {
     /// Main thread: the HELLO configured the canvas (once a connection), with
     /// its grid — what an app polled `configuredGrid` for.
     public var onConfigured: ((TileGrid) -> Void)?
-    /// Main thread: the canvas grid the app was last handed (`onConfigured`,
-    /// `onGeometryChanged`), set once its handler has run: the grid the app
-    /// maps input with. Nil before the first.
-    public private(set) var announcedGrid: TileGrid?
-    /// Main thread: that grid's `ViewerEngine.gridEpoch` (nil before the
-    /// first). Each input the person sends is mapped in it.
+    /// Main thread: the `ViewerEngine.gridEpoch` of the canvas grid the app
+    /// was last handed (`onConfigured`, `onGeometryChanged`), set once its
+    /// handler has run: the grid each input the person sends is mapped in.
+    /// Nil before the first.
     public private(set) var announcedGridEpoch: UInt64?
     /// Main thread: the app maps input with the engine's grid. False from an
     /// in-session reconfigure on the apply queue (whose HELLO_OK lets the host
@@ -764,23 +752,14 @@ public final class ViewerController: @unchecked Sendable {
             + " viewer_fp=\(session.viewerFingerprint.prefix(16))"
             + " cursor=\(cursorMode)")
         startTelemetry()
-        let keepAwakeOn = RuntimeToggle.viewerGatewayKeepAwake.isOn
-        SessionLog.shared.write("experiments", RuntimeToggle.logLine(RuntimeToggle.viewerExperiments))
-        if engine.gpuCompositeRequested { // (Wave 10C-2: where the GPU composite stands as the session starts)
-            let engine = self.engine
-            queue.async {
-                let state = switch engine.gpuCompositeState {
-                case .off: "off"
-                case .pending: "pending"
-                case .active: "active"
-                case let .failed(reason): "failed fallback=\(reason)"
-                }
-                SessionLog.shared.write("gpu_composite", "state=\(state)")
+        queue.async { [engine] in // where the GPU composite stands as the session starts
+            let state = switch engine.gpuCompositeState {
+            case .off: "off"
+            case .pending: "pending"
+            case .active: "active"
+            case let .failed(reason): "failed fallback=\(reason)"
             }
-        }
-        if RuntimeToggle.viewerVideoHEVC444.isOn { // (Wave 7.5: whether this dial offers HEVC 4:4:4, and why not)
-            SessionLog.shared.write("hevc444", "offered=\(engine.offeredVideoCaps & WireCaps.videoHEVC444 != 0 ? 1 : 0)"
-                                    + " hardware_decode=\(VTRegionDecoder.canDecodeHEVC444 ? 1 : 0)")
+            SessionLog.shared.write("gpu_composite", "state=\(state)")
         }
         if let point = InputProbe.configured() {
             inputProbe = InputProbe(
@@ -793,21 +772,10 @@ public final class ViewerController: @unchecked Sendable {
                 send: { [weak self] kind, x, y, a, b in self?.sendInput(kind: kind, x: x, y: y, a: a, b: b) },
                 log: { kind, fields in SessionLog.shared.write(kind, fields) })
         }
-        if keepAwakeOn {
-            keepAwake.setStatusHandler { line in SessionLog.shared.write("keep_awake", line) }
-            keepAwake.setEnabled(true)
-            keepAwake.start()
-            keepAwake.setSessionLive(true)
-            keepAwake.noteActivity()
-        }
         session.onStatus = { [weak self] text in self?.onStatus(text) }
         session.onTransportReady = { [weak self] in // queue
             guard let self else { return }
             if self.transportReadyUS == 0 { self.transportReadyUS = MonotonicClock.nowUS }
-            if keepAwakeOn { // (a redial's transport: live again)
-                self.keepAwake.setSessionLive(true)
-                self.keepAwake.noteActivity()
-            }
             if self.sessionActivity == nil, !self.pausedNow {
                 self.sessionActivity = ProcessInfo.processInfo.beginActivity(
                     options: [.userInitiated, .latencyCritical],
@@ -815,9 +783,7 @@ public final class ViewerController: @unchecked Sendable {
             }
         }
         session.onTransportEnded = { [weak self] in // queue
-            // Nothing to keep awake for a dead transport (a redial's `onTransportReady` re-arms it),
-            // and nothing for the input probe to click at: its summary goes out now.
-            self?.keepAwake.setSessionLive(false)
+            // Nothing for the input probe to click at: its summary goes out now.
             DispatchQueue.main.async { [weak self] in // nothing to pick until the next session's list
                 guard let self else { return }
                 self.sessionRunning = false
@@ -867,12 +833,8 @@ public final class ViewerController: @unchecked Sendable {
         session.onRunning = { [weak self] caps in
             guard let self else { return }
             self.sessionRunning = true
-            let scrollPhasesOn = RuntimeToggle.viewerScrollPhases.isOn
-            self.sendsScrollPhases = ScrollForwarder.sendsPhases(toggleOn: scrollPhasesOn, hostCaps: caps)
-            if scrollPhasesOn {
-                SessionLog.shared.write("scroll_phases", "host=\(caps & WireCaps.scrollPhases != 0 ? 1 : 0)"
-                    + " sending=\(self.sendsScrollPhases ? 1 : 0)")
-            }
+            self.sendsScrollPhases = ScrollForwarder.sendsPhases(hostCaps: caps)
+            SessionLog.shared.write("scroll_phases", "sending=\(self.sendsScrollPhases ? 1 : 0)")
             if self.displayPicker.sessionStarted(hostLists: caps & WireCaps.displayList != 0) {
                 self.session.selectDisplay(0)
             }
@@ -884,12 +846,12 @@ public final class ViewerController: @unchecked Sendable {
         session.onHostEndedSession = { [weak self] reason in self?.onHostEndedSession?(reason) }
         session.onIncompatibleHost = { [weak self] version in self?.onIncompatibleHost?(version) }
         session.onGeometryChanged = { [weak self] grid in self?.onGeometryChanged?(grid) }
-        // Wave 8.3: the grid is known now; the first picture is still a round trip and a
+        // The grid is known now; the first picture is still a round trip and a
         // keyframe away, so its surfaces are made meanwhile (kept if the guess was right). On
         // `queue`, before the main-thread callbacks: an in-session reconfigure's pair is then
         // under way while the hop to main (and the canvas's rebuild there) is still to come.
         session.onGridConfigured = { [weak self] grid in
-            if RuntimeToggle.fastColdConnect.isOn { self?.prepareSurfaces(for: grid) }
+            self?.prepareSurfaces(for: grid)
         }
         session.onConfigured = { [weak self] grid in self?.onConfigured?(grid) }
         session.onPictureReady = { [weak self] grid in self?.onPictureReady?(grid) }
@@ -907,7 +869,6 @@ public final class ViewerController: @unchecked Sendable {
     /// Main thread. Deliberate end of the session: no onConnectionFailed.
     /// `bye`: why, for the host (`ViewerBye`).
     public func stop(bye: UInt8 = ViewerBye.disconnected) {
-        keepAwake.stop()
         inputProbe?.stop()
         stopTelemetry(reason: "stopped")
         clipboardTimer?.invalidate(); clipboardTimer = nil
@@ -994,10 +955,9 @@ public final class ViewerController: @unchecked Sendable {
         }
     }
 
-    /// Capture→present latency samples (µs). Main thread. No sorting or formatting here (Wave 11):
+    /// Capture→present latency samples (µs). Main thread. No sorting or formatting here:
     /// the session log's 5 s `stats` line carries this interval's percentiles (`g2g_p50_ms` …),
-    /// `session_end` the session's, and the title bar its median; the 2 s line that sorted the
-    /// whole window on main went (nothing parsed it).
+    /// `session_end` the session's, and the title bar its median.
     func recordGlassToGlass(_ samples: [UInt64]) {
         telemetryG2G.append(contentsOf: samples)
         g2gLock.lock()
@@ -1096,12 +1056,11 @@ public final class ViewerController: @unchecked Sendable {
 
     /// Main thread: a landed present — its blit cost and blit→flip delay,
     /// and the gap since the previous present (judder, `present_gap`).
-    /// `gpuUS`: the GPU composite's pass, when it had one (Wave 10C-2).
+    /// `gpuUS`: the GPU composite's pass, when it had one.
     public func recordPresent(blitUS: UInt64, flipDelayUS: UInt64, gpuUS: UInt64 = 0) {
         telemetryBlits.append(blitUS)
         telemetryFlipDelays.append(flipDelayUS)
         if gpuUS > 0 { telemetryGPUComposite.append(gpuUS) }
-        keepAwake.noteActivity() // stream traffic
         if let gap = presentGaps.note(nowUS: SurfacePresenter.uptimeUS()) {
             telemetryPresentGaps.append(gap)
         }
@@ -1120,18 +1079,23 @@ public final class ViewerController: @unchecked Sendable {
     }
 
     private func startTelemetry() {
-        telemetryLastStallFire = SurfacePresenter.uptimeUS()
-        // Stall probe: a 20 ms main-queue timer can't fire while main is
-        // blocked, so its lateness is main-thread unresponsiveness.
-        stallProbe = Self.mainQueueTimer(every: .milliseconds(20)) { [weak self] in
+        // Main-thread stalls: how long each of main's run-loop passes ran before the next began or
+        // the loop slept. The common modes include a menu's tracking and a modal panel, whose
+        // nested passes count as their own, so an open menu isn't a stall.
+        let activities: CFRunLoopActivity = [.beforeTimers, .beforeWaiting, .afterWaiting]
+        let observer = CFRunLoopObserverCreateWithHandler(nil, activities.rawValue, true, 0) { [weak self] _, activity in
             guard let self else { return }
             let now = SurfacePresenter.uptimeUS()
-            let late = now > self.telemetryLastStallFire + 20_000 ? now - self.telemetryLastStallFire - 20_000 : 0
-            self.telemetryLastStallFire = now
-            self.telemetryStallMaxUS = max(self.telemetryStallMaxUS, late)
-            if late > 50_000 { self.telemetryStalls50 += 1 }
-            if late > 250_000 { self.telemetryStalls250 += 1 }
+            if let since = self.mainBusySinceUS {
+                let busy = now - since
+                self.telemetryStallMaxUS = max(self.telemetryStallMaxUS, busy)
+                if busy > 50_000 { self.telemetryStalls50 += 1 }
+                if busy > 250_000 { self.telemetryStalls250 += 1 }
+            }
+            self.mainBusySinceUS = activity == .beforeWaiting ? nil : now
         }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        stallObserver = observer
         telemetryTimer = Self.mainQueueTimer(every: .seconds(5)) { [weak self] in
             self?.writeTelemetryLine()
         }
@@ -1141,7 +1105,8 @@ public final class ViewerController: @unchecked Sendable {
     private func stopTelemetry(reason: String) {
         guard telemetryTimer != nil else { return }
         writeTelemetryLine()
-        stallProbe?.cancel(); stallProbe = nil
+        if let stallObserver { CFRunLoopObserverInvalidate(stallObserver) }
+        stallObserver = nil
         telemetryTimer?.cancel(); telemetryTimer = nil
         g2gLock.lock()
         let all = g2gSamplesUS
@@ -1173,9 +1138,7 @@ public final class ViewerController: @unchecked Sendable {
         let stall = String(format: "main_stall_max_ms=%.1f main_stalls_50ms=%d main_stalls_250ms=%d",
                            Double(telemetryStallMaxUS) / 1000, telemetryStalls50, telemetryStalls250)
         let presents = telemetryBlits.count
-        // (Wave 10C-2: the GPU composite's passes, only in a session that asked for it)
-        let gpuComposite = engine.gpuCompositeRequested
-            ? " " + (LatencySummary(telemetryGPUComposite)?.fields("gpu_composite") ?? "gpu_composite_n=0") : ""
+        let gpuComposite = LatencySummary(telemetryGPUComposite)?.fields("gpu_composite") ?? "gpu_composite_n=0"
         telemetryGPUComposite.removeAll(keepingCapacity: true)
         telemetryG2G.removeAll(keepingCapacity: true)
         telemetryBlits.removeAll(keepingCapacity: true)
@@ -1184,8 +1147,8 @@ public final class ViewerController: @unchecked Sendable {
         telemetryStallMaxUS = 0; telemetryStalls50 = 0; telemetryStalls250 = 0
         let local = "presents=\(presents) \(g2g) \(blit) \(flip) \(gaps) \(stall)"
             + " occluded=\(occluded ? 1 : 0) paused=\(pausedNow ? 1 : 0) presented_scale_pct=\(lastSentScalePct)"
-            + gpuComposite
-        // Input the person made that never left (darko-display Wave 11): this interval's, by reason,
+            + " \(gpuComposite)"
+        // Input the person made that never left (darko-display): this interval's, by reason,
         // only the non-zero ones — the app's (off the picture), the queue's (a grid left; not
         // running, below, from the engine's stats) and the fork's (`telemetryExtraFields`).
         var drops = TelemetryFields()
@@ -1204,9 +1167,6 @@ public final class ViewerController: @unchecked Sendable {
             let codec = self.engine.activeVideoCodec.map(VideoCodec.name) ?? "off"
             let grid = self.engine.grid.map { "\($0.width)x\($0.height)" } ?? "none"
             let engineFields = stats.intervalFields(since: previous ?? stats, seconds: seconds)
-            // How this interval's video frames got their BGRA (native 4:2:0's GPU or vImage
-            // conversion, or VideoToolbox's own) and the GPU's waits (§5 "Native 4:2:0 decode").
-            let conversion = VideoConversionTelemetry.shared.drain().fields
             var inputFields = mainDrops
             // (since the engine began, on the first line: drops before the first HELLO count)
             inputFields.drop("not_running", stats.inputsDroppedNotRunning, previous?.inputsDroppedNotRunning ?? 0)
@@ -1215,7 +1175,7 @@ public final class ViewerController: @unchecked Sendable {
             DispatchQueue.main.async {
                 self.telemetryPrevStats = stats
                 SessionLog.shared.write("stats", String(format: "interval_s=%.1f", seconds)
-                    + " \(engineFields) \(local) codec=\(codec) canvas=\(grid) host_offset_ms=\(offset) \(conversion)"
+                    + " \(engineFields) \(local) codec=\(codec) canvas=\(grid) host_offset_ms=\(offset)"
                     + input)
             }
         }
@@ -1235,12 +1195,12 @@ public protocol ViewerPasteboard: AnyObject {
     func setText(_ text: String)
 }
 
-/// Something made ahead for a grid, off the thread that takes it (Wave 8.3: the Viewer's flip pair,
+/// Something made ahead for a grid, off the thread that takes it (the Viewer's present surfaces,
 /// made during the handshake). `begin` starts one for a grid (nil: one for it is already under way
 /// or made); `finish` keeps what `begin`'s generation made, unless something moved the slot on since;
 /// `take` hands it over once, when it's for the grid asked, and either way moves the slot on, so a
 /// thing still being made is dropped when it finishes instead of held for a window that never asks
-/// again (at 4K, two canvas-sized IOSurfaces). Value type; the caller keeps it under its lock.
+/// again (at 4K, three canvas-sized IOSurfaces). Value type; the caller keeps it under its lock.
 struct PreparedSlot<Payload> {
     private(set) var generation = 0
     private(set) var grid: TileGrid?

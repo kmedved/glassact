@@ -6,7 +6,7 @@ import GlassActTestSupport
 import GlassActCodec
 
 /// darko-display Wave 10B, two ticks of churn before a region forms (an A/B:
-/// `HostEngine.twoTickVideoForm`, `RuntimeToggle.hostTwoTickVideoForm`, off by default; §4.6
+/// `HostEngine.twoTickVideoForm`, `RuntimeToggle.hostTwoTickVideoForm`, on by default; §4.6
 /// Formation): the first tick's tiles go out as lossless records at once, the second churning
 /// capture in a row (within 150 ms; a drain tick between doesn't count) forms, on a normal tick and
 /// a saturated one; large fresh churn and the cold start still form at once. Explicit dirty rects
@@ -145,90 +145,29 @@ import GlassActCodec
         #expect(rig.host.stats.videoFormsDeferred == 0)
     }
 
-    /// The thin-link re-form hold and two ticks both look at every churning capture: heavy motion
-    /// (a full scan's 529 fresh tiles, no rects for `encodeTick`'s large-churn path) under a hold
-    /// forms on its second capture — the second in a row, and the hold's second heavy one — not a
-    /// third.
-    @Test func aThinLinkHoldAndTwoTicksBothEndOnTheSecondCapture() {
-        let rig = Rig(side: 1472, seed: 10_208)
-        rig.host.twoTickVideoForm = true
-        rig.host.assumeFastLinkForTests()
-        rig.ackAll()
-        rig.host.thinReformHoldUntilUS = rig.now + 10_000_000 // (a costly dissolve's hold, its repaint owed)
-        rig.host.thinBackgroundCount = 1
-        let formed = rig.host.stats.videoRegionsFormed
-        rig.frame.fillRandom(&rig.rng)
-        rig.encode(nil)
-        #expect(rig.host.stats.videoRegionsFormed == formed && rig.host.stats.videoFormsDeferred == 1)
-        rig.frame.fillRandom(&rig.rng)
-        rig.encode(nil)
-        #expect(rig.host.stats.thinLinkHoldsBroken == 1, "the hold's second heavy capture")
-        #expect(rig.host.stats.videoRegionsFormed == formed + 1, "forms on the second capture")
-    }
-
-    /// Astra: the thin-link hold's heavy streak counts captures, not video ticks. Two heavy captures
-    /// 125 ms apart with a 100 ms drain between them (a full scan, nothing changed) end the hold on
-    /// the second, as two in a row do; a light capture between them (a keystroke's tile) still
-    /// breaks the streak.
-    @Test(arguments: [false, true])
-    func aDrainBetweenTwoHeavyCapturesKeepsTheHoldsStreak(_ lightBetween: Bool) {
-        let rig = Rig(side: 1472, seed: 10_209)
-        rig.host.assumeFastLinkForTests()
-        rig.ackAll()
-        rig.host.thinReformHoldUntilUS = rig.now + 10_000_000 // (a costly dissolve's hold, its repaint owed)
-        rig.host.thinBackgroundCount = 1
-        let formed = rig.host.stats.videoRegionsFormed
-        let all = DirtyRect(x: 0, y: 0, width: 1472, height: 1472)
-        rig.frame.fillRandom(&rig.rng)
-        rig.encode([all], stepUS: 25_000)
-        #expect(rig.host.stats.videoRegionsFormed == formed && rig.host.stats.thinLinkReformsHeld == 1,
-                "setup: the first heavy capture held")
-        rig.encode(nil, stepUS: 100_000) // the drain: a full scan, nothing changed
-        if lightBetween {
-            rig.frame.fillRect(x: 0, y: 0, w: 64, h: 64, &rig.rng)
-            rig.encode([SaturatedFormationTests.tile0])
-        }
-        rig.frame.fillRandom(&rig.rng)
-        rig.encode([all])
-        if lightBetween {
-            #expect(rig.host.stats.thinLinkHoldsBroken == 0 && rig.host.stats.videoRegionsFormed == formed,
-                    "a light capture between: not two heavy in a row")
-        } else {
-            #expect(rig.host.stats.thinLinkHoldsBroken == 1, "the drain neither counts nor breaks the streak")
-            #expect(rig.host.stats.videoRegionsFormed == formed + 1, "forms on the second heavy capture")
-        }
-    }
-
-    /// Astra: one page change is one capture. Under two open batches a saturated capture hashes only a
+    /// One page change is one capture. Under two open batches a saturated capture hashes only a
     /// 256-tile sample; once an ACK frees a slot, the drain of the retained frame (a full scan of the
-    /// same frame) finds the unsampled rest changed. Marked as a drain it is no capture and no motion
-    /// vote: the hold stands and nothing forms on the still screen. Unmarked (a plain full scan, as
-    /// before), it would count as the second heavy capture and form.
+    /// same frame) finds the unsampled rest changed. Marked as a drain it is no motion vote: nothing
+    /// forms on the still screen. Unmarked (a plain full scan), it is the second churning tick and forms.
     @Test(arguments: [true, false])
     func aRetainedFrameDrainIsNoSecondCapture(_ marked: Bool) {
         let rig = Rig(side: 1472, seed: 10_210)
+        rig.host.twoTickVideoForm = true
         rig.host.assumeFastLinkForTests()
         rig.ackAll()
         rig.openTwoBatches()
-        rig.host.thinReformHoldUntilUS = rig.now + 10_000_000 // (a costly dissolve's hold, its repaint owed)
-        rig.host.thinBackgroundCount = 1
         let formed = rig.host.stats.videoRegionsFormed
-        rig.frame.fillRandom(&rig.rng)
-        rig.encode([DirtyRect(x: 0, y: 0, width: 1472, height: 1472)], stepUS: 25_000)
-        #expect(rig.host.stats.videoRegionsFormed == formed && rig.host.stats.thinLinkReformsHeld == 1,
-                "setup: the saturated capture's sample, held")
-        let captures = rig.host.freshCaptureCounter
+        rig.frame.fillRect(x: 0, y: 0, w: 1472, h: 832, &rig.rng) // 299 tiles: under `webpTileLimit`
+        rig.encode([DirtyRect(x: 0, y: 0, width: 1472, height: 832)], stepUS: 25_000)
+        #expect(rig.host.stats.videoRegionsFormed == formed && rig.host.stats.videoFormsDeferred == 1,
+                "setup: the saturated capture's sample, the first churning capture")
         rig.ackAll() // a slot frees
         rig.frame.encode(host: rig.host, dirtyRects: nil, nowUS: rig.now, retainedFrameDrain: marked)
-        rig.now += 100_000
         if marked {
-            #expect(rig.host.freshCaptureCounter == captures, "a drain is no capture")
             #expect(rig.host.stats.videoDrainVotesIgnored == 1)
-            #expect(rig.host.stats.thinLinkHoldsBroken == 0 && rig.host.stats.videoRegionsFormed == formed,
-                    "the still screen stays off video")
+            #expect(rig.host.stats.videoRegionsFormed == formed, "the still screen stays off video")
         } else {
-            #expect(rig.host.stats.thinLinkHoldsBroken == 1 && rig.host.stats.videoRegionsFormed == formed + 1,
-                    "unmarked, the rescan was a second heavy capture (the bug)")
+            #expect(rig.host.stats.videoRegionsFormed == formed + 1, "unmarked, the rescan was a second capture")
         }
     }
 
@@ -248,7 +187,7 @@ import GlassActCodec
 }
 
 /// darko-display Wave 10B, small changes to an idle region (an A/B: `HostEngine.idleRegionLossless`,
-/// `RuntimeToggle.hostIdleRegionLossless`, off by default; §4.6): a capture touching a few tiles of
+/// `RuntimeToggle.hostIdleRegionLossless`, on by default; §4.6): a capture touching a few tiles of
 /// a live region no frame went to for 200 ms sends them as that tick's records, and no frame
 /// (Wave 11's byte bound on how many: `IdleRegionByteBoundTests`). The Viewer shows them exactly
 /// at once (no video over them: INV-3, INV-8), and the region's next frame, which carries them to
@@ -754,7 +693,7 @@ import GlassActCodec
         h.encodeFrame(dirtyRects: [box])
         let n = h.host.stats
         #expect(n.idleRegionLosslessTiles == s.idleRegionLosslessTiles + 48, "setup: routed")
-        #expect(n.tilesSent == s.tilesSent + 48 && n.expressBatches == s.expressBatches,
+        #expect(n.tilesSent == s.tilesSent + 48,
                 "setup: one batch, the routed tiles only")
         let bytes = n.idleRegionLosslessBytes - s.idleRegionLosslessBytes
         let wire = (n.tileBytesOut - s.tileBytesOut) - (n.datagramsSent - s.datagramsSent) * DatagramHeader.byteSize

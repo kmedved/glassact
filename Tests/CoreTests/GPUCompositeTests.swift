@@ -22,7 +22,7 @@ import GlassActTestSupport
 @Suite(.serialized) struct GPUCompositeTests {
     /// A real GPU composites here (not a VM's paravirtual one, whose arithmetic isn't trusted).
     static let gpuComposites: Bool = {
-        guard let kernel = MetalCompositeKernel.loadNow() else { return false }
+        guard MetalCompositeKernel.hasUnifiedMemoryDevice, let kernel = MetalCompositeKernel.loadNow() else { return false }
         return !kernel.device.name.localizedCaseInsensitiveContains("paravirtual")
     }()
 
@@ -88,7 +88,7 @@ import GlassActTestSupport
                             CVPixelBufferGetBytesPerRowOfPlane(buffer, 0))
         let (cw, ch, cs) = (CVPixelBufferGetWidthOfPlane(buffer, 1), CVPixelBufferGetHeightOfPlane(buffer, 1),
                             CVPixelBufferGetBytesPerRowOfPlane(buffer, 1))
-        let m = MetalCompositeKernel.matrix(bt601: NativeYUVConverter.isBT601(buffer))
+        let m = MetalCompositeKernel.matrix(bt601: VideoGPUSources.isBT601(buffer))
         func sample(_ base: UnsafePointer<UInt8>, _ stride: Int, _ pw: Int, _ ph: Int, _ channels: Int, _ k: Int,
                     _ u: Double, _ v: Double) -> Double {
             let x = u * Double(pw) - 0.5, yy = v * Double(ph) - 0.5
@@ -146,7 +146,7 @@ import GlassActTestSupport
 
     /// A region decoder whose frames are the test's '420v' buffers (`frames[data[0]]`): native
     /// when asked for (and HEVC), else BGRA at the region's size — the product's CPU conversion
-    /// (vImage, `NativeYUVConverter`) where the frame is the region's size, the reference
+    /// (vImage, `VideoGPUSources.convertWithVImage`) where the frame is the region's size, the reference
     /// bilinear otherwise (or always, with `bgra: .reference`).
     final class SyntheticDecoder: VideoRegionDecoder {
         enum BGRA { case product, reference }
@@ -214,9 +214,9 @@ import GlassActTestSupport
             let buffer = buffers[id]!
             var out: [UInt8]
             if product, CVPixelBufferGetWidth(buffer) == width, CVPixelBufferGetHeight(buffer) == height,
-               let converter = NativeYUVConverter(width: width, height: height, conversion: .vImage),
-               converter.convert(buffer) == .vImage {
-                out = Array(converter.output)
+               let bgra = VideoGPUSources.convertWithVImage(buffer, bt601: VideoGPUSources.isBT601(buffer)) {
+                out = Array(bgra)
+                bgra.deallocate()
             } else {
                 out = GPUCompositeTests.reference(buffer, width: width, height: height)
             }
@@ -227,8 +227,8 @@ import GlassActTestSupport
 
     // MARK: - A viewer pair
 
-    /// Two viewers fed the same messages: `gpu` (made with `gpuComposite`, its HEVC regions
-    /// native) and `cpu` (the CPU composite), each with its presenter; `check` presents on both and
+    /// Two viewers fed the same messages: `gpu` (its HEVC regions native) and `cpu` (the CPU
+    /// composite: no Metal device), each with its presenter; `check` presents on both and
     /// holds every surface the GPU presenter hands back to the CPU viewer's composite.
     final class Pair {
         let width: Int, height: Int
@@ -253,16 +253,17 @@ import GlassActTestSupport
                 let d = SyntheticDecoder(frames: frames)
                 decoders.value.append(d)
                 return d
-            }, supportedVideoCodecs: [VideoCodec.hevc, VideoCodec.av1], gpuComposite: true)
+            }, supportedVideoCodecs: [VideoCodec.hevc, VideoCodec.av1])
             gpu.gpuFaults = gpuFaults
             cpu = ViewerEngine(transport: CaptureTransport(), videoDecoderFactory: { SyntheticDecoder(frames: frames, bgra: cpuBGRA) },
                                supportedVideoCodecs: [VideoCodec.hevc, VideoCodec.av1])
+            cpu.gpuFaults = .noDevice
             for v in [gpu, cpu] {
                 let hello = ControlMessage.hello(ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
                                                  tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: 0)
                 v.handleControl(Data(hello.encoded()), nowUS: 0)
             }
-            gpuPresenter = SurfacePresenter(grid: grid, gpuComposite: true)
+            gpuPresenter = SurfacePresenter(grid: grid)
             cpuPresenter = SurfacePresenter(grid: grid)
             gpu.onGPUCompositeFallback = { [unowned self] in self.fallbacks.append($0) }
         }
@@ -312,7 +313,7 @@ import GlassActTestSupport
             }
             // Every tile, not just the changed ones: a new presenter's first surface (the ring is
             // idle now, so it drains nothing the ring needed).
-            if let full = SurfacePresenter(grid: grid, gpuComposite: true).blit(from: gpu) {
+            if let full = SurfacePresenter(grid: grid).blit(from: gpu) {
                 expectComposite(full.surface, step: "\(step) (a new presenter's full composite)")
             } else {
                 Issue.record("\(step): a new presenter had nothing to present")
@@ -338,10 +339,10 @@ import GlassActTestSupport
             s.lock(options: .readOnly, seed: nil)
             defer { s.unlock(options: .readOnly, seed: nil) }
             var worst = 0, worstTile = -1, mismatchedExact = -1
-            cpu.withPresentSources { canvas, overlay, shows in
+            _ = cpu.withCompositeSources { canvas, overlay, _, source in
                 for t in 0..<grid.count {
                     let (x, y, tw, th) = grid.rect(of: t)
-                    let video = overlay != nil && shows(t)
+                    let video = source(t) == SurfacePresenter.fromOverlay
                     let src = video ? overlay! : canvas
                     for r in y..<(y + th) {
                         let a = s.baseAddress.advanced(by: r * s.bytesPerRow + x * 4).assumingMemoryBound(to: UInt8.self)
@@ -534,7 +535,7 @@ import GlassActTestSupport
         sources.release(entry)
         #expect(!sources.isSampleable(entry))
         #expect((0..<p.grid.count).allSatisfy { p.gpu.tileShowsVideo($0) }, "setup: every tile still shows video")
-        let presenter = SurfacePresenter(grid: p.grid, gpuComposite: true)
+        let presenter = SurfacePresenter(grid: p.grid)
         let frame = try #require(presenter.blit(from: p.gpu))
         #expect(presenter.compositeStats.lastGPUTiles == 0, "no tile handed to the pass")
         let s = frame.surface
@@ -588,10 +589,10 @@ import GlassActTestSupport
         #expect(gpu.withUnsafeMutableBytes { p.gpu.compositeScreen(into: $0) })
         #expect(cpu.withUnsafeMutableBytes { p.cpu.compositeScreen(into: $0) })
         // The capture before the GPU composite: canvas, then each overlay tile that shows.
-        let before: [UInt8] = p.cpu.withPresentSources { canvas, overlay, shows in
+        let before: [UInt8] = p.cpu.withCompositeSources { canvas, overlay, _, source in
             var out = Array(canvas)
             guard let overlay else { return out }
-            for t in 0..<p.grid.count where shows(t) {
+            for t in 0..<p.grid.count where source(t) == SurfacePresenter.fromOverlay {
                 let (x, y, tw, th) = p.grid.rect(of: t)
                 for r in y..<(y + th) {
                     let o = (r * p.width + x) * 4
@@ -661,8 +662,7 @@ import GlassActTestSupport
             sentinel = s
             CVBufferSetAttachment(frames.buffers[1]!, "glassact.test.sentinel" as CFString, s, .shouldNotPropagate)
         }
-        let engine = ViewerEngine(transport: CaptureTransport(), videoDecoderFactory: { SyntheticDecoder(frames: frames) },
-                                  gpuComposite: true)
+        let engine = ViewerEngine(transport: CaptureTransport(), videoDecoderFactory: { SyntheticDecoder(frames: frames) })
         let hello = ControlMessage.hello(ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
                                          tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: 0)
         engine.handleControl(Data(hello.encoded()), nowUS: 0)
@@ -677,7 +677,7 @@ import GlassActTestSupport
         #expect(engine.gpuCompositeState == .active)
         let kernel = try #require(MetalCompositeKernel.loadNow())
         let gate = try #require(kernel.device.makeSharedEvent())
-        var presenter: SurfacePresenter? = SurfacePresenter(grid: TileGrid(width: width, height: height), gpuComposite: true)
+        var presenter: SurfacePresenter? = SurfacePresenter(grid: TileGrid(width: width, height: height))
         weak let held = presenter
         presenter!.passGate = (gate, 1)
         let landing = DispatchSemaphore(value: 0)
@@ -715,8 +715,7 @@ import GlassActTestSupport
         let frames = FrameBank()
         frames.buffers[1] = Self.yuvFrame(width: width, height: height, seed: 3, chroma: .smooth)
         var engine: ViewerEngine? = ViewerEngine(transport: CaptureTransport(),
-                                                 videoDecoderFactory: { SyntheticDecoder(frames: frames) },
-                                                 gpuComposite: true)
+                                                 videoDecoderFactory: { SyntheticDecoder(frames: frames) })
         let hello = ControlMessage.hello(ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
                                          tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: 0)
         engine!.handleControl(Data(hello.encoded()), nowUS: 0)
@@ -730,7 +729,7 @@ import GlassActTestSupport
         #expect(sources != nil, "setup: the engine's native-frame sources")
         let kernel = try #require(MetalCompositeKernel.loadNow())
         let gate = try #require(kernel.device.makeSharedEvent())
-        var presenter: SurfacePresenter? = SurfacePresenter(grid: TileGrid(width: width, height: height), gpuComposite: true)
+        var presenter: SurfacePresenter? = SurfacePresenter(grid: TileGrid(width: width, height: height))
         weak let held = presenter
         presenter!.passGate = (gate, 1)
         let landing = DispatchSemaphore(value: 0)
@@ -812,6 +811,59 @@ import GlassActTestSupport
         #expect(p.gpuPresenter.compositeStats.gpuPresents == 0)
     }
 
+    // MARK: - The CPU conversion (the fallback, screenshots)
+
+    /// vImage's '420v' → BGRA against the matrix's own arithmetic, over every chroma pair, each
+    /// with Y spread over its range and its chroma repeated over its 2×2: within 1, opaque.
+    @Test(arguments: [false, true])
+    func theCPUConversionFollowsTheMatrix(bt601: Bool) throws {
+        let (width, height) = (512, 512)
+        let buffer = Self.yuvFrame(width: width, height: height, seed: 1, chroma: .smooth, bt601: bt601)
+        CVPixelBufferLockBaseAddress(buffer, [])
+        let y = CVPixelBufferGetBaseAddressOfPlane(buffer, 0)!.assumingMemoryBound(to: UInt8.self)
+        let c = CVPixelBufferGetBaseAddressOfPlane(buffer, 1)!.assumingMemoryBound(to: UInt8.self)
+        let ys = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0), cs = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
+        func luma(_ cb: Int, _ cr: Int, _ k: Int) -> UInt8 { UInt8((cb * 7 + cr * 13 + k * 64) & 255) }
+        for cr in 0..<256 {
+            for cb in 0..<256 {
+                (c[cr * cs + cb * 2], c[cr * cs + cb * 2 + 1]) = (UInt8(cb), UInt8(cr))
+                for k in 0..<4 { y[(cr * 2 + k / 2) * ys + cb * 2 + k % 2] = luma(cb, cr, k) }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        let bgra = try #require(VideoGPUSources.convertWithVImage(buffer, bt601: bt601))
+        defer { bgra.deallocate() }
+        let m = MetalCompositeKernel.matrix(bt601: bt601)
+        var worst = 0
+        for cr in 0..<256 {
+            for cb in 0..<256 {
+                let u = (Double(cb) - 128) * 255 / 224, v = (Double(cr) - 128) * 255 / 224
+                for k in 0..<4 {
+                    let l = (Double(luma(cb, cr, k)) - 16) * 255 / 219
+                    let want = [l + Double(m.cbB) * u, l + Double(m.cbG) * u + Double(m.crG) * v, l + Double(m.crR) * v, 255]
+                    let o = ((cr * 2 + k / 2) * width + cb * 2 + k % 2) * 4
+                    for i in 0..<4 { worst = max(worst, abs(Int(bgra[o + i]) - Int(min(255, max(0, want[i].rounded()))))) }
+                }
+            }
+        }
+        #expect(worst <= 1, "max |Δ| \(worst)")
+    }
+
+    /// VideoToolbox's tag picks the matrix: BT.601 when it says so, BT.709 otherwise (untagged, or
+    /// any other matrix).
+    @Test func theMatrixFollowsTheBuffersTag() {
+        func tagged(_ matrix: CFString?) -> Bool {
+            let buffer = Self.yuvFrame(width: 2, height: 2, seed: 1, chroma: .smooth)
+            CVBufferRemoveAttachment(buffer, kCVImageBufferYCbCrMatrixKey)
+            if let matrix { CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, matrix, .shouldPropagate) }
+            return VideoGPUSources.isBT601(buffer)
+        }
+        #expect(tagged(kCVImageBufferYCbCrMatrix_ITU_R_601_4))
+        #expect(!tagged(kCVImageBufferYCbCrMatrix_ITU_R_709_2))
+        #expect(!tagged(nil))
+        #expect(!tagged(kCVImageBufferYCbCrMatrix_ITU_R_2020))
+    }
+
     // MARK: - Real VideoToolbox frames
 
     /// A native frame VideoToolbox hands over that the composite can't read (another size or
@@ -836,7 +888,7 @@ import GlassActTestSupport
         let config = try #require(stream.first?.2)
         try #require(stream[0].1 && !stream[1].1 && stream[2].1, "setup: sync frames at 0 and 2")
 
-        let decoder = VTRegionDecoder(nativeYUV: false)
+        let decoder = VTRegionDecoder()
         decoder.requestNativeFrames()
         #expect(decoder.start(codec: VideoCodec.hevc, config: config, width: width, height: height))
         #expect(decoder.deliversNativeFrames)
@@ -884,7 +936,7 @@ import GlassActTestSupport
         let config = try #require(stream.first?.2)
         let coded = VTHEVCRegionEncoder.codedSize(width: width, height: height, percent: percent)
 
-        let native = VTRegionDecoder(nativeYUV: true)
+        let native = VTRegionDecoder()
         native.requestNativeFrames()
         #expect(native.start(codec: VideoCodec.hevc, config: config, width: width, height: height))
         #expect(native.deliversNativeFrames)
@@ -910,11 +962,12 @@ import GlassActTestSupport
 
         // Through two viewers: VideoToolbox's decoder in each, one native with the GPU composite.
         let gpu = ViewerEngine(transport: CaptureTransport(), videoDecoderFactory: { VTRegionDecoder() },
-                               extraVideoCaps: WireCaps.videoReducedHEVC, gpuComposite: true)
+                               extraVideoCaps: WireCaps.videoReducedHEVC)
         let cpu = ViewerEngine(transport: CaptureTransport(), videoDecoderFactory: { VTRegionDecoder() },
                                extraVideoCaps: WireCaps.videoReducedHEVC)
         let grid = TileGrid(width: width, height: height)
-        let gpuPresenter = SurfacePresenter(grid: grid, gpuComposite: true), cpuPresenter = SurfacePresenter(grid: grid)
+        cpu.gpuFaults = .noDevice
+        let gpuPresenter = SurfacePresenter(grid: grid), cpuPresenter = SurfacePresenter(grid: grid)
         for v in [gpu, cpu] {
             let hello = ControlMessage.hello(ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
                                              tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: 0)
@@ -938,7 +991,8 @@ import GlassActTestSupport
             c.surface.unlock(options: .readOnly, seed: nil)
         }
         var sum = 0, n = 0
-        for y in 0..<height {
+        // (outside the pictures' noise, where VideoToolbox's chroma filter and ours differ)
+        for y in 0..<height where !(40..<104).contains(y) {
             let a = g.surface.baseAddress.advanced(by: y * g.surface.bytesPerRow).assumingMemoryBound(to: UInt8.self)
             let b = c.surface.baseAddress.advanced(by: y * c.surface.bytesPerRow).assumingMemoryBound(to: UInt8.self)
             for x in 0..<width {
@@ -996,8 +1050,7 @@ extension GPUCompositeTests {
                         luma: CompositeLumaUpscale = .clampedCatmullRom) throws -> (pixels: [UInt8], stats: SurfacePresenter.CompositeStats) {
         let frames = FrameBank()
         frames.buffers[1] = buffer
-        let engine = ViewerEngine(transport: CaptureTransport(), videoDecoderFactory: { SyntheticDecoder(frames: frames) },
-                                  gpuComposite: true)
+        let engine = ViewerEngine(transport: CaptureTransport(), videoDecoderFactory: { SyntheticDecoder(frames: frames) })
         let hello = ControlMessage.hello(ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
                                          tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: 0)
         engine.handleControl(Data(hello.encoded()), nowUS: 0)
@@ -1006,7 +1059,7 @@ extension GPUCompositeTests {
                            nowUS: 0)
         engine.handleVideo(Data(VideoMessage.frame(region: 0, generation: 1, seq: 10, sync: true, captureUS: 0,
                                                    data: [1]).encoded()), nowUS: 0)
-        let presenter = SurfacePresenter(grid: TileGrid(width: width, height: height), gpuComposite: true)
+        let presenter = SurfacePresenter(grid: TileGrid(width: width, height: height))
         presenter.lumaUpscale = luma
         let frame = try #require(presenter.blit(from: engine))
         #expect(presenter.compositeStats.lastGPUTiles == TileGrid(width: width, height: height).count, "every tile on the GPU")
@@ -1051,7 +1104,7 @@ extension GPUCompositeTests {
         let grid = TileGrid(width: width, height: height)
         let list = (0..<UInt32(grid.count)).map { $0 }
         let tiles = try #require(device.makeBuffer(bytes: list, length: list.count * 4, options: .storageModeShared))
-        let m = MetalCompositeKernel.matrix(bt601: NativeYUVConverter.isBT601(buffer))
+        let m = MetalCompositeKernel.matrix(bt601: VideoGPUSources.isBT601(buffer))
         var params = MetalCompositeKernel.Params(originX: 0, originY: 0, invWidth: 1 / Float(width), invHeight: 1 / Float(height),
                                                  crR: m.crR, cbG: m.cbG, crG: m.crG, cbB: m.cbB, offset: 0,
                                                  cols: UInt32(grid.cols), canvasWidth: UInt32(width), canvasHeight: UInt32(height))
@@ -1224,15 +1277,14 @@ extension GPUCompositeTests {
         for id: UInt8 in 1...4 {
             frames.buffers[id] = Self.yuvFrame(width: coded.0, height: coded.1, seed: UInt64(id), chroma: .smooth)
         }
-        let engine = ViewerEngine(transport: CaptureTransport(), videoDecoderFactory: { SyntheticDecoder(frames: frames) },
-                                  gpuComposite: true)
+        let engine = ViewerEngine(transport: CaptureTransport(), videoDecoderFactory: { SyntheticDecoder(frames: frames) })
         let hello = ControlMessage.hello(ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
                                          tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: 0)
         engine.handleControl(Data(hello.encoded()), nowUS: 0)
         engine.handleVideo(Data(VideoMessage.start(region: 0, generation: 1, x: 0, y: 0, width: UInt16(width),
                                                    height: UInt16(height), codec: VideoCodec.hevc, config: []).encoded()),
                            nowUS: 0)
-        let presenter = SurfacePresenter(grid: TileGrid(width: width, height: height), gpuComposite: true)
+        let presenter = SurfacePresenter(grid: TileGrid(width: width, height: height))
         let landedSignal = DispatchSemaphore(value: 0)
         let landed: @Sendable (SurfacePresenter.Frame?) -> Void = { _ in landedSignal.signal() }
         var stamp: UInt32 = 10
