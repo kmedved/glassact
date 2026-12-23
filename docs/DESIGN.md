@@ -3387,6 +3387,9 @@ main thread:
   was pressed (before what was typed is checked) or its Cancel; a probe the
   extension still runs for an earlier Connect of its own (a saved Mac's
   row) dials nothing.
+- `redialsEnded()`: no redial comes for a dial whose `sessionDidEnd` came
+  already (the user gave up between two, the attempts ran out, or the host
+  asks for a sign-in first); a path being found for them isn't needed.
 - `videoDecoders(_:host:port:)`: what the next dial decodes and offers,
   given the Viewer's own choice and the dial's address (so a fork can tell
   a stock Host it has seen before); before that dial's `sessionWillStart`.

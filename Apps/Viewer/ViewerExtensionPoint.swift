@@ -49,6 +49,11 @@ protocol ViewerExtension: AnyObject {
     /// extension still runs for an earlier Connect of its own (say, a saved
     /// Mac's row) must dial nothing.
     func connectsSuperseded()
+    /// No redial comes for the lost or failed dial, whose `sessionDidEnd` came
+    /// already: the user gave up between two, the attempts ran out, or the
+    /// host asks for a sign-in first. A path the extension was finding for
+    /// them isn't needed.
+    func redialsEnded()
     /// What the next dial, to `host:port`, decodes and offers, given what the
     /// Viewer would. Before that dial's `sessionWillStart`.
     func videoDecoders(_ decoders: ViewerVideoDecoders, host: String, port: UInt16) -> ViewerVideoDecoders
@@ -79,6 +84,7 @@ extension ViewerExtension {
     func helpMenuItems() -> [NSMenuItem] { [] }
     func connectTyped(_ request: ViewerTypedConnect) -> Bool { false }
     func connectsSuperseded() {}
+    func redialsEnded() {}
     func videoDecoders(_ decoders: ViewerVideoDecoders, host: String, port: UInt16) -> ViewerVideoDecoders {
         decoders
     }
@@ -142,6 +148,9 @@ protocol ViewerAppControls: AnyObject {
     /// keep the pin. The session is called `name`. Ignored while a connection
     /// is in progress.
     func connect(host: String, port: UInt16, fingerprint: String, name: String)
+    /// The host's user is still deciding whether to allow this viewer, over
+    /// every redial until they do: only the address that asked them answers.
+    var isAwaitingApproval: Bool { get }
     /// A short status over the session's picture, inside its window (a
     /// fork's input pause, say: "Connection paused"); nil hides it. Kept for
     /// a session window that opens later; cleared when the session ends.

@@ -977,7 +977,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         controller?.agentDriver?.endAgentSession()
         let ended = controller != nil
         controller?.stop(); controller = nil
-        if ended { for e in extensions { e.sessionDidEnd() } }
+        for e in extensions { if ended { e.sessionDidEnd() } else { e.redialsEnded() } }
         updateAgentSharing()
         reconnect.reset()
         approvalWaitStarted = nil
@@ -1248,6 +1248,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             model.signInPassword = ""
             model.signInError = nil
             model.phase = .signingIn
+            for e in extensions { e.redialsEnded() }
             showConnectWindow()
         case .approved?: // this key is approved: the failure was something else
             continueAfterFailure(code: nil, wasInSession: false, reason: reason)
@@ -2156,6 +2157,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
 extension ViewerAppDelegate: ViewerAppControls {
     var nearbyHosts: [NearbyHost] { model.nearby.hosts }
+
+    var isAwaitingApproval: Bool { model.phase.approvalCode != nil }
 
     func showSessionStatus(_ text: String?) {
         sessionStatus = text
