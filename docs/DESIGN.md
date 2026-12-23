@@ -3359,7 +3359,12 @@ main thread:
   whatever was typed or remembered for that address (never trust on first
   use), its session called `name`. Its redials keep the pin until the
   session ends or the user connects anew; it is ignored while a connection
-  is in progress. And
+  is in progress. `moveDial(host:port:)` takes that dial to another address
+  of the same Mac, under the same pin, for its next redial, the sign-in
+  exchange and the approval wait; it refuses any other dial, one no longer
+  connecting or reconnecting, and one whose address has shown its key.
+  `isAwaitingApproval`: the host's user is still deciding, over every
+  redial until they do. And
   `showSessionStatus(_:)`: a short status in a pill over the top of the
   session's picture, inside its window (nil hides it), kept for a session
   window that opens later and cleared when the session ends.

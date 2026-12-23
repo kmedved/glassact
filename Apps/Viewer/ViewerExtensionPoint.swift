@@ -148,6 +148,12 @@ protocol ViewerAppControls: AnyObject {
     /// keep the pin. The session is called `name`. Ignored while a connection
     /// is in progress.
     func connect(host: String, port: UInt16, fingerprint: String, name: String)
+    /// Moves the extension's own dial (`connect` above) to another address of
+    /// the same Mac, for its next redial and everything that asks the dialed
+    /// host: still pinned to the same key. False, with nothing changed, for
+    /// any other dial, one no longer connecting or reconnecting, and one whose
+    /// address has shown its key.
+    func moveDial(host: String, port: UInt16) -> Bool
     /// The host's user is still deciding whether to allow this viewer, over
     /// every redial until they do: only the address that asked them answers.
     var isAwaitingApproval: Bool { get }

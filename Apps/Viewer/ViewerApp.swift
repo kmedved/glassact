@@ -1140,6 +1140,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let code = awaitingApproval ? failed.verificationCode() : model.phase.approvalCode
         let presentedKey = failed.observedHostFingerprint
         let reason = failed.lastFailureReason
+        // A dial over peer-to-peer Wi-Fi: its host can't be asked at `dialHost`, and has asked its user already.
+        let overPeerToPeer = failed.pathInfo.kind == .peerToPeer
         awaitingConfigure = false
         stopPictureWait()
         windowPicker?.close()
@@ -1158,7 +1160,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         // darko-display: a pinned dial that never saw a key (`pinnedSilence`) didn't reach the Mac at all, so
         // don't burn a slow `askHowToJoin` SignInClient probe against an unreachable address (matches iOS).
         let pinnedSilence = !dialPin.isEmpty && presentedKey == nil
-        if !wasInSession, !askedHowToJoin, !pinnedSilence, model.phase == .connecting {
+        if !wasInSession, !askedHowToJoin, !pinnedSilence, !overPeerToPeer, model.phase == .connecting {
             askedHowToJoin = true
             askHowToJoin(code: code, presentedKey: presentedKey, reason: reason)
             return
@@ -2159,6 +2161,18 @@ extension ViewerAppDelegate: ViewerAppControls {
     var nearbyHosts: [NearbyHost] { model.nearby.hosts }
 
     var isAwaitingApproval: Bool { model.phase.approvalCode != nil }
+
+    func moveDial(host: String, port: UInt16) -> Bool {
+        guard let dial = extensionDial, controller?.observedHostFingerprint == nil else { return false }
+        switch model.phase {
+        case .connecting, .reconnecting: break
+        default: return false
+        }
+        extensionDial = (host, port, dial.fingerprint, dial.name)
+        model.host = host
+        model.port = String(port)
+        return true
+    }
 
     func showSessionStatus(_ text: String?) {
         sessionStatus = text
