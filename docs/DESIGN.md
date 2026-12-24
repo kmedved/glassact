@@ -1706,7 +1706,8 @@ session never redials.
     first frame beats it.
 
 **Single window:**
-- WINDOW_LIST and WINDOW_SELECT rebuild the SCK filter around one window.
+- WINDOW_LIST and WINDOW_SELECT rebuild the SCK filter around one window. A
+  pick of a window closed since the list went out gets a fresh WINDOW_LIST.
   The Host unhides and activates the window's app and unminimizes and
   raises the window on every pick (Wave 13A): input maps through screen
   coordinates, and SCK's `isOnScreen` is true for a window wholly covered
@@ -3334,6 +3335,14 @@ conforms):
   main after every change to the approvals (approve, sign-in, forget, rename,
   view-only, last-seen notes — so also when the set didn't change), kept for
   the Host's lifetime beside the app's own `onApprovalsChanged`.
+- `addAgentAccessObserver(_:)` (main, fork addition): the same for
+  `AgentAccess`: a closure run on main after every change to it (an agent
+  driving or not, a pause, the time limit, the Options toggle, View Only, a
+  session's start and end), from `HostController.agentPolicyChanged`.
+  `pauseAgentFromViewer(reason:)` and `resumeAgentFromViewer()` (main, fork
+  addition) are the menu's Pause and Resume Agent for the person watching:
+  audited, and an active agent gets its AGENT_SCOPE. The extension decides who
+  may ask.
 - `sharedWindowElement` (main): the shared window's Accessibility element in
   single-window mode (the one the Host restores on revert; asking snapshots
   its original frame first), nil for a full display or without
@@ -3344,7 +3353,22 @@ conforms):
   then until the next pick the extension owns the frame: the Host never puts
   its pick-time snapshot back over it, nor snapshots the extension's frame as
   the original. The Host's Accessibility calls to the window's app time out
-  after 0.5 s, so a hung app can't stall main.
+  after 0.5 s, so a hung app can't stall main. Going back to the full display
+  fires `captureTargetChanged` even with no display filter saved to go back to,
+  so an extension always hears the window was let go of and puts it back.
+- `shareWindowByID(_:)` (main, async, fork addition): shares a window as the
+  viewer's own pick from WINDOW_LIST would, under the same rules (a live
+  session, the screen unlocked, a viewer that may pick), found in a fresh
+  `SCShareableContent` listing rather than the last list sent. True once it is
+  the shared window. darko-display shares an app's window right after launching
+  it.
+- `postHumanText(_:pressReturn:)` (encodeQueue, fork addition): types text the
+  person at the viewer composed, as TEXT_INPUT's Unicode key events (no
+  clipboard), then Return. On the queue every input posts on, so it never lands
+  inside a keystroke. TEXT_INPUT (0x15) stays an agent's: this one is refused
+  for an agent's key, as for a View Only key, a locked screen or no
+  Accessibility (false, nothing typed).
+- `isScreenLocked` (any thread, fork addition): the Host's own lock reading.
 
 *Viewer* (`Apps/Viewer/ViewerExtensionPoint.swift`). `ViewerExtension`,
 main thread:

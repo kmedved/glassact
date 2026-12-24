@@ -144,6 +144,20 @@ protocol HostControls: AnyObject, Sendable {
     /// for the Host's lifetime, beside the app's own `onApprovalsChanged`.
     @MainActor func addApprovalsObserver(_ observer: @escaping @MainActor () -> Void)
 
+    // Agents (DESIGN §14).
+
+    /// Main thread: `observer` runs on main after every `agentAccess` change
+    /// (an agent started or stopped driving, a pause, the time limit, the
+    /// Options toggle, View Only, a session's start and end: it can run
+    /// without a change to what it reads). Kept for the Host's lifetime.
+    @MainActor func addAgentAccessObserver(_ observer: @escaping @MainActor () -> Void)
+    /// Main thread: the person watching stopped the agent (`reason`: shown
+    /// in the status menu and told to the agent in AGENT_SCOPE), or let it
+    /// go on, as Pause Agent in the menu does; audited. The extension
+    /// decides who may ask.
+    @MainActor func pauseAgentFromViewer(reason: String)
+    @MainActor func resumeAgentFromViewer()
+
     // The shared window (single-window mode).
 
     /// Main thread: the shared window's Accessibility element in
@@ -158,9 +172,28 @@ protocol HostControls: AnyObject, Sendable {
     /// (nor takes the extension's for the original); the extension puts the
     /// window back itself.
     @MainActor func sharedWindowGeometryChanged()
+    /// Main thread: share this window, as the viewer's own pick from
+    /// WINDOW_LIST would (its app comes forward), found in a fresh listing.
+    /// True once it is the shared window. False, with nothing changed: no
+    /// live session, the screen locked, Screen Recording off, a viewer that
+    /// may not pick one (View Only, an agent paused), no such window, or the
+    /// calling task cancelled meanwhile.
+    @MainActor func shareWindowByID(_ windowID: UInt32) async -> Bool
+
+    // Typed text.
+
+    /// encodeQueue (where every input posts, so the text lands between two
+    /// inputs, never inside one): types `text` as Unicode key events, then
+    /// Return when `pressReturn`, for the person at the viewer. Not
+    /// TEXT_INPUT, which is an agent's. False, with nothing typed: a View
+    /// Only key or an agent's, no session, the screen locked, or no
+    /// Accessibility.
+    func postHumanText(_ text: String, pressReturn: Bool) -> Bool
 
     // Capture exclusion and the lock.
 
+    /// Any thread: this Mac's screen is locked now.
+    var isScreenLocked: Bool { get }
     /// Main thread: a full-display capture leaves out these windows from
     /// now on (replacing the last set; empty leaves out nothing), and every
     /// display filter the Host makes later keeps them out (a display pick,

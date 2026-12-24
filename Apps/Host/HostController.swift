@@ -429,6 +429,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     var onApprovalsChanged: (() -> Void)?
     /// Main: extensions' approval observers (`HostControls.addApprovalsObserver`).
     private var approvalsObservers: [@MainActor () -> Void] = []
+    /// Main: extensions' agent observers (`HostControls.addAgentAccessObserver`).
+    private var agentAccessObservers: [@MainActor () -> Void] = []
 
     private func approvalsChanged() {
         DispatchQueue.main.async { [weak self] in
@@ -1526,8 +1528,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     }
 
     /// Main: agent policy changed (toggle, pause, time limit, session) —
-    /// tell an active agent whether its input is accepted now.
+    /// tell an active agent whether its input is accepted now, and the
+    /// extensions either way.
     func agentPolicyChanged() {
+        let observers = agentAccessObservers
+        MainActor.assumeIsolated { for observer in observers { observer() } }
         let snap = agentAccess.snapshot
         guard snap.agentActive else { return }
         let scope = agentAccess.scope()
@@ -1543,6 +1548,16 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     func resumeAgent() {
         agentAccess.resume()
         agentAudit.log("\(agentTag) resumed by the person at this Mac")
+    }
+
+    @MainActor func pauseAgentFromViewer(reason: String) {
+        agentAccess.pause(reason) // its onChange sends the agent its AGENT_SCOPE (`agentPolicyChanged`)
+        agentAudit.log("\(agentTag) paused by the person watching (\(sessionPeerSummary))")
+    }
+
+    @MainActor func resumeAgentFromViewer() {
+        agentAccess.resume()
+        agentAudit.log("\(agentTag) resumed by the person watching (\(sessionPeerSummary))")
     }
 
     static func inputName(_ kind: Int) -> String {
@@ -1890,12 +1905,18 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
         if id == 0 {
             enumerateAndSendWindows()
-        } else if let window = enumeratedWindows.first(where: { $0.windowID == id }) {
+        } else if let window = enumeratedWindows.first(where: { $0.windowID == id }), Self.windowExists(id) {
             captureWindow(window)
         } else {
             onStatus("window \(id) not found — re-enumerating")
             enumerateAndSendWindows()
         }
+    }
+
+    /// The window server still has this window: a pick from a list the viewer kept a while may name one
+    /// closed since, and capturing that would end the session (`endSessionForClosedWindow`).
+    private static func windowExists(_ id: CGWindowID) -> Bool {
+        (CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [Any])?.isEmpty == false
     }
 
     /// Enumerate on-screen app windows (needs Screen Recording), grab a small
@@ -2269,6 +2290,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         originalWindowFrame = nil
         guard let display = savedDisplayFilter else {
             onStatus(reason)
+            noteCaptureTargetChanged() // `lastFilter` stays, and the extensions must hear the window was let go of
             if isRunning { capture.retryNow() }
             return
         }
@@ -4678,6 +4700,10 @@ extension HostController: HostControls {
         approvalsObservers.append(observer)
     }
 
+    @MainActor func addAgentAccessObserver(_ observer: @escaping @MainActor () -> Void) {
+        agentAccessObservers.append(observer)
+    }
+
     // MARK: The shared window
 
     @MainActor var sharedWindowElement: AXUIElement? {
@@ -4697,6 +4723,38 @@ extension HostController: HostControls {
               let frame = axFrame(ax) else { return }
         contentOrigin = frame.origin   // a move alone: recaptureShared returns early at the same size
         recaptureShared(window, ax: ax) // a new size: restarts capture at the new frame
+    }
+
+    @MainActor func shareWindowByID(_ windowID: UInt32) async -> Bool {
+        guard mayShareWindow, let content = try? await SCShareableContent.excludingDesktopWindows(
+            true, onScreenWindowsOnly: false) else { return false }
+        // The listing took a moment: the session, the lock and the policy as they are now.
+        refreshScreenLockState()
+        guard !Task.isCancelled, mayShareWindow, let window = content.windows.first(where: { $0.windowID == windowID }),
+              window.owningApplication?.processID != ProcessInfo.processInfo.processIdentifier else { return false }
+        enumeratedWindows.removeAll { $0.windowID == windowID }
+        enumeratedWindows.append(window)
+        captureWindow(window)
+        return singleWindowID == windowID
+    }
+
+    /// Main thread: a live session's plain input could pick a window now (`onWindowSelect`'s rules).
+    private var mayShareWindow: Bool {
+        isRunning && viewerSessionLive && !isScreenLockedNow && CGPreflightScreenCaptureAccess()
+            && agentAccess.admit(agentInput: agentAccess.agentDriving) == nil
+    }
+
+    // MARK: Typing for the person at the viewer (darko-display)
+
+    var isScreenLocked: Bool { isScreenLockedNow }
+
+    func postHumanText(_ text: String, pressReturn: Bool) -> Bool {
+        dispatchPrecondition(condition: .onQueue(encodeQueue))
+        guard agentAccess.admit(agentInput: false) == nil, !agentAccess.sessionIsAgent, !isScreenLockedNow,
+              ensureAccessibility() else { return false }
+        postText(text)
+        if pressReturn { postText("\n") } // Return (0x24)
+        return true
     }
 
     // MARK: Capture exclusion and the lock (darko-display)
