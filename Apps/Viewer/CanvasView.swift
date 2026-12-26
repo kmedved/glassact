@@ -660,6 +660,7 @@ final class CanvasView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         contentLayer.isHidden = true
+        contentLayer.contents = nil
         CATransaction.commit()
     }
 

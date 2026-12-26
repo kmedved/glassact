@@ -338,6 +338,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// injector's queue.
     private let inputMapping = OSAllocatedUnfairLock(initialState: HostInputInjector.Mapping(
         originX: 0, originY: 0, width: 0, height: 0, singleWindow: false, fallbackScale: 1))
+    /// Main thread: while `restartCapture(..., inSession: true)` updates geometry, defer publishing
+    /// `inputMapping` until `reconfigureEngineInSession` closes `inputRouter` on `encodeQueue`.
+    private var deferInputMapping = false
     /// The immediate input-drop line's rate limit (any queue: the injector's, `encodeQueue`).
     private let inputDropLimiter = OSAllocatedUnfairLock(initialState: InputDropLineLimiter())
     /// The QUIC path's cumulative loss/send counts at the last telemetry line.
@@ -411,6 +414,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// opens on a still screen (no frame after it).
     private var heldFrame: CMSampleBuffer?
     private var heldFrameUS: UInt64 = 0
+    private var heldFrameCaptureUS: UInt64 = 0
     /// The next HELLO answers the viewer's hint (`WireCaps.earlyGeometry`), until the session runs.
     private var helloAnswersEarlyGeometry = false
     /// Where this session's connect time went.
@@ -1554,11 +1558,17 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         return (mode.pixelWidth, mode.pixelHeight)
     }
 
+    /// Main thread: what input maps through right now.
+    private func currentInputMapping() -> HostInputInjector.Mapping {
+        HostInputInjector.Mapping(originX: Double(contentOrigin.x), originY: Double(contentOrigin.y),
+                                  width: captureWidth, height: captureHeight,
+                                  singleWindow: singleWindowID != 0, fallbackScale: Double(pixelScale))
+    }
+
     /// Main thread: what input maps through changed.
     private func noteInputMapping() {
-        let mapping = HostInputInjector.Mapping(originX: Double(contentOrigin.x), originY: Double(contentOrigin.y),
-                                                width: captureWidth, height: captureHeight,
-                                                singleWindow: singleWindowID != 0, fallbackScale: Double(pixelScale))
+        guard !deferInputMapping else { return }
+        let mapping = currentInputMapping()
         inputMapping.withLock { $0 = mapping }
     }
 
@@ -1909,13 +1919,19 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
         let size = CaptureGeometry.clamp(pixelWidth, pixelHeight)
         (pixelWidth, pixelHeight) = (size.w, size.h)
+        if inSession { deferInputMapping = true }
         pixelScale = pointScale * size.factor
         contentOrigin = origin ?? CGDisplayBounds(physicalDisplay).origin
         captureWidth = pixelWidth
         captureHeight = pixelHeight
+        let nextMapping = currentInputMapping()
+        deferInputMapping = false
         guard capture.restart(filter: filter, width: pixelWidth, height: pixelHeight,
-                              framesPerSecond: configuredCaptureFPS) else { return false }
-        encodeQueue.async { [weak self, pixelWidth, pixelHeight] in
+                              framesPerSecond: configuredCaptureFPS) else {
+            if inSession { noteInputMapping() }
+            return false
+        }
+        encodeQueue.async { [weak self, pixelWidth, pixelHeight, nextMapping] in
             guard let self else { return }
             self.lastFrame = nil
             if inSession {
@@ -1924,7 +1940,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 // QUIC reconnect. New-dim frames from the fresh SCStream feed
                 // the new engine; old-dim stragglers are dropped by drain()'s
                 // grid guard.
-                self.reconfigureEngineInSession(width: pixelWidth, height: pixelHeight)
+                self.reconfigureEngineInSession(width: pixelWidth, height: pixelHeight, mapping: nextMapping)
             } else {
                 // The reset is fenced to this session's transport: a takeover (§6.10) may have
                 // handed the server its successor already.
@@ -2875,6 +2891,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             } else {
                 heldFrame = sampleBuffer
                 heldFrameUS = nowUS
+                heldFrameCaptureUS = captureUS
             }
         }
         record(frame: frame, bytesPerRow: bytesPerRow, width: width, height: height,
@@ -3938,9 +3955,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// from the outgoing engine so the LWW domain stays monotonic across the
     /// swap, then re-HELLOs the viewer with the new size (it reconfigures its
     /// canvas in place). encodeQueue only.
-    private func reconfigureEngineInSession(width: Int, height: Int) {
+    private func reconfigureEngineInSession(width: Int, height: Int, mapping: HostInputInjector.Mapping? = nil) {
         guard let transport = sessionTransport else { return }
         inputRouter.close() // (ahead of the new engine's `configure`, which moves the input lease on)
+        if let mapping { inputMapping.withLock { $0 = mapping } }
         let seed = engine?.currentFrameSeq ?? 1
         let newEngine = makeEngine(on: transport, width: width, height: height, startFrameSeq: seed)
         if let engine {
@@ -4416,7 +4434,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         makeAwaitedEngine(width: width, height: height)
         guard let engine, engine.grid.width == width, engine.grid.height == height else { return }
         lastFrame = held
-        lastFrameCaptureUS = heldFrameUS
+        lastFrameCaptureUS = heldFrameCaptureUS
         lastCaptureUS = heldFrameUS
         drainRetainedFrame(engine, nowUS: nowUS)
     }
