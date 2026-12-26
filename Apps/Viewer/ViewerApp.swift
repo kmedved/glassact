@@ -128,6 +128,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var occlusionObserver: NSObjectProtocol?
 
     private var noPause = false
+    private var startFullScreen = false
     private var cursorMetadata = true
     private var reconnect = ReconnectPolicy()
     // Single-window mode + Host screen-lock flow (§4.10)
@@ -205,6 +206,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             return args[i + 1]
         }
         noPause = args.contains("--no-pause")
+        startFullScreen = args.contains("--full-screen")
         // Cursor as metadata (§5) is client policy: the metadata cursor
         // (default) wins on pointer latency; --burned-cursor keeps the host
         // drawing it into pixels
@@ -1727,6 +1729,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         window.makeFirstResponder(canvas) // keyboard/mouse capture
         window.acceptsMouseMovedEvents = true
         canvas.startPresenting()
+        if startFullScreen, !window.styleMask.contains(.fullScreen),
+           window.collectionBehavior.contains(.fullScreenPrimary) {
+            DispatchQueue.main.async { [weak window] in window?.toggleFullScreen(nil) }
+        }
         canvasWindow = window
         openedCanvasSize = canvas.bounds.size
         isProgrammaticResize = false

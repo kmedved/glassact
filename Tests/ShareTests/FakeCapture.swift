@@ -218,8 +218,9 @@ final class Rig {
     }
 
     /// Starts capture of display 1 at 200×100 and waits for it.
-    func started() async -> Rig {
-        capture.start(filter: "display 1", settings: CaptureSettings(width: 200, height: 100))
+    func started(framesPerSecond: Int = 60) async -> Rig {
+        capture.start(filter: "display 1", settings: CaptureSettings(width: 200, height: 100,
+                                                                     framesPerSecond: framesPerSecond))
         await settle()
         return self
     }

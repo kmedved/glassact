@@ -132,6 +132,10 @@ public final class ViewerController: @unchecked Sendable {
     /// The GPU composite's pass times this interval.
     private var telemetryGPUComposite: [UInt64] = []
     private var telemetryFlipDelays: [UInt64] = []
+    /// Flip → on the display, where the flip can tell (`recordFlipToGlass`).
+    private var telemetryFlipToGlass: [UInt64] = []
+    /// The highest `metalDirectMode` this interval.
+    private var telemetryMetalDirect = 0
     /// The opt-in input → changed pixel probe (`InputProbe`): nil unless the
     /// Viewer was launched with `--input-probe` / `GLASSACT_INPUT_PROBE`. Main thread.
     private var inputProbe: InputProbe?
@@ -1102,6 +1106,19 @@ public final class ViewerController: @unchecked Sendable {
         }
     }
 
+    /// Main thread: how the picture reaches the display now — 0, the canvas's layer; 1 or 2, a Metal
+    /// layer of its own (the Mac canvas's `MetalDirectMode`).
+    public var metalDirectMode = 0 {
+        didSet { telemetryMetalDirect = max(telemetryMetalDirect, metalDirectMode) }
+    }
+
+    /// Main thread: a Metal layer's present reached the display (`MTLDrawable.presentedTime`) this
+    /// long after its frame landed: what `g2g`, which ends at the flip, leaves out.
+    public func recordFlipToGlass(us: UInt64, metalDirectMode: Int) {
+        telemetryFlipToGlass.append(us)
+        telemetryMetalDirect = max(telemetryMetalDirect, metalDirectMode)
+    }
+
     /// A repeating timer on the main queue (`DispatchSource`): it fires in
     /// every run-loop mode, unlike a `Timer` scheduled in the default mode,
     /// which an open menu holds back (a 2 s "stall" that was a menu).
@@ -1172,6 +1189,10 @@ public final class ViewerController: @unchecked Sendable {
             + (LatencySummary(telemetryPipeline).map { " " + $0.fields("c2f_pipe") } ?? "")
         let blit = LatencySummary(telemetryBlits)?.fields("blit") ?? "blit_n=0"
         let flip = LatencySummary(telemetryFlipDelays)?.fields("blit_to_flip") ?? "blit_to_flip_n=0"
+        let glass = telemetryMetalDirect > 0 || !telemetryFlipToGlass.isEmpty
+            ? " " + (LatencySummary(telemetryFlipToGlass)?.fields("flip_to_glass") ?? "flip_to_glass_n=0")
+                + " metal_direct=\(telemetryMetalDirect)"
+            : ""
         let gaps = LatencySummary(telemetryPresentGaps)?.fields("present_gap") ?? "present_gap_n=0"
         let stall = String(format: "main_stall_max_ms=%.1f main_stalls_50ms=%d main_stalls_250ms=%d",
                            Double(telemetryStallMaxUS) / 1000, telemetryStalls50, telemetryStalls250)
@@ -1182,9 +1203,11 @@ public final class ViewerController: @unchecked Sendable {
         telemetryPipeline.removeAll(keepingCapacity: true)
         telemetryBlits.removeAll(keepingCapacity: true)
         telemetryFlipDelays.removeAll(keepingCapacity: true)
+        telemetryFlipToGlass.removeAll(keepingCapacity: true)
+        telemetryMetalDirect = metalDirectMode
         telemetryPresentGaps.removeAll(keepingCapacity: true)
         telemetryStallMaxUS = 0; telemetryStalls50 = 0; telemetryStalls250 = 0
-        let local = "presents=\(presents) \(g2g) \(blit) \(flip) \(gaps) \(stall)"
+        let local = "presents=\(presents) \(g2g) \(blit) \(flip)\(glass) \(gaps) \(stall)"
             + " occluded=\(occluded ? 1 : 0) paused=\(pausedNow ? 1 : 0) presented_scale_pct=\(lastSentScalePct)"
             + " \(gpuComposite)" + (inputWaits.takeFields().map { " " + $0 } ?? "")
         // Input the person made that never left (darko-display): this interval's, by reason,

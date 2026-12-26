@@ -427,6 +427,12 @@ the numbers and the reasoning.
 | Hot-map churn keyed on hash changes, not "un-ACKed" | kept | 1 s RTT sessions converge; photos loop 14 → 9 regions | [entry](#high-rtt-convergence-hot-map-read-un-acked-as-churn-2026-08-10) |
 | Allocation-free scroll path (preallocated signatures, votes, probe buffers; pooled marks) | kept | `maybeEmitScroll` 779–2,097 → 2 allocations per tick (the SCROLL `Data`); timing unchanged | [entry](#allocation-free-scroll-ticks-2026-10-18) |
 | av1gpu's C++ as the Rust AV1 crate's test reference (`oracle` feature, differential tests) | retired 2026-11-17: snapshot tests | 64 tests, 184 hash families on the same seeds and cases; 5,947 lines of C++ and build script gone; `just test-rust` 140 → 65 s (one build, not two) | [entry](#the-rust-av1-crates-c-reference-retired-snapshot-tests-2026-11-17) |
+| DEC-10 Phase 1: native hardware `NSCursor`, Host `showsCursor` race fix, event-driven pending drain, `NSApplicationUpdateCycleEnabled = false` + 4 ms move cap, 0.9× capture beat-fix, 5 min AC keep-awake, async initial HEVC formation, `PresentIdle` input pre-wake, honest one-way-corrected g2g | kept (darko-display fork) | live Mac Studio → Mac mini (6K, 39 clicks): `input_probe` p50 / p95 / max 147.9 / 465.3 / 480.5 → 92.7 / 165.6 / 189.3 ms, stalls >250 ms 8 → 0; 10 s idle clicks 201–248 → 74–100 ms; 4K VT async formation encode-queue hold 38 → 3.8 ms | [entry](#dec-10-single-cursor-and-usb-c-monitor-latency-sprint-darko-display-fork-2026-12-26) |
+| Host `inputQueue` fast-path (`GLASSACT_HOST_INPUT_FASTPATH`) | kept (darko-display fork) | live Mac Studio → Mac mini (6K continuous HEVC): Host `in_q` p50 / p95 4.6–9.7 / 6.3–17.1 → 0.07–0.11 / 0.13–0.42 ms (~50× lower) | [entry](#dec-10-single-cursor-and-usb-c-monitor-latency-sprint-darko-display-fork-2026-12-26) |
+| Fullscreen `CAMetalLayer` Direct-to-Display (`GLASSACT_METAL_DIRECT=1`) with `CADisplayLink` | kept (darko-display fork) | live 6K fullscreen: `flip_to_glass` p50 / p95 30.9 / 31.9–32.2 ms, `present_gap` p95 18.0–19.4 ms (vs 18.7–34.0), `main_stall_max` 2.7–5.6 ms (vs 5.1–11.8), 0 wrong pixels across 1×/2×/3×/letterbox/pan | [entry](#dec-10-single-cursor-and-usb-c-monitor-latency-sprint-darko-display-fork-2026-12-26) |
+| `CAMetalDisplayLink` mode (`GLASSACT_METAL_DIRECT=2`) | rejected 2026-12-26 (removed) | live 6K fullscreen: `flip_to_glass` p50 / p95 47.3–47.8 / 48.5–48.9 ms (+16.6 ms = one full extra 60 Hz frame slower than `CADisplayLink` mode 1) | [entry](#dec-10-single-cursor-and-usb-c-monitor-latency-sprint-darko-display-fork-2026-12-26) |
+| Viewer `applyQueue` decode/input split | deferred 2026-12-26 (below gate) | live 6K continuous HEVC: Viewer `in_q` p50 / p95 0.02–0.03 / 0.05–2.74 ms (below 3 ms p95 gate) | [entry](#dec-10-single-cursor-and-usb-c-monitor-latency-sprint-darko-display-fork-2026-12-26) |
+| 120 Hz Virtual Display (`GLASSACT_VIRTUAL_DISPLAY_HZ=120`, 60 fps capture default) & LAN-only 25 ms video backlog cap (`GLASSACT_LAN_VIDEO_QUEUE_MS=25`) | kept (darko-display fork) | real macOS 27.3 virtual display comes up at 120 Hz and survives in-place resizes (`mac-mini` live: `2988×1548@2x @ 120 Hz`); LAN 25 ms cap applies strictly under `headroom`, >50% tighter simulated 80 Mbps backlog with 0 WAN change | [entry](#dec-10-single-cursor-and-usb-c-monitor-latency-sprint-darko-display-fork-2026-12-26) |
 
 ## Removed bench commands
 
@@ -459,6 +465,28 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### DEC-10: single cursor and "USB-C monitor" latency sprint (darko-display fork) (2026-12-26)
+
+Release builds (`Apple Development`, `CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO`) measured live on Mac Studio (Viewer, wired Ethernet) → Mac mini (Host, Wi-Fi, 6K `6016×3384`), plus M5 Max `encodercold` 600-frame sustained VT probe.
+
+**1. Live 39-click `--input-probe 0.5,0.5` (`mac-studio` → `mac-mini`, 6K):**
+- Dec 14 baseline: `p50=147.9 ms`, `p95=465.3 ms`, `max=480.5 ms`, `stalls_250ms=8`, 10 s idle clicks `201.2 / 232.0 / 247.7 ms`, `blit_p50=2.5–2.9 ms`.
+- Phase 1 (Dec 23 defaults + native single cursor + event-driven drain + 5 min AC keep-awake + `NSApplicationUpdateCycleEnabled = false` + 4 ms move cap + 0.9× SCK beat-fix + async initial HEVC formation + `PresentIdle` input pre-wake + honest one-way-corrected g2g): `p50=92.7 ms` (−37%), `p95=165.6 ms` (−64%), `max=189.3 ms` (−61%), `stalls_250ms=0`, 10 s idle clicks `73.9 / 74.0 / 100.2 ms`, `blit_p50=0.1–0.3 ms`, Viewer `in_q_p50/p95=0.02/0.05–0.07 ms`.
+
+**2. Live 6K continuous motion + Host `inputQueue` fast-path A/B (`GLASSACT_HOST_INPUT_FASTPATH`):**
+- Viewer `in_q` under full-screen 6K continuous HEVC (216–220 frames / 5 s): `p50=0.02–0.03 ms`, `p95=1.40–2.74 ms` (below 3 ms gate → Viewer `applyQueue` split skipped).
+- Host `in_q` (`encodeQueue`, `FASTPATH=0`): `p50=4.60–9.71 ms`, `p95=6.32–17.08 ms` (up to `21.68 ms` during VD 6K).
+- Host `in_q` (`.userInteractive` `inputQueue` fast-path with causal barrier, `FASTPATH=1`): `p50=0.07–0.11 ms`, `p95=0.13–0.42 ms` (~50× lower; kept default ON).
+
+**3. Live fullscreen `CAMetalLayer` Direct-to-Display A/B (`mac-studio` `--full-screen`, 6K motion):**
+- Mode `0` (`CALayer`): `g2g_p50=63.9–65.0 ms`, `present_gap_p95=18.7–34.0 ms`, `main_stall_max=5.1–11.8 ms`.
+- Mode `1` (`CAMetalLayer` + `CADisplayLink`, kept default ON): `g2g_p50=62.1–62.5 ms`, `flip_to_glass_p50=30.9 ms`, `flip_to_glass_p95=31.9–32.2 ms`, `present_gap_p95=18.0–19.4 ms`, `main_stall_max=2.7–5.6 ms`.
+- Mode `2` (`CAMetalLayer` + `CAMetalDisplayLink`, rejected & removed): `flip_to_glass_p50=47.3–47.8 ms`, `p95=48.5–48.9 ms` (+16.6 ms = one full extra 60 Hz frame).
+
+**4. Sustained 10 s (600-frame) VideoToolbox motion probe (M5 Max, release `encodercold --warm 600`):**
+- 5K (`5120×2880`): `motion` median `24.23–24.31 ms`, 601st frame `live` `24.07 ms` (`out=23.02 ms`) — zero sustained slowdown.
+- 4K (`3840×2160`): `motion` median `14.62–15.02 ms`, 601st frame `live` `14.59 ms` (`out=13.94 ms`) — zero sustained slowdown.
 
 ### Click latency: two ticks of churn, idle regions lossless and idle stamps on by default (2026-12-23)
 

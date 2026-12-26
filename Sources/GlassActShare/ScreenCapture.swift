@@ -71,6 +71,9 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
     /// Whether the pointer is drawn into the pixels: the caller's last word (`start`,
     /// `setShowsCursor`), for every stream from here on.
     private var desiredShowsCursor = true
+    /// Main thread. The rate while the viewer watches: the caller's last word (`start`,
+    /// `restart`, `setFrameRate` above `CaptureRate.occluded`), for every stream from here on.
+    public private(set) var desiredFramesPerSecond = CaptureRate.standard
     private var stream: Backend.Stream?
     /// Which stream `stream` is, for telling a stop report from a
     /// superseded one.
@@ -104,6 +107,7 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
         let generation = generation
         self.settings = settings
         desiredShowsCursor = settings.showsCursor
+        desiredFramesPerSecond = settings.framesPerSecond
         let boxed = Unchecked(filter)
         Task { @MainActor in
             do {
@@ -130,9 +134,11 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
     }
 
     /// Main thread. Rebuild the stream of `filter` at a new output size,
-    /// keeping whether the pointer is drawn in. The frame rate goes back to
-    /// 60. False, with nothing changed but the old stream stopped, if the
-    /// stream couldn't be made.
+    /// keeping whether the pointer is drawn in. The frame rate is
+    /// `framesPerSecond` from here on, or stays `desiredFramesPerSecond`;
+    /// a capture slowed for an occluded viewer goes back to it. False, with
+    /// nothing changed but the old stream stopped, if the stream couldn't
+    /// be made.
     ///
     /// The old stream is fully stopped before the new one starts, and a
     /// restart superseded mid-flight (a window pick followed by the viewer's
@@ -140,13 +146,15 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
     /// leaving it capturing untracked. If the new one fails to start,
     /// recovery takes over.
     @discardableResult
-    public func restart(filter: Backend.Filter, width: Int, height: Int) -> Bool {
+    public func restart(filter: Backend.Filter, width: Int, height: Int, framesPerSecond: Int? = nil) -> Bool {
         guard isActive else { return false }
         generation += 1
         let generation = generation
         let old = stream
         stream = nil
-        let settings = CaptureSettings(width: width, height: height, showsCursor: desiredShowsCursor)
+        let settings = CaptureSettings(width: width, height: height,
+                                       framesPerSecond: framesPerSecond ?? desiredFramesPerSecond,
+                                       showsCursor: desiredShowsCursor)
         let made: (stream: Backend.Stream, token: Int)
         do {
             made = try makeStream(filter, settings)
@@ -156,6 +164,7 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
             return false
         }
         self.settings = settings
+        desiredFramesPerSecond = settings.framesPerSecond
         Task { @MainActor in
             await old?.stop()
             guard generation == self.generation, self.isActive else { return }
@@ -214,13 +223,21 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
         }
     }
 
-    /// Main thread: 1 fps while the viewer is occluded, 60 otherwise. A
-    /// stream mid-restart starts at 60.
+    /// Main thread: `CaptureRate.occluded` while the viewer is occluded,
+    /// else the rate capture runs at from here on (`desiredFramesPerSecond`).
+    /// With no stream running (starting, mid-restart, recovering) the
+    /// occluded rate is ignored, and any other is kept for the next stream
+    /// (`adopt`): a viewer back while recovery waits isn't left at 1 fps.
     public func setFrameRate(_ framesPerSecond: Int) {
-        guard let stream, var settings else { return }
+        guard var settings else { return }
+        if framesPerSecond > CaptureRate.occluded {
+            desiredFramesPerSecond = framesPerSecond
+        } else if stream == nil {
+            return
+        }
         settings.framesPerSecond = framesPerSecond
         self.settings = settings
-        stream.apply(settings)
+        stream?.apply(settings)
     }
 
     /// Main thread: draw the pointer into the pixels, or leave it to cursor

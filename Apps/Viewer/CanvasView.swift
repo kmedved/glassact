@@ -9,7 +9,8 @@ import GlassActTransport
 /// most) one present (`PresentLoop`) on the engine's queue — the canvas's
 /// own queue — via `SurfacePresenter` (three IOSurfaces, buffer-age dirty
 /// union), and the main thread only flips the content layer's contents when
-/// it lands. Main never copies pixels or waits on apply work.
+/// it lands. Main never copies pixels or waits on apply work. In full screen
+/// the finished surface goes to a `CAMetalLayer` instead (`MetalDirectPresenter`).
 ///
 /// Two presentation modes share one content layer (so the cursor sublayer and
 /// input mapping are mode-agnostic):
@@ -59,6 +60,32 @@ final class CanvasView: NSView {
     // so it scales and pans for free.
     private let contentLayer = CALayer()
     private let cursorLayer = CALayer()
+
+    // Full screen straight to the display (`MetalDirectPresenter`).
+    private enum Direct {
+        case off
+        /// The Metal layer is over the content layer, which keeps getting every frame until one
+        /// of the Metal layer's is on the display.
+        case starting
+        /// The Metal layer is all there is: the content layer is hidden.
+        case on
+    }
+    private var direct = Direct.off
+    /// Nil: switched off, not loaded yet, or this Mac can't.
+    private var metal: MetalDirectPresenter?
+    /// It gave up in this full screen.
+    private var directFailed = false
+    /// In full screen, with no transition running.
+    private var fullScreenSettled = false
+    private var liveResizing = false
+    /// The last landed frame's surface: what the Metal layer starts with, and the content layer
+    /// goes back to.
+    private var lastFrameSurface: IOSurface?
+    /// `lastFrameSurface` isn't on its way to the Metal layer as it should look now; since when it
+    /// was asked for, if it had to wait.
+    private var directNeedsPresent = false
+    private var directSince: CFTimeInterval?
+    private var directPlacement: MetalDirectKernel.Placement?
 
     // Pan state (canvas pixels): top-left of the visible viewport.
     private var panX: CGFloat = 0
@@ -139,6 +166,9 @@ final class CanvasView: NSView {
         contentLayer.addSublayer(cursorLayer)
         noteHostCursor() // (what came before the window opened)
         controller.onCursorUpdate = { [weak self] in self?.hostCursorChanged() }
+        if MetalDirectMode.current != .off {
+            MetalDirectKernel.load { [weak self] kernel in self?.metalLoaded(kernel) }
+        }
     }
 
     deinit {
@@ -153,6 +183,7 @@ final class CanvasView: NSView {
     private var noticeLabel: NSTextField?
     private var noticePlacement: CanvasNoticePlacement?
     func showNotice(_ notice: CanvasNotice?) {
+        defer { updateDirect() }
         guard let notice else {
             noticeView?.removeFromSuperview()
             noticeView = nil
@@ -296,6 +327,7 @@ final class CanvasView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         contentLayer.contents = nil
+        lastFrameSurface = nil
         cursorLayer.contents = nil
         cursorLayer.isHidden = true
         CATransaction.commit()
@@ -325,11 +357,13 @@ final class CanvasView: NSView {
         link.add(to: .main, forMode: .common)
         self.link = link
         controller.onPresentPending { [weak self] in self?.pictureChanged() }
+        updateDirect()
     }
 
     func stopPresenting() {
         link?.invalidate()
         link = nil
+        updateDirect()
     }
 
     // MARK: - Geometry
@@ -352,6 +386,7 @@ final class CanvasView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer {
+            layoutDirect()
             CATransaction.commit()
             trackPicture()
         }
@@ -380,8 +415,7 @@ final class CanvasView: NSView {
             // upscale (a half-size auto-scaled picture filling the window,
             // a window grown past the picture): at 1.9× nearest doubles some
             // pixels and triples others, and text goes uneven.
-            let whole = abs(place.fit - place.fit.rounded()) < 0.001
-            contentLayer.magnificationFilter = whole ? .nearest : .linear
+            contentLayer.magnificationFilter = Self.isWholeZoom(place.fit) ? .nearest : .linear
             return
         }
         contentLayer.transform = CATransform3DIdentity
@@ -446,6 +480,7 @@ final class CanvasView: NSView {
         super.layout()
         layoutContent()
         updateCursorLayer()
+        presentDirectIfNeeded()
         reportPresentedScale()
     }
 
@@ -461,8 +496,16 @@ final class CanvasView: NSView {
         if !inLiveResize { noteSizeSettled() }
     }
 
+    override func viewWillStartLiveResize() {
+        super.viewWillStartLiveResize()
+        liveResizing = true
+        updateDirect()
+    }
+
     override func viewDidEndLiveResize() {
         super.viewDidEndLiveResize()
+        liveResizing = false
+        updateDirect()
         noteSizeSettled()
         syncPointer()
     }
@@ -512,6 +555,7 @@ final class CanvasView: NSView {
             engine.armPresentPending()
         }
         present()
+        presentDirectIfNeeded()
     }
 
     /// The engine changed a still picture: present it now, not at the next tick.
@@ -523,7 +567,9 @@ final class CanvasView: NSView {
         // One blit at a time, started on a display tick or as a still picture
         // changes: the surface it writes was flipped away from at least one
         // tick earlier. Nothing new (asked lock-free): no hop to the engine's
-        // queue and back.
+        // queue and back. Nor while the Metal layer waits for a drawable: a
+        // later start shows later content.
+        if direct == .on, metal?.awaitingDrawable == true { return }
         let presenter = self.presenter
         let engine = controller.engine
         guard !presents.inFlight, presenter.wantsBlit(from: engine), let generation = presents.begin() else { return }
@@ -539,7 +585,9 @@ final class CanvasView: NSView {
     /// if this frame may be it (logged once, as the first such frame reaches the layer).
     private func blitLanded(_ frame: SurfacePresenter.Frame?, generation: Int, first: SessionMilestones?) {
         guard presents.land(generation: generation), let frame else { return }
-        contentLayer.contents = frame.surface
+        lastFrameSurface = frame.surface
+        if direct != .on { contentLayer.contents = frame.surface }
+        presentDirect()
         if let first { controller.landFirstPicture(first, presentedUS: MonotonicClock.nowUS) }
         let flippedUS = SurfacePresenter.uptimeUS()
         controller.recordPresent(blitUS: frame.blitUS,
@@ -551,6 +599,104 @@ final class CanvasView: NSView {
             controller.recordGlassToGlass(captureTimestampsUS: frame.captureTimestampsUS, presentedUS: MonotonicClock.nowUS)
         }
     }
+
+    // MARK: - Full screen, straight to the display
+
+    /// Full screen, with nothing drawn over the picture: a notice, a status or the Host's pointer
+    /// is another layer, and a picture under one is composited anyway.
+    private var canUseDirect: Bool {
+        metal != nil && !directFailed && link != nil && fullScreenSettled && !liveResizing
+            && window?.styleMask.contains(.fullScreen) == true
+            && noticeView == nil && statusView == nil && cursorLayer.isHidden
+    }
+
+    private func metalLoaded(_ kernel: MetalDirectKernel) {
+        let metal = MetalDirectPresenter(kernel: kernel, mode: .current)
+        metal.onPresented = { [weak self] flipToGlassUS, isLast in
+            self?.directPresented(flipToGlassUS: flipToGlassUS, isLast: isLast)
+        }
+        metal.onUnavailable = { [weak self] in
+            guard let self else { return }
+            SessionLog.shared.write("metal_direct", "fallback=1 mode=\(MetalDirectMode.current.rawValue)")
+            directFailed = true
+            updateDirect()
+        }
+        self.metal = metal
+        updateDirect()
+    }
+
+    /// Whatever `canUseDirect` asks about changed.
+    private func updateDirect() {
+        let use = canUseDirect
+        guard use != (direct != .off), let metal else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        if use {
+            direct = .starting
+            layer?.insertSublayer(metal.start(bounds: bounds, scale: backingScale), above: contentLayer)
+            directSince = nil
+            presentDirect()
+        } else {
+            // The same picture, in one transaction: the last frame may not have been the content layer's.
+            direct = .off
+            if let lastFrameSurface { contentLayer.contents = lastFrameSurface }
+            contentLayer.isHidden = false
+            metal.stop()
+        }
+        controller.metalDirectMode = use ? metal.mode.rawValue : 0
+    }
+
+    private func directPresented(flipToGlassUS: UInt64?, isLast: Bool) {
+        guard direct != .off, let metal else { return }
+        guard let flipToGlassUS else {
+            // (one a later frame replaced doesn't matter)
+            if isLast { directNeedsPresent = true }
+            return
+        }
+        controller.recordFlipToGlass(us: flipToGlassUS, metalDirectMode: metal.mode.rawValue)
+        guard direct == .starting else { return }
+        direct = .on
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contentLayer.isHidden = true
+        CATransaction.commit()
+    }
+
+    /// The last frame to the Metal layer, now or, if there's no drawable for it, at the next tick.
+    private func presentDirect() {
+        guard direct != .off, let metal, let lastFrameSurface else { return }
+        let placement = metalPlacement()
+        let since = directSince ?? CACurrentMediaTime()
+        directPlacement = placement
+        let taken = metal.present(lastFrameSurface, at: placement, since: since)
+        directNeedsPresent = !taken
+        directSince = taken ? nil : since
+    }
+
+    /// The picture moved, or its last present never showed, and no new frame is on its way.
+    private func presentDirectIfNeeded() {
+        if directNeedsPresent, !presents.inFlight { presentDirect() }
+    }
+
+    private func layoutDirect() {
+        guard direct != .off, let metal else { return }
+        if metal.layout(bounds: bounds, scale: backingScale) || metalPlacement() != directPlacement {
+            directNeedsPresent = true
+        }
+    }
+
+    /// Where `layoutContent` puts the picture, in the Metal layer's pixels (top-left origin).
+    private func metalPlacement() -> MetalDirectKernel.Placement {
+        let size = SIMD2(Float(grid.width), Float(grid.height))
+        if panning { return .init(origin: SIMD2(Float(-panX.rounded()), Float(-panY.rounded())), size: size, exact: true) }
+        let place = fitPlacement(), s = backingScale
+        let top = bounds.height - place.origin.y - canvasPoints.height * place.fit
+        return .init(origin: SIMD2(Float(place.origin.x * s), Float(top * s)), size: size * Float(place.fit),
+                     exact: Self.isWholeZoom(place.fit))
+    }
+
+    private static func isWholeZoom(_ fit: CGFloat) -> Bool { abs(fit - fit.rounded()) < 0.001 }
 
     private func advanceAutoPan() {
         // By the clock, not the tick: a 120 Hz display pans no faster than a 60 Hz one. (At most a
@@ -690,6 +836,7 @@ final class CanvasView: NSView {
 
     /// The Host's pointer, drawn where the Host has it.
     private func updateCursorLayer() {
+        defer { updateDirect() }
         guard presentation.drawsHost, controller.cursorVisible, let image = controller.cursorImage else {
             cursorLayer.isHidden = true
             return
@@ -728,6 +875,8 @@ final class CanvasView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         stopWatchingKey()
+        fullScreenSettled = window?.styleMask.contains(.fullScreen) == true
+        updateDirect()
         guard let window else { return }
         let center = NotificationCenter.default
         keyObservers = [
@@ -743,6 +892,18 @@ final class CanvasView: NSView {
                 }
             },
         ]
+        // A transition animates the content layer: the Metal layer comes after it, and goes before.
+        for (name, settled) in [(NSWindow.willEnterFullScreenNotification, false), (NSWindow.didEnterFullScreenNotification, true),
+                                (NSWindow.willExitFullScreenNotification, false), (NSWindow.didExitFullScreenNotification, false)] {
+            keyObservers.append(center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.fullScreenSettled = settled
+                    self.directFailed = false
+                    self.updateDirect()
+                }
+            })
+        }
         if window.isKeyWindow { becameKey() }
     }
 

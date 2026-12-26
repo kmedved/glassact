@@ -1028,7 +1028,8 @@ public final class HostEngine: @unchecked Sendable {
     /// Remote input (viewer → host): (kind, canvasX, canvasY, a, b). The app
     /// maps canvas→display and injects CGEvents (needs Accessibility TCC).
     public var onInput: ((Int, Int, Int, Int, Int) -> Void)?
-    /// Engine queue: return false to drop a stale/rejected input BEFORE `onInput` injects it
+    /// Engine queue, or the Host's input queue (`HostInputRouter`; never both at once): return
+    /// false to drop a stale/rejected input BEFORE `onInput` injects it
     /// (darko-display, DESIGN §15). Wire values: `kind` with its flags. `arrivedUS` is the `nowUS`
     /// its `handleControl` got, the owner's stamp on the transport's queue, before the hop to the
     /// engine queue (`MonotonicClock`). Default nil allows all.
@@ -1324,8 +1325,12 @@ public final class HostEngine: @unchecked Sendable {
 
     /// DARKO_EXT (0xDA) from the viewer: (sub-op, payload) and its arrival (as `onFilterInputAt`'s),
     /// on the engine queue. Not held for the handshake (`waitsForHandshake`): a viewer sends its
-    /// mode ahead of HELLO_OK, so it applies before the first encode tick.
+    /// mode ahead of HELLO_OK, so it applies before the first encode tick. `inputExtensionOrder`'s
+    /// qualifier may come on the Host's input queue instead, as `onFilterInputAt` may.
     public var onDarkoExtensionAt: ((_ sub: UInt8, _ body: [UInt8], _ arrivedUS: UInt64) -> Void)?
+    /// Which of the extension's sub-ops the Host's input fast path need not hold input for
+    /// (`HostInputRouter`). Set with the hooks, before `start`.
+    public var inputExtensionOrder = InputExtensionOrder()
     /// DARKO_EXT to the viewer, once this engine's HELLO went out. A stock
     /// viewer skips the type by its length.
     public func sendDarkoExtension(sub: UInt8, body: [UInt8]) {
@@ -1484,16 +1489,7 @@ public final class HostEngine: @unchecked Sendable {
             case let .input(kind, x, y, a, b):
                 // A dropped input opens no input → update measurement.
                 if let filter = onFilterInputAt, !filter(kind, Int32(x), Int32(y), a, b, nowUS) { break }
-                noteFocusPointer(kind: kind & 0x7F, x: Int(x), y: Int(y))
-                // Moves don't count: the viewer draws the pointer itself.
-                // Downs, scrolls and key-downs are what change the screen.
-                switch kind & 0x7F {
-                case 2, 4, 5, 7: noteInputArrived(nowUS: nowUS)
-                // A phased scroll (§3.8 kind 8) only when it scrolls: a phase boundary
-                // without a delta may change nothing on screen.
-                case PhasedScroll.kind where PhasedScroll(a: a, b: b).movesContent: noteInputArrived(nowUS: nowUS)
-                default: break
-                }
+                noteInput(kind: kind, x: x, y: y, a: a, b: b, nowUS: nowUS)
                 onInput?(Int(kind), Int(x), Int(y), Int(a), Int(b))
             case let .clipboard(format, data):
                 onClipboard?(format, data)
@@ -1755,6 +1751,29 @@ public final class HostEngine: @unchecked Sendable {
     public static let autoScaleSevereSeconds = ScalePressure.severeSeconds
     public static let autoScaleThinVideoSeconds = ScalePressure.thinVideoSeconds
     private var scalePressure = ScalePressure()
+
+    /// An INPUT on its way to the Mac: the fast settle's focus, and the input → update measurement.
+    private func noteInput(kind: UInt8, x: UInt16, y: UInt16, a: Int32, b: Int32, nowUS: UInt64) {
+        noteFocusPointer(kind: kind & 0x7F, x: Int(x), y: Int(y))
+        // Moves don't count: the viewer draws the pointer itself.
+        // Downs, scrolls and key-downs are what change the screen.
+        switch kind & 0x7F {
+        case 2, 4, 5, 7: noteInputArrived(nowUS: nowUS)
+        // A phased scroll (§3.8 kind 8) only when it scrolls: a phase boundary
+        // without a delta may change nothing on screen.
+        case PhasedScroll.kind where PhasedScroll(a: a, b: b).movesContent: noteInputArrived(nowUS: nowUS)
+        default: break
+        }
+    }
+
+    /// What `handleControl` notes of a control read, for one that went past it (`HostInputRouter`):
+    /// `inputs` are the INPUTs of it that were posted, `arrivedUS` its arrival. Engine queue.
+    public func noteFastPathInput(_ inputs: [ControlMessage], arrivedUS: UInt64) {
+        noteInbound(nowUS: arrivedUS)
+        for case let .input(kind, x, y, a, b) in inputs {
+            noteInput(kind: kind, x: x, y: y, a: a, b: b, nowUS: arrivedUS)
+        }
+    }
 
     func noteInputArrived(nowUS: UInt64) {
         if inputPendingSinceUS == 0 { inputPendingSinceUS = max(nowUS, 1) }
@@ -3297,5 +3316,272 @@ public final class HostEngine: @unchecked Sendable {
         let (x, y, tw, th) = grid.rect(of: idx)
         return XXH64.hashRows(frame: UnsafeRawBufferPointer(shadow),
                               bytesPerRow: grid.width * 4, x: x, y: y, tw: tw, th: th)
+    }
+}
+
+// MARK: - The Host's input fast path (darko-display, DESIGN §15)
+
+/// What an extension's DARKO_EXT sub-ops mean to the input around them (`HostEngine.inputExtensionOrder`).
+/// Any other sub-op holds the input behind it (`HostControlRead.ordered`).
+public struct InputExtensionOrder: Equatable, Sendable {
+    /// The sub-op that vouches for the INPUT right behind it (darko-display's INPUT_STAMP): it
+    /// travels with its input.
+    public var qualifier: UInt8?
+    /// Sub-ops that change nothing for input: one that came behind them may be handled first.
+    public var unordered: Set<UInt8>
+
+    public init(qualifier: UInt8? = nil, unordered: Set<UInt8> = []) {
+        self.qualifier = qualifier
+        self.unordered = unordered
+    }
+}
+
+/// What one read of the control stream means to the input behind it (`HostControlScanner`).
+public enum HostControlRead: Equatable, Sendable {
+    /// Whole messages, every one an INPUT or its qualifier, in order.
+    case input([ControlMessage])
+    /// Input among messages it need not wait for (an ACK in the same read), or part of one: read
+    /// with the rest by the engine, and input behind it waits until it was.
+    case mixedInput
+    /// Nothing input waits for (ACK, PONG, RECEIVED, …).
+    case unordered
+    /// Something the input behind it must follow (CLIPBOARD, RESIZE, a resync, …), or bytes this
+    /// can't tell.
+    case ordered
+}
+
+/// Follows the framing of a Host's inbound control stream, headers only, to say of each read
+/// whether input may go ahead of the engine queue. A read is a run of stream bytes, not a message:
+/// one can hold several, or part of one, and only a read that starts and ends between messages can be
+/// `.input`. The engine's own deframer stays the authority for everything else. One per
+/// connection, on its transport's queue.
+public struct HostControlScanner: Sendable {
+    private enum Ordering { case input, unordered, ordered }
+    private enum Place {
+        case type
+        case length(type: UInt8, value: UInt32, shift: UInt32)
+        /// A DARKO_EXT's sub-op, the first byte of its body, comes next.
+        case sub(bodyLength: Int)
+        case body(remaining: Int, Ordering)
+        /// The engine fails the session at this byte.
+        case malformed
+    }
+
+    private var place = Place.type
+
+    public init() {}
+
+    public mutating func scan(_ data: Data, order: InputExtensionOrder) -> HostControlRead {
+        var whole = if case .type = place { true } else { false }
+        var sawInput = false, sawUnordered = false, sawOrdered = false
+        func see(_ ordering: Ordering) {
+            switch ordering {
+            case .input: sawInput = true
+            case .unordered: sawUnordered = true
+            case .ordered: sawOrdered = true
+            }
+        }
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            var i = 0
+            while i < raw.count {
+                switch place {
+                case .type:
+                    place = .length(type: raw[i], value: 0, shift: 0)
+                    i += 1
+                case let .length(type, partial, shift):
+                    let byte = raw[i]
+                    let value = partial | UInt32(byte & 0x7F) << shift
+                    i += 1
+                    if byte & 0x80 != 0 {
+                        place = shift < 21 ? .length(type: type, value: value, shift: shift + 7) : .malformed
+                    } else if value > ControlMessage.maxBodyLength {
+                        place = .malformed
+                    } else if type == 0xDA, value > 0 { // DARKO_EXT
+                        place = .sub(bodyLength: Int(value))
+                    } else {
+                        let ordering = Self.ordering(ofType: type)
+                        see(ordering)
+                        place = value == 0 ? .type : .body(remaining: Int(value), ordering)
+                    }
+                case let .sub(bodyLength):
+                    let sub = raw[i]
+                    place = .body(remaining: bodyLength, sub == order.qualifier ? .input
+                        : order.unordered.contains(sub) ? .unordered : .ordered)
+                case let .body(remaining, ordering):
+                    see(ordering)
+                    let n = min(remaining, raw.count - i)
+                    i += n
+                    place = n == remaining ? .type : .body(remaining: remaining - n, ordering)
+                case .malformed:
+                    i = raw.count
+                }
+            }
+        }
+        switch place {
+        case .type: break
+        case .body: whole = false
+        case .length, .sub, .malformed: sawOrdered = true
+        }
+        if sawOrdered { return .ordered }
+        guard sawInput else { return .unordered }
+        guard whole, !sawUnordered else { return .mixedInput }
+        return Self.messages(in: data).map { .input($0) } ?? .ordered
+    }
+
+    /// `data`'s messages, all whole; nil when one is malformed.
+    private static func messages(in data: Data) -> [ControlMessage]? {
+        var deframer = ControlDeframer()
+        deframer.append(data)
+        var messages: [ControlMessage] = []
+        while let event = deframer.next() {
+            if case let .message(message) = event { messages.append(message) }
+        }
+        return deframer.isMalformed ? nil : messages
+    }
+
+    /// By TLV type (`ControlMessage.tlvType`); a type this doesn't name holds the input behind it.
+    private static func ordering(ofType type: UInt8) -> Ordering {
+        switch type {
+        case 0x0E: .input
+        case 0x03, 0x04, 0x05, 0x07, // ACK, PING, PONG, SCROLL_ACK
+             0x08, 0x09, 0x0A, 0x10, // PAUSE_HINT, KEYFRAME_ACK, DELTA_NACK, QUALITY
+             0x14, 0x1A, 0x1B, 0x1C: // VIEWER_LOG, VIEWER_INFO, SYNC_REQUEST, RECEIVED
+            .unordered
+        default: .ordered
+        }
+    }
+}
+
+/// Lets the Viewer's input past the Host's engine queue, where it waited behind encode ticks (8–21 ms
+/// at the p95 on a 6K Mac): a control read that is nothing but input is judged and posted on a queue
+/// of its own. Everything else goes to the engine queue, as all of it does with no input queue.
+///
+/// Input is never handled ahead of anything it came behind and depends on:
+/// - a read later input must follow (`.ordered`, `.mixedInput`) shuts the fast path as it arrives,
+///   on the transport's queue, until the engine queue has handled it, so the input behind it
+///   takes the engine queue too. For an `.ordered` one, whose work may hop to main and back
+///   (CLIPBOARD's pasteboard, composed text), until what it queued on both has run;
+/// - input ahead of such a read is finished before the read is handled;
+/// - before the engine queue replaces or drops its engine (`close`), input already let past is
+///   finished, on the engine and the picture mapping it arrived under; what comes later takes the engine
+///   queue until the next engine is running (`follow`). So input of one session never runs in another.
+///
+/// What posts input (`perform`) is confined to the input queue. The engine queue waits on it, never
+/// the other way round: nothing run there may wait for the engine queue.
+public final class HostInputRouter: @unchecked Sendable {
+    /// The running engine's half of an input: its hooks as they were when it began running.
+    private struct Open: @unchecked Sendable {
+        let stream: ObjectIdentifier
+        weak var engine: HostEngine?
+        let order: InputExtensionOrder
+        let qualify: ((UInt8, [UInt8], UInt64) -> Void)?
+        let filter: ((UInt8, Int32, Int32, Int32, Int32, UInt64) -> Bool)?
+    }
+    private struct State {
+        /// Set and cleared on the engine queue; nil: every read goes there.
+        var open: Open?
+        /// Reads the input behind them must follow, not yet handled.
+        var barriers = 0
+    }
+    private let state = OSAllocatedUnfairLock(uncheckedState: State())
+    private let engineQueue: DispatchQueue
+    private let inputQueue: DispatchQueue?
+    private let mainQueue: DispatchQueue
+    private static let onInputQueue = DispatchSpecificKey<Bool>()
+
+    /// `inputQueue` (serial) nil: no fast path. `mainQueue`: where the engine's callbacks hop (tests).
+    public init(engineQueue: DispatchQueue, inputQueue: DispatchQueue?, mainQueue: DispatchQueue = .main) {
+        self.engineQueue = engineQueue
+        self.inputQueue = inputQueue
+        self.mainQueue = mainQueue
+        inputQueue?.setSpecific(key: Self.onInputQueue, value: true)
+    }
+
+    /// The queue `perform`'s work is confined to.
+    public var injectionQueue: DispatchQueue { inputQueue ?? engineQueue }
+
+    /// `body` on `injectionQueue`, before this returns. From the engine queue, or from there.
+    public func perform<T>(_ body: () -> T) -> T {
+        guard let inputQueue else {
+            dispatchPrecondition(condition: .onQueue(engineQueue))
+            return body()
+        }
+        if DispatchQueue.getSpecific(key: Self.onInputQueue) == true { return body() }
+        dispatchPrecondition(condition: .onQueue(engineQueue))
+        return inputQueue.sync(execute: body)
+    }
+
+    /// One read of `stream`'s control bytes (its transport's queue, in order): its input goes to
+    /// `inject`, past the hooks the engine queue would run, or `handle` runs on the engine queue.
+    public func route(_ data: Data, stream: AnyObject, scanner: inout HostControlScanner, arrivedUS: UInt64,
+                      inject: @escaping @Sendable (_ kind: Int, _ x: Int, _ y: Int, _ a: Int, _ b: Int) -> Void,
+                      handle: @escaping @Sendable () -> Void) {
+        guard let inputQueue else { return engineQueue.async(execute: handle) }
+        let order = state.withLockUnchecked { $0.open?.order } ?? InputExtensionOrder()
+        let read = scanner.scan(data, order: order)
+        if read == .unordered { return engineQueue.async(execute: handle) }
+        // Queued under the lock: once `close` has it, nothing more goes to the input queue.
+        let routed = state.withLockUnchecked { s -> Bool in
+            if case let .input(messages) = read, s.barriers == 0, let open = s.open,
+               open.stream == ObjectIdentifier(stream) {
+                inputQueue.async { [self] in run(messages, open, arrivedUS: arrivedUS, inject: inject) }
+                return true
+            }
+            s.barriers += 1
+            return false
+        }
+        guard !routed else { return }
+        engineQueue.async { [self] in
+            inputQueue.sync {}
+            handle()
+            guard read == .ordered else { return lowerBarrier() }
+            mainQueue.async { [self] in engineQueue.async { [self] in lowerBarrier() } }
+        }
+    }
+
+    private func lowerBarrier() { state.withLockUnchecked { $0.barriers -= 1 } }
+
+    /// Input queue: what `HostEngine.handleControl` does with these.
+    private func run(_ messages: [ControlMessage], _ open: Open, arrivedUS: UInt64,
+                     inject: (Int, Int, Int, Int, Int) -> Void) {
+        var posted: [ControlMessage] = []
+        for message in messages {
+            switch message {
+            case let .darkoExtension(sub, body):
+                open.qualify?(sub, body, arrivedUS)
+            case let .input(kind, x, y, a, b):
+                if let filter = open.filter, !filter(kind, Int32(x), Int32(y), a, b, arrivedUS) { continue }
+                inject(Int(kind), Int(x), Int(y), Int(a), Int(b))
+                posted.append(message)
+            default: break
+            }
+        }
+        engineQueue.async { [posted, weak engine = open.engine] in
+            engine?.noteFastPathInput(posted, arrivedUS: arrivedUS)
+        }
+    }
+
+    /// Engine queue, after anything that may have changed `engine`'s state: the fast path is open
+    /// to `stream` while it is running.
+    public func follow(_ engine: HostEngine, stream: AnyObject) {
+        guard inputQueue != nil else { return }
+        guard engine.state == .running else { return close() }
+        state.withLockUnchecked { s in
+            if let open = s.open, open.engine === engine { return }
+            s.open = Open(stream: ObjectIdentifier(stream), engine: engine, order: engine.inputExtensionOrder,
+                          qualify: engine.onDarkoExtensionAt, filter: engine.onFilterInputAt)
+        }
+    }
+
+    /// Engine queue, before its engine is replaced or dropped, or what the session holds is let go
+    /// of at its end: no more input goes past this queue, and what already did has finished.
+    public func close() {
+        guard let inputQueue else { return }
+        dispatchPrecondition(condition: .onQueue(engineQueue))
+        let wasOpen = state.withLockUnchecked { s in
+            defer { s.open = nil }
+            return s.open != nil
+        }
+        if wasOpen { inputQueue.sync {} }
     }
 }

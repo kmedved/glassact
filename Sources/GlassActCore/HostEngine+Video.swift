@@ -1481,8 +1481,9 @@ extension HostEngine {
         submittingRegionFrame = true
         defer { submittingRegionFrame = false }
         // Time, not bytes: the allowance is ~60 ms at the measured drain
-        // rate (VideoRateController). A byte limit (512 KB) would be 1.6 s of
-        // lag at the 2.5 Mbps a remote Wi-Fi link carries.
+        // rate, less while the LAN headroom unlock holds (VideoRateController).
+        // A byte limit (512 KB) would be 1.6 s of lag at the 2.5 Mbps a
+        // remote Wi-Fi link carries.
         let backlog = transport.videoBacklogBytes
         if videoRate.observe(nowUS: lastEncodeNowUS, backlogBytes: backlog,
                              networkQueueUS: videoSmoothedQueueUS,
@@ -1498,6 +1499,9 @@ extension HostEngine {
         let encoderFull = regionFramesPending >= min(max(1, encoder.maxPendingFrames), Self.videoPendingFramesCap)
         guard videoRate.allowsFrame(backlogBytes: backlog) else {
             stats.videoBacklogSkips += 1
+            let lanTargetOnly = videoRate.noteGateSkip(backlogBytes: backlog)
+            traceDrag("video gate skip tick=\(videoTickCounter) backlog=\(backlog) limit=\(videoRate.gateLimitBytes) "
+                      + "\(videoGateTrace) lanTargetOnly=\(lanTargetOnly)")
             regionFrameRefused = true
             motionLadder.noteNetworkSkip()
             noteLimited(nowUS: lastEncodeNowUS)
@@ -1883,8 +1887,16 @@ extension HostEngine {
         if on { stats.videoHeadroomOn += 1 } else { stats.videoHeadroomOff += 1 }
         regionEncoder?.setBitrateCeiling(on ? Self.headroomBitrateCeiling : nil)
         regionEncoder?.setMaxFrameQP(regionMaxFrameQP)
-        traceDrag("video headroom \(on ? "on" : "off") tick=\(videoTickCounter) rate=\(videoRate.rate) "
-                  + "next=\(videoRate.headroomEnterWindows) windows")
+        traceDrag("video headroom \(on ? "on" : "off") tick=\(videoTickCounter) "
+                  + "next=\(videoRate.headroomEnterWindows) windows \(videoGateTrace)")
+    }
+
+    /// The send gate's target and its refusals so far, for the drag trace (a `GLASSACT_LAN_VIDEO_QUEUE_MS`
+    /// A/B). `rate` 0: the link is unmeasured, and the gate is `initialQueueBytes` whatever the target.
+    var videoGateTrace: String {
+        "rate=\(videoRate.rate) headroom=\(videoRate.headroom) targetUS=\(videoRate.effectiveTargetQueueUS) "
+            + "lanTargetUS=\(videoRate.lanTargetQueueUS) sent=\(stats.videoFramesSent) "
+            + "skips=\(stats.videoBacklogSkips) lanSkips=\(videoRate.lanGateSkips)"
     }
 
     /// Bandwidth pressure ends a LAN headroom unlock at once (`VideoRateController.noteHeadroomPressure`):

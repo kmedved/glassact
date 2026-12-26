@@ -113,6 +113,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
 
     /// The engines' queue (also `HostControls.encodeQueue`).
     let encodeQueue = DispatchQueue(label: "glassact.host.encode", qos: .userInteractive)
+    /// The Viewer's input goes past `encodeQueue`'s encode ticks, on a queue of its own (on by default;
+    /// `GLASSACT_HOST_INPUT_FASTPATH=0` keeps it on `encodeQueue`, to measure against).
+    private static let inputFastPath = ProcessInfo.processInfo.environment["GLASSACT_HOST_INPUT_FASTPATH"] != "0"
+    /// Which control reads may, and the injector's queue (`HostInputRouter.perform`): that input queue,
+    /// or `encodeQueue` with the fast path off. `encodeQueue` waits on it, never it on `encodeQueue`.
+    private let inputRouter: HostInputRouter
     private let slot = LatestFrameSlot()
     /// Main thread. Capture and its recovery (§4.1); frames land in `slot`
     /// and are drained on `encodeQueue`.
@@ -142,7 +148,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var server: QUICServer?
     private var transport: QUICTransport?
     private var tickTimer: DispatchSourceTimer?
-    private var engine: HostEngine? // encodeQueue-confined
+    private var engine: HostEngine? { // encodeQueue-confined
+        willSet { if newValue !== engine { inputRouter.close() } }
+    }
     /// encodeQueue-confined mirror of the transport the engine talks to (for
     /// in-session engine rebuilds, which run on encodeQueue).
     private var sessionTransport: QUICTransport?
@@ -165,8 +173,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// Main thread: the session now ending was ended here (Disconnect Viewer, or the
     /// system's own screen-sharing control): someone is at the Mac, so no lock after it.
     private var endedHere = false
-    private var pixelScale: CGFloat = 1
-    private var contentOrigin: CGPoint = .zero
+    private var pixelScale: CGFloat = 1 { didSet { noteInputMapping() } }
+    private var contentOrigin: CGPoint = .zero { didSet { noteInputMapping() } }
     /// main-thread: the physical display a full-display capture shows, set
     /// when capture starts on it (0: not known yet). Geometry follows this
     /// display, not whichever one is main: someone at the Mac can make
@@ -213,7 +221,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     var onCaptureExclusionLost: (@MainActor () -> Void)?
     /// Main thread (`HostControls.onRemoteInputWhileLocked`).
     var onRemoteInputWhileLocked: (@MainActor () -> Void)?
-    /// encodeQueue: an `onRemoteInputWhileLocked` hop to main is queued.
+    /// The injector's queue: an `onRemoteInputWhileLocked` hop to main is queued.
     private var lockedInputNotePending = false
     /// The session half of each `HostExtension` (HostExtensionPoint.swift).
     /// Set once on main at launch, before listening; read-only after (the
@@ -230,8 +238,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var extensionsConfigureEngines = false
     /// Main thread: `setCaptureScale`'s full size, and the capture it made.
     private var extensionScaled: (full: (width: Int, height: Int, pointScale: CGFloat), width: Int, height: Int)?
-    private var captureWidth = 0
-    private var captureHeight = 0
+    private var captureWidth = 0 { didSet { noteInputMapping() } }
+    private var captureHeight = 0 { didSet { noteInputMapping() } }
+    /// Main thread. The rate capture runs at, at its current size, while the viewer watches.
+    private var configuredCaptureFPS: Int { CaptureRate.framesPerSecond(width: captureWidth) }
     private var originalDisplayMode: CGDisplayMode?
     /// The mode (points) the host switched the display to for a viewer, if
     /// any — checked before a HELLO claims the geometry is final.
@@ -246,14 +256,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var captureModified = false // display switched OR capture downscaled — restore on disconnect
     /// The Viewer's input into this Mac (`HostInputInjector`, DESIGN §15 "Input injection"): the keys
     /// and buttons this session pressed and hasn't released, the trackpad gesture its phased scrolls
-    /// left open, and every post. `encodeQueue` only.
-    private lazy var inputInjector = HostInputInjector(retryQueue: encodeQueue, poster: self)
+    /// left open, and every post. In `inputRouter.perform` only.
+    private lazy var inputInjector = HostInputInjector(retryQueue: inputRouter.injectionQueue, poster: self)
     /// The source of every key event the Host posts: a private one, with its
     /// own key-state table, as macOS Screen Sharing's agent posts from. The
     /// events are what a nil source gives (the keyboard type included), but
     /// the Host's keys don't mix into the session's combined state.
     private let keySource = CGEventSource(stateID: .privateState)
-    // encodeQueue (the injector's posts): one-time warnings.
+    // The injector's queue (its posts): one-time warnings.
     private var warnedNoAccessibility = false
     private var loggedFirstInject = false // one-time "input works" log line
     // Single-window mode (main-thread). The viewer drives the pick: it asks
@@ -263,7 +273,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     // unchanged. `savedDisplayFilter` restores full-display on endSession.
     private var enumeratedWindows: [SCWindow] = []
     private var savedDisplayFilter: SCContentFilter?
-    private var singleWindowID: UInt32 = 0 // 0 = full display
+    private var singleWindowID: UInt32 = 0 { didSet { noteInputMapping() } } // 0 = full display
     // The shared window's AX element + its original frame, snapshotted at pick
     // BEFORE any resize, so we drive it reliably and restore it on disconnect
     // (like the display-resolution restore). Frame-matching a stale
@@ -324,6 +334,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var telePrevStats = HostStats()
     /// The injector's drops at the last status line (encodeQueue).
     private var telePrevInjectorDrops = HostInputInjector.Drops()
+    /// The shared picture as the next input should land on it (`noteInputMapping`), for the
+    /// injector's queue.
+    private let inputMapping = OSAllocatedUnfairLock(initialState: HostInputInjector.Mapping(
+        originX: 0, originY: 0, width: 0, height: 0, singleWindow: false, fallbackScale: 1))
     /// The immediate input-drop line's rate limit (any queue: the injector's, `encodeQueue`).
     private let inputDropLimiter = OSAllocatedUnfairLock(initialState: InputDropLineLimiter())
     /// The QUIC path's cumulative loss/send counts at the last telemetry line.
@@ -366,10 +380,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var tickLeftWork = false
     /// `wakeDrain`'s drain is on its way.
     private var drainWakePending = false
-    // Input timing for the status line, µs, since the last one (encodeQueue, `noteInputTiming`).
+    /// encodeQueue: when the control read being handled arrived.
     private var currentControlArrivedUS: UInt64 = 0
-    private var inputQueueUS: [UInt64] = []
-    private var inputPostUS: [UInt64] = []
+    /// Input timing for the status line, since the last one (the injector's queue notes, encodeQueue reads).
+    private let inputTiming = OSAllocatedUnfairLock(initialState: InputTiming())
     // Cursor as metadata (encodeQueue-confined except where noted)
     private var lastCursorX = Int.min
     private var lastCursorY = Int.min
@@ -407,6 +421,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var earlyGeometryPeers: EarlyGeometryPeers?
     /// Main thread: a hint that came before capture started, for `start`.
     private var pendingEarlyGeometry: EarlyGeometryHint?
+
+    override init() {
+        inputRouter = HostInputRouter(engineQueue: encodeQueue, inputQueue: Self.inputFastPath
+            ? DispatchQueue(label: "glassact.host.input", qos: .userInteractive) : nil)
+        super.init()
+    }
 
     // MARK: - Identity (self-signed, made on first run; §13)
 
@@ -1196,6 +1216,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // For a session, without the pointer until its HELLO_OK says who draws it (`publishCursorState`):
         // a frame ahead of that would burn one in under the viewer's own. A trace keeps it.
         capture.start(filter: filter, settings: CaptureSettings(width: size.w, height: size.h,
+                                                                framesPerSecond: configuredCaptureFPS,
                                                                 showsCursor: transport == nil))
     }
 
@@ -1533,31 +1554,42 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         return (mode.pixelWidth, mode.pixelHeight)
     }
 
-    /// encodeQueue: the shared picture as the next input should land on it.
-    private var inputMapping: HostInputInjector.Mapping {
-        HostInputInjector.Mapping(originX: Double(contentOrigin.x), originY: Double(contentOrigin.y),
-                                  width: captureWidth, height: captureHeight, singleWindow: singleWindowID != 0,
-                                  fallbackScale: Double(pixelScale))
+    /// Main thread: what input maps through changed.
+    private func noteInputMapping() {
+        let mapping = HostInputInjector.Mapping(originX: Double(contentOrigin.x), originY: Double(contentOrigin.y),
+                                                width: captureWidth, height: captureHeight,
+                                                singleWindow: singleWindowID != 0, fallbackScale: Double(pixelScale))
+        inputMapping.withLock { $0 = mapping }
     }
 
-    /// encodeQueue: a remote input event, to the injector (in arrival order).
-    private func injectInput(kind rawKind: Int, canvasX: Int, canvasY: Int, a: Int, b: Int) {
-        let startUS = MonotonicClock.nowUS
-        inputInjector.input(kind: rawKind, x: canvasX, y: canvasY, a: a, b: b, mapping: inputMapping)
-        noteInputTiming(queueUS: startUS &- currentControlArrivedUS, postUS: MonotonicClock.nowUS &- startUS)
-    }
-
-    /// encodeQueue: how long an input waited for this queue (arrival → injection) and took to post,
-    /// the newest `inputTimingSamples` of them until the next status line.
-    private func noteInputTiming(queueUS: UInt64, postUS: UInt64) {
-        if inputQueueUS.count == Self.inputTimingSamples {
-            inputQueueUS.removeFirst(Self.inputTimingSamples / 2)
-            inputPostUS.removeFirst(Self.inputTimingSamples / 2)
+    /// A remote input event that arrived at `arrivedUS`, to the injector (in arrival order). From
+    /// encodeQueue, or the input queue (`inputRouter`).
+    private func injectInput(kind rawKind: Int, canvasX: Int, canvasY: Int, a: Int, b: Int, arrivedUS: UInt64) {
+        keepAwake.noteActivity()
+        inputRouter.perform {
+            let startUS = MonotonicClock.nowUS
+            inputInjector.input(kind: rawKind, x: canvasX, y: canvasY, a: a, b: b, mapping: inputMapping.withLock { $0 })
+            let postedUS = MonotonicClock.nowUS
+            inputTiming.withLock { $0.note(queueUS: startUS &- arrivedUS, postUS: postedUS &- startUS) }
         }
-        inputQueueUS.append(queueUS)
-        inputPostUS.append(postUS)
     }
-    private static let inputTimingSamples = 1024
+
+    /// How long each input waited for its queue (arrival → injection) and took to post, the newest
+    /// `maxSamples` of them until the next status line.
+    private struct InputTiming: Sendable {
+        var queueUS: [UInt64] = []
+        var postUS: [UInt64] = []
+        static let maxSamples = 1024
+
+        mutating func note(queueUS queue: UInt64, postUS post: UInt64) {
+            if queueUS.count == Self.maxSamples {
+                queueUS.removeFirst(Self.maxSamples / 2)
+                postUS.removeFirst(Self.maxSamples / 2)
+            }
+            queueUS.append(queue)
+            postUS.append(post)
+        }
+    }
 
     /// Main: agent policy changed (toggle, pause, time limit, session) —
     /// tell an active agent whether its input is accepted now, and the
@@ -1659,10 +1691,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// phased scrolls left open is ended too, so no app keeps tracking it.
     private func releaseHeldInput(because reason: String = "session ended") {
         dispatchPrecondition(condition: .onQueue(encodeQueue))
-        inputInjector.releaseAll(reason: reason, mayPost: { AXIsProcessTrusted() }, pointer: {
-            let at = CGEvent(source: nil)?.location ?? .zero
-            return (Double(at.x), Double(at.y))
-        })
+        inputRouter.perform {
+            inputInjector.releaseAll(reason: reason, mayPost: { AXIsProcessTrusted() }, pointer: {
+                let at = CGEvent(source: nil)?.location ?? .zero
+                return (Double(at.x), Double(at.y))
+            })
+        }
     }
 
     /// False when Quartz couldn't make the event (nothing posted).
@@ -1879,7 +1913,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         contentOrigin = origin ?? CGDisplayBounds(physicalDisplay).origin
         captureWidth = pixelWidth
         captureHeight = pixelHeight
-        guard capture.restart(filter: filter, width: pixelWidth, height: pixelHeight) else { return false }
+        guard capture.restart(filter: filter, width: pixelWidth, height: pixelHeight,
+                              framesPerSecond: configuredCaptureFPS) else { return false }
         encodeQueue.async { [weak self, pixelWidth, pixelHeight] in
             guard let self else { return }
             self.lastFrame = nil
@@ -1908,14 +1943,21 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private func reofferGeometryFinal() {
         encodeQueue.async { [weak self] in
             guard let self else { return }
-            if let engine = self.engine {
-                engine.reofferHelloFinal(nowUS: MonotonicClock.nowUS)
+            if self.engine != nil {
+                self.reofferHelloFinal()
             } else if self.fastSession, self.earlyGate.isHolding {
                 // The viewer's hint left capture as it was: no HELLO is out yet, so the
                 // first engine's own HELLO is the final one, from the frames capture has.
                 self.releaseEarlyGate(nowUS: MonotonicClock.nowUS)
             }
         }
+    }
+
+    /// encodeQueue: the live engine's HELLO again, final; its input waits on encodeQueue for the answer.
+    private func reofferHelloFinal() {
+        guard let engine, let transport = sessionTransport else { return }
+        engine.reofferHelloFinal(nowUS: MonotonicClock.nowUS)
+        inputRouter.follow(engine, stream: transport)
     }
 
     // MARK: - Single-window mode
@@ -2186,7 +2228,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// encodeQueue. Puts the pointer at `point` (global points) after a display pick: a drag
     /// if the viewer holds a button, so a drag can carry a window to the other display.
     private func placePointer(at point: CGPoint) {
-        inputInjector.placePointer(x: Double(point.x), y: Double(point.y), mayPost: { AXIsProcessTrusted() })
+        inputRouter.perform {
+            inputInjector.placePointer(x: Double(point.x), y: Double(point.y), mayPost: { AXIsProcessTrusted() })
+        }
     }
 
     /// Main thread. DISPLAY_LIST: every display capture can see but the Host's own virtual
@@ -2643,6 +2687,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                           + (vd.isMirrored ? ", desktop mirrored to it" : " (mirroring refused)") + " — sharing it")
             self.restartCapture(pixelWidth: vd.widthPoints * vd.scale, pixelHeight: vd.heightPoints * vd.scale,
                                 pointScale: CGFloat(vd.scale), origin: bounds.origin, inSession: true)
+            self.onStatus("virtual display active \(vd.widthPoints)×\(vd.heightPoints)@\(vd.scale)x "
+                          + "@ \(Int(vd.activeRefreshRate.rounded())) Hz (capture \(self.configuredCaptureFPS) fps)")
         }
     }
 
@@ -2685,9 +2731,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     }
 
     /// Follow the viewer's pause/resume hint (called on encodeQueue via the
-    /// engine hook): 1 fps while paused, 60 otherwise.
+    /// engine hook): 1 fps while paused, `configuredCaptureFPS` otherwise.
     private func applyCaptureRate(paused: Bool) {
-        DispatchQueue.main.async { [weak self] in self?.capture.setFrameRate(paused ? 1 : 60) }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.capture.setFrameRate(paused ? CaptureRate.occluded : self.configuredCaptureFPS)
+        }
     }
 
     /// Clean-benchmark recording: arm after `delay` (menu closed, screen
@@ -3064,8 +3113,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             telePrevStats = HostStats()
             telePrevPath = nil
             telePrevUS = nowUS
-            inputQueueUS.removeAll(keepingCapacity: true)
-            inputPostUS.removeAll(keepingCapacity: true)
+            inputTiming.withLock { $0 = InputTiming() }
         }
         let p = telePrevStats
         if s.videoRegionsFormed != p.videoRegionsFormed {
@@ -3254,18 +3302,20 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                                    Double(s.videoFrameAgeUSSum &- p.videoFrameAgeUSSum) / Double(aged) / 1000)
                 }
             }
-            // Input's own wait here: for this queue behind encode ticks, and in the post.
-            if let queue = LatencySummary(inputQueueUS), let post = LatencySummary(inputPostUS) {
+            // Input's own wait here: for its queue (this one's encode ticks, off the fast path), and in the post.
+            let timing = inputTiming.withLock { timing in
+                defer { timing = InputTiming() }
+                return timing
+            }
+            if let queue = LatencySummary(timing.queueUS), let post = LatencySummary(timing.postUS) {
                 line += String(format: " · in_q_p50_ms=%.2f in_q_p95_ms=%.2f in_post_p95_ms=%.2f",
                                Double(queue.p50US) / 1000, Double(queue.p95US) / 1000, Double(post.p95US) / 1000)
-                inputQueueUS.removeAll(keepingCapacity: true)
-                inputPostUS.removeAll(keepingCapacity: true)
             }
             // Input that never reached this Mac (darko-display), this interval's, by reason,
             // only the non-zero ones: the handshake gate's, the injector's (the policy, Quartz) and each extension's (darko-display's input lease).
             var drops = TelemetryFields()
             drops.drop("pre_handshake", s.inputsDroppedBeforeHandshake, p.inputsDroppedBeforeHandshake)
-            let injected = inputInjector.drops
+            let injected = inputRouter.perform { inputInjector.drops }
             drops.drop("refused", injected.refused, telePrevInjectorDrops.refused)
             drops.drop("post_failed", injected.postFailed, telePrevInjectorDrops.postFailed)
             telePrevInjectorDrops = injected
@@ -3611,8 +3661,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         lastCursorY = Int.min
         lastCursorVisible = false
         engine.onInput = { [weak self] kind, cx, cy, a, b in
-            self?.keepAwake.noteActivity()
-            self?.injectInput(kind: kind, canvasX: cx, canvasY: cy, a: a, b: b)
+            guard let self else { return }
+            self.injectInput(kind: kind, canvasX: cx, canvasY: cy, a: a, b: b, arrivedUS: self.currentControlArrivedUS)
         }
         // A click that came before this engine's session opened (an in-session rebuild's new engine,
         // before the Viewer's HELLO_OK): the handshake gate drops it (`inputsDroppedBeforeHandshake`).
@@ -3631,7 +3681,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
         engine.onTextInput = { [weak self] text in
             // (admitted in its turn, right before it types: `admitText`)
-            self?.inputInjector.text(text)
+            guard let self else { return }
+            self.inputRouter.perform { self.inputInjector.text(text) }
         }
         engine.onAgentState = { [weak self, weak engine] active, rawLabel in
             guard let self else { return }
@@ -3731,7 +3782,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             self.onMain(forSessionOn: transport) {
                 if granted == 3 && !self.captureModified {
                     self.onStatus("already native — proceeding")
-                    self.encodeQueue.async { self.engine?.reofferHelloFinal(nowUS: MonotonicClock.nowUS) }
+                    self.encodeQueue.async { self.reofferHelloFinal() }
                 } else {
                     self.applyResize(mode: granted, widthPoints: w, heightPoints: h, scale: scale)
                 }
@@ -3889,6 +3940,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// canvas in place). encodeQueue only.
     private func reconfigureEngineInSession(width: Int, height: Int) {
         guard let transport = sessionTransport else { return }
+        inputRouter.close() // (ahead of the new engine's `configure`, which moves the input lease on)
         let seed = engine?.currentFrameSeq ?? 1
         let newEngine = makeEngine(on: transport, width: width, height: height, startFrameSeq: seed)
         if let engine {
@@ -3930,7 +3982,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // At the session's adoption, before the engine's HELLO: a radio
         // dozing through the first round trips made a cold LAN connect read
         // as a thin link (Diag 4, 2026-12-06).
-        onStatus("darko: experiments \(RuntimeToggle.logLine(RuntimeToggle.hostExperiments))")
+        onStatus("darko: experiments \(RuntimeToggle.logLine(RuntimeToggle.hostExperiments)) "
+                 + "GLASSACT_HOST_INPUT_FASTPATH=\(Self.inputFastPath ? "on" : "off")")
         keepAwake.setStatusHandler { [weak self] line in self?.onStatus("darko: \(line)") }
         keepAwake.setTrafficSource { [weak transport] in transport?.lastPacketSentUS ?? 0 }
         keepAwake.setPaused(false)
@@ -3993,6 +4046,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // the successor's engine or session state.
         // Route control through self.engine (not a captured engine) so an
         // in-session geometry rebuild (§4.10) swaps the engine transparently.
+        // Input alone goes past encodeQueue (`HostInputRouter`).
+        var scanner = HostControlScanner() // the transport's queue
         transport.onControl = { [weak self, weak transport] data in
             guard let self, let transport else { return }
             // Stamp ARRIVAL, on the transport queue: read after the hop, a
@@ -4001,7 +4056,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             // SRTT samples inflated by host CPU time, which the governor and
             // auto-scale read as a congested path.
             let arrivedUS = MonotonicClock.nowUS
-            self.encodeQueue.async {
+            self.inputRouter.route(data, stream: transport, scanner: &scanner, arrivedUS: arrivedUS,
+                                   inject: { kind, x, y, a, b in
+                self.injectInput(kind: kind, canvasX: x, canvasY: y, a: a, b: b, arrivedUS: arrivedUS)
+            }, handle: {
                 guard self.sessionTransport === transport else { return }
                 guard let engine = self.engine else {
                     // Ahead of the first engine: a fast session reads the viewer's hint out of
@@ -4013,6 +4071,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 let openBatches = engine.openBatchCount
                 self.currentControlArrivedUS = arrivedUS
                 engine.handleControl(data, nowUS: arrivedUS)
+                self.inputRouter.follow(engine, stream: transport)
                 if engine.openBatchCount < openBatches { self.wakeDrain(engine) }
                 if !wasRunning && engine.state == .running {
                     // The frames ahead of HELLO_OK went nowhere, and a still screen may send no more
@@ -4044,7 +4103,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                         self.onMain(forSessionOn: transport) { self.sendDisplayList() }
                     }
                 }
-            }
+            })
         }
         transport.onVideoReset = { [weak self, weak transport] in
             guard let self, let transport else { return }
@@ -4276,6 +4335,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         pendingEarlyGeometry = nil
         encodeQueue.async { [weak self] in
             self?.extensionsConfigureEngines = false
+            self?.inputRouter.close() // (no press after the releases)
             self?.releaseHeldInput()
             self?.engine = nil
             self?.sessionTransport = nil
@@ -4752,7 +4812,7 @@ extension HostController: HostControls {
 
     // MARK: Input
 
-    /// encodeQueue: the Viewer's input (a click, a scroll, a key down, typed text) is going to
+    /// The injector's queue: the Viewer's input (a click, a scroll, a key down, typed text) is going to
     /// this Mac while its screen is locked. `onRemoteInputWhileLocked` hears of it on main, one
     /// hop at a time: at the password prompt loginwindow turns on Secure Event Input, which hides
     /// these keystrokes from every other process's event monitors (darko-display: the Privacy
@@ -4762,15 +4822,16 @@ extension HostController: HostControls {
         lockedInputNotePending = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.encodeQueue.async { self.lockedInputNotePending = false }
+            self.inputRouter.injectionQueue.async { self.lockedInputNotePending = false }
             guard let note = self.onRemoteInputWhileLocked else { return }
             MainActor.assumeIsolated { note() }
         }
     }
 
     func injectSyntheticRelease(kind: UInt8, x: Int32, y: Int32, a: Int32, b: Int32) {
-        dispatchPrecondition(condition: .onQueue(encodeQueue))
-        inputInjector.syntheticRelease(kind: kind, x: x, y: y, a: a, b: b, mapping: inputMapping)
+        inputRouter.perform {
+            inputInjector.syntheticRelease(kind: kind, x: x, y: y, a: a, b: b, mapping: inputMapping.withLock { $0 })
+        }
     }
 
     // MARK: Remote paths (DESIGN §6.10, §13)
@@ -4863,11 +4924,13 @@ extension HostController: HostControls {
 
     func postHumanText(_ text: String, pressReturn: Bool) -> Bool {
         dispatchPrecondition(condition: .onQueue(encodeQueue))
-        guard agentAccess.admit(agentInput: false) == nil, !agentAccess.sessionIsAgent, !isScreenLockedNow,
-              ensureAccessibility() else { return false }
-        postText(text)
-        if pressReturn { postText("\n") } // Return (0x24)
-        return true
+        return inputRouter.perform {
+            guard agentAccess.admit(agentInput: false) == nil, !agentAccess.sessionIsAgent, !isScreenLockedNow,
+                  ensureAccessibility() else { return false }
+            postText(text)
+            if pressReturn { postText("\n") } // Return (0x24)
+            return true
+        }
     }
 
     // MARK: Capture exclusion and the lock (darko-display)
@@ -5011,8 +5074,7 @@ extension HostController: HostControls {
 
 // MARK: - Input posting (`HostInputInjector`'s poster)
 
-/// Quartz posting for `HostInputInjector`: on its queue, or `encodeQueue` inline (one at a time either
-/// way). The decisions — held keys and buttons, drags, repeats, modifier sides, releases — are the
+/// Quartz posting for `HostInputInjector`, on its queue (`HostInputRouter.injectionQueue`). The decisions — held keys and buttons, drags, repeats, modifier sides, releases — are the
 /// injector's; the policy (agents, Accessibility, the locked-screen note) and Quartz are here.
 extension HostController: HostInputPoster {
     func admit(rawKind raw: UInt8, kind: Int, x canvasX: Int, y canvasY: Int, a: Int, b: Int,
@@ -5055,7 +5117,7 @@ extension HostController: HostInputPoster {
 
     /// Canvas pixels per display point (`mappingScale` for `mapping`): a full display's measured
     /// from its current size, so a refused display-mode switch can't put clicks off. Asked on
-    /// `encodeQueue` as a pointer input arrives (its whole transform is the arrival's).
+    /// the injector's queue as a pointer input arrives (its whole transform is the arrival's).
     func scale(for mapping: HostInputInjector.Mapping) -> Double {
         guard !mapping.singleWindow, mapping.width > 0 else { return mapping.fallbackScale }
         var display = CGMainDisplayID()

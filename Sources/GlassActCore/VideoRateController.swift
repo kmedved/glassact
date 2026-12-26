@@ -1,3 +1,5 @@
+import Foundation
+
 /// Host video send control: how much encoded video may wait in the
 /// transport, and what bitrate the encoder should aim for — both from the
 /// rate the video stream actually drains at, so a thin link costs framerate
@@ -24,7 +26,9 @@
 ///   link drains every window (0.3 Mbit/s is ~9 KB of one).
 /// - Gate: submit a frame only while the backlog is under
 ///   `rate × targetQueueUS` (floor `minQueueBytes`, so a link estimated too
-///   low still moves) — newest-wins skips the rest.
+///   low still moves) — newest-wins skips the rest. While the LAN headroom
+///   unlock holds the time is `lanTargetQueueUS`, for new frames only: what
+///   counts as a backed-up link stays `targetQueueUS` (`queueLimitBytes`).
 /// - Network queue: the transport's smoothed − minimum RTT. Above
 ///   `queueHighUS` the link is buffering what we already sent: back the
 ///   estimate off; below `queueLowUS` on an app-limited window, probe up.
@@ -48,6 +52,28 @@ public struct VideoRateController: Sendable {
     /// Under two packets in a backlogged window: a stall, not a drain rate.
     public static let stallDrainBytes = 2_400
     public static let targetQueueUS = 60_000
+    /// The gate's target while the LAN headroom unlock holds: ~1.5 refreshes
+    /// at 60 Hz instead of ~3.6 (94 KB at 30 Mbit/s, 250 KB at 80).
+    public static let defaultLanTargetQueueUS: Int = 25_000
+    public static let lanTargetQueueRangeUS = 15_000...targetQueueUS
+    /// Whole milliseconds, for an A/B without a rebuild (60: the gate as it
+    /// is without the LAN target). Read once a process.
+    public static let lanTargetQueueVariable = "GLASSACT_LAN_VIDEO_QUEUE_MS"
+    private static let configuredLanTargetQueueUS =
+        lanTargetQueueUS(environment: ProcessInfo.processInfo.environment[lanTargetQueueVariable])
+
+    /// The variable's value in µs, held to `lanTargetQueueRangeUS`; the
+    /// default when it's unset or not a whole number.
+    static func lanTargetQueueUS(environment: String?) -> Int {
+        guard let ms = environment.flatMap({ Int($0.trimmingCharacters(in: .whitespaces)) }) else {
+            return defaultLanTargetQueueUS
+        }
+        return clampedLanTarget(min(max(ms, 0), 1_000) * 1_000)
+    }
+
+    private static func clampedLanTarget(_ us: Int) -> Int {
+        min(max(us, lanTargetQueueRangeUS.lowerBound), lanTargetQueueRangeUS.upperBound)
+    }
     public static let minQueueBytes = 16_384
     /// Before a first measurement. Small: it only decides whether the NEXT
     /// frame may go on top of what's queued — any single frame (an IDR)
@@ -214,6 +240,14 @@ public struct VideoRateController: Sendable {
     public static let headroomEnterWindowsMin = 8
     public static let headroomEnterWindowsMax = 128
     public private(set) var headroomEnterWindows = VideoRateController.headroomEnterWindowsMin
+    /// How much video a new frame may be queued behind while the unlock
+    /// holds, µs (`gateLimitBytes`), held to `lanTargetQueueRangeUS`.
+    public var lanTargetQueueUS: Int = VideoRateController.configuredLanTargetQueueUS {
+        didSet { lanTargetQueueUS = Self.clampedLanTarget(lanTargetQueueUS) }
+    }
+    /// Frames the gate refused that `targetQueueUS` would have let through:
+    /// what the LAN target costs in frames (`noteGateSkip`).
+    public private(set) var lanGateSkips = 0
     /// Unlocks, and their ends.
     public private(set) var headroomEntries = 0
     public private(set) var headroomExits = 0
@@ -505,14 +539,38 @@ public struct VideoRateController: Sendable {
         return m == .max ? 0 : m
     }
 
-    /// May a new frame be submitted with `backlogBytes` still unsent?
+    /// May a new frame be submitted with `backlogBytes` still unsent? Any
+    /// single frame (an IDR) may, whatever its size, once the backlog is
+    /// under the limit.
     public func allowsFrame(backlogBytes: Int) -> Bool {
-        backlogBytes < queueLimitBytes && (rate == 0 || tokens > 0)
+        backlogBytes < gateLimitBytes && hasSendBudget
     }
 
-    public var queueLimitBytes: Int {
-        rate == 0 ? Self.initialQueueBytes
-            : max(Self.minQueueBytes, rate * Self.targetQueueUS / 1_000_000)
+    private var hasSendBudget: Bool { rate == 0 || tokens > 0 }
+
+    /// `allowsFrame` refused a frame at this backlog. True when only the LAN
+    /// target did.
+    @discardableResult
+    public mutating func noteGateSkip(backlogBytes: Int) -> Bool {
+        guard hasSendBudget, backlogBytes >= gateLimitBytes, backlogBytes < queueLimitBytes else { return false }
+        lanGateSkips += 1
+        return true
+    }
+
+    /// The gate's target now, µs.
+    public var effectiveTargetQueueUS: Int { headroom ? lanTargetQueueUS : Self.targetQueueUS }
+
+    /// The most backlog a new frame may be queued behind.
+    public var gateLimitBytes: Int { limitBytes(targetUS: effectiveTargetQueueUS) }
+
+    /// The backlog that says the link is backed up: it ends a headroom unlock
+    /// (or keeps one from starting) and counts as bandwidth pressure.
+    /// `targetQueueUS` always, not the gate's target: at that, the first
+    /// frame the LAN target held back would end the unlock it depends on.
+    public var queueLimitBytes: Int { limitBytes(targetUS: Self.targetQueueUS) }
+
+    private func limitBytes(targetUS: Int) -> Int {
+        rate == 0 ? Self.initialQueueBytes : max(Self.minQueueBytes, rate * targetUS / 1_000_000)
     }
 
     /// Encoder average-bitrate cap in bits/s: from the measured rate, else

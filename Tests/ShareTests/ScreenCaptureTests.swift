@@ -231,7 +231,7 @@ import GlassActShare
     // MARK: - Restarts
 
     /// The old stream stops before the new one starts; the pointer setting
-    /// carries over and the frame rate goes back to 60.
+    /// carries over and the frame rate goes back to what it was started at.
     @Test func aRestartReplacesTheStream() async {
         let rig = await Rig().started()
         rig.capture.setShowsCursor(false)
@@ -311,6 +311,70 @@ import GlassActShare
         #expect(rig.backend.streams[1].settings == CaptureSettings(width: 200, height: 100, showsCursor: false))
         #expect(rig.backend.streams[1].applied.isEmpty)
         await rig.finish()
+    }
+
+    // MARK: - Frame rate
+
+    /// The rate capture was started at outlives a restart, one made while the viewer is
+    /// occluded (1 fps) too, and recovery.
+    @Test func theFrameRateOutlivesRestartsAndRecovery() async {
+        let rig = await Rig().started(framesPerSecond: 120)
+        #expect(rig.capture.desiredFramesPerSecond == 120)
+        rig.capture.restart(filter: "display 1", width: 100, height: 50)
+        await rig.settle()
+        #expect(rig.backend.streams[1].settings.framesPerSecond == 120)
+        rig.capture.setFrameRate(1)
+        rig.capture.restart(filter: "display 1", width: 120, height: 60)
+        await rig.settle()
+        #expect(rig.backend.streams[2].settings.framesPerSecond == 120)
+        rig.backend.streams[2].systemStops(.system("display asleep"))
+        await rig.settle()
+        #expect(rig.backend.streams[3].settings == CaptureSettings(width: 120, height: 60, framesPerSecond: 120))
+        #expect(rig.backend.streams[3].applied.isEmpty)
+        await rig.finish()
+    }
+
+    /// Occluded, then visible: 1 fps, then the rate it was started at, which 1 fps doesn't replace.
+    @Test func occlusionLeavesTheDesiredRate() async {
+        let rig = await Rig().started(framesPerSecond: 120)
+        rig.capture.setFrameRate(1)
+        #expect(rig.capture.desiredFramesPerSecond == 120)
+        rig.capture.setFrameRate(rig.capture.desiredFramesPerSecond)
+        #expect(rig.backend.streams[0].applied.map(\.framesPerSecond) == [1, 120])
+        await rig.finish()
+    }
+
+    /// A restart at a size with another rate (past 3K: 60) takes it, and keeps it.
+    @Test func aRestartCanChangeTheRate() async {
+        let rig = await Rig().started(framesPerSecond: 120)
+        rig.capture.restart(filter: "display 1", width: 400, height: 200, framesPerSecond: 60)
+        await rig.settle()
+        #expect(rig.backend.streams[1].settings.framesPerSecond == 60)
+        #expect(rig.capture.desiredFramesPerSecond == 60)
+        rig.backend.streams[1].systemStops(.system("display asleep"))
+        await rig.settle()
+        #expect(rig.backend.streams[2].settings.framesPerSecond == 60)
+        await rig.finish()
+    }
+
+    /// The display slept while the viewer was occluded. Recovery keeps 1 fps, unless the viewer is
+    /// back before a display is: then the stream it makes runs at the full rate.
+    @Test func recoveryFollowsOcclusion() async {
+        for viewerReturns in [false, true] {
+            let rig = await Rig().started(framesPerSecond: 120)
+            rig.capture.setFrameRate(1)
+            rig.backend.content = { _ in throw CaptureError.noDisplay }
+            rig.backend.streams[0].systemStops(.system("display asleep"))
+            await rig.settle()
+            if viewerReturns { rig.capture.setFrameRate(120) }
+            rig.backend.content = { _ in CaptureContent(filter: "display 1", displayID: 1) }
+            rig.sleeper.pass()
+            await rig.settle()
+            #expect(rig.backend.streams[1].settings.framesPerSecond == (viewerReturns ? 120 : 1))
+            rig.capture.setFrameRate(120)
+            #expect(rig.backend.streams[1].applied.map(\.framesPerSecond) == [120])
+            await rig.finish()
+        }
     }
 
     /// Restarts on top of each other: only the last one's stream is left

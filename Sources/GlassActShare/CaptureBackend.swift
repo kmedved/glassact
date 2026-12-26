@@ -125,7 +125,7 @@ public enum CaptureStop: Sendable {
 public struct CaptureSettings: Equatable, Sendable {
     public var width: Int
     public var height: Int
-    /// 60, or 1 while the viewer is occluded (§4.9 pause hint).
+    /// `CaptureRate`'s, or 1 while the viewer is occluded (§4.9 pause hint).
     public var framesPerSecond: Int
     /// The pointer drawn into the pixels: true until the cursor cap is
     /// active (CURSOR_POS/IMAGE instead).
@@ -136,5 +136,28 @@ public struct CaptureSettings: Equatable, Sendable {
         self.height = height
         self.framesPerSecond = framesPerSecond
         self.showsCursor = showsCursor
+    }
+}
+
+/// How fast capture runs while the viewer watches: 60 fps. The display's own
+/// rate is another matter: a virtual display runs at 120 Hz, so what a 60 fps
+/// capture picks up was drawn sooner.
+public enum CaptureRate {
+    public static let standard = 60
+    /// While the viewer is occluded (§4.9 pause hint).
+    public static let occluded = 1
+    /// The widest capture that may run at 120 fps: 4K and up stay at 60,
+    /// which is what ScreenCaptureKit and VideoToolbox keep up with.
+    public static let widestFast = 3072
+
+    /// `GLASSACT_CAPTURE_FPS`, for an A/B: 120, or 60 with it unset or
+    /// anything else.
+    public static let requested = requested(from: ProcessInfo.processInfo.environment["GLASSACT_CAPTURE_FPS"])
+
+    static func requested(from value: String?) -> Int { value == "120" ? 120 : standard }
+
+    /// The rate for a capture `width` pixels wide.
+    public static func framesPerSecond(width: Int, requested: Int = requested) -> Int {
+        width <= widestFast ? requested : standard
     }
 }

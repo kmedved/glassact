@@ -19,7 +19,9 @@ import Foundation
 /// falls back to Client Resolution. Recipe measured on macOS 27: modes are
 /// given in POINTS with `hiDPI = 1` and maxPixels at 2× — the display then
 /// comes up in the HiDPI mode (1470×918 pt, 2940×1836 px); pixel-sized modes
-/// produce no usable display.
+/// produce no usable display. Exactly one mode is offered, at `refreshRate`:
+/// offered 120 and 60 Hz together, a new display comes up in a 1× 60 Hz mode
+/// of its pixels; offered 120 alone, in the 2× one at 120 Hz.
 ///
 /// The display lives as long as this object (and the process).
 /// Main-thread confined (HostController's display state); `@unchecked
@@ -32,7 +34,19 @@ final class VirtualDisplay: @unchecked Sendable {
     /// Largest size (points) this display can be resized to in place.
     let maxWidthPoints: Int
     let maxHeightPoints: Int
+    /// The rate its mode is offered at, in Hz: what `make` was asked for, or
+    /// 60 if macOS refused that. Every resize offers it again.
+    let refreshRate: Double
     private let display: NSObject
+
+    /// 120 Hz: the compositor draws a change up to 8 ms sooner than at 60,
+    /// and so capture has it sooner, whatever rate capture runs at
+    /// (`CaptureRate`). `GLASSACT_VIRTUAL_DISPLAY_HZ` (60...120) sets
+    /// another, for an A/B.
+    static let defaultRefreshRate: Double = {
+        let wanted = ProcessInfo.processInfo.environment["GLASSACT_VIRTUAL_DISPLAY_HZ"].flatMap(Double.init)
+        return min(120, max(60, wanted ?? 120))
+    }()
 
     static var isAvailable: Bool {
         ["CGVirtualDisplayDescriptor", "CGVirtualDisplayMode", "CGVirtualDisplaySettings", "CGVirtualDisplay"]
@@ -40,7 +54,7 @@ final class VirtualDisplay: @unchecked Sendable {
     }
 
     private init(display: NSObject, id: CGDirectDisplayID, width: Int, height: Int, scale: Int,
-                 maxWidth: Int, maxHeight: Int) {
+                 maxWidth: Int, maxHeight: Int, refreshRate: Double) {
         self.display = display
         displayID = id
         widthPoints = width
@@ -48,14 +62,14 @@ final class VirtualDisplay: @unchecked Sendable {
         self.scale = scale
         maxWidthPoints = maxWidth
         maxHeightPoints = maxHeight
+        self.refreshRate = refreshRate
     }
 
     /// nil when the SPI is missing or the display couldn't be created.
-    static func make(widthPoints: Int, heightPoints: Int, scale: Int) -> VirtualDisplay? {
+    static func make(widthPoints: Int, heightPoints: Int, scale: Int,
+                     refreshRate: Double = VirtualDisplay.defaultRefreshRate) -> VirtualDisplay? {
         guard isAvailable,
               let descriptorClass = NSClassFromString("CGVirtualDisplayDescriptor"),
-              let modeClass = NSClassFromString("CGVirtualDisplayMode"),
-              let settingsClass = NSClassFromString("CGVirtualDisplaySettings"),
               let displayClass = NSClassFromString("CGVirtualDisplay") else { return nil }
         let s = max(1, min(2, scale))
         // Room to grow in place (a window going full screen): 3840×2400 pt
@@ -74,58 +88,79 @@ final class VirtualDisplay: @unchecked Sendable {
         descriptor.serialNum = UInt32(widthPoints << 16 | heightPoints)
         guard let descriptorObject = descriptor as? NSObject else { return nil }
         let display = unsafeBitCast(displayClass, to: VirtualDisplayObject.Type.self).init(descriptor: descriptorObject)
-        let settings = unsafeBitCast(settingsClass, to: VirtualDisplaySettings.Type.self).init()
-        let mode = unsafeBitCast(modeClass, to: VirtualDisplayMode.Type.self)
-            .init(width: UInt32(widthPoints), height: UInt32(heightPoints), refreshRate: 60)
-        guard let modeObject = mode as? NSObject, let settingsObject = settings as? NSObject,
-              let displayObject = display as? NSObject else { return nil }
-        settings.modes = [modeObject]
-        settings.hiDPI = s > 1 ? 1 : 0
-        guard display.applySettings(settingsObject), display.displayID != 0 else { return nil }
+        guard let displayObject = display as? NSObject,
+              let rate = offerMode(widthPoints, heightPoints, scale: s, refreshRate: refreshRate, to: display),
+              display.displayID != 0 else { return nil }
         return VirtualDisplay(display: displayObject, id: display.displayID,
-                              width: widthPoints, height: heightPoints, scale: s, maxWidth: maxW, maxHeight: maxH)
+                              width: widthPoints, height: heightPoints, scale: s, maxWidth: maxW, maxHeight: maxH,
+                              refreshRate: rate)
+    }
+
+    /// Makes w×h points at `refreshRate` the display's mode, or at 60 Hz if
+    /// macOS refuses that. The rate it took; nil if neither.
+    private static func offerMode(_ w: Int, _ h: Int, scale: Int, refreshRate: Double,
+                                  to display: any VirtualDisplayObject) -> Double? {
+        guard let modeClass = NSClassFromString("CGVirtualDisplayMode"),
+              let settingsClass = NSClassFromString("CGVirtualDisplaySettings") else { return nil }
+        for rate in refreshRate > 60 ? [refreshRate, 60] : [refreshRate] {
+            let settings = unsafeBitCast(settingsClass, to: VirtualDisplaySettings.Type.self).init()
+            let mode = unsafeBitCast(modeClass, to: VirtualDisplayMode.Type.self)
+                .init(width: UInt32(w), height: UInt32(h), refreshRate: rate)
+            guard let modeObject = mode as? NSObject, let settingsObject = settings as? NSObject else { return nil }
+            settings.modes = [modeObject]
+            settings.hiDPI = scale > 1 ? 1 : 0
+            if display.applySettings(settingsObject) { return rate }
+        }
+        return nil
     }
 
     func canResize(toWidth w: Int, height h: Int) -> Bool { w <= maxWidthPoints && h <= maxHeightPoints }
 
-    /// New size in place (same display id; mirroring follows). The mode
-    /// appears a moment later — then `selectMode()`.
+    /// New size in place, at the same refresh rate (same display id;
+    /// mirroring follows). The mode appears a moment later — then
+    /// `selectMode()`.
     func resize(widthPoints w: Int, heightPoints h: Int) -> Bool {
         guard canResize(toWidth: w, height: h),
-              let modeClass = NSClassFromString("CGVirtualDisplayMode"),
-              let settingsClass = NSClassFromString("CGVirtualDisplaySettings") else { return false }
-        let settings = unsafeBitCast(settingsClass, to: VirtualDisplaySettings.Type.self).init()
-        let mode = unsafeBitCast(modeClass, to: VirtualDisplayMode.Type.self)
-            .init(width: UInt32(w), height: UInt32(h), refreshRate: 60)
-        guard let modeObject = mode as? NSObject, let settingsObject = settings as? NSObject else { return false }
-        settings.modes = [modeObject]
-        settings.hiDPI = scale > 1 ? 1 : 0
-        guard unsafeBitCast(display, to: VirtualDisplayObject.self).applySettings(settingsObject) else { return false }
+              Self.offerMode(w, h, scale: scale, refreshRate: refreshRate,
+                             to: unsafeBitCast(display, to: VirtualDisplayObject.self)) != nil else { return false }
         widthPoints = w
         heightPoints = h
         return true
     }
 
-    /// Currently in its w×h mode at `scale`. macOS can move it to the 1×
+    /// Currently in its w×h mode at `scale`, and at `refreshRate` if macOS
+    /// offers the mode at it. macOS can move it to the 1×
     /// variant with the same pixels (e.g. after the Mac locks and its
     /// display sleeps, 1450×778@2x can come back as 2900×1556@1x —
     /// everything half-size for the viewer).
     var isInMode: Bool {
-        guard let cur = CGDisplayCopyDisplayMode(displayID) else { return false }
-        return cur.width == widthPoints && cur.height == heightPoints && cur.pixelWidth == widthPoints * scale
+        guard let cur = CGDisplayCopyDisplayMode(displayID), isOurSize(cur) else { return false }
+        return isOurRate(cur) || !offeredModes.contains(where: isOurRate)
     }
 
-    /// The display is in its w×h mode at `scale` (selecting it if it is
+    /// The rate the display runs at now, in Hz (0: it has no mode yet).
+    var activeRefreshRate: Double { CGDisplayCopyDisplayMode(displayID)?.refreshRate ?? 0 }
+
+    /// Its w×h modes at `scale`, whatever their rate.
+    private var offeredModes: [CGDisplayMode] {
+        let modes = (CGDisplayCopyAllDisplayModes(displayID, [kCGDisplayShowDuplicateLowResolutionModes: true]
+                                                  as CFDictionary) as? [CGDisplayMode]) ?? []
+        return modes.filter(isOurSize)
+    }
+
+    private func isOurSize(_ mode: CGDisplayMode) -> Bool {
+        mode.width == widthPoints && mode.height == heightPoints && mode.pixelWidth == widthPoints * scale
+    }
+
+    private func isOurRate(_ mode: CGDisplayMode) -> Bool { abs(mode.refreshRate - refreshRate) < 1 }
+
+    /// The display is in its mode, as `isInMode` says (selecting it if it is
     /// offered but not current). False until the mode exists and is set.
     @discardableResult
     func selectMode() -> Bool {
-        let wantPixels = widthPoints * scale
-        if let cur = CGDisplayCopyDisplayMode(displayID), cur.width == widthPoints, cur.height == heightPoints,
-           cur.pixelWidth == wantPixels { return true }
-        let modes = (CGDisplayCopyAllDisplayModes(displayID, [kCGDisplayShowDuplicateLowResolutionModes: true]
-                                                  as CFDictionary) as? [CGDisplayMode]) ?? []
-        guard let target = modes.first(where: { $0.width == widthPoints && $0.height == heightPoints
-                                                && $0.pixelWidth == wantPixels }) else { return false }
+        if isInMode { return true }
+        let modes = offeredModes
+        guard let target = modes.first(where: isOurRate) ?? modes.first else { return false }
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
         CGConfigureDisplayWithDisplayMode(config, displayID, target, nil)
