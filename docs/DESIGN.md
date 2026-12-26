@@ -1993,10 +1993,16 @@ the bitmap ACK. That covers records that were:
 - The surfaces are tagged sRGB (§3.2). Core Animation shows an untagged
   surface's values as the screen's own colours, which oversaturates sRGB
   content on a P3 screen.
+- For direct fullscreen presentation on Mac, the next blit waits while the
+  source IOSurface is queued for a drawable or being read by the GPU. This
+  applies while the direct layer starts and while switching back to Core
+  Animation.
 - `magnificationFilter = .nearest` at whole-number zoom, linear otherwise.
 
 **Cursor:** with the `cursor` cap, the pointer is a separate layer positioned
 from CURSOR_POS and drawn from CURSOR_IMAGE. It never touches the canvas.
+A Darko Mac Viewer uses the Host's live access report to keep drawing the
+Host's pointer in View Only mode, even when the local mouse moves.
 
 ---
 
