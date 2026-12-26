@@ -16,12 +16,12 @@ import GlassActWire
         // Unrelated display geometry change while loading the list must not open a canvas.
         #expect(flow.receivedGeometryChanged(canvasOpen: false) == nil)
 
-        let opened = flow.receivedWindowList()
-        #expect(opened)
+        let opened = flow.receivedWindowList([])
+        #expect(opened == .showPicker)
         #expect(flow.pickerOpen && !flow.windowListRequested)
         // Duplicate/unsolicited list (e.g. an agent's) is ignored once picker is open.
-        let duplicate = flow.receivedWindowList()
-        #expect(!duplicate)
+        let duplicate = flow.receivedWindowList([])
+        #expect(duplicate == nil)
         #expect(flow.receivedGeometryChanged(canvasOpen: false) == nil)
 
         flow.pickedWindow(42)
@@ -32,6 +32,30 @@ import GlassActWire
         #expect(flow.receivedGeometryChanged(canvasOpen: false) == .presentPickedWindow)
         // Once open, geometry changes update in place (no new present action).
         #expect(flow.receivedGeometryChanged(canvasOpen: true) == nil)
+    }
+
+    @Test func redialConfirmsTheWindowBeforePresenting() {
+        for windows: [UInt32] in [[42], [7]] {
+            var flow = SingleWindowFlow()
+            flow.beginSession(singleWindow: true)
+            flow.pickedWindow(42)
+            flow.connectionLost()
+            flow.beginSession(singleWindow: true)
+            let configured = flow.sessionConfigured(hostSupportsWindowList: true)
+            #expect(configured == [.requestWindowList(closeTemporaryCanvas: false)])
+            #expect(flow.receivedGeometryChanged(canvasOpen: false) == nil)
+
+            let action = flow.receivedWindowList(windows)
+            if windows.contains(42) {
+                #expect(action == .restoreWindow(42))
+                flow.pickedWindow(42)
+                #expect(flow.receivedGeometryChanged(canvasOpen: false) == .presentPickedWindow)
+            } else {
+                #expect(action == .showPicker)
+                #expect(flow.selectedWindowID == 0)
+                #expect(flow.receivedGeometryChanged(canvasOpen: false) == nil)
+            }
+        }
     }
 
     @Test func connectToLockedHostNoticeAfterConfigureThenUnlockToPicker() {
@@ -60,8 +84,8 @@ import GlassActWire
         #expect(flow.windowListRequested)
         #expect(flow.sharingSingleWindow)
 
-        let opened = flow.receivedWindowList()
-        #expect(opened)
+        let opened = flow.receivedWindowList([])
+        #expect(opened == .showPicker)
         flow.pickedWindow(7)
         #expect(flow.receivedGeometryChanged(canvasOpen: false) == .presentPickedWindow)
     }
@@ -103,15 +127,15 @@ import GlassActWire
         #expect(a1 == [.presentFullDisplay(closeExistingCanvas: false), .updateBanner(.unlockToChooseWindow)])
         #expect(!loading.windowListRequested && loading.awaitingUnlockForPicker)
         // Late empty WINDOW_LIST is ignored while locked.
-        let lateList = loading.receivedWindowList()
-        #expect(!lateList)
+        let lateList = loading.receivedWindowList([])
+        #expect(lateList == nil)
 
         // Case 2: locks while WindowPicker is open.
         var picking = SingleWindowFlow()
         picking.beginSession(singleWindow: true)
         _ = picking.sessionConfigured(hostSupportsWindowList: true)
-        let opened = picking.receivedWindowList()
-        #expect(opened)
+        let opened = picking.receivedWindowList([])
+        #expect(opened == .showPicker)
         let a2 = picking.receivedHostNotice(HostNotice.screenLocked, canvasOpen: false)
         #expect(a2 == [.closeWindowPicker, .presentFullDisplay(closeExistingCanvas: false),
                        .updateBanner(.unlockToChooseWindow)])
@@ -122,8 +146,8 @@ import GlassActWire
         var flow = SingleWindowFlow()
         flow.beginSession(singleWindow: true)
         _ = flow.sessionConfigured(hostSupportsWindowList: true)
-        let opened = flow.receivedWindowList()
-        #expect(opened)
+        let opened = flow.receivedWindowList([])
+        #expect(opened == .showPicker)
         flow.pickedWindow(99)
         #expect(flow.receivedGeometryChanged(canvasOpen: false) == .presentPickedWindow)
 
@@ -149,8 +173,8 @@ import GlassActWire
         var flow = SingleWindowFlow()
         flow.beginSession(singleWindow: true)
         _ = flow.sessionConfigured(hostSupportsWindowList: true)
-        let opened = flow.receivedWindowList()
-        #expect(opened)
+        let opened = flow.receivedWindowList([])
+        #expect(opened == .showPicker)
         flow.pickedWindow(55)
 
         // Before Host processes WINDOW_SELECT(55), Mac locks and refuses it.

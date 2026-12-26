@@ -675,9 +675,20 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             self.handleHostKeyChanged(expected: expected, presented: presented)
         }
         controller.onWindowList = { [weak self, weak controller] windows in
-            guard let self, let controller, self.controller === controller,
-                  self.singleWindowFlow.receivedWindowList() else { return }
-            self.showWindowPicker(windows)
+            guard let self, let controller, self.controller === controller else { return }
+            let ids = windows.map(\.windowID)
+            switch self.singleWindowFlow.receivedWindowList(ids) {
+            case .restoreWindow(let id):
+                self.selectWindow(id)
+            case .showPicker:
+                self.showWindowPicker(windows)
+            case nil:
+                guard self.model.phase == .loadingPicture, self.pictureWait == nil,
+                      self.selectedWindowID != 0, !ids.contains(self.selectedWindowID) else { return }
+                self.singleWindowFlow.reopenPicker()
+                self.model.phase = .choosingWindow
+                self.showWindowPicker(windows)
+            }
         }
         controller.onHostEndedSession = { [weak self, weak controller] reason in
             guard let self, let controller, self.controller === controller else { return }
@@ -1010,20 +1021,24 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         picker.show(windows: windows, hostName: sessionName, onPick: { [weak self] id in
             guard let self else { return }
             self.windowPicker = nil
-            self.singleWindowFlow.pickedWindow(id)
-            self.syncSingleWindowControllerFlag()
             self.selectedWindowTitle = windows.first { $0.windowID == id }.map {
                 [$0.appName, $0.title].filter { !$0.isEmpty }.joined(separator: " — ")
             } ?? "Shared window"
             self.note("sharing \(self.selectedWindowTitle)…")
-            self.model.phase = .loadingPicture
-            self.controller?.selectWindow(id)
+            self.selectWindow(id)
         }, onCancel: { [weak self] in
             guard let self else { return }
             self.windowPicker = nil
             self.singleWindowFlow.cancelledPicker()
             self.cancelConnecting()
         })
+    }
+
+    private func selectWindow(_ id: UInt32) {
+        singleWindowFlow.pickedWindow(id)
+        syncSingleWindowControllerFlag()
+        model.phase = .loadingPicture
+        controller?.selectWindow(id)
     }
 
     /// In-session geometry change (§4.10; window pick / resize / fullscreen /

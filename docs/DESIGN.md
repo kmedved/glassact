@@ -1712,6 +1712,10 @@ session never redials.
   raises the window on every pick (Wave 13A): input maps through screen
   coordinates, and SCK's `isOnScreen` is true for a window wholly covered
   by another, whose pixels the filter streams anyway.
+- On redial, the Viewer gets a fresh window list and reselects the last
+  window if it is still listed. The first canvas on the new connection can
+  be the display, so the Viewer waits for the new window canvas and picture
+  before presenting it. If the window is gone, the Viewer opens the picker.
 - WINDOW_CONTROL drives the window's chrome.
 - If the shared window closes, the session ends without a redial.
 - **Behind the lock screen:** `SCContentFilter(desktopIndependentWindow:)` can
