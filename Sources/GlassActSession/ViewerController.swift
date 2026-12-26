@@ -124,6 +124,10 @@ public final class ViewerController: @unchecked Sendable {
     private var telemetryStalls50 = 0
     private var telemetryStalls250 = 0
     private var telemetryG2G: [UInt64] = []
+    /// The same flips without the network's baseline one-way delay (`c2f_pipe`).
+    private var telemetryPipeline: [UInt64] = []
+    /// Input's wait for the engine queue and its send (`InputWaits`), any thread.
+    private let inputWaits = InputWaits()
     private var telemetryBlits: [UInt64] = []
     /// The GPU composite's pass times this interval.
     private var telemetryGPUComposite: [UInt64] = []
@@ -342,6 +346,8 @@ public final class ViewerController: @unchecked Sendable {
             prefix = (sub, body)
         }
         let drops = leftGridDrops
+        let waits = inputWaits
+        let enqueuedUS = SurfacePresenter.uptimeUS()
         queue.async { [weak self] in
             guard let self else { return }
             let engine = self.engine
@@ -352,6 +358,7 @@ public final class ViewerController: @unchecked Sendable {
                 self.queueDropped(e, reason: "left_grid")
                 return
             }
+            let dequeuedUS = SurfacePresenter.uptimeUS()
             let sent = if let prefix {
                 // One control write: the prefix and its input leave in one packet.
                 engine.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b,
@@ -359,7 +366,11 @@ public final class ViewerController: @unchecked Sendable {
             } else {
                 engine.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b)
             }
-            if !sent { self.queueDropped(e, reason: "not_running") }
+            if sent {
+                waits.note(enqueuedUS: enqueuedUS, dequeuedUS: dequeuedUS, sentUS: SurfacePresenter.uptimeUS())
+            } else {
+                self.queueDropped(e, reason: "not_running")
+            }
         }
         return true
     }
@@ -906,8 +917,13 @@ public final class ViewerController: @unchecked Sendable {
     /// until the engine has one: a frame's capture time rides the Host's
     /// clock, so without it a latency sample is the two Macs' clock difference
     /// (days of uptime apart, which the window title showed for the first
-    /// second or two of a session).
+    /// second or two of a session). It has the fastest recent PING's one-way delay in it
+    /// (`ViewerEngine.hostClockOffsetEstimateUS`): a latency taken with it is the pipeline's alone.
     public private(set) var hostClockOffsetUS: Int64?
+    /// Main thread: that offset without the one-way delay
+    /// (`ViewerEngine.hostClockTrueOffsetEstimateUS`), for a latency that includes the network's.
+    /// Set with `hostClockOffsetUS`.
+    public private(set) var hostClockTrueOffsetUS: Int64?
     /// Main thread: an offset fetch is on its way back from the engine's queue.
     private var offsetFetchPending = false
 
@@ -920,15 +936,21 @@ public final class ViewerController: @unchecked Sendable {
     /// capture timestamps (the Host's clock) and the Viewer's `MonotonicClock`
     /// at the flip. Dropped until the clock offset is known, which this then
     /// fetches at once rather than at the next 2 s refresh.
+    ///
+    /// Two figures: `g2g`, from the capture to the layer flip, the network's estimated baseline
+    /// one-way delay included (the display's scan-out after the flip isn't); and `c2f_pipe`, the
+    /// same without that baseline, which is what `g2g` was in older logs.
     public func recordGlassToGlass(captureTimestampsUS: [UInt64], presentedUS: UInt64) {
         onPicturePresented?(captureTimestampsUS, presentedUS)
         guard !captureTimestampsUS.isEmpty else { return }
-        guard let offset = hostClockOffsetUS else {
+        guard let offset = hostClockOffsetUS, let trueOffset = hostClockTrueOffsetUS else {
             fetchHostClockOffset()
             return
         }
+        telemetryPipeline.append(contentsOf: Self.glassToGlassUS(
+            captureTimestampsUS: captureTimestampsUS, presentedUS: presentedUS, hostClockOffsetUS: offset))
         recordGlassToGlass(Self.glassToGlassUS(captureTimestampsUS: captureTimestampsUS, presentedUS: presentedUS,
-                                               hostClockOffsetUS: offset))
+                                               hostClockOffsetUS: trueOffset))
     }
 
     /// Capture → present latency per timestamp: the Viewer's time at the
@@ -947,12 +969,26 @@ public final class ViewerController: @unchecked Sendable {
         offsetFetchPending = true
         queue.async { [weak self] in
             guard let self else { return }
-            let offset = self.engine.hostClockOffsetEstimateUS
+            let offsets = self.hostClockOffsetsOnQueue()
             DispatchQueue.main.async {
                 self.offsetFetchPending = false
-                if let offset { self.hostClockOffsetUS = offset }
+                self.setHostClockOffsets(offsets)
             }
         }
+    }
+
+    /// `queue`: the engine's two clock offsets, nil before its first PING.
+    private func hostClockOffsetsOnQueue() -> (offset: Int64, trueOffset: Int64)? {
+        guard let offset = engine.hostClockOffsetEstimateUS,
+              let trueOffset = engine.hostClockTrueOffsetEstimateUS else { return nil }
+        return (offset, trueOffset)
+    }
+
+    /// Main thread.
+    private func setHostClockOffsets(_ offsets: (offset: Int64, trueOffset: Int64)?) {
+        guard let offsets else { return }
+        hostClockOffsetUS = offsets.offset
+        hostClockTrueOffsetUS = offsets.trueOffset
     }
 
     /// Capture→present latency samples (µs). Main thread. No sorting or formatting here:
@@ -972,9 +1008,9 @@ public final class ViewerController: @unchecked Sendable {
             // window, stats for the diagnostic line.
             queue.async { [weak self] in
                 guard let self else { return }
-                let offset = self.engine.hostClockOffsetEstimateUS
+                let offsets = self.hostClockOffsetsOnQueue()
                 let s = self.engine.stats
-                DispatchQueue.main.async { if let offset { self.hostClockOffsetUS = offset } }
+                DispatchQueue.main.async { self.setHostClockOffsets(offsets) }
                 let codec = self.engine.activeVideoCodec.map(VideoCodec.name) ?? "off"
                 let diag = "applied \(s.recordsApplied) · stale \(s.recordsStale)"
                     + " · deltas \(s.deltasApplied)/\(s.deltaBaseMisses) miss"
@@ -1131,7 +1167,9 @@ public final class ViewerController: @unchecked Sendable {
         let now = SurfacePresenter.uptimeUS()
         let seconds = Double(now - telemetryLastUS) / 1_000_000
         telemetryLastUS = now
-        let g2g = LatencySummary(telemetryG2G)?.fields("g2g") ?? "g2g_n=0"
+        // (`c2f_pipe_*` has `g2g`'s samples less the network's baseline: none without them)
+        let g2g = (LatencySummary(telemetryG2G)?.fields("g2g") ?? "g2g_n=0")
+            + (LatencySummary(telemetryPipeline).map { " " + $0.fields("c2f_pipe") } ?? "")
         let blit = LatencySummary(telemetryBlits)?.fields("blit") ?? "blit_n=0"
         let flip = LatencySummary(telemetryFlipDelays)?.fields("blit_to_flip") ?? "blit_to_flip_n=0"
         let gaps = LatencySummary(telemetryPresentGaps)?.fields("present_gap") ?? "present_gap_n=0"
@@ -1141,13 +1179,14 @@ public final class ViewerController: @unchecked Sendable {
         let gpuComposite = LatencySummary(telemetryGPUComposite)?.fields("gpu_composite") ?? "gpu_composite_n=0"
         telemetryGPUComposite.removeAll(keepingCapacity: true)
         telemetryG2G.removeAll(keepingCapacity: true)
+        telemetryPipeline.removeAll(keepingCapacity: true)
         telemetryBlits.removeAll(keepingCapacity: true)
         telemetryFlipDelays.removeAll(keepingCapacity: true)
         telemetryPresentGaps.removeAll(keepingCapacity: true)
         telemetryStallMaxUS = 0; telemetryStalls50 = 0; telemetryStalls250 = 0
         let local = "presents=\(presents) \(g2g) \(blit) \(flip) \(gaps) \(stall)"
             + " occluded=\(occluded ? 1 : 0) paused=\(pausedNow ? 1 : 0) presented_scale_pct=\(lastSentScalePct)"
-            + " \(gpuComposite)"
+            + " \(gpuComposite)" + (inputWaits.takeFields().map { " " + $0 } ?? "")
         // Input the person made that never left (darko-display): this interval's, by reason,
         // only the non-zero ones — the app's (off the picture), the queue's (a grid left; not
         // running, below, from the engine's stats) and the fork's (`telemetryExtraFields`).
@@ -1164,6 +1203,7 @@ public final class ViewerController: @unchecked Sendable {
             guard let self else { return }
             let stats = self.engine.stats
             let offset = self.engine.hostClockOffsetEstimateUS.map { String(format: "%.1f", Double($0) / 1000) } ?? "na"
+            let oneWay = String(format: "%.1f", Double(self.engine.hostClockMinOneWayEstimateUS ?? 0) / 1000)
             let codec = self.engine.activeVideoCodec.map(VideoCodec.name) ?? "off"
             let grid = self.engine.grid.map { "\($0.width)x\($0.height)" } ?? "none"
             let engineFields = stats.intervalFields(since: previous ?? stats, seconds: seconds)
@@ -1175,10 +1215,41 @@ public final class ViewerController: @unchecked Sendable {
             DispatchQueue.main.async {
                 self.telemetryPrevStats = stats
                 SessionLog.shared.write("stats", String(format: "interval_s=%.1f", seconds)
-                    + " \(engineFields) \(local) codec=\(codec) canvas=\(grid) host_offset_ms=\(offset)"
+                    + " \(engineFields) \(local) codec=\(codec) canvas=\(grid) host_offset_ms=\(offset) one_way_ms=\(oneWay)"
                     + input)
             }
         }
+    }
+}
+
+/// How long this Viewer's input waited between the 5 s stats lines: from main handing an event to
+/// the engine queue until its turn there (`in_q`), and then in the engine's send (`in_send`).
+/// Locked, not hopped to main: a mouse moves over a hundred times a second.
+final class InputWaits: Sendable {
+    private struct Samples {
+        var queueUS: [UInt64] = []
+        var sendUS: [UInt64] = []
+    }
+    private let samples = Mutex(Samples())
+
+    func note(enqueuedUS: UInt64, dequeuedUS: UInt64, sentUS: UInt64) {
+        samples.withLock {
+            $0.queueUS.append(dequeuedUS > enqueuedUS ? dequeuedUS - enqueuedUS : 0)
+            $0.sendUS.append(sentUS > dequeuedUS ? sentUS - dequeuedUS : 0)
+        }
+    }
+
+    /// The samples since the last call as stats-line fields (0.01 ms: a send takes microseconds),
+    /// and starts over; nil when no input was sent.
+    func takeFields() -> String? {
+        let taken = samples.withLock { held in
+            defer { held = Samples() }
+            return held
+        }
+        guard let queue = LatencySummary(taken.queueUS), let send = LatencySummary(taken.sendUS) else { return nil }
+        func ms(_ us: UInt64) -> String { String(format: "%.2f", Double(us) / 1000) }
+        return "in_q_n=\(queue.count) in_q_p50_ms=\(ms(queue.p50US)) in_q_p95_ms=\(ms(queue.p95US))"
+            + " in_q_max_ms=\(ms(queue.maxUS)) in_send_p95_ms=\(ms(send.p95US))"
     }
 }
 

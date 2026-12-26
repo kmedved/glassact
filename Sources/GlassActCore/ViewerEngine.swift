@@ -80,6 +80,33 @@ public struct ViewerStats: Sendable {
     public var inputsDroppedNotRunning = 0
 }
 
+/// The least of the samples from the last one to two windows: tight against jitter, as a lifetime
+/// minimum is, but a sample leaves it once it is two windows old, so a drifting quantity is followed.
+struct WindowedMinimum {
+    let windowUS: UInt64
+    private var windowStartUS: UInt64 = 0
+    private var current: Int64?
+    private var previous: Int64?
+
+    init(windowUS: UInt64) { self.windowUS = windowUS }
+
+    var value: Int64? {
+        guard let current else { return previous }
+        return min(previous ?? current, current)
+    }
+
+    mutating func note(_ sample: Int64, nowUS: UInt64) {
+        let elapsed = nowUS >= windowStartUS ? nowUS - windowStartUS : 0
+        if current == nil || elapsed >= windowUS {
+            // (no sample for a whole window more: what's held is older than the previous window)
+            previous = elapsed < 2 * windowUS ? current : nil
+            current = nil
+            windowStartUS = nowUS
+        }
+        current = min(current ?? sample, sample)
+    }
+}
+
 /// §5 — viewer engine. The canvas is a grid of last-writer-wins registers:
 /// datagrams may arrive late, out of order, duplicated, or never, and
 /// correctness holds (INV-2). Canvas bytes are exactly as coded (INV-8).
@@ -100,9 +127,22 @@ public final class ViewerEngine: @unchecked Sendable {
 
     public private(set) var state: EngineState = .awaitingHello
     public private(set) var stats = ViewerStats()
-    /// Viewer-clock minus host-clock (µs), min-filtered over PINGs; nil until
-    /// the first PING. Telemetry only (glass-to-glass across machines).
-    public private(set) var hostClockOffsetEstimateUS: Int64?
+    /// (Viewer now − Host send time) over the PINGs of the last 1–2 minutes: a lifetime minimum
+    /// would keep an offset the two clocks have since drifted from.
+    private var pingOffset = WindowedMinimum(windowUS: 60_000_000)
+    /// Viewer-clock minus host-clock (µs) plus the fastest recent PING's one-way delay, which a
+    /// one-way sample can't tell apart; nil until the first PING. A Host time moved by it onto the
+    /// Viewer's clock is late by that delay, so a latency taken with it is the pipeline's alone,
+    /// the network's baseline left out. Telemetry only (glass-to-glass across machines).
+    public var hostClockOffsetEstimateUS: Int64? { pingOffset.value }
+    /// The path's baseline one-way delay (µs): half the transport's minimum RTT (a symmetric path
+    /// assumed). 0 where the transport has no RTT (loopback, none measured yet).
+    public var hostClockMinOneWayEstimateUS: UInt64? { (transport.transportRTT?.minUS ?? 0) / 2 }
+    /// `hostClockOffsetEstimateUS` without the one-way delay in it: the clocks' offset alone, so a
+    /// latency taken with it includes the network's baseline.
+    public var hostClockTrueOffsetEstimateUS: Int64? {
+        hostClockOffsetEstimateUS.map { $0 &- Int64(hostClockMinOneWayEstimateUS ?? 0) }
+    }
     /// Host caps from the last HELLO (e.g. WireCaps.windowList gates
     /// single-window mode on the viewer UI).
     public private(set) var hostCaps: UInt32 = 0
@@ -629,9 +669,8 @@ public final class ViewerEngine: @unchecked Sendable {
             case let .ping(nonce, tUS):
                 // Cross-machine clock offset estimate for glass-to-glass
                 // telemetry: (viewer now − host send time) = offset + one-way
-                // delay; the minimum over samples is the tightest bound.
-                let offsetSample = Int64(bitPattern: nowUS) &- Int64(bitPattern: tUS)
-                hostClockOffsetEstimateUS = min(hostClockOffsetEstimateUS ?? offsetSample, offsetSample)
+                // delay; the minimum over recent samples is the tightest bound.
+                pingOffset.note(Int64(bitPattern: nowUS) &- Int64(bitPattern: tUS), nowUS: nowUS)
                 sendFrame { ControlFrames.pong(nonce: nonce, tUS: tUS, recvTUS: nowUS, into: $0) }
             case let .scroll(frameSeq, x, y, width, height, dx, dy):
                 applyScroll(seq: frameSeq, x: Int(x), y: Int(y),

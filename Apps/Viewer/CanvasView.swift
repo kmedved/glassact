@@ -64,18 +64,46 @@ final class CanvasView: NSView {
     private var panX: CGFloat = 0
     private var panY: CGFloat = 0
     private var lastMouseView: CGPoint? // nil when the pointer is outside
+    private var lastAutoPanAt: CFTimeInterval? // the previous tick's, while panning
     private static let edgeZone: CGFloat = 40      // points
-    private static let maxPanSpeed: CGFloat = 25   // canvas px per present tick
+    private static let maxPanSpeed: CGFloat = 1500 // canvas px a second
 
-    // Local cursor echo: the pointer is drawn where the user's mouse IS
-    // (canvas px), not where the host last reported it — the host's report
-    // is this same motion one RTT later (~250 ms on a remote Wi-Fi link).
-    // While local motion is recent the host's positions are its own stale
-    // echoes and are ignored; once the pointer has rested for
-    // `localCursorHold`, the host's position wins again (host-side warps).
-    private var localCursor: (x: Int, y: Int)?
-    private var localCursorAt: CFTimeInterval = 0
-    private static let localCursorHold: CFTimeInterval = 1.0
+    // One pointer at a time (`CursorOwnership`). The person's own is this Mac's
+    // hardware cursor, in the Host's shape: it is where the mouse is, with no
+    // present and no round trip to wait for. `cursorLayer` draws the Host's,
+    // where the Host has it, when someone there or an agent moved it.
+    private let cursorMetadata: Bool
+    private var ownership = CursorOwnership()
+    /// This session only watches: the Host's pointer is drawn, and this Mac's stays an arrow.
+    var viewOnly = false {
+        didSet {
+            guard viewOnly != oldValue else { return }
+            applyNativeCursor(force: true)
+            updateCursorLayer()
+        }
+    }
+    /// The pointer is over the picture (not the black beside it) and the window is key.
+    private var pointerInside = false
+    private var pictureArea: NSTrackingArea?
+    /// `controller.cursorImage` as a cursor of this Mac's, made once per shape.
+    private var hostCursor: (image: CGImage, hotspot: CGPoint, scale: CGFloat, cursor: NSCursor)?
+    /// The cursor last set (nil: AppKit's own).
+    private var shownCursor: NSCursor?
+    private var cursorCheckedAt: CFTimeInterval = 0
+    private static let cursorCheckInterval: CFTimeInterval = 0.1
+
+    private var moveCap = MoveCap(environment: ProcessInfo.processInfo.environment["GLASSACT_MOVE_CAP_MS"])
+    /// One shot: the held move goes as `moveCap`'s interval ends.
+    private lazy var moveFlush: any DispatchSourceTimer = {
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        timer.setEventHandler { [weak self] in self?.flushHeldMove() }
+        timer.activate()
+        return timer
+    }()
+
+    /// `NSEvent.isMouseCoalescingEnabled` as it was before this window became key (it is the whole app's).
+    private var savedCoalescing: Bool?
+    private static let uncoalescesMouse = ProcessInfo.processInfo.environment["GLASSACT_UNCOALESCE_MOUSE"] != "0"
 
     private static let blankCursor: NSCursor = {
         let img = NSImage(size: NSSize(width: 1, height: 1))
@@ -87,10 +115,12 @@ final class CanvasView: NSView {
     /// against it, so it keeps its own size on screen.
     private var contentZoom: CGFloat = 1
 
-    init(controller: ViewerController, grid: TileGrid, panMode: Bool) {
+    /// `cursorMetadata` false (`--burned-cursor`): the Host's pointer is in the pixels.
+    init(controller: ViewerController, grid: TileGrid, panMode: Bool, cursorMetadata: Bool = true) {
         self.controller = controller
         self.grid = grid
         self.panMode = panMode
+        self.cursorMetadata = cursorMetadata
         presenter = SurfacePresenter(grid: grid, reusing: controller.takePreparedSurfaces(for: grid))
         super.init(frame: .zero)
         wantsLayer = true
@@ -107,7 +137,12 @@ final class CanvasView: NSView {
         cursorLayer.actions = ["position": NSNull(), "bounds": NSNull(),
                                "hidden": NSNull(), "contents": NSNull()]
         contentLayer.addSublayer(cursorLayer)
-        controller.onCursorUpdate = { [weak self] in self?.updateCursorLayer() }
+        noteHostCursor() // (what came before the window opened)
+        controller.onCursorUpdate = { [weak self] in self?.hostCursorChanged() }
+    }
+
+    deinit {
+        if let savedCoalescing { NSEvent.isMouseCoalescingEnabled = savedCoalescing }
     }
 
     @available(*, unavailable)
@@ -188,9 +223,12 @@ final class CanvasView: NSView {
     private var statusLabel: NSTextField?
     func showStatus(_ text: String?) {
         guard let text else {
+            guard statusView != nil else { return }
             statusView?.removeFromSuperview()
             statusView = nil
             statusLabel = nil
+            syncPointer()
+            updateCursorLayer()
             return
         }
         if statusView == nil {
@@ -231,6 +269,12 @@ final class CanvasView: NSView {
             ])
             statusView = pill
             statusLabel = label
+            // Input goes nowhere now: an arrow, until it does again.
+            flushHeldMove()
+            lastMouseView = nil
+            ownership.left()
+            applyNativeCursor(force: true)
+            updateCursorLayer()
         }
         statusLabel?.stringValue = text
     }
@@ -243,16 +287,18 @@ final class CanvasView: NSView {
     func clearForReuse() {
         stopPresenting()
         presents.supersede()
+        controller.onCursorUpdate = nil
+        showNotice(nil)
+        showStatus(nil)
+        moveCap.discardHeld()
+        leavePicture()
+        stopWatchingKey()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         contentLayer.contents = nil
         cursorLayer.contents = nil
         cursorLayer.isHidden = true
         CATransaction.commit()
-        localCursor = nil
-        showNotice(nil)
-        showStatus(nil)
-        controller.onCursorUpdate = nil
     }
 
     /// In-session resize (§4.10): adopt a new canvas grid IN PLACE — fresh flip
@@ -262,6 +308,8 @@ final class CanvasView: NSView {
     /// view, its display link, and the window untouched. Main thread; a
     /// blit still running for the old presenter is dropped when it lands.
     func reconfigure(grid newGrid: TileGrid) {
+        moveCap.discardHeld() // (mapped in the grid that's gone)
+        ownership.rescale(from: (grid.width, grid.height), to: (newGrid.width, newGrid.height))
         grid = newGrid
         presenter = SurfacePresenter(grid: newGrid, reusing: controller.takePreparedSurfaces(for: newGrid))
         presents.supersede()
@@ -303,7 +351,10 @@ final class CanvasView: NSView {
         // picture grew out of the lower-left corner for a quarter second.
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
+        defer {
+            CATransaction.commit()
+            trackPicture()
+        }
         let cp = canvasPoints
         contentLayer.bounds = CGRect(origin: .zero, size: cp)
         contentLayer.contentsScale = backingScale
@@ -369,6 +420,20 @@ final class CanvasView: NSView {
                              y: ((bounds.height - h) / 2 * s).rounded() / s))
     }
 
+    /// Where the picture is in the view, without the black beside it (empty: nowhere).
+    private var pictureRect: CGRect {
+        guard bounds.width > 0, bounds.height > 0 else { return .zero }
+        let cp = canvasPoints
+        if panning {
+            let s = backingScale
+            return CGRect(x: -panX / s, y: bounds.height - cp.height + panY / s, width: cp.width, height: cp.height)
+                .intersection(bounds)
+        }
+        let place = fitPlacement()
+        return CGRect(x: place.origin.x, y: place.origin.y, width: cp.width * place.fit, height: cp.height * place.fit)
+            .intersection(bounds)
+    }
+
     private func clampPan() {
         let s = backingScale
         let visW = min(CGFloat(grid.width), bounds.width * s)
@@ -399,6 +464,13 @@ final class CanvasView: NSView {
     override func viewDidEndLiveResize() {
         super.viewDidEndLiveResize()
         noteSizeSettled()
+        syncPointer()
+    }
+
+    /// Another display's scale: the same size in points is another in pixels.
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsLayout = true
     }
 
     private func noteSizeSettled() {
@@ -432,6 +504,8 @@ final class CanvasView: NSView {
             advanceAutoPan()
             layoutContent()
             updateCursorLayer()
+        } else {
+            lastAutoPanAt = nil
         }
         let engine = controller.engine
         if idle.tick(busy: panning || presents.inFlight || presenter.wantsBlit(from: engine)) {
@@ -472,7 +546,6 @@ final class CanvasView: NSView {
                                  flipDelayUS: flippedUS > frame.completedUptimeUS ? flippedUS - frame.completedUptimeUS : 0,
                                  gpuUS: frame.gpuUS)
         if controller.inputProbeActive { controller.probePresented(surface: frame.surface) } // opt-in diagnostic
-        layoutContent()
         updateCursorLayer()
         if !frame.captureTimestampsUS.isEmpty {
             controller.recordGlassToGlass(captureTimestampsUS: frame.captureTimestampsUS, presentedUS: MonotonicClock.nowUS)
@@ -480,9 +553,14 @@ final class CanvasView: NSView {
     }
 
     private func advanceAutoPan() {
+        // By the clock, not the tick: a 120 Hz display pans no faster than a 60 Hz one. (At most a
+        // tenth of a second's worth, after a stall.)
+        let now = CACurrentMediaTime()
+        let dt = CGFloat(min(max(now - (lastAutoPanAt ?? now), 0), 0.1))
+        lastAutoPanAt = now
         guard let m = lastMouseView, bounds.width > 0 else { return }
         let z = Self.edgeZone
-        func speed(_ d: CGFloat) -> CGFloat { d < z ? (z - d) / z * Self.maxPanSpeed : 0 }
+        func speed(_ d: CGFloat) -> CGFloat { d < z ? (z - d) / z * Self.maxPanSpeed * dt : 0 }
         // View is bottom-left: top edge is high y.
         panX -= speed(m.x)                     // near left → reveal left
         panX += speed(bounds.width - m.x)      // near right → reveal right
@@ -493,27 +571,126 @@ final class CanvasView: NSView {
 
     // MARK: - Cursor composite (cursor as metadata, §5)
 
-    private var localCursorActive: Bool {
-        localCursor != nil && CACurrentMediaTime() - localCursorAt < Self.localCursorHold
+    private var presentation: CursorOwnership.Presentation {
+        ownership.presentation(cursorMetadata: cursorMetadata, viewOnly: viewOnly, paused: statusView != nil)
     }
 
-    private func noteLocalCursor(_ x: Int, _ y: Int) {
-        localCursor = (x, y)
-        let at = CACurrentMediaTime()
-        localCursorAt = at
+    private func noteHostCursor() {
+        ownership.hostReported(x: controller.cursorX, y: controller.cursorY, visible: controller.cursorVisible,
+                               nowUS: MonotonicClock.nowUS, rttUS: controller.transportRTTMedianUS ?? 0)
+    }
+
+    /// The Host moved, showed, hid or reshaped its pointer (or sent back this Viewer's own motion).
+    private func hostCursorChanged() {
+        noteHostCursor()
+        applyNativeCursor() // (a new shape is a new `NSCursor`: set at once)
         updateCursorLayer()
-        // Hand the pointer back to the host's latest position once idle.
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.localCursorHold) { [weak self] in
-            guard let self, self.localCursorAt == at else { return }
-            self.updateCursorLayer()
+    }
+
+    /// `cursorImage` for `NSCursor`: its size and hotspot in points, over all of the image's pixels, so
+    /// a 2x pointer is sharp and its own size.
+    private func hostNativeCursor() -> NSCursor? {
+        guard let image = controller.cursorImage else { return nil }
+        let hotspot = controller.cursorHotspot, scale = controller.cursorScale
+        if let made = hostCursor, made.image === image, made.hotspot == hotspot, made.scale == scale { return made.cursor }
+        let geometry = HostCursorGeometry(pixelWidth: image.width, pixelHeight: image.height, hotspot: hotspot, scale: scale)
+        let rep = NSBitmapImageRep(cgImage: image)
+        rep.size = geometry.size
+        let picture = NSImage(size: geometry.size)
+        picture.addRepresentation(rep)
+        let cursor = NSCursor(image: picture, hotSpot: geometry.hotSpot)
+        hostCursor = (image, hotspot, scale, cursor)
+        return cursor
+    }
+
+    /// Sets this Mac's pointer inside the picture. Unless `force`d, one already set is only looked at
+    /// again, at most ten times a second: macOS puts its arrow back on its own (Spotlight closing, a
+    /// full-screen edge) without a word, and `NSCursor.current` still says ours.
+    private func applyNativeCursor(force: Bool = false) {
+        guard pointerInside else { return }
+        let cursor: NSCursor = switch presentation.native {
+        case .arrow: .arrow
+        case .blank: Self.blankCursor
+        // (no shape yet, or a Host that sends none: its pointer is in the pixels)
+        case .host: hostNativeCursor() ?? Self.blankCursor
+        }
+        if !force, cursor === shownCursor {
+            let now = CACurrentMediaTime()
+            guard now - cursorCheckedAt >= Self.cursorCheckInterval else { return }
+            cursorCheckedAt = now
+            guard !atResizeEdge, !Self.isOnScreen(cursor) else { return }
+        }
+        shownCursor = cursor
+        cursor.set()
+    }
+
+    /// By size and hotspot: the system's cursor is always a new object. (One it takes for ours that
+    /// isn't looks the same to within its shape; a mismatch only sets ours again.)
+    private static func isOnScreen(_ cursor: NSCursor) -> Bool {
+        guard let shown = NSCursor.currentSystem else { return false }
+        func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) < 1 }
+        return near(shown.image.size.width, cursor.image.size.width) && near(shown.image.size.height, cursor.image.size.height)
+            && near(shown.hotSpot.x, cursor.hotSpot.x) && near(shown.hotSpot.y, cursor.hotSpot.y)
+    }
+
+    /// The last few points inside the window's frame, where AppKit shows its resize cursors.
+    private var atResizeEdge: Bool {
+        guard let window, window.styleMask.contains(.resizable), !window.styleMask.contains(.fullScreen) else { return false }
+        return !CGRect(origin: .zero, size: window.frame.size).insetBy(dx: 5, dy: 5)
+            .contains(window.mouseLocationOutsideOfEventStream)
+    }
+
+    /// Where a pointer event is. `captured`: a button is down, so its events go on outside the view
+    /// (and there pan on).
+    private func trackPointer(_ event: NSEvent, captured: Bool = false) {
+        let p = convert(event.locationInWindow, from: nil)
+        if isMousePoint(p, in: pictureRect) {
+            pointerInside = true
+            lastMouseView = p
+        } else {
+            if pointerInside { leavePicture() }
+            lastMouseView = captured ? p : nil
         }
     }
 
+    /// The pointer where it rests, when no event says (the window became key, the pause ended, the
+    /// picture moved under it).
+    private func syncPointer() {
+        guard let window, window.isKeyWindow else { return }
+        let over = NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0) == window.windowNumber
+        if over, isMousePoint(convert(window.mouseLocationOutsideOfEventStream, from: nil), in: pictureRect) {
+            pointerInside = true
+            applyNativeCursor(force: true)
+            updateCursorLayer()
+        } else if pointerInside {
+            leavePicture()
+        }
+    }
+
+    /// The pointer is over the picture no more: this Mac's arrow again, and nothing drawn in the
+    /// picture until the Host moves its own.
+    private func leavePicture() {
+        flushHeldMove()
+        lastMouseView = nil
+        ownership.left()
+        if pointerInside {
+            pointerInside = false
+            NSCursor.arrow.set()
+        }
+        shownCursor = nil
+        updateCursorLayer()
+    }
+
+    /// The person's mouse did something over the picture: theirs is the pointer.
+    private func takePointer() {
+        ownership.localMoved(nowUS: MonotonicClock.nowUS)
+        applyNativeCursor()
+        if !cursorLayer.isHidden { updateCursorLayer() }
+    }
+
+    /// The Host's pointer, drawn where the Host has it.
     private func updateCursorLayer() {
-        let local = localCursorActive ? localCursor : nil
-        // Moving the mouse shows the pointer (as macOS does after typing)
-        // without waiting a round trip for the host to say so.
-        guard controller.cursorVisible || local != nil, let image = controller.cursorImage else {
+        guard presentation.drawsHost, controller.cursorVisible, let image = controller.cursorImage else {
             cursorLayer.isHidden = true
             return
         }
@@ -528,8 +705,8 @@ final class CanvasView: NSView {
         let h = CGFloat(image.height) * k
         let hx = controller.cursorHotspot.x * k
         let hy = controller.cursorHotspot.y * k
-        let cx = CGFloat(local?.x ?? controller.cursorX) / s - hx
-        let cyTop = CGFloat(local?.y ?? controller.cursorY) / s - hy
+        let cx = CGFloat(controller.cursorX) / s - hx
+        let cyTop = CGFloat(controller.cursorY) / s - hy
         let ch = canvasPoints.height
         cursorLayer.contents = image
         // (exact pixels where the image's scale is the screen's; smooth where it's scaled)
@@ -545,25 +722,54 @@ final class CanvasView: NSView {
 
     /// Keys held on the Host are released when this window stops being key: their releases go to
     /// whichever app or window has the keyboard then (⌘-Tab away leaves ⌘ held on the Host, and
-    /// every remote click a ⌘-click).
-    private var resignKeyObserver: (any NSObjectProtocol)?
+    /// every remote click a ⌘-click). The pointer is the other window's then too, and while this one
+    /// has it, AppKit hands over every mouse event rather than one a frame (`moveCap` thins them).
+    private var keyObservers: [any NSObjectProtocol] = []
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if let resignKeyObserver { NotificationCenter.default.removeObserver(resignKeyObserver) }
-        resignKeyObserver = nil
+        stopWatchingKey()
         guard let window else { return }
-        resignKeyObserver = NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: window,
-                                                                   queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.controller.releaseHeldInput() }
-        }
+        let center = NotificationCenter.default
+        keyObservers = [
+            center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.becameKey() }
+            },
+            center.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.leavePicture() // (sends the held move, so first)
+                    self.controller.releaseHeldInput()
+                    self.restoreCoalescing()
+                }
+            },
+        ]
+        if window.isKeyWindow { becameKey() }
     }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: Self.blankCursor) }
+
+    private func becameKey() {
+        if Self.uncoalescesMouse, savedCoalescing == nil {
+            savedCoalescing = NSEvent.isMouseCoalescingEnabled
+            NSEvent.isMouseCoalescingEnabled = false
+        }
+        syncPointer()
+    }
+
+    private func restoreCoalescing() {
+        guard let saved = savedCoalescing else { return }
+        NSEvent.isMouseCoalescingEnabled = saved
+        savedCoalescing = nil
+    }
+
+    private func stopWatchingKey() {
+        keyObservers.forEach(NotificationCenter.default.removeObserver)
+        keyObservers = []
+        restoreCoalescing()
+    }
 
     /// View point → canvas pixel, honoring the current mode's mapping.
     private func canvasPoint(_ event: NSEvent) -> (Int, Int)? {
         guard bounds.width > 0 else { return nil }
         let p = convert(event.locationInWindow, from: nil)
-        lastMouseView = p
         let s = backingScale
         var cx: Int, cy: Int
         if panning {
@@ -579,31 +785,72 @@ final class CanvasView: NSView {
         return (cx, cy)
     }
 
-    private func sendMouse(_ event: NSEvent, kind: UInt8, button: Int) {
-        // (a release outside the picture still goes, at the last position: dropped, the Host
-        // would keep the button down)
-        guard let (cx, cy) = canvasPoint(event) ?? (kind == 3 ? controller.lastInputPosition : nil) else {
-            controller.noteInputOffPicture(kind: kind, b: button) // (a button's: counted and logged)
-            return
+    private func sendMove(_ event: NSEvent, dragging: Bool = false) {
+        trackPointer(event, captured: dragging)
+        if dragging { idle.wakeForInput() }
+        guard let (cx, cy) = canvasPoint(event) else { return }
+        takePointer()
+        switch moveCap.move(x: cx, y: cy, nowUS: MonotonicClock.nowUS) {
+        case .send:
+            sendPointer(kind: 1, x: cx, y: cy)
+        case let .hold(flushInUS):
+            guard let flushInUS else { return }
+            moveFlush.schedule(deadline: .now() + .microseconds(Int(flushInUS)), leeway: .nanoseconds(0))
         }
-        noteLocalCursor(cx, cy)
-        // Buttons carry this Mac's click count (its double-click speed and
-        // slop decide), so the host posts a real double or triple click.
-        let clicks = kind == 2 || kind == 3 ? event.clickCount : 0
-        controller.sendInput(kind: kind, x: cx, y: cy, a: clicks, b: button)
     }
 
-    override func mouseMoved(with event: NSEvent)        { sendMouse(event, kind: 1, button: 0) }
-    override func mouseDragged(with event: NSEvent)      { sendMouse(event, kind: 1, button: 0) }
-    override func rightMouseDragged(with event: NSEvent) { sendMouse(event, kind: 1, button: 0) }
-    override func otherMouseDragged(with event: NSEvent) { sendMouse(event, kind: 1, button: 0) }
-    override func mouseDown(with event: NSEvent)         { window?.makeFirstResponder(self); sendMouse(event, kind: 2, button: 0) }
-    override func mouseUp(with event: NSEvent)           { sendMouse(event, kind: 3, button: 0) }
-    override func rightMouseDown(with event: NSEvent)    { sendMouse(event, kind: 2, button: 1) }
-    override func rightMouseUp(with event: NSEvent)      { sendMouse(event, kind: 3, button: 1) }
-    override func otherMouseDown(with event: NSEvent)    { sendMouse(event, kind: 2, button: 2) }
-    override func otherMouseUp(with event: NSEvent)      { sendMouse(event, kind: 3, button: 2) }
-    override func mouseExited(with event: NSEvent)       { lastMouseView = nil }
+    /// The held move, now: its interval ended, or something goes next that mustn't overtake it.
+    private func flushHeldMove() {
+        guard let held = moveCap.takeHeld(nowUS: MonotonicClock.nowUS) else { return }
+        sendPointer(kind: 1, x: held.x, y: held.y)
+    }
+
+    /// Before a click, a key or a scroll: the pointer gets there first, and the display link is back
+    /// at its full rate before the answer is.
+    private func prepareInput() {
+        flushHeldMove()
+        idle.wakeForInput()
+    }
+
+    private func sendButton(_ event: NSEvent, down: Bool, button: Int) {
+        prepareInput()
+        trackPointer(event)
+        // (a release outside the picture still goes, at the last position: dropped, the Host
+        // would keep the button down)
+        let kind: UInt8 = down ? 2 : 3
+        let point = canvasPoint(event)
+        guard let (cx, cy) = point ?? (down ? nil : controller.lastInputPosition) else {
+            controller.noteInputOffPicture(kind: kind, b: button) // (counted and logged)
+            return
+        }
+        if point != nil { takePointer() }
+        moveCap.sent(x: cx, y: cy, nowUS: MonotonicClock.nowUS)
+        // Buttons carry this Mac's click count (its double-click speed and
+        // slop decide), so the host posts a real double or triple click.
+        sendPointer(kind: kind, x: cx, y: cy, a: event.clickCount, b: button)
+    }
+
+    /// Kinds 1-3, which put the Host's pointer at (x, y): its report of it is this one's echo.
+    private func sendPointer(kind: UInt8, x: Int, y: Int, a: Int = 0, b: Int = 0) {
+        controller.sendInput(kind: kind, x: x, y: y, a: a, b: b)
+        // (not one a paused session dropped)
+        guard let at = controller.lastInputPosition, at == (x, y) else { return }
+        ownership.sent(x: x, y: y, nowUS: MonotonicClock.nowUS)
+    }
+
+    override func mouseMoved(with event: NSEvent)        { sendMove(event) }
+    override func mouseDragged(with event: NSEvent)      { sendMove(event, dragging: true) }
+    override func rightMouseDragged(with event: NSEvent) { sendMove(event, dragging: true) }
+    override func otherMouseDragged(with event: NSEvent) { sendMove(event, dragging: true) }
+    override func mouseDown(with event: NSEvent)         { window?.makeFirstResponder(self); sendButton(event, down: true, button: 0) }
+    override func mouseUp(with event: NSEvent)           { sendButton(event, down: false, button: 0) }
+    override func rightMouseDown(with event: NSEvent)    { sendButton(event, down: true, button: 1) }
+    override func rightMouseUp(with event: NSEvent)      { sendButton(event, down: false, button: 1) }
+    override func otherMouseDown(with event: NSEvent)    { sendButton(event, down: true, button: 2) }
+    override func otherMouseUp(with event: NSEvent)      { sendButton(event, down: false, button: 2) }
+    override func mouseEntered(with event: NSEvent)      { trackPointer(event); applyNativeCursor() }
+    override func mouseExited(with event: NSEvent)       { leavePicture() }
+    override func cursorUpdate(with event: NSEvent)      { trackPointer(event); applyNativeCursor(force: true) }
 
     // Fractional scroll carried to the next event (a slow trackpad swipe
     // is mostly sub-point deltas; rounding each alone drops them), and with
@@ -617,6 +864,7 @@ final class CanvasView: NSView {
     /// precise device's go as kind 8, with the gesture's phases and momentum
     /// (`ScrollForwarder`).
     override func scrollWheel(with event: NSEvent) {
+        prepareInput()
         let point = canvasPoint(event).map { (x: $0.0, y: $0.1) }
         guard let input = scrollForwarder.scroll(
             at: point, deltaX: Double(event.scrollingDeltaX), deltaY: Double(event.scrollingDeltaY),
@@ -640,14 +888,17 @@ final class CanvasView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
+        prepareInput()
         controller.sendInput(kind: 5, x: Int(event.keyCode), y: 0, a: flags(event), b: 0)
     }
     override func keyUp(with event: NSEvent) {
+        prepareInput()
         controller.sendInput(kind: 6, x: Int(event.keyCode), y: 0, a: flags(event), b: 0)
     }
     override func flagsChanged(with event: NSEvent) {
         guard let down = KeyModifiers.isDown(keyCode: event.keyCode, modifierFlags: event.modifierFlags.rawValue)
         else { return }
+        prepareInput()
         controller.sendInput(kind: down ? 5 : 6, x: Int(event.keyCode), y: 0, a: flags(event), b: 0)
     }
 
@@ -657,10 +908,23 @@ final class CanvasView: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(
-            rect: bounds,
-            options: [.activeInKeyWindow, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect],
-            owner: self, userInfo: nil))
+        trackPicture(reinstall: true)
+    }
+
+    /// The pointer is tracked over the picture only: on the black beside it, it's an ordinary arrow.
+    private func trackPicture(reinstall: Bool = false) {
+        let rect = pictureRect
+        let moved = rect != (pictureArea?.rect ?? .zero)
+        guard moved || reinstall else { return }
+        // (not under a resize drag's own cursor: `viewDidEndLiveResize`)
+        if moved, !inLiveResize { syncPointer() }
+        if let pictureArea { removeTrackingArea(pictureArea) }
+        pictureArea = nil
+        guard !rect.isEmpty else { return }
+        var options: NSTrackingArea.Options = [.cursorUpdate, .mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow]
+        if pointerInside { options.insert(.assumeInside) }
+        let area = NSTrackingArea(rect: rect, options: options, owner: self, userInfo: nil)
+        addTrackingArea(area)
+        pictureArea = area
     }
 }

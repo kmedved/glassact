@@ -39,6 +39,37 @@ import Testing
         #expect(!late, "the tick presented it: the engine's word, landing after, presents nothing")
     }
 
+    /// A key pressed over a resting picture: the link is at its full rate for the round trip, and what
+    /// the key changed is still presented at once.
+    @Test func inputWakesARestingLinkAndKeepsItArmed() {
+        var idle = PresentIdle()
+        _ = ticks(&idle, 100)
+        idle.wakeForInput()
+        #expect(!idle.resting)
+        let arms = ticks(&idle, PresentIdle.restAfter - PresentIdle.armAfter - 1)
+        #expect(arms == 0 && !idle.resting, "the engine is armed already; the full rate for as long as after a change")
+        let landed = idle.wake()
+        #expect(landed)
+        _ = ticks(&idle, 100)
+        idle.wakeForInput()
+        _ = ticks(&idle, 100)
+        #expect(idle.resting, "nothing came of it")
+        let late = idle.wake()
+        #expect(late)
+    }
+
+    @Test func inputOverABusyPictureChangesNothing() {
+        var idle = PresentIdle()
+        _ = ticks(&idle, PresentIdle.armAfter - 1)
+        idle.wakeForInput()
+        let early = idle.wake()
+        #expect(!early, "not armed by a key")
+        _ = ticks(&idle, PresentIdle.armAfter - 1)
+        idle.wakeForInput()
+        let arms = ticks(&idle, 1)
+        #expect(arms == 1, "nor kept from arming")
+    }
+
     /// 24 fps on a 120 Hz display: three presents a frame (the ring), two empty ticks. Every
     /// present starts on a tick.
     @Test func aMovingPictureNeverArms() {

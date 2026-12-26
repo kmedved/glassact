@@ -1708,7 +1708,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             window.contentAspectRatio = natural
         }
         window.center()
-        let canvas = CanvasView(controller: controller, grid: grid, panMode: panMode)
+        let canvas = CanvasView(controller: controller, grid: grid, panMode: panMode, cursorMetadata: cursorMetadata)
         canvas.frame = NSRect(origin: .zero, size: size)
         canvas.autoresizingMask = [.width, .height]
         if !sharedWindow && !temporaryLockDisplay {

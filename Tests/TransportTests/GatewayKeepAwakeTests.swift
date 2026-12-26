@@ -43,14 +43,22 @@ import GlassActSync
         p.lastActivityUS = 1_000_000
         #expect(p.armed(nowUS: 1_000_000, path: path))
         #expect(!p.armed(nowUS: 1_000_000, path: .none), "an ineligible path")
-        #expect(p.armed(nowUS: 10_999_999, path: path))
-        #expect(!p.armed(nowUS: 11_000_000, path: path), "asleep 10 s after the last activity")
+        #expect(p.armed(nowUS: 1_000_000 + KeepAwakePolicy.idleTimeoutUS - 1, path: path))
+        #expect(!p.armed(nowUS: 1_000_000 + KeepAwakePolicy.idleTimeoutUS, path: path),
+                "asleep that long after the last activity")
         for change: (inout KeepAwakePolicy) -> Void in [{ $0.sessionLive = false }, { $0.paused = true },
                                                         { $0.onBattery = true }, { $0.lastActivityUS = 0 }] {
             var q = p
             change(&q)
             #expect(!q.armed(nowUS: 1_000_000, path: path))
         }
+    }
+
+    @Test func theIdleTimeoutIsFiveMinutesUnlessSet() {
+        #expect(KeepAwakePolicy.idleTimeoutUS(setting: nil) == 300_000_000)
+        #expect(KeepAwakePolicy.idleTimeoutUS(setting: "10") == 10_000_000)
+        #expect(KeepAwakePolicy.idleTimeoutUS(setting: "60") == 60_000_000)
+        #expect(KeepAwakePolicy.idleTimeoutUS(setting: "soon") == 300_000_000)
     }
 
     /// Off for the battery alone, it waits for power (asking the power source
@@ -64,7 +72,8 @@ import GlassActSync
         #expect(!p.waitsForPower(nowUS: 1_000_000, path: path), "on AC: armed, nothing to wait for")
         p.onBattery = true
         #expect(p.waitsForPower(nowUS: 1_000_000, path: path))
-        #expect(p.waitsForPower(nowUS: 100_000_000, path: path), "idle as well: still the battery's")
+        #expect(p.waitsForPower(nowUS: 1_000_000 + 2 * KeepAwakePolicy.idleTimeoutUS, path: path),
+                "idle as well: still the battery's")
         var noActivity = p
         noActivity.lastActivityUS = 0
         #expect(noActivity.waitsForPower(nowUS: 1_000_000, path: path))

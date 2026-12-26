@@ -300,9 +300,8 @@ extension HostEngine {
             if twoTickVideoForm && !secondChurnTick(nowUS: nowUS) && rectDemand <= Self.webpTileLimit {
                 stats.videoFormsDeferred += 1
             } else {
-                formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
+                formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS, saturated: true)
                 if regionActive {
-                    stats.videoSaturatedForms += 1
                     traceDrag("region form on a saturated tick tick=\(videoTickCounter) now=\(nowUS) "
                               + "rectTiles=\(total) hashed=\(worklist.count) churning=\(churning)")
                     return
@@ -408,8 +407,15 @@ extension HostEngine {
 
     /// Forms the full-screen region (trimmed to even pixel dimensions —
     /// HEVC 4:2:0 needs them) and submits its first frame as a sync frame.
-    func formRegion(frame: UnsafeRawBufferPointer, bytesPerRow: Int, nowUS: UInt64) {
-        guard let factory = videoEncoderFactory, !videoStalled, !videoSuppressed else { return }
+    ///
+    /// With `asyncRegionFormStart` the encoder starts without holding the engine's queue
+    /// (`VideoRegionEncoder.startAsync`): one that answers inline forms the region here, as a
+    /// synchronous start does; one that answers later (VideoToolbox) leaves `regionFormPrep` behind and
+    /// no region yet (`regionActive` stays false; tiles and input go on), and `regionFormPrepared`
+    /// forms it on the newest frame, which `regionPixels` follows meanwhile (`holdFormFrame`). One
+    /// formation starts at a time. `saturated`: from a tick INV-4 dropped (`videoSaturatedForms`).
+    func formRegion(frame: UnsafeRawBufferPointer, bytesPerRow: Int, nowUS: UInt64, saturated: Bool = false) {
+        guard regionFormPrep == nil, videoEncoderFactory != nil, !videoStalled, !videoSuppressed else { return }
         let c0 = 0, r0 = 0
         var c1 = grid.cols - 1
         var r1 = grid.rows - 1
@@ -446,23 +452,150 @@ extension HostEngine {
             stats.videoRegionsFormedThin += 1
             traceDrag("motion scale formed thin → \(percent) tick=\(videoTickCounter) cap=\(capBps)")
         }
-        // Try negotiated codecs in preference order; a codec whose encoder
-        // won't start simply yields to the next.
         regionGeneration &+= 1
-        let generation = regionGeneration
-        var started: (encoder: any VideoRegionEncoder, codec: UInt8)?
-        for codec in allowedVideoCodecs {
-            let scale = codec == VideoCodec.hevc ? effectiveMotionScalePercent : 100
-            guard let encoder = factory(codec) else { continue }
-            if scale < 100 { encoder.setMotionScale(scale) }
-            if encoder.start(width: w, height: h, onFrame: { [weak self] data, sync, config in
+        let prep = RegionFormPrep(generation: regionGeneration, tileBox: (c0, r0, c1, r1), rect: (x, y, w, h),
+                                  codecs: allowedVideoCodecs, startedUS: nowUS,
+                                  coldStart: !firstBatchSent, saturated: saturated)
+        regionFormPrep = prep
+        prep.formingFrame = (frame, bytesPerRow)
+        startNextFormEncoder(prep)
+        prep.formingFrame = nil
+        // Formed inline, or no codec's encoder started.
+        guard regionFormPrep === prep else { return }
+        regionPixels?.deallocate()
+        regionPixels = .allocate(byteCount: w * h * 4, alignment: 64)
+        regionHoldsFrame = false
+        holdFormFrame(prep, frame: frame, bytesPerRow: bytesPerRow, dirtyRects: nil)
+    }
+
+    /// Starts the next of the formation's codecs, in preference order: a codec whose encoder won't
+    /// start simply yields to the next, and with none left the formation is over (motion on a later
+    /// tick tries again).
+    func startNextFormEncoder(_ prep: RegionFormPrep) {
+        let generation = prep.generation
+        while let codec = prep.codecs.popFirst() {
+            guard let encoder = videoEncoderFactory?(codec) else { continue }
+            prep.percent = codec == VideoCodec.hevc ? effectiveMotionScalePercent : 100
+            if prep.percent < 100 { encoder.setMotionScale(prep.percent) }
+            let onFrame = { [weak self] (data: [UInt8], sync: Bool, config: [UInt8]?) -> Void in
                 self?.videoEncoderDelivered(generation: generation, data: data, sync: sync, config: config)
-            }) {
-                started = (encoder, codec)
-                break
+            }
+            guard asyncRegionFormStart else {
+                guard encoder.start(width: prep.rect.w, height: prep.rect.h, onFrame: onFrame) else { continue }
+                regionFormPrepared(prep, encoder: encoder, codec: codec, started: true)
+                return
+            }
+            encoder.startAsync(width: prep.rect.w, height: prep.rect.h, onFrame: onFrame, completion: { [weak self] started in
+                guard let self else {
+                    if started { encoder.stop() }
+                    return
+                }
+                self.regionFormPrepared(prep, encoder: encoder, codec: codec, started: started)
+            })
+            return
+        }
+        regionFormPrep = nil
+        // (inline, the tick that wanted the region goes on without it; later, the next one must)
+        if prep.formingFrame == nil { regionFormHoldsTicks = false }
+    }
+
+    /// The formation's encoder answered (engine queue; inline from `formRegion`, or later).
+    /// Abandoned meanwhile (`abandonRegionForm`), or the session is over: stopped, nothing changes.
+    /// Refused: the next codec. Otherwise the region forms. (Its geometry is the engine's own: a
+    /// resize makes a new engine, `continueSession`.)
+    func regionFormPrepared(_ prep: RegionFormPrep, encoder: any VideoRegionEncoder, codec: UInt8, started: Bool) {
+        guard regionFormPrep === prep else {
+            if started { encoder.stop() }
+            return
+        }
+        guard started else {
+            startNextFormEncoder(prep)
+            return
+        }
+        regionFormPrep = nil
+        guard state == .running, !regionActive, regionGeneration == prep.generation else {
+            encoder.stop()
+            stats.videoFormsAbandoned += 1
+            return
+        }
+        regionFormHoldsTicks = true
+        if prep.saturated { stats.videoSaturatedForms += 1 }
+        if let forming = prep.formingFrame {
+            activateRegion(prep, encoder: encoder, codec: codec, nowUS: prep.startedUS, forming: forming)
+            submitRegionFrame(forceSync: true)
+            return
+        }
+        activateRegion(prep, encoder: encoder, codec: codec, nowUS: lastEncodeNowUS, forming: nil)
+        stats.videoFormsAsync += 1
+        // Owed until a frame goes to the encoder: the screen may have stopped since, and no capture
+        // come for one the gate refuses. Not while paused (PAUSE_HINT): it goes on resume.
+        syncFrameOwed = true
+        if !contentPaused { submitRegionFrame(forceSync: true) }
+        if prep.coldStart {
+            firstBatchSent = true
+            stats.videoColdStarts += 1
+            stats.lastTickQualifiedTiles = 0
+        }
+        // The scale wanted moved on while the encoder started (the app's ceiling): now, in place.
+        if regionActive, regionCodec == VideoCodec.hevc, prep.percent != effectiveMotionScalePercent,
+           regionEncoder?.motionScalePercent != effectiveMotionScalePercent {
+            rescaleRegion()
+        }
+    }
+
+    /// Drops a formation whose encoder is still starting (the region isn't wanted any more: video
+    /// held off, its stream reset, the session over or on another engine). The encoder is its own
+    /// until it answers (`VideoRegionEncoder.startAsync`); `regionFormPrepared` stops it then.
+    func abandonRegionForm() {
+        guard regionFormPrep != nil else { return }
+        regionFormPrep = nil
+        stats.videoFormsAbandoned += 1
+    }
+
+    /// While a region forms, a tick whose fresh churn is over `webpTileLimit` holds its tiles for
+    /// the region's first frame instead of packing megabytes of LZ4 ahead of it (as a tick that
+    /// forms one inline does, `encodeTick`): for at most `regionFormHoldUS` of a slow encoder
+    /// service, and not after a formation that found no encoder. Smaller changes always go at once.
+    func regionFormHoldsLargeChurn(nowUS: UInt64) -> Bool {
+        guard let prep = regionFormPrep, regionFormHoldsTicks else { return false }
+        return Self.elapsedUS(nowUS, since: prep.startedUS) <= Self.regionFormHoldUS
+    }
+
+    /// Brings `regionPixels` up to this tick's frame while the region forms: its first frame shows
+    /// the newest capture, not the one that asked for it. `dirtyRects` are trusted as `serviceRegion`
+    /// trusts them (nil: all of it).
+    func holdFormFrame(_ prep: RegionFormPrep, frame: UnsafeRawBufferPointer, bytesPerRow: Int,
+                       dirtyRects: [DirtyRect]?) {
+        // (a drain of the frame already held)
+        guard !regionHoldsFrame, let pixels = regionPixels?.baseAddress, let source = frame.baseAddress else { return }
+        let r = prep.rect, ts = TileGrid.tileSize
+        func copy(x0: Int, y0: Int, x1: Int, y1: Int) {
+            guard x0 < x1 else { return }
+            for y in y0..<max(y0, y1) {
+                (pixels + (y - r.y) * r.w * 4 + (x0 - r.x) * 4)
+                    .copyMemory(from: source + y * bytesPerRow + x0 * 4, byteCount: (x1 - x0) * 4)
             }
         }
-        guard let (encoder, startedCodec) = started else { return }
+        if let dirtyRects, firstBatchSent, !regionMissedCapture {
+            for rect in dirtyRects {
+                guard let box = tileBox(rect) else { continue }
+                copy(x0: max(box.c0 * ts, r.x), y0: max(box.r0 * ts, r.y),
+                     x1: min((box.c1 + 1) * ts, r.x + r.w), y1: min((box.r1 + 1) * ts, r.y + r.h))
+            }
+        } else {
+            copy(x0: r.x, y0: r.y, x1: r.x + r.w, y1: r.y + r.h)
+        }
+        regionMissedCapture = false
+        regionHoldsFrame = true
+    }
+
+    /// The region starts on `encoder`, started under the formation's generation: everything but its
+    /// first frame's submit. `forming`: the frame of the tick forming it; nil: `regionPixels` already
+    /// holds the newest one (`holdFormFrame`).
+    func activateRegion(_ prep: RegionFormPrep, encoder: any VideoRegionEncoder, codec startedCodec: UInt8,
+                        nowUS: UInt64, forming: (frame: UnsafeRawBufferPointer, bytesPerRow: Int)?) {
+        let (c0, r0, c1, r1) = prep.tileBox
+        let (w, h) = (prep.rect.w, prep.rect.h)
         if encoder.motionScalePercent < 100 { stats.videoRegionsScaled += 1 }
         if startedCodec != negotiatedVideoCodecs.first, !videoAV1FromGlassAct, !linkRoom.hasRoom,
            negotiatedVideoCodecs.first.map(LinkRoomPolicy.governs) == true {
@@ -470,8 +603,9 @@ extension HostEngine {
         }
         regionActive = true
         regionFormedUS = max(nowUS, 1)
-        regionTileBox = (c0, r0, c1, r1)
-        regionPixelRect = (x, y, w, h)
+        regionTileBox = prep.tileBox
+        regionPixelRect = prep.rect
+        regionQuietLimit = max(regionQuietLimit, regionQuietFloor)  // (the floor may have risen meanwhile)
         regionQuietTicks = 0
         formChurnUS = 0  // (a two-capture run ends with the region it formed)
         regionSettle = RegionSettle()
@@ -479,9 +613,7 @@ extension HostEngine {
         regionUpgradeFailed = false
         regionShownGeneration = nil
         beginRegionStream(encoder, codec: startedCodec, nowUS: nowUS)
-        regionPixels?.deallocate()
         regionChanged?.deallocate()
-        regionPixels = .allocate(byteCount: w * h * 4, alignment: 64)
         regionChanged = .allocate(capacity: ((w + 63) / 64) * ((h + 63) / 64))
         regionChanged!.initialize(repeating: 0)
         // Video never touches the viewer's canvas (it is an overlay), so the
@@ -494,17 +626,22 @@ extension HostEngine {
         stats.videoRegionsFormed += 1
         onVideoCodecChanged?(startedCodec)
         traceDrag("region form tick=\(videoTickCounter) box=(\(c0),\(r0))-(\(c1),\(r1)) bytesOut=\(stats.bytesOut)")
-        extractRegion(frame: frame, bytesPerRow: bytesPerRow, into: regionPixels!)
-        regionHoldsFrame = true
+        if let forming {
+            regionPixels?.deallocate()
+            regionPixels = .allocate(byteCount: w * h * 4, alignment: 64)
+            extractRegion(frame: forming.frame, bytesPerRow: forming.bytesPerRow, into: regionPixels!)
+            regionHoldsFrame = true
+        }
         refreshQuietSinceUS = 0
         // Mid-session (the canvas already holds exact tiles): the first
         // frame claims only what isn't exact (`computeFormationClaims`).
         // At cold start nothing is, so it claims everything.
         if handoffActive && firstBatchSent && selectiveInitialClaims {
-            computeFormationClaims(frame: frame, bytesPerRow: bytesPerRow)
+            // (the region starts at the canvas's origin: a tile lies in it where it does in a frame)
+            computeFormationClaims(frame: forming?.frame ?? UnsafeRawBufferPointer(regionPixels!),
+                                   bytesPerRow: forming?.bytesPerRow ?? w * 4)
             regionSelectiveClaims = true
         }
-        submitRegionFrame(forceSync: true)
     }
 
     /// The region's tiles its first frame must claim (`formationClaims`,
@@ -1964,6 +2101,7 @@ extension HostEngine {
     /// stream, where the STOP carrying the reveal bitmap may never arrive
     /// and only newer records are sure to clear the overlay.
     func dissolveRegion(revealUnchanged: Bool = true, nowUS: UInt64? = nil) {
+        abandonRegionForm()
         guard regionActive else { return }
         let (c0, r0, c1, r1) = regionTileBox
         // The viewer's canvas under the video still holds each
@@ -2173,6 +2311,36 @@ extension HostEngine {
             let src = frame.baseAddress!.advanced(by: (r.y + row) * bytesPerRow + r.x * 4)
             buf.baseAddress!.advanced(by: row * rowBytes).copyMemory(from: src, byteCount: rowBytes)
         }
+    }
+}
+
+/// A region's formation while its encoder starts (`HostEngine.formRegion`): what it will cover, and
+/// the codecs left to try. Engine queue only.
+final class RegionFormPrep {
+    let generation: UInt32
+    let tileBox: (c0: Int, r0: Int, c1: Int, r1: Int)
+    let rect: (x: Int, y: Int, w: Int, h: Int)
+    var codecs: ArraySlice<UInt8>
+    /// The scale the encoder starting now was given, percent each way.
+    var percent = 100
+    /// The tick that asked for it (engine time).
+    let startedUS: UInt64
+    /// It carries the session's first picture: ticks send nothing until it answers.
+    let coldStart: Bool
+    let saturated: Bool
+    /// The forming tick's frame, only while `formRegion` runs: an encoder that answers inline forms
+    /// the region on it.
+    var formingFrame: (frame: UnsafeRawBufferPointer, bytesPerRow: Int)?
+
+    init(generation: UInt32, tileBox: (c0: Int, r0: Int, c1: Int, r1: Int), rect: (x: Int, y: Int, w: Int, h: Int),
+         codecs: [UInt8], startedUS: UInt64, coldStart: Bool, saturated: Bool) {
+        self.generation = generation
+        self.tileBox = tileBox
+        self.rect = rect
+        self.codecs = codecs[...]
+        self.startedUS = startedUS
+        self.coldStart = coldStart
+        self.saturated = saturated
     }
 }
 

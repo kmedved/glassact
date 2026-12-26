@@ -10,6 +10,8 @@
 	<string>$(GLASSACT_SPARKLE_PUBLIC_KEY)</string>
 	<key>SUEnableInstallerLauncherService</key>
 	<true/>
+	<key>NSApplicationUpdateCycleEnabled</key>
+	<false/>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_glassact._udp</string>

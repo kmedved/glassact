@@ -117,7 +117,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// Main thread. Capture and its recovery (§4.1); frames land in `slot`
     /// and are drained on `encodeQueue`.
     private lazy var capture: ScreenCapture<ScreenCaptureKitBackend> = {
-        let capture = ScreenCapture(backend: ScreenCaptureKitBackend(), frames: slot, onFrame: { [weak self] in
+        let backend = ScreenCaptureKitBackend(onStatus: { [weak self] in self?.onStatus($0) })
+        let capture = ScreenCapture(backend: backend, frames: slot, onFrame: { [weak self] in
             self?.encodeQueue.async { [weak self] in self?.drain() }
         })
         capture.onStatus = { [weak self] in self?.onStatus($0) }
@@ -353,8 +354,22 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     // mosaic until the screen next changes. Keep the last frame and
     // self-tick from it while work remains.
     private var lastFrame: CMSampleBuffer?
+    /// When `lastFrame` was captured: what a drain of it stamps, so glass-to-glass reads its real age.
+    private var lastFrameCaptureUS: UInt64 = 0
     private var lastCaptureUS: UInt64 = 0
     private var lastSyntheticTickUS: UInt64 = 0
+    private var lastEncodeTickUS: UInt64 = 0
+    /// The engine's last encode tick left work a later one can do from the same frame: it came before
+    /// HELLO_OK, was skipped whole (INV-4: both batches open), or held tiles back (the governor's
+    /// budget, a batch's cap). Not `lastTickQualifiedTiles` alone, which a tick that sent everything
+    /// leaves above 0 too: every batch's ACK would then re-scan the whole frame for nothing.
+    private var tickLeftWork = false
+    /// `wakeDrain`'s drain is on its way.
+    private var drainWakePending = false
+    // Input timing for the status line, µs, since the last one (encodeQueue, `noteInputTiming`).
+    private var currentControlArrivedUS: UInt64 = 0
+    private var inputQueueUS: [UInt64] = []
+    private var inputPostUS: [UInt64] = []
     // Cursor as metadata (encodeQueue-confined except where noted)
     private var lastCursorX = Int.min
     private var lastCursorY = Int.min
@@ -362,7 +377,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var lastPointerMoveUS: UInt64 = 0
     /// A UI tree read is running (encode queue).
     private var uiTreeBusy = false
-    private var cursorMetadataActive = false // showsCursor turned off + image timer running
+    private var cursorModeChosen = false // this engine's session has its pointer: metadata, or in the pixels
     private var cursorImageTimer: Timer? // main-thread
     private var lastCursorImageHash = 0 // main-thread
     private var lastCursorImageSend = Date.distantPast // main-thread
@@ -1178,7 +1193,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         lastFilter = filter
         let startedUS = MonotonicClock.nowUS
         encodeQueue.async { [weak self] in self?.coldStages.note(\.captureStartUS, atUS: startedUS) }
-        capture.start(filter: filter, settings: CaptureSettings(width: size.w, height: size.h))
+        // For a session, without the pointer until its HELLO_OK says who draws it (`publishCursorState`):
+        // a frame ahead of that would burn one in under the viewer's own. A trace keeps it.
+        capture.start(filter: filter, settings: CaptureSettings(width: size.w, height: size.h,
+                                                                showsCursor: transport == nil))
     }
 
     /// Main thread. What capture reports (`ScreenCapture.Event`).
@@ -1524,8 +1542,22 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
 
     /// encodeQueue: a remote input event, to the injector (in arrival order).
     private func injectInput(kind rawKind: Int, canvasX: Int, canvasY: Int, a: Int, b: Int) {
+        let startUS = MonotonicClock.nowUS
         inputInjector.input(kind: rawKind, x: canvasX, y: canvasY, a: a, b: b, mapping: inputMapping)
+        noteInputTiming(queueUS: startUS &- currentControlArrivedUS, postUS: MonotonicClock.nowUS &- startUS)
     }
+
+    /// encodeQueue: how long an input waited for this queue (arrival → injection) and took to post,
+    /// the newest `inputTimingSamples` of them until the next status line.
+    private func noteInputTiming(queueUS: UInt64, postUS: UInt64) {
+        if inputQueueUS.count == Self.inputTimingSamples {
+            inputQueueUS.removeFirst(Self.inputTimingSamples / 2)
+            inputPostUS.removeFirst(Self.inputTimingSamples / 2)
+        }
+        inputQueueUS.append(queueUS)
+        inputPostUS.append(postUS)
+    }
+    private static let inputTimingSamples = 1024
 
     /// Main: agent policy changed (toggle, pause, time limit, session) —
     /// tell an active agent whether its input is accepted now, and the
@@ -2803,21 +2835,37 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // Before the tick, so the previous surface is ScreenCaptureKit's again meanwhile: a tick
         // longer than a frame would otherwise leave it one free buffer of three.
         lastFrame = sampleBuffer
-        engine.encodeTick(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: rects,
-                          captureTimestampUS: captureUS, nowUS: nowUS)
-        reportTelemetry(engine, nowUS: nowUS)
+        lastFrameCaptureUS = captureUS
+        encodeTick(engine, frame: frame, bytesPerRow: bytesPerRow, dirtyRects: rects, nowUS: nowUS)
         lastCaptureUS = nowUS
+    }
+
+    /// encodeQueue: an encode tick of `lastFrame`'s pixels, and whether it left work (`tickLeftWork`).
+    /// `retained`: they were ticked before (`HostEngine.encodeTick`'s `retainedFrameDrain`).
+    private func encodeTick(_ engine: HostEngine, frame: UnsafeRawBufferPointer, bytesPerRow: Int,
+                            dirtyRects: [DirtyRect]?, nowUS: UInt64, retained: Bool = false) {
+        let skipped = engine.stats.batchesDropped, sent = engine.stats.tilesSent
+        engine.encodeTick(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects,
+                          captureTimestampUS: lastFrameCaptureUS, nowUS: nowUS, retainedFrameDrain: retained)
+        tickLeftWork = engine.state != .running || engine.stats.batchesDropped != skipped
+            || engine.stats.lastTickQualifiedTiles > engine.stats.tilesSent - sent
+        lastEncodeTickUS = nowUS
+        reportTelemetry(engine, nowUS: nowUS)
     }
 
     /// encodeQueue only (the session's timer). Position rides the control tunnel —
     /// measured to stay snappy even with the datagram path saturated — so
     /// the composited pointer moves at control latency, ahead of frames.
+    /// The first time after HELLO_OK it settles who draws the pointer: a viewer that didn't take the
+    /// `cursor` cap (an older one, an agent, `--burned-cursor`) gets it in the pixels.
     private func publishCursorState(_ engine: HostEngine, nowUS: UInt64) {
-        guard engine.cursorNegotiated else { return }
-        if !cursorMetadataActive {
-            cursorMetadataActive = true
-            DispatchQueue.main.async { [weak self] in self?.enableCursorMetadata() }
+        guard engine.state == .running, let transport = sessionTransport else { return }
+        if !cursorModeChosen {
+            cursorModeChosen = true
+            let metadata = engine.cursorNegotiated
+            onMain(forSessionOn: transport) { metadata ? self.enableCursorMetadata() : self.burnInCursor() }
         }
+        guard engine.cursorNegotiated else { return }
         guard let loc = CGEvent(source: nil)?.location else { return }
         let scale = mappingScale
         let x = Int((loc.x - contentOrigin.x) * scale)
@@ -2833,19 +2881,26 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
     }
 
-    /// Main thread: stop burning the pointer into pixels and start following
-    /// the system cursor image (4 Hz + dedupe — shape changes are rare).
+    /// Main thread: whether the pointer is drawn into the pixels. A change drops the still screen's
+    /// frame (`lastFrame`), whose pixels have it the old way; the stream's next one replaces it.
+    private func setCaptureShowsCursor(_ shows: Bool) {
+        guard capture.setShowsCursor(shows) else { return }
+        encodeQueue.async { [weak self] in self?.lastFrame = nil }
+    }
+
+    /// Main thread: the viewer draws no pointer of its own.
+    private func burnInCursor() {
+        cursorImageTimer?.invalidate(); cursorImageTimer = nil
+        setCaptureShowsCursor(true)
+        onStatus("cursor in the pixels (the viewer takes no cursor metadata)")
+    }
+
+    /// Main thread: keep the pointer out of the pixels and start following
+    /// the system cursor image (30 Hz + dedupe — shape changes are rare).
     private func enableCursorMetadata() {
-        // NSCursor.currentSystem is on its way out ("will always be nil in a
-        // future version of macOS", SDK 27) with no replacement for reading
-        // the system cursor's image. Without it, keep the cursor burned into
-        // the pixels rather than stream positions with no shape.
-        guard NSCursor.currentSystem != nil else {
-            onStatus("system cursor image unavailable — cursor stays in the pixels")
-            return
-        }
-        capture.setShowsCursor(false)
-        onStatus("cursor-as-metadata active (showsCursor off)")
+        setCaptureShowsCursor(false)
+        onStatus("cursor-as-metadata active (showsCursor off"
+                 + (NSCursor.currentSystem == nil ? "; no system cursor image, sending the arrow)" : ")"))
         // Fresh session: forget the last-sent shape so the initial publish
         // below actually ships (the hash dedupe is per-connection state).
         lastCursorImageHash = 0
@@ -2863,9 +2918,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
 
     /// Main thread. NSCursor.currentSystem tracks the system-wide pointer.
     private func publishCursorImageIfChanged() {
-        // No fallback to NSCursor.current: that is THIS app's cursor, not
-        // the one on screen.
-        guard let cursor = NSCursor.currentSystem else { return }
+        // NSCursor.currentSystem is on its way out ("will always be nil in a
+        // future version of macOS", SDK 27) with no replacement for reading
+        // the system cursor's image. Without one the viewer gets the standard
+        // arrow, once: it draws the pointer, and has no shape for it yet.
+        // (Not NSCursor.current: that is THIS app's cursor, not the one on
+        // screen.)
+        guard let cursor = NSCursor.currentSystem ?? (lastCursorImageHash == 0 ? .arrow : nil) else { return }
         let image = cursor.image
         guard image.size.width > 0, image.size.height > 0 else { return }
         // Pick the sharpest wire-valid bitmap up to 2× (system cursors also carry
@@ -2904,18 +2963,20 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             return true
         }
         guard ok else { return }
+        let hx = Int((cursor.hotSpot.x * CGFloat(w) / image.size.width).rounded())
+        let hy = Int((cursor.hotSpot.y * CGFloat(h) / image.size.height).rounded())
         var hasher = Hasher()
         hasher.combine(w)
         hasher.combine(h)
         hasher.combine(scale)
+        hasher.combine(hx)
+        hasher.combine(hy)
         hasher.combine(bgra)
         let hash = hasher.finalize()
         guard hash != lastCursorImageHash,
               Date().timeIntervalSince(lastCursorImageSend) > 0.05 else { return }
         lastCursorImageHash = hash
         lastCursorImageSend = Date()
-        let hx = Int((cursor.hotSpot.x * CGFloat(w) / image.size.width).rounded())
-        let hy = Int((cursor.hotSpot.y * CGFloat(h) / image.size.height).rounded())
         encodeQueue.async { [weak self, bgra] in
             self?.engine?.publishCursorImage(width: w, height: h, hotspotX: hx, hotspotY: hy,
                                              scale: scale, bgra: bgra)
@@ -2938,8 +2999,46 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
               nowUS &- lastSyntheticTickUS > 33_000,     // ~30 Hz drain cadence
               engine.stats.lastTickQualifiedTiles > 0
                 || engine.pendingRepaintTiles > 0
-                || engine.openBatchCount > 0,
-              let sampleBuffer = lastFrame,
+                || engine.openBatchCount > 0 else { return }
+        drainRetainedFrame(engine, nowUS: nowUS)
+    }
+
+    /// encodeQueue: an ACK just freed a batch slot. What was waiting for one — the capture the last
+    /// tick skipped, tiles it held back, owed repaints — goes now from the retained frame, not with
+    /// the next capture or, the screen gone still, after `drainPendingWhileStatic`'s 100 ms.
+    ///
+    /// One wake at a time, behind whatever control came with the ACK, and never within
+    /// `eventDrainSpacingUS` of the last tick: a storm of ACKs costs one scan, and the governor
+    /// (encode duty: a tick's time over the interval before it) doesn't read a scan right behind
+    /// another tick as a Host out of CPU. Not while a video region is live: it carried a skipped
+    /// tick's damage itself, and counts its quiet in ticks.
+    private func wakeDrain(_ engine: HostEngine) {
+        guard Self.eventDrain, !drainWakePending, drainAwaitsSlot(engine) else { return }
+        drainWakePending = true
+        let sinceUS = MonotonicClock.nowUS &- lastEncodeTickUS
+        let waitUS = sinceUS < Self.eventDrainSpacingUS ? Self.eventDrainSpacingUS - sinceUS : 0
+        encodeQueue.asyncAfter(deadline: .now() + .microseconds(Int(waitUS))) { [weak self] in
+            guard let self else { return }
+            self.drainWakePending = false
+            // (a capture may have taken the work, or the slot, meanwhile)
+            guard let engine = self.engine, self.drainAwaitsSlot(engine) else { return }
+            self.drainRetainedFrame(engine, nowUS: MonotonicClock.nowUS)
+        }
+    }
+
+    /// Off with `GLASSACT_EVENT_DRAIN=0`, for an A/B.
+    private static let eventDrain = ProcessInfo.processInfo.environment["GLASSACT_EVENT_DRAIN"] != "0"
+    private static let eventDrainSpacingUS: UInt64 = 4_000
+
+    /// encodeQueue: work waits (`wakeDrain`) and a batch slot is free for it.
+    private func drainAwaitsSlot(_ engine: HostEngine) -> Bool {
+        engine.state == .running && engine.openBatchCount < 2 && engine.activeVideoRegionCount == 0
+            && (tickLeftWork || engine.pendingRepaintTiles > 0)
+    }
+
+    /// encodeQueue: an encode tick from the retained frame, stamped with its own capture time.
+    private func drainRetainedFrame(_ engine: HostEngine, nowUS: UInt64) {
+        guard let sampleBuffer = lastFrame,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         lastSyntheticTickUS = nowUS
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
@@ -2948,9 +3047,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let height = CVPixelBufferGetHeight(pixelBuffer)
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
         let frame = UnsafeRawBufferPointer(start: base, count: bytesPerRow * height)
-        engine.encodeTick(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: nil,
-                          captureTimestampUS: nowUS, nowUS: nowUS, retainedFrameDrain: true)
-        reportTelemetry(engine, nowUS: nowUS)
+        encodeTick(engine, frame: frame, bytesPerRow: bytesPerRow, dirtyRects: nil, nowUS: nowUS, retained: true)
     }
 
     /// encodeQueue only. Instant lines on lifecycle transitions; rolling
@@ -2967,6 +3064,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             telePrevStats = HostStats()
             telePrevPath = nil
             telePrevUS = nowUS
+            inputQueueUS.removeAll(keepingCapacity: true)
+            inputPostUS.removeAll(keepingCapacity: true)
         }
         let p = telePrevStats
         if s.videoRegionsFormed != p.videoRegionsFormed {
@@ -3154,6 +3253,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     line += String(format: " · vage %.1f ms",
                                    Double(s.videoFrameAgeUSSum &- p.videoFrameAgeUSSum) / Double(aged) / 1000)
                 }
+            }
+            // Input's own wait here: for this queue behind encode ticks, and in the post.
+            if let queue = LatencySummary(inputQueueUS), let post = LatencySummary(inputPostUS) {
+                line += String(format: " · in_q_p50_ms=%.2f in_q_p95_ms=%.2f in_post_p95_ms=%.2f",
+                               Double(queue.p50US) / 1000, Double(queue.p95US) / 1000, Double(post.p95US) / 1000)
+                inputQueueUS.removeAll(keepingCapacity: true)
+                inputPostUS.removeAll(keepingCapacity: true)
             }
             // Input that never reached this Mac (darko-display), this interval's, by reason,
             // only the non-zero ones: the handshake gate's, the injector's (the policy, Quartz) and each extension's (darko-display's input lease).
@@ -3499,7 +3605,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // the cursor image (the metadata latch stays set and the image
         // resends only on a shape-hash change): hover works, but no cursor
         // shows after a reconnect.
-        cursorMetadataActive = false
+        cursorModeChosen = false
+        tickLeftWork = false // (this engine has ticked nothing yet)
         lastCursorX = Int.min
         lastCursorY = Int.min
         lastCursorVisible = false
@@ -3841,7 +3948,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // within the grace finds it still running.
         pendingCaptureStop?.cancel()
         pendingCaptureStop = nil
-        if !isRunning { beginCapture() }
+        if isRunning {
+            setCaptureShowsCursor(false) // (as `start`: until HELLO_OK)
+        } else {
+            beginCapture()
+        }
         encodeQueue.async { [weak self] in
             guard let self else { return }
             self.sessionTransport = transport
@@ -3899,8 +4010,15 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     return
                 }
                 let wasRunning = engine.state == .running
+                let openBatches = engine.openBatchCount
+                self.currentControlArrivedUS = arrivedUS
                 engine.handleControl(data, nowUS: arrivedUS)
+                if engine.openBatchCount < openBatches { self.wakeDrain(engine) }
                 if !wasRunning && engine.state == .running {
+                    // The frames ahead of HELLO_OK went nowhere, and a still screen may send no more
+                    // (switching the pointer off here used to make it): the newest is the first picture.
+                    if self.tickLeftWork { self.drainRetainedFrame(engine, nowUS: MonotonicClock.nowUS) }
+                    self.publishCursorState(engine, nowUS: MonotonicClock.nowUS)
                     self.onStatus("handshake complete — streaming to viewer")
                     if let stages = self.coldStages.line(runningUS: arrivedUS, hellos: engine.hellosSent,
                                                          viewerSentHint: engine.viewerSentEarlyGeometry) {
@@ -4237,15 +4355,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         heldFrame = nil
         makeAwaitedEngine(width: width, height: height)
         guard let engine, engine.grid.width == width, engine.grid.height == height else { return }
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
-        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-        let frame = UnsafeRawBufferPointer(start: base, count: bytesPerRow * height)
-        engine.encodeTick(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: nil,
-                          captureTimestampUS: heldFrameUS, nowUS: nowUS)
         lastFrame = held
+        lastFrameCaptureUS = heldFrameUS
         lastCaptureUS = heldFrameUS
+        drainRetainedFrame(engine, nowUS: nowUS)
     }
 
     /// encodeQueue: the session's first engine, at the size capture delivers, its HELLO now if

@@ -262,6 +262,57 @@ import GlassActShare
         await rig.finish()
     }
 
+    /// The pointer switched while the first stream is still starting (a
+    /// HELLO_OK that beats the capture): the stream takes it once it's up.
+    @Test func thePointerSwitchedDuringAStartReachesTheStream() async {
+        let rig = Rig()
+        rig.backend.holdStarts = true
+        rig.capture.start(filter: "display 1", settings: CaptureSettings(width: 200, height: 100, showsCursor: false))
+        await rig.settle()
+        #expect(rig.capture.setShowsCursor(true))
+        #expect(!rig.capture.setShowsCursor(true), "no change")
+        rig.backend.releaseStarts()
+        await rig.settle()
+        #expect(rig.backend.streams[0].settings.showsCursor == false)
+        #expect(rig.backend.streams[0].applied == [CaptureSettings(width: 200, height: 100, showsCursor: true)])
+        await rig.finish()
+    }
+
+    /// Switched mid-restart: that stream takes it, and so does the one a
+    /// stall's recovery builds after it.
+    @Test func thePointerSwitchedDuringARestartOutlivesAStall() async {
+        let rig = await Rig().started()
+        rig.backend.holdStarts = true
+        rig.capture.restart(filter: "display 1", width: 100, height: 50)
+        await rig.settle()
+        rig.capture.setShowsCursor(false)
+        rig.backend.releaseStarts()
+        await rig.settle()
+        #expect(rig.backend.streams[1].applied == [CaptureSettings(width: 100, height: 50, showsCursor: false)])
+        rig.backend.streams[1].stalled = true
+        rig.capture.checkHealth()
+        rig.capture.checkHealth()
+        await rig.settle()
+        #expect(rig.backend.streams[2].settings == CaptureSettings(width: 100, height: 50, showsCursor: false))
+        #expect(rig.backend.streams[2].applied.isEmpty, "built with it")
+        await rig.finish()
+    }
+
+    /// Switched while recovery waits: the stream it then makes is built with it.
+    @Test func thePointerSwitchedDuringRecoveryBuildsTheNextStream() async {
+        let rig = await Rig().started()
+        rig.backend.content = { _ in throw CaptureError.noDisplay }
+        rig.backend.streams[0].systemStops(.system("display asleep"))
+        await rig.settle()
+        rig.capture.setShowsCursor(false)
+        rig.backend.content = { _ in CaptureContent(filter: "display 1", displayID: 1) }
+        rig.sleeper.pass()
+        await rig.settle()
+        #expect(rig.backend.streams[1].settings == CaptureSettings(width: 200, height: 100, showsCursor: false))
+        #expect(rig.backend.streams[1].applied.isEmpty)
+        await rig.finish()
+    }
+
     /// Restarts on top of each other: only the last one's stream is left
     /// running.
     @Test func overlappingRestartsLeaveOneStream() async {

@@ -27,4 +27,32 @@ struct GlassToGlassTests {
         #expect(ViewerController.glassToGlassUS(captureTimestampsUS: [3_000_000_000], presentedUS: presented,
                                                 hostClockOffsetUS: offset) == [25_000])
     }
+
+    /// A 15 ms pipeline over a 35 ms one-way link: with the PINGs' offset (that delay in it) the sample
+    /// is the pipeline's alone, with the true one the network counts too.
+    @Test func theTrueOffsetCountsTheNetworksBaseline() {
+        let clocks: Int64 = 8_000_000
+        let presented = UInt64(1_000_000 + clocks + 35_000 + 15_000)
+        #expect(ViewerController.glassToGlassUS(captureTimestampsUS: [1_000_000], presentedUS: presented,
+                                                hostClockOffsetUS: clocks + 35_000) == [15_000])
+        #expect(ViewerController.glassToGlassUS(captureTimestampsUS: [1_000_000], presentedUS: presented,
+                                                hostClockOffsetUS: clocks) == [50_000])
+    }
+}
+
+/// The stats line's input fields (`InputWaits`).
+struct InputWaitsTests {
+    @Test func theFieldsCoverOneIntervalAndAnIdleOneHasNone() {
+        let waits = InputWaits()
+        #expect(waits.takeFields() == nil)
+        for ms: UInt64 in 1...20 {
+            waits.note(enqueuedUS: 1_000, dequeuedUS: 1_000 + ms * 1_000, sentUS: 1_000 + ms * 1_000 + 40)
+        }
+        #expect(waits.takeFields()
+            == "in_q_n=20 in_q_p50_ms=11.00 in_q_p95_ms=20.00 in_q_max_ms=20.00 in_send_p95_ms=0.04")
+        #expect(waits.takeFields() == nil, "taken")
+        waits.note(enqueuedUS: 9_000, dequeuedUS: 8_000, sentUS: 7_000)
+        #expect(waits.takeFields()
+            == "in_q_n=1 in_q_p50_ms=0.00 in_q_p95_ms=0.00 in_q_max_ms=0.00 in_send_p95_ms=0.00")
+    }
 }

@@ -68,6 +68,9 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
     private let sleep: @Sendable (Double) async -> Void
     /// What streams are built with; recovery reuses it.
     private var settings: CaptureSettings?
+    /// Whether the pointer is drawn into the pixels: the caller's last word (`start`,
+    /// `setShowsCursor`), for every stream from here on.
+    private var desiredShowsCursor = true
     private var stream: Backend.Stream?
     /// Which stream `stream` is, for telling a stop report from a
     /// superseded one.
@@ -100,6 +103,7 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
         generation += 1
         let generation = generation
         self.settings = settings
+        desiredShowsCursor = settings.showsCursor
         let boxed = Unchecked(filter)
         Task { @MainActor in
             do {
@@ -109,7 +113,7 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
                     await stream.stop() // stopped or restarted meanwhile
                     return
                 }
-                self.adopt(stream, token)
+                self.adopt(stream, token, builtWith: settings)
                 if self.activity == nil {
                     self.activity = ProcessInfo.processInfo.beginActivity(
                         options: [.userInitiated, .latencyCritical], reason: "glassact capture active")
@@ -142,8 +146,7 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
         let generation = generation
         let old = stream
         stream = nil
-        let settings = CaptureSettings(width: width, height: height,
-                                       showsCursor: self.settings?.showsCursor ?? true)
+        let settings = CaptureSettings(width: width, height: height, showsCursor: desiredShowsCursor)
         let made: (stream: Backend.Stream, token: Int)
         do {
             made = try makeStream(filter, settings)
@@ -168,7 +171,7 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
                 await made.stream.stop()
                 return
             }
-            self.adopt(made.stream, made.token)
+            self.adopt(made.stream, made.token, builtWith: settings)
         }
         return true
     }
@@ -221,12 +224,15 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
     }
 
     /// Main thread: draw the pointer into the pixels, or leave it to cursor
-    /// metadata.
-    public func setShowsCursor(_ showsCursor: Bool) {
-        guard let stream, var settings else { return }
-        settings.showsCursor = showsCursor
-        self.settings = settings
-        stream.apply(settings)
+    /// metadata. With no stream running (starting, mid-restart, recovering)
+    /// it's kept for the next one (`adopt`). Whether that's a change.
+    @discardableResult
+    public func setShowsCursor(_ showsCursor: Bool) -> Bool {
+        let changed = showsCursor != desiredShowsCursor
+        desiredShowsCursor = showsCursor
+        settings?.showsCursor = showsCursor
+        if let stream, let settings { stream.apply(settings) }
+        return changed
     }
 
     // MARK: - Recovery
@@ -272,18 +278,18 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
         Task { @MainActor in
             let wait = delay ?? CaptureRecovery.delay(attempt: attempt)
             if wait > 0 { await self.sleep(wait) }
-            guard generation == self.generation, self.isActive, let settings = self.settings else { return }
+            guard generation == self.generation, self.isActive else { return }
             do {
                 let content = try await self.backend.content(for: self.target(),
                                                              excludingWindows: self.excludedWindows())
-                guard generation == self.generation, self.isActive else { return }
+                guard generation == self.generation, self.isActive, let settings = self.settings else { return }
                 let (stream, token) = try self.makeStream(content.filter, settings)
                 try await stream.start()
                 guard generation == self.generation, self.isActive else {
                     await stream.stop()
                     return
                 }
-                self.adopt(stream, token)
+                self.adopt(stream, token, builtWith: settings)
                 self.awaitingDisplay = false
                 self.onStatus("capture recovered (attempt \(attempt))")
                 self.onEvent(.recovered(attempt: attempt, filter: content.filter, displayID: content.displayID))
@@ -347,10 +353,13 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
         return (stream, token)
     }
 
-    private func adopt(_ stream: Backend.Stream, _ token: Int) {
+    /// `built`: the settings `stream` was made with. The pointer may have been switched since,
+    /// with no stream to apply it to (`setShowsCursor` while this one was starting).
+    private func adopt(_ stream: Backend.Stream, _ token: Int, builtWith built: CaptureSettings) {
         self.stream = stream
         streamToken = token
         misses = 0
+        if let settings, settings != built { stream.apply(settings) }
     }
 }
 

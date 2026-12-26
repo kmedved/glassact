@@ -7,8 +7,8 @@ public import QuartzCore
 /// than at the next tick. The presenter's surfaces have all caught up by then, and the one it
 /// writes left the screen ticks ago. After `restAfter` the link also drops to `restingRate` until
 /// something changes. It never stops: a tick that finds a change wakes it too, so a missed word
-/// from the engine costs a tenth of a second. A moving picture reaches neither, and starts its
-/// presents on ticks.
+/// from the engine costs a tenth of a second. Input wakes it ahead of its answer (`wakeForInput`).
+/// A moving picture reaches neither, and starts its presents on ticks.
 public struct PresentIdle: Sendable {
     /// Soon enough for each key of steady typing (six a second at 60 Hz, 13 at 120), and past a
     /// video's gaps: at 24 fps on a 120 Hz display three of a frame's five ticks blit (the ring
@@ -35,5 +35,12 @@ public struct PresentIdle: Sendable {
     public mutating func wake() -> Bool {
         defer { emptyTicks = 0 }
         return emptyTicks >= Self.armAfter
+    }
+
+    /// The person clicked, typed, scrolled or dragged: what it changes is a round trip away, and the
+    /// link goes back to its full rate now, not as that lands (a resting one takes a few milliseconds
+    /// to come up). The engine stays armed, so the change is still presented at once.
+    public mutating func wakeForInput() {
+        emptyTicks = min(emptyTicks, Self.armAfter)
     }
 }

@@ -25,6 +25,10 @@ public struct HostStats: Sendable {
     public var videoRegionsFormed = 0
     /// Of those, formed on a tick INV-4 dropped (both batches open), §4.6.
     public var videoSaturatedForms = 0
+    /// Of those, formed once an encoder that started off the engine's queue answered
+    /// (`asyncRegionFormStart`); and formations dropped before theirs did.
+    public var videoFormsAsync = 0
+    public var videoFormsAbandoned = 0
     /// Still periods under a live region judged costly to settle (§4.6):
     /// handoff records from 1 s.
     public var videoSettlesCostly = 0
@@ -592,6 +596,21 @@ public final class HostEngine: @unchecked Sendable {
     static let motionReliefStillUS: UInt64 = 1_000_000
     /// A motion-scale step's encoder while it starts (`rescaleRegion`): at most one; nil when none.
     var rescalePrep: RescalePrep?
+    /// A forming region's encoder starts without holding the engine's queue (A/B, on by default;
+    /// `GLASSACT_ASYNC_FORM_START=0` keeps the synchronous start: 6–15 ms of it for VideoToolbox's HEVC,
+    /// 2 s when the encoder service doesn't answer), `formRegion`.
+    public var asyncRegionFormStart = RuntimeToggle(defaultsKey: "glassact.host.asyncFormStart",
+                                                    environmentVariable: "GLASSACT_ASYNC_FORM_START",
+                                                    defaultOn: true).isOn
+    /// The formation whose encoder is starting: at most one; nil when none.
+    var regionFormPrep: RegionFormPrep?
+    /// Ticks may hold what a forming region's first frame will carry (the first picture, large fresh
+    /// churn). Off after a formation that found no encoder, until one forms: held for each new try,
+    /// nothing would ever go.
+    var regionFormHoldsTicks = true
+    /// How long large fresh churn waits for a forming region (`regionFormHoldsLargeChurn`): a
+    /// session at 5K takes ~50 ms.
+    static let regionFormHoldUS: UInt64 = 100_000
     /// Inside `submitRegionFrame` (an inline rescale owes its sync frame instead of nesting a submit).
     var submittingRegionFrame = false
     /// When `tick` last tried an owed sync frame on a still screen, and how often it may.
@@ -1569,6 +1588,7 @@ public final class HostEngine: @unchecked Sendable {
     /// canvas needed its repaint. The busy-stretch and ACK history (§4.9)
     /// is in that numbering, so it carries over with the governor.
     public func continueSession(from previous: HostEngine) {
+        previous.abandonRegionForm()  // (its encoder answering late must not send on this connection)
         sessionOpen = previous.sessionOpen
         datagramsHanded = previous.datagramsHanded
         if previous.sessionOpen {
@@ -1640,6 +1660,7 @@ public final class HostEngine: @unchecked Sendable {
     private func enterFailed(_ reason: String) {
         guard state != .failed else { return }
         state = .failed
+        abandonRegionForm()
         onFailed?(reason)
     }
 
@@ -2011,6 +2032,14 @@ public final class HostEngine: @unchecked Sendable {
         }
         currentCaptureUS = captureTimestampUS
         tickRoutesRegionChange = false  // (`collectCandidates` decides it for a tick that collects)
+        if let prep = regionFormPrep {
+            holdFormFrame(prep, frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects)
+            // The first picture is that region's (below): nothing goes ahead of it.
+            if prep.coldStart {
+                noteSkippedRects(dirtyRects)
+                return
+            }
+        }
         // INV-4: newest wins, never queue. Changed pixels still differ from the
         // ACKed map and re-qualify on the next allowed tick.
         //
@@ -2078,12 +2107,21 @@ public final class HostEngine: @unchecked Sendable {
         // residential uplink). Every tile stays cold (ackedHash = 0), so the
         // usual dissolve → pendingRepaint → governed tile path performs the
         // lossless settle behind the already-presented picture.
-        if !firstBatchSent && videoNegotiated && !regionActive {
+        // (Not after an encoder that started off this queue refused: this tick is the one it
+        // left to the keyframe.)
+        if !firstBatchSent && videoNegotiated && !regionActive && regionFormHoldsTicks {
             formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
             if regionActive {
                 firstBatchSent = true
                 stats.videoColdStarts += 1
                 stats.lastTickQualifiedTiles = 0
+                return
+            }
+            if regionFormPrep != nil {
+                // The encoder is starting (`regionFormPrepared` forms the region). All of the
+                // screen still pending: the app keeps ticking a still one, so a refusal finds a
+                // tick to send the keyframe.
+                stats.lastTickQualifiedTiles = grid.count
                 return
             }
             // Encoder refused to start — fall through to the keyframe path.
@@ -2143,7 +2181,8 @@ public final class HostEngine: @unchecked Sendable {
             if freshDemand > Self.webpTileLimit && freshChurning >= Self.pinnedFormMinTiles {
                 videoTickCounter += 1
                 formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
-                if regionActive {
+                // (forming, its encoder starting: the tiles wait for it the same way, still pending)
+                if regionActive || regionFormHoldsLargeChurn(nowUS: nowUS) {
                     for i in 0..<worklist.count {
                         let idx = Int(worklist[i])
                         reclaimOverlaidTile(idx, hash: hashResults[i])
@@ -2151,7 +2190,7 @@ public final class HostEngine: @unchecked Sendable {
                             deferQualifiedTile(idx)
                         }
                     }
-                    stats.lastTickQualifiedTiles = 0
+                    stats.lastTickQualifiedTiles = regionActive ? 0 : freshDemand
                     return
                 }
                 videoTickCounter -= 1

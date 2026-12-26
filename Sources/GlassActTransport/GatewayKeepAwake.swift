@@ -105,8 +105,15 @@ public struct KeepAwakePolicy: Sendable, Equatable {
 
     public init() {}
 
-    /// It sleeps after this long without activity (damage, input) and wakes on the next.
-    public static let idleTimeoutUS: UInt64 = 10_000_000
+    /// It sleeps after this long without activity (damage, input) and wakes on the next: 5 minutes,
+    /// so the first input after a pause to read doesn't find the radio dozing (on AC power only,
+    /// `onBattery`). `GLASSACT_KEEP_AWAKE_IDLE_S` sets it, in seconds, for an A/B.
+    public static let idleTimeoutUS = idleTimeoutUS(
+        setting: ProcessInfo.processInfo.environment["GLASSACT_KEEP_AWAKE_IDLE_S"])
+
+    static func idleTimeoutUS(setting: String?) -> UInt64 {
+        setting.flatMap(UInt32.init).map { UInt64($0) * 1_000_000 } ?? 300_000_000
+    }
 
     /// Whether to keep the radio awake now, on `path`. Activity stamped after `nowUS` was read (another
     /// thread's `noteActivity`) is fresh, not 2^64 µs old.
