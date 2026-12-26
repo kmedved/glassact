@@ -45,7 +45,7 @@ final class FakeBackend: CaptureBackend {
         return CaptureContent(filter: "\(found.filter) excluding \(windowIDs.sorted())", displayID: found.displayID)
     }
 
-    nonisolated func makeStream(filter: String, settings: CaptureSettings, frames: LatestFrameSlot,
+    nonisolated func makeStream(filter: String, settings: CaptureSettings, frames: LatestFrameSlot.Source,
                                 onFrame: @escaping @Sendable () -> Void,
                                 onStop: @escaping @Sendable (CaptureStop) -> Void) throws -> FakeStream {
         MainActor.assumeIsolated {

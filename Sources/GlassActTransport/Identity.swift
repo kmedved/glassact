@@ -309,6 +309,14 @@ public final class AuthorizedViewers: Sendable {
         entries.withLock { $0[QUICIdentity.normalize(fingerprint)] != nil }
     }
 
+    /// A viewer needs a viewer approval or one from before approvals recorded a kind.
+    public func admits(_ fingerprint: String, asAgent: Bool) -> Bool {
+        entries.withLock {
+            guard let entry = $0[QUICIdentity.normalize(fingerprint)] else { return false }
+            return asAgent || entry.kind != .agent
+        }
+    }
+
     /// Approved to watch only (no input, clipboard or window changes).
     public func isViewOnly(_ fingerprint: String) -> Bool {
         entries.withLock { $0[QUICIdentity.normalize(fingerprint)]?.viewOnly ?? false }
@@ -337,11 +345,11 @@ public final class AuthorizedViewers: Sendable {
         }
     }
 
-    /// A session with this key went live: remember what it is and where it
-    /// came from. No-op for keys not on the list.
+    /// Remember the connection and learn a legacy key's kind. Only approval
+    /// changes a kind that is already known.
     public func noteSeen(_ fingerprint: String, kind: Entry.Kind, address: String) {
         try? update(QUICIdentity.normalize(fingerprint), create: false) { e in
-            if kind != .unknown { e.kind = kind }
+            if e.kind == .unknown { e.kind = kind }
             if !address.isEmpty { e.address = address }
             e.lastSeenAt = Date()
         }

@@ -110,6 +110,11 @@ final class AgentAccess: @unchecked Sendable {
         changed()
     }
 
+    /// Stop granting access while the disconnect message is on its way.
+    func revokeSession() {
+        lock.withLock { loaded = false }
+    }
+
     var sessionIsAgent: Bool { lock.withLock { peer?.isAgent == true } }
 
     /// A headless agent, or a person's viewer while its agent drives.
@@ -123,7 +128,7 @@ final class AgentAccess: @unchecked Sendable {
             // A headless agent stays an agent; a viewer's agent comes and goes.
             agentActive = active || peer?.isAgent == true
             if !newLabel.isEmpty { label = newLabel }
-            if agentActive && !wasActive { activeSince = Date(); paused = false }
+            if agentActive && !wasActive { activeSince = Date() }
             if !agentActive { activeSince = nil }
             return wasActive != agentActive
         }
@@ -204,6 +209,19 @@ final class AgentAccess: @unchecked Sendable {
     func resume() {
         lock.withLock { paused = false; pauseReason = ""; if agentActive { activeSince = Date() } }
         changed()
+    }
+
+    /// Engine queue. Apply the viewer's decision before handling its next input.
+    func setPausedByViewer(_ reason: String?) -> Bool {
+        let allowed = lock.withLock {
+            guard loaded, !viewOnly, peer?.isAgent != true else { return false }
+            paused = reason != nil
+            pauseReason = reason ?? ""
+            if reason == nil, agentActive { activeSince = Date() }
+            return true
+        }
+        if allowed { changed() }
+        return allowed
     }
 
     /// Local mouse or keyboard use in the last moment that wasn't ours: HID

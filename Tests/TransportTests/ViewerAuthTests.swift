@@ -179,11 +179,15 @@ import GlassActTestSupport
         reloaded.noteSeen(driver, kind: .agent, address: "100.64.0.7")
         reloaded.noteLabel(driver, label: "claude test/1")
         reloaded.noteSeen(watcher, kind: .viewer, address: "::1")
+        reloaded.noteSeen(driver, kind: .viewer, address: "")
+        reloaded.noteSeen(watcher, kind: .agent, address: "")
         let again = AuthorizedViewers(url: url)
         let agent = try #require(again.all.first { $0.fingerprint == driver })
         #expect(agent.kind == .agent && agent.label == "claude test/1" && agent.address == "100.64.0.7")
         #expect(agent.lastSeenAt != nil && agent.approvedAt != nil)
         #expect(again.all.first { $0.fingerprint == watcher }?.kind == .viewer)
+        #expect(!again.admits(driver, asAgent: false) && again.admits(driver, asAgent: true))
+        #expect(again.admits(watcher, asAgent: true) && again.admits(watcher, asAgent: false))
         again.noteDevice(watcher, device: "Alex’s MacBook Air")
         try again.rename(watcher, to: "  Laptop  ")
         try again.setViewOnly(driver, true)
@@ -196,6 +200,7 @@ import GlassActTestSupport
         // A bare fingerprint per line (no scope) means control.
         try Data("\(driver)\n".utf8).write(to: url)
         #expect(AuthorizedViewers(url: url).contains(driver) && !AuthorizedViewers(url: url).isViewOnly(driver))
+        #expect(AuthorizedViewers(url: url).admits(driver, asAgent: false))
     }
 
     /// In-process generation (no openssl): the container imports memory-only

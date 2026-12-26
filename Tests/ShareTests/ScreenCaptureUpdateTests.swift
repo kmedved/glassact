@@ -109,7 +109,7 @@ private struct DefaultUpdateBackend: CaptureBackend {
         try await fake.content(for: target)
     }
 
-    func makeStream(filter: String, settings: CaptureSettings, frames: LatestFrameSlot,
+    func makeStream(filter: String, settings: CaptureSettings, frames: LatestFrameSlot.Source,
                     onFrame: @escaping @Sendable () -> Void,
                     onStop: @escaping @Sendable (CaptureStop) -> Void) throws -> FakeStream {
         try fake.makeStream(filter: filter, settings: settings, frames: frames, onFrame: onFrame, onStop: onStop)

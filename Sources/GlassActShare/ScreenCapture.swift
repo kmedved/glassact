@@ -110,6 +110,7 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
         desiredFramesPerSecond = settings.framesPerSecond
         let boxed = Unchecked(filter)
         Task { @MainActor in
+            guard generation == self.generation, self.isActive else { return }
             do {
                 let (stream, token) = try self.makeStream(boxed.value, settings)
                 try await stream.start()
@@ -210,6 +211,7 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
     public func stop() {
         isActive = false
         generation += 1 // abandons any task still in flight
+        _ = frames.nextSource()
         awaitingDisplay = false
         misses = 0
         settings = nil
@@ -291,6 +293,7 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
     private func recover(attempt: Int, after delay: Double? = nil) {
         guard isActive else { return }
         generation += 1
+        _ = frames.nextSource()
         let generation = generation
         Task { @MainActor in
             let wait = delay ?? CaptureRecovery.delay(attempt: attempt)
@@ -363,7 +366,7 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
         tokens += 1
         let token = tokens
         let stream = try backend.makeStream(
-            filter: filter, settings: settings, frames: frames, onFrame: onFrame,
+            filter: filter, settings: settings, frames: frames.nextSource(), onFrame: onFrame,
             onStop: { [weak self] why in
                 DispatchQueue.main.async { self?.systemStopped(why, token: token) }
             })

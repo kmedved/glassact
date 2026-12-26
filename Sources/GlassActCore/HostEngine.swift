@@ -1139,8 +1139,14 @@ public final class HostEngine: @unchecked Sendable {
         sendControl(.displaySelected(result))
     }
 
-    public func sendWindowList(_ windows: [WireWindow]) {
-        guard state == .running else { return }
+    private var pendingWindowList: (windows: [WireWindow], maySend: () -> Bool)?
+
+    public func sendWindowList(_ windows: [WireWindow], maySend: @escaping () -> Bool = { true }) {
+        guard state == .running else {
+            pendingWindowList = (windows, maySend)
+            return
+        }
+        guard maySend() else { return }
         sendControl(.windowList(windows: windows))
     }
     // Lossless region keyframes (§4.7; striped VP8L on the video stream).
@@ -1452,6 +1458,10 @@ public final class HostEngine: @unchecked Sendable {
                     if hostNotice != HostNotice.none { sendControl(.hostNotice(code: hostNotice)) }
                     hostDisplayNegotiated = caps & WireCaps.hostDisplaySize != 0
                     if hostDisplayNegotiated, let d = hostDisplaySize { sendControl(.hostDisplay(width: d.width, height: d.height)) }
+                    if let list = pendingWindowList {
+                        pendingWindowList = nil
+                        sendWindowList(list.windows, maySend: list.maySend)
+                    }
                 }
             case let .ack(frameSeq, dgramCnt, bitmap):
                 lastControlNowUS = nowUS
@@ -1586,6 +1596,7 @@ public final class HostEngine: @unchecked Sendable {
     public func continueSession(from previous: HostEngine) {
         previous.abandonRegionForm()  // (its encoder answering late must not send on this connection)
         sessionOpen = previous.sessionOpen
+        pendingWindowList = previous.pendingWindowList
         datagramsHanded = previous.datagramsHanded
         if previous.sessionOpen {
             srttUS = previous.srttUS
