@@ -3179,6 +3179,8 @@ and nil by default, which is upstream's behaviour):
   are adjacent on
   the ordered control stream and the Host hears the extension first. Any
   stamp is taken by the hook itself, never re-stamped on an async queue.
+  `sendInputIfAccepted` reports whether this synchronous check accepted the
+  event, so the viewer can update its local pointer and wake presentation.
   With `ViewerController.dropsInputMappedInLeftGrid` on (off by default,
   upstream's behaviour), each input carries the grid epoch it was mapped in
   (`announcedGridEpoch`), and its engine-queue turn drops a move or a press

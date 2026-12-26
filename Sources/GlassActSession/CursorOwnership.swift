@@ -52,13 +52,15 @@ public struct CursorOwnership: Sendable {
     /// moves its own. What's still to come back stays an echo.
     public mutating func left() { owner = .local }
 
-    /// The Host's pointer, as last reported. Said again unchanged (a new shape came), it's no news.
-    public mutating func hostReported(x: Int, y: Int, visible: Bool, nowUS: UInt64, rttUS: UInt64 = 0) {
-        if let last = lastReport, last == (x, y, visible) { return }
+    /// The Host's pointer, as last reported. Returns true for a move made by the Host itself.
+    @discardableResult
+    public mutating func hostReported(x: Int, y: Int, visible: Bool, nowUS: UInt64, rttUS: UInt64 = 0) -> Bool {
+        if let last = lastReport, last == (x, y, visible) { return false }
         let moved = lastReport.map { $0.x != x || $0.y != y } ?? true
         lastReport = (x, y, visible)
         let echo = echoed(x, y, nowUS: nowUS, windowUS: Self.echoWindowUS + rttUS)
-        if moved, echo == nil { owner = .remote }
+        let remoteMove = moved && echo == nil
+        if remoteMove { owner = .remote }
         if visible {
             (hostHidden, staysHidden, revealedUS) = (false, false, nil)
         } else if let revealedUS {
@@ -67,6 +69,7 @@ public struct CursorOwnership: Sendable {
         } else {
             hostHidden = true
         }
+        return remoteMove
     }
 
     /// The canvas went from one size to another (auto-scale): the places sent are the new one's now.

@@ -296,10 +296,16 @@ public final class ViewerController: @unchecked Sendable {
     /// Remote input (main thread → engine queue, reliable). Also the person
     /// at this viewer touching the session — an attached agent yields.
     public func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int) {
+        sendInputIfAccepted(kind: kind, x: x, y: y, a: a, b: b)
+    }
+
+    /// The same input, reporting whether it passed the synchronous input check.
+    @discardableResult
+    public func sendInputIfAccepted(kind: UInt8, x: Int, y: Int, a: Int, b: Int) -> Bool {
         agentDriver?.noteHumanInput()
-        if prepareAndSend(HeldInput.Event(kind: kind, x: x, y: y, a: a, b: b)) {
-            held.sent(kind: kind, x: x, y: y, b: b)
-        }
+        guard prepareAndSend(HeldInput.Event(kind: kind, x: x, y: y, a: a, b: b)) else { return false }
+        held.sent(kind: kind, x: x, y: y, b: b)
+        return true
     }
 
     /// Main thread: what this Viewer's person has pressed on the Host and not released (`HeldInput`).
