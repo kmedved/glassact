@@ -57,7 +57,7 @@ public final class NearbyHosts {
         guard browserSlot.withLock({ $0 }) == nil else { return }
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: Self.serviceType, domain: "local."),
                                 using: NWParameters())
-        browser.stateUpdateHandler = { [weak self] state in
+        browser.stateUpdateHandler = { [weak self, weak browser] state in
             let blocked: Bool
             switch state {
             case .ready:
@@ -69,16 +69,26 @@ public final class NearbyHosts {
                 return
             }
             MainActor.assumeIsolated { // started on .main
-                guard let self, self.isBlocked != blocked else { return }
+                guard let self, let browser, self.browserSlot.withLock({ $0 === browser }),
+                      self.isBlocked != blocked else { return }
                 self.isBlocked = blocked
             }
         }
-        browser.browseResultsChangedHandler = { [weak self] results, _ in
+        browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
+            guard let browser else { return }
             let found = results.compactMap(Self.host(from:))
-            MainActor.assumeIsolated { self?.update(found) } // started on .main
+            MainActor.assumeIsolated { // started on .main
+                guard let self, self.browserSlot.withLock({ $0 === browser }) else { return }
+                self.update(found)
+            }
         }
-        browser.start(queue: .main)
         browserSlot.withLock { $0 = browser }
+        browser.start(queue: .main)
+    }
+
+    public func stop() {
+        browserSlot.withLock { $0.take() }?.cancel()
+        hosts = []
     }
 
     private func update(_ found: [NearbyHost]) {
