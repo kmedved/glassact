@@ -2400,9 +2400,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// Viewer window-chrome action (main thread). Fullscreen/resize drive the
     /// real host window via Accessibility; endSession reverts to full display.
     private func handleWindowControl(_ action: UInt8, width: Int, height: Int) {
-        if let denial = agentAccess.admit(agentInput: agentAccess.agentDriving) {
+        // Home is the person's own, also while their agent is paused: only a viewer that may just watch loses it.
+        let agentAsks = action == WindowAction.endSession ? agentAccess.sessionIsAgent : agentAccess.agentDriving
+        if let denial = agentAccess.admit(agentInput: agentAsks) {
             agentAudit.denied("window control", denial.reason)
-            if action == WindowAction.endSession, singleWindowID != 0, denial != .noSession {
+            if action == WindowAction.endSession, singleWindowID != 0, denial == .viewOnly {
                 disconnectRevokedViewer(status: "viewer disconnected after leaving a shared window")
             }
             return
