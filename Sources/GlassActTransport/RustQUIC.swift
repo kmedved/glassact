@@ -1179,7 +1179,7 @@ final class RustQUICConnection: @unchecked Sendable {
     }
 
     /// Re-delivers any already-buffered stream data/FINs (useful when ownership transfers
-    /// from `QUICServer` classification to `SignInExchange` or `QUICTransport`).
+    /// from `QUICServer` classification to a short exchange or `QUICTransport`).
     func drainPendingAppEvents() {
         guard raw != nil else { return }
         drainStreamsAndDatagrams()

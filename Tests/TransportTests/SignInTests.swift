@@ -175,7 +175,8 @@ import GlassActTestSupport
     }
 
     func makeServer(policy: NewViewerPolicy = .signIn, signIn: Bool = true,
-                    counter: Counter = Counter()) throws -> (Harness, Counter) {
+                    counter: Counter = Counter(), command: QUICServer.CommandHandler? = nil,
+                    configure: @escaping @Sendable (QUICTransport) -> Void = { _ in }) throws -> (Harness, Counter) {
         let (hostID, hostFP) = try QUICLoopbackTests.makeTestIdentity()
         let approvals = Approvals()
         let gate = SignInGate(verifier: SignInGateTests.FixedPassword(), policy: { policy },
@@ -188,12 +189,13 @@ import GlassActTestSupport
         let server = try QUICServer(
             port: 0, identity: hostID, queue: DispatchQueue(label: "test.signin.server"),
             authorizeViewer: { fp in approvals.keys.withLock { $0.contains(fp) } },
-            signIn: signIn ? handler : nil)
+            signIn: signIn ? handler : nil, command: command)
         let listening = DispatchSemaphore(value: 0)
         server.onReady = { listening.signal() }
         server.onTransport = { (transport: QUICTransport) in
             counter.value.add(1, ordering: .relaxed)
             transport.onState = { if $0 == .ready { counter.hostReady.signal() } }
+            configure(transport)
             transport.start()
         }
         server.start()
@@ -357,5 +359,78 @@ import GlassActTestSupport
         defer { h.server.cancel() }
         let outcome = exchange(SignInRequest(op: .query), h, identity: nil)
         #expect(outcome?.response == nil, "there must be a key to approve")
+    }
+
+    func sendCommand(_ h: Harness, identity: SecIdentity, hosts: [String] = ["127.0.0.1"]) -> CommandClient.Outcome? {
+        let done = DispatchSemaphore(value: 0)
+        let box = Mutex<CommandClient.Outcome?>(nil)
+        CommandClient.send(.sleep, to: hosts.map { ($0, h.port) }, pinnedFingerprint: h.hostFingerprint,
+                           identity: identity) { outcome in
+            box.withLock { $0 = outcome }
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + 7)
+        return box.withLock { $0 }
+    }
+
+    @Test func approvedCommandLeavesAnotherSessionUp() throws {
+        let (identity, fingerprint) = try QUICLoopbackTests.makeTestIdentity()
+        let (viewerIdentity, viewerFingerprint) = try QUICLoopbackTests.makeTestIdentity()
+        let acted = Atomic<Int>(0)
+        let command = QUICServer.CommandHandler(approval: { key in
+            key == fingerprint ? AuthorizedViewers.Entry(fingerprint: fingerprint) : nil
+        }, run: { operation, approved, reply in
+            #expect(operation == .sleep && approved.fingerprint == fingerprint)
+            acted.add(1, ordering: .relaxed)
+            reply(.ok)
+        })
+        let greeting = DispatchSemaphore(value: 0)
+        let control = DispatchSemaphore(value: 0)
+        let (h, transports) = try makeServer(command: command) { transport in
+            transport.onControl = { if $0 == Data([42]) { control.signal() } }
+            transport.sendControl(Data([41]))
+        }
+        defer { h.server.cancel() }
+        h.approvals.keys.withLock { _ = $0.insert(viewerFingerprint) }
+        let viewer = QUICTransport.connect(host: "127.0.0.1", port: h.port, fingerprint: h.hostFingerprint,
+                                           datagramPort: h.datagramPort, identity: viewerIdentity)
+        viewer.onControl = { if $0 == Data([41]) { greeting.signal() } }
+        viewer.start()
+        defer { viewer.cancel() }
+        try #require(greeting.wait(timeout: .now() + 4) == .success)
+        #expect(sendCommand(h, identity: identity, hosts: ["127.0.0.1", "::1"]) == .answer(.ok))
+        #expect(acted.load(ordering: .relaxed) == 1)
+        #expect(transports.value.load(ordering: .relaxed) == 1)
+        viewer.sendControl(Data([42]))
+        #expect(control.wait(timeout: .now() + 2) == .success)
+    }
+
+    @Test func commandsRefuseUnknownAndAgentKeysAndRespectViewOnly() throws {
+        let (unknown, _) = try QUICLoopbackTests.makeTestIdentity()
+        let (storedAgent, storedAgentKey) = try QUICLoopbackTests.makeTestIdentity()
+        let (viewOnly, viewOnlyKey) = try QUICLoopbackTests.makeTestIdentity()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let agent = try QUICIdentity.loadOrCreate(directory: directory, name: "id", commonName: "glassact-agent")
+        let agentKey = try QUICIdentity.fingerprint(of: agent)
+        let command = QUICServer.CommandHandler(approval: { key in
+            var entry = AuthorizedViewers.Entry(fingerprint: key)
+            switch key {
+            case storedAgentKey: entry.kind = .agent
+            case agentKey: entry.kind = .viewer
+            case viewOnlyKey: entry.viewOnly = true
+            default: return nil
+            }
+            return entry
+        }, run: { _, _, reply in
+            Issue.record("A key without control must never reach the command handler")
+            reply(.failed)
+        })
+        let (h, _) = try makeServer(command: command)
+        defer { h.server.cancel() }
+        #expect(sendCommand(h, identity: unknown) == .unreachable)
+        #expect(sendCommand(h, identity: agent) == .unreachable)
+        #expect(sendCommand(h, identity: storedAgent) == .unreachable)
+        #expect(sendCommand(h, identity: viewOnly) == .answer(.notAllowed))
     }
 }

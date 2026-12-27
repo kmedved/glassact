@@ -424,6 +424,14 @@ A viewer the host hasn't approved can sign in with the host Mac's account
 | 5 wrongCredentials | |
 | 6 tooManyAttempts | try again in `retryAfterS` |
 
+Darko's optional `darko-command` ALPN uses a separate short connection on
+the local listener, with no session adoption or 0-RTT. The client pins the
+Host key. TLS admits only approved non-agent keys; View Only receives
+`notAllowed`. The single request is `ver u8 (1) | command u8` (1 lock, 2
+sleep) and the answer is `ver u8 (1) | status u8` (0 ok, 1 notAllowed, 2
+failed, 3 unknown command). At most four command exchanges run at once,
+each with a 15-second limit after the handshake.
+
 ---
 
 ## 4. Host engine
@@ -2069,6 +2077,8 @@ QUIC DCID) and classifies once established:
   same viewer key's `glassact-2` dial also replaces an established one, §6.10.)
 - `glassact-signin` → one sign-in exchange (§3.9), at most 4 at once. It is
   never handed to the session code. `SignInClient` continues to interoperate with it.
+- `darko-command` → one command exchange (§3.9), only on the local listener
+  when a handler is configured. It is never handed to the session code.
 - anything else → closed.
 
 A connection from a remote ingress (an attached ICE path, or a public source

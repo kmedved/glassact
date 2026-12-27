@@ -3,6 +3,7 @@ import ApplicationServices
 import CoreGraphics
 import GlassActCore
 import GlassActTransport
+import GlassActWire
 
 // Extension seams for a fork's Host app (DESIGN §15). A fork compiles these
 // app sources unchanged and supplies `makeHostExtensions()` in a file of its
@@ -16,6 +17,10 @@ import GlassActTransport
 // exit code ends the process with it (the app never starts); nil, the Host
 // launches as usual. Upstream's default returns nil.
 
+typealias HostCommandHandler = @MainActor @Sendable (
+    MacCommand, AuthorizedViewers.Entry, any HostControls,
+    @escaping @Sendable (MacCommandStatus) -> Void) -> Void
+
 /// App-level hooks. Main thread.
 @MainActor
 protocol HostExtension: AnyObject {
@@ -26,12 +31,15 @@ protocol HostExtension: AnyObject {
     func statusMenuItems() -> [NSMenuItem]
     /// The per-session half, read once at launch.
     var session: (any HostSessionExtension)? { get }
+    /// Short commands from an approved device, read before listening starts.
+    var macCommand: HostCommandHandler? { get }
 }
 
 extension HostExtension {
     func hostDidLaunch(_ controller: HostController) {}
     func statusMenuItems() -> [NSMenuItem] { [] }
     var session: (any HostSessionExtension)? { nil }
+    var macCommand: HostCommandHandler? { nil }
 }
 
 /// Per-session hooks, each on the queue it names. `configure` runs for
