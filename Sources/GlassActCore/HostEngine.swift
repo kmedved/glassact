@@ -1595,6 +1595,8 @@ public final class HostEngine: @unchecked Sendable {
     /// is in that numbering, so it carries over with the governor.
     public func continueSession(from previous: HostEngine) {
         previous.abandonRegionForm()  // (its encoder answering late must not send on this connection)
+        // The stream goes on in the middle of a message when its last read did.
+        deframer = previous.deframer
         sessionOpen = previous.sessionOpen
         pendingWindowList = previous.pendingWindowList
         datagramsHanded = previous.datagramsHanded

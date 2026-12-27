@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import GlassActCore
+import GlassActTransport
 import GlassActWire
 
 /// Single-window mode: when the shared window closes on the host, the
@@ -34,5 +35,18 @@ import GlassActWire
                 #expect(transport.sentControl.last == Data(ControlMessage.windowList(windows: []).encoded()))
             }
         }
+    }
+
+    /// A resize between two reads of one long message: the new engine hears it whole.
+    @Test func aRebuiltEngineFinishesTheMessageItsPredecessorBegan() {
+        let h = Harness(width: 320, height: 240)
+        let bytes = Data(ControlMessage.darkoExtension(sub: 0xA2, body: [UInt8](repeating: 7, count: 5_000)).encoded())
+        h.host.handleControl(bytes.prefix(1_200), nowUS: h.now)
+        let next = HostEngine(width: 640, height: 480, transport: h.link.a, startFrameSeq: h.host.currentFrameSeq)
+        var heard: [Int] = []
+        next.onDarkoExtensionAt = { _, body, _ in heard.append(body.count) }
+        next.continueSession(from: h.host)
+        next.handleControl(Data(bytes.dropFirst(1_200)), nowUS: h.now)
+        #expect(heard == [5_000])
     }
 }
