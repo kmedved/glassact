@@ -236,7 +236,10 @@ public final class ViewerController: @unchecked Sendable {
             DispatchQueue.main.async { self?.onStatus(msg) }
         }
         engine.onHostDisplay = { [weak self] width, height in
-            DispatchQueue.main.async { self?.hostDisplaySize = (width, height) }
+            DispatchQueue.main.async {
+                self?.hostDisplaySize = (width, height)
+                self?.onHostDisplayChanged?()
+            }
         }
         engine.onHostNotice = { [weak self] code in
             DispatchQueue.main.async { self?.onHostNotice?(code) }
@@ -265,6 +268,7 @@ public final class ViewerController: @unchecked Sendable {
     /// Main thread: the pixel size of the display the host shares (HOST_DISPLAY), or nil (a host
     /// without it, or none heard yet).
     public private(set) var hostDisplaySize: (width: Int, height: Int)?
+    public var onHostDisplayChanged: (() -> Void)?
 
     // MARK: - Clipboard sync (main thread)
 
@@ -273,7 +277,7 @@ public final class ViewerController: @unchecked Sendable {
     public var pasteboard: (any ViewerPasteboard)?
 
     private func startClipboardSync(_ send: @escaping @Sendable (UInt8, [UInt8]) -> Void) {
-        guard let pasteboard else { return }
+        guard let pasteboard, pasteboard.sharesTextOutward else { return }
         clipboardChangeCount = pasteboard.changeCount
         clipboardTimer?.invalidate()
         // Common modes: a copy made while a menu is open still reaches the host.
@@ -304,10 +308,16 @@ public final class ViewerController: @unchecked Sendable {
     /// Remote input (main thread → engine queue, reliable). Also the person
     /// at this viewer touching the session — an attached agent yields.
     public func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int) {
+        sendInputIfAccepted(kind: kind, x: x, y: y, a: a, b: b)
+    }
+
+    /// The same input, reporting whether it passed the synchronous input check.
+    @discardableResult
+    public func sendInputIfAccepted(kind: UInt8, x: Int, y: Int, a: Int, b: Int) -> Bool {
         agentDriver?.noteHumanInput()
-        if prepareAndSend(HeldInput.Event(kind: kind, x: x, y: y, a: a, b: b)) {
-            held.sent(kind: kind, x: x, y: y, b: b)
-        }
+        guard prepareAndSend(HeldInput.Event(kind: kind, x: x, y: y, a: a, b: b)) else { return false }
+        held.sent(kind: kind, x: x, y: y, b: b)
+        return true
     }
 
     /// Main thread: what this Viewer's person has pressed on the Host and not released (`HeldInput`).
@@ -1289,12 +1299,18 @@ final class InputWaits: Sendable {
 /// nothing outward, since reading the clipboard there asks the person
 /// each time.
 public protocol ViewerPasteboard: AnyObject {
+    /// Whether polling can find text to send. Receiving copies does not require polling.
+    var sharesTextOutward: Bool { get }
     /// Bumped by every change, this app's own writes included.
     var changeCount: Int { get }
     /// The text to send the host, or nil: none, or not to be shared.
     func shareableText() -> String?
     /// The host's clipboard text, replacing this device's.
     func setText(_ text: String)
+}
+
+public extension ViewerPasteboard {
+    var sharesTextOutward: Bool { true }
 }
 
 /// Something made ahead for a grid, off the thread that takes it (the Viewer's present surfaces,

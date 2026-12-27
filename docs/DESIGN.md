@@ -1795,7 +1795,8 @@ for byte so its iPhone app works with this Host.
 
 **Pause:** a viewer whose window can't be seen (minimized, hidden, fully
 covered) for 3 s sends PAUSE_HINT 1, and PAUSE_HINT 0 the moment it is
-visible again.
+visible again. Darko's iOS Viewer also sends the hint when App Lock covers
+the session or Picture in Picture is paused, with no delay.
 - While paused the host ships no pixels at all (no tile records, video
   frames or keyframes): encode ticks return before collecting candidates,
   and their damage carries forward (`missedDirty`), so it re-qualifies on
@@ -2686,8 +2687,9 @@ the keychain. It uses no private API. Its session log is mirrored to the
 unified log (subsystem `app.glassact.viewer`), since other apps can't read
 its container.
 
-**Clipboard** (CLIPBOARD, §3.5): each app polls its pasteboard and sends a
-text change to the other side while a session runs. An item a password
+**Clipboard** (CLIPBOARD, §3.5): an app polls its pasteboard while a session
+runs if its adapter supports automatic outbound sharing. A receive-only
+adapter does no polling and text goes out only when the person asks. An item a password
 manager marks as concealed, transient or generated (the nspasteboard.org
 markers, `ClipboardSync`) stays on its own Mac in either direction.
 
@@ -3205,6 +3207,8 @@ and nil by default, which is upstream's behaviour):
   are adjacent on
   the ordered control stream and the Host hears the extension first. Any
   stamp is taken by the hook itself, never re-stamped on an async queue.
+  `sendInputIfAccepted` reports whether this synchronous check accepted the
+  event, so the viewer can update its local pointer and wake presentation.
   With `ViewerController.dropsInputMappedInLeftGrid` on (off by default,
   upstream's behaviour), each input carries the grid epoch it was mapped in
   (`announcedGridEpoch`), and its engine-queue turn drops a move or a press
