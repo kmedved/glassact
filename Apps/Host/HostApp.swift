@@ -98,6 +98,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
             }
         }
         controller.sessionExtensions = extensions.compactMap { $0.session }
+        controller.macCommand = extensions.compactMap { $0.macCommand }.first
         crashReporter = CrashReporter(appName: "Glass Act Host", prefix: "host") { [weak self] text in
             self?.controller.onStatus(text)
         }

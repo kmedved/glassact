@@ -226,6 +226,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// Set once on main at launch, before listening; read-only after (the
     /// encode queue reads it too).
     var sessionExtensions: [any HostSessionExtension] = []
+    /// Main thread, set before listening.
+    var macCommand: HostCommandHandler?
     /// Main thread: a `captureTargetChanged` is queued.
     private var captureTargetNotePending = false
     /// Main thread: the extensions were told `sessionBegan` (at the
@@ -3445,6 +3447,15 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         guard isListening, server == nil, let identity else { return }
         do {
             let gate = signInGate
+            let command = macCommand.map { run in
+                QUICServer.CommandHandler(approval: { [authorizedViewers] in authorizedViewers.entry($0) },
+                                          run: { [weak self] operation, device, reply in
+                    DispatchQueue.main.async {
+                        guard let self else { return reply(.failed) }
+                        run(operation, device, self, reply)
+                    }
+                })
+            }
             let srv = try QUICServer(port: Self.controlPort, identity: identity,
                                      authorizePeer: { [weak self] peer in
                                          self?.authorize(peer: peer) ?? false
@@ -3457,7 +3468,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                                      },
                                      signIn: { request, peer, address, reply in
                                          gate.handle(request, peer: peer, address: address, reply: reply)
-                                     })
+                                     }, command: command)
             srv.onTransport = { [weak self] transport in
                 DispatchQueue.main.async { self?.adopt(transport) }
             }

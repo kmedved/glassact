@@ -69,6 +69,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     static let alpn = "glassact"
     /// §3.9 — the sign-in connection's ALPN (same port as the session port).
     static let signInALPN = "glassact-signin"
+    static let commandALPN = "darko-command"
     static let requestedDatagramFrameSize = 1452
     /// The largest UDP payload this end accepts (`max_udp_payload_size`, advertised): a 1500-byte
     /// link's for IPv6 and IPv4. What it sends stays at the path's base size (1232 direct) unless a
@@ -1393,23 +1394,30 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     }
 }
 
-// MARK: - Sign-in exchange (Host side)
+// MARK: - Short exchanges (Host side)
 
-/// Host side of one sign-in connection (§3.9) over `RustQUICConnection`.
-private final class SignInExchange: @unchecked Sendable {
-    typealias Handler = (SignInRequest, @escaping @Sendable (SignInResponse) -> Void) -> Void
+/// One request (through FIN) and one answer, without adopting a session (§3.9).
+private final class ShortQUICExchange<Request, Response: Sendable>: @unchecked Sendable {
+    typealias Handler = (Request, @escaping @Sendable (Response) -> Void) -> Void
 
     private let conn: RustQUICConnection
     private let queue: DispatchQueue
+    private let maxBytes: Int
+    private let parse: ([UInt8]) -> Request?
+    private let encode: (Response) -> [UInt8]
     private let onEnd: () -> Void
     private var handle: Handler?
     private var streamID: UInt64?
     private var received: [UInt8] = []
     private var ended = false
 
-    init(conn: RustQUICConnection, queue: DispatchQueue, handle: @escaping Handler, onEnd: @escaping () -> Void) {
+    init(conn: RustQUICConnection, queue: DispatchQueue, maxBytes: Int, parse: @escaping ([UInt8]) -> Request?,
+         encode: @escaping (Response) -> [UInt8], handle: @escaping Handler, onEnd: @escaping () -> Void) {
         self.conn = conn
         self.queue = queue
+        self.maxBytes = maxBytes
+        self.parse = parse
+        self.encode = encode
         self.handle = handle
         self.onEnd = onEnd
     }
@@ -1431,18 +1439,16 @@ private final class SignInExchange: @unchecked Sendable {
         guard !ended else { return }
         if streamID == nil { streamID = id }
         guard streamID == id else { return }
+        guard data.count <= maxBytes - received.count else { return end() }
         received.append(contentsOf: data)
-        if received.count > SignInRequest.maxEncodedBytes {
-            end()
-        }
     }
 
     private func receiveFinished(streamID id: UInt64, wasReset: Bool) {
         guard !ended else { return }
         if streamID == nil { streamID = id }
         guard streamID == id else { return }
-        guard !wasReset, received.count <= SignInRequest.maxEncodedBytes else { return end() }
-        let request = SignInRequest.parse(received)
+        guard !wasReset else { return end() }
+        let request = parse(received)
         received = [] // don't keep the password around
         guard let request, let handle else { return end() }
         self.handle = nil
@@ -1451,9 +1457,9 @@ private final class SignInExchange: @unchecked Sendable {
         }
     }
 
-    private func send(_ response: SignInResponse) {
+    private func send(_ response: Response) {
         guard !ended, let streamID else { return }
-        conn.writeStream(streamID, data: Data(response.encoded()))
+        conn.writeStream(streamID, data: Data(encode(response)))
         conn.finishStream(streamID)
         conn.flush()
         // Give the answer time to reach the viewer before closing.
@@ -1486,6 +1492,24 @@ public final class QUICServer: @unchecked Sendable {
     public typealias SignInHandler = @Sendable (
         _ request: SignInRequest, _ peer: QUICTransport.PeerCertificate, _ address: String,
         _ reply: @escaping @Sendable (SignInResponse) -> Void) -> Void
+
+    public struct CommandHandler: Sendable {
+        public typealias Run = @Sendable (
+            MacCommand, AuthorizedViewers.Entry, @escaping @Sendable (MacCommandStatus) -> Void) -> Void
+
+        private let approval: @Sendable (String) -> AuthorizedViewers.Entry?
+        let run: Run
+
+        public init(approval: @escaping @Sendable (String) -> AuthorizedViewers.Entry?, run: @escaping Run) {
+            self.approval = approval
+            self.run = run
+        }
+
+        func approvedViewer(_ peer: QUICTransport.PeerCertificate) -> AuthorizedViewers.Entry? {
+            guard !peer.isAgent, let entry = approval(peer.fingerprint), entry.kind != .agent else { return nil }
+            return entry
+        }
+    }
 
     public var onTransport: (QUICTransport) -> Void = { _ in }
     public var onReady: () -> Void = {}
@@ -1549,6 +1573,7 @@ public final class QUICServer: @unchecked Sendable {
     private let authorizeRemote: (@Sendable (QUICTransport.PeerCertificate) -> Bool)?
     private let authorizeLocalPath: (@Sendable (QUICTransport.PeerCertificate, PacketPathInfo) -> Bool)?
     private let signIn: SignInHandler?
+    private let command: CommandHandler?
 
     private let boundControlPort = Atomic<Int>(0)
     private let boundDatagramPort = Atomic<Int>(0)
@@ -1567,7 +1592,8 @@ public final class QUICServer: @unchecked Sendable {
     private var pendingDatagramBatch: RustQUICConnection?
     private var pendingPathBatch: RustQUICConnection?
     private var classifying: [ObjectIdentifier: ConnEntry] = [:]
-    private var signIns: [ObjectIdentifier: SignInExchange] = [:]
+    private var signIns: [ObjectIdentifier: ShortQUICExchange<SignInRequest, SignInResponse>] = [:]
+    private var commands: [ObjectIdentifier: ShortQUICExchange<MacCommand.Request, MacCommandStatus>] = [:]
     private var current: QUICTransport?
     private var pendingDatagram: ConnEntry?
     private var paths: [ObjectIdentifier: PathSlot] = [:]
@@ -1584,10 +1610,12 @@ public final class QUICServer: @unchecked Sendable {
     /// for the UDP listener (LAN / Tailscale).
     static let maxClassifyingAttached = 8
     static let maxSignIns = 4
+    static let maxCommands = 4
     /// Attached paths at once (§6.10).
     static let maxPaths = 4
     static let classifyTimeoutS = 10.0
     static let signInTimeoutS = 15.0
+    static let commandTimeoutS = 15.0
 
     /// Whether a new handshake from `incoming` fits within `maxClassifying` and
     /// its per-source / attached-path shares.
@@ -1616,6 +1644,8 @@ public final class QUICServer: @unchecked Sendable {
     /// policy, is asked instead of it for a connection on an attached `.local`
     /// path, with the path's `pathInfo` (a nearby link: peer-to-peer Wi-Fi, USB),
     /// where a viewer can't reach the sign-in exchange the listener offers.
+    /// `command`, when set with a local policy, offers commands to approved
+    /// viewers on the local listener only, independently of session admission.
     public init(
         port: UInt16, identity: SecIdentity,
         queue: DispatchQueue = DispatchQueue(label: "glassact.quic.server", qos: .userInteractive),
@@ -1623,7 +1653,8 @@ public final class QUICServer: @unchecked Sendable {
         authorizePeer: (@Sendable (QUICTransport.PeerCertificate) -> Bool)? = nil,
         authorizeRemotePeer: (@Sendable (QUICTransport.PeerCertificate) -> Bool)? = nil,
         authorizeLocalPathPeer: (@Sendable (QUICTransport.PeerCertificate, PacketPathInfo) -> Bool)? = nil,
-        signIn: SignInHandler? = nil
+        signIn: SignInHandler? = nil,
+        command: CommandHandler? = nil
     ) throws {
         guard port < UInt16.max else { throw QUICError.invalidPort }
         guard !QUICCryptoContext.certificateDER(of: identity).isEmpty else {
@@ -1638,6 +1669,7 @@ public final class QUICServer: @unchecked Sendable {
         self.authorizeRemote = authorizeRemotePeer
         self.authorizeLocalPath = authorize == nil ? nil : authorizeLocalPathPeer
         self.signIn = authorize == nil ? nil : signIn
+        self.command = authorize == nil ? nil : command
     }
 
     public func start() {
@@ -1732,6 +1764,8 @@ public final class QUICServer: @unchecked Sendable {
 
             signIns.values.forEach { $0.end() }
             signIns.removeAll()
+            commands.values.forEach { $0.end() }
+            commands.removeAll()
             for entry in classifying.values {
                 entry.conn.invalidate()
             }
@@ -1963,6 +1997,7 @@ public final class QUICServer: @unchecked Sendable {
             }
         case .local:
             let acceptsSignIn = signIn != nil
+            let command = ingress == .listener ? self.command : nil
             // An attached nearby link asks its own policy, told which link it is.
             let authorize: (@Sendable (QUICTransport.PeerCertificate) -> Bool)?
             if case let .path(pid) = ingress, let authorizeLocalPath, let info = paths[pid]?.path.pathInfo {
@@ -1973,13 +2008,16 @@ public final class QUICServer: @unchecked Sendable {
             // A path has no `port + 1`, so no legacy two-tunnel session.
             let legacy = ingress == .listener ? [QUICTransport.alpn] : []
             alpns = [QUICTransport.oneConnALPN] + legacy + (acceptsSignIn ? [QUICTransport.signInALPN] : [])
+                + (command == nil ? [] : [QUICTransport.commandALPN])
             requireClientAuth = authorize != nil
             verifyPeer = { keyID, commonName, alpn in
                 guard let authorize else { return true }
                 if acceptsSignIn && alpn == QUICTransport.signInALPN {
                     return true
                 }
-                return authorize(QUICTransport.PeerCertificate(fingerprint: keyID, commonName: commonName))
+                let peer = QUICTransport.PeerCertificate(fingerprint: keyID, commonName: commonName)
+                if alpn == QUICTransport.commandALPN { return command?.approvedViewer(peer) != nil }
+                return authorize(peer)
             }
         }
 
@@ -2010,6 +2048,8 @@ public final class QUICServer: @unchecked Sendable {
                 self.adoptSession(readyEntry, oneConnection: false)
             case QUICTransport.signInALPN? where self.signIn != nil && admission == .local:
                 self.answerSignIn(readyEntry)
+            case QUICTransport.commandALPN? where admission == .local && ingress == .listener:
+                self.answerCommand(readyEntry)
             default:
                 self.removeControlEntry(readyEntry)
                 conn.closeAndFlush(app: true, error: 0)
@@ -2248,15 +2288,43 @@ public final class QUICServer: @unchecked Sendable {
         }
         let id = ObjectIdentifier(entry.conn)
         let address = remoteHost(of: entry)
-        let exchange = SignInExchange(conn: entry.conn, queue: queue, handle: { request, reply in
-            signIn(request, peer, address, reply)
-        }, onEnd: { [weak self] in
-            self?.signIns[id] = nil
-            self?.removeControlEntry(entry)
-        })
+        let exchange = ShortQUICExchange<SignInRequest, SignInResponse>(
+            conn: entry.conn, queue: queue, maxBytes: SignInRequest.maxEncodedBytes,
+            parse: SignInRequest.parse, encode: { $0.encoded() }, handle: { request, reply in
+                signIn(request, peer, address, reply)
+            }, onEnd: { [weak self] in
+                self?.signIns[id] = nil
+                self?.removeControlEntry(entry)
+            })
         signIns[id] = exchange
         exchange.start()
         queue.asyncAfter(deadline: .now() + Self.signInTimeoutS) { [weak exchange] in
+            exchange?.end()
+        }
+    }
+
+    private func answerCommand(_ entry: ConnEntry) {
+        guard let command, commands.count < Self.maxCommands, let peer = entry.conn.peerCertificate else {
+            removeControlEntry(entry)
+            entry.conn.closeAndFlush(app: true, error: 0)
+            entry.conn.invalidate()
+            return
+        }
+        let id = ObjectIdentifier(entry.conn)
+        let exchange = ShortQUICExchange<MacCommand.Request, MacCommandStatus>(
+            conn: entry.conn, queue: queue, maxBytes: MacCommand.encodedBytes,
+            parse: MacCommand.Request.parse, encode: { $0.encoded() }, handle: { request, reply in
+                // An approval may have changed since the handshake.
+                guard let approved = command.approvedViewer(peer), !approved.viewOnly else { return reply(.notAllowed) }
+                guard case let .known(operation) = request else { return reply(.unknownCommand) }
+                command.run(operation, approved, reply)
+            }, onEnd: { [weak self] in
+                self?.commands[id] = nil
+                self?.removeControlEntry(entry)
+            })
+        commands[id] = exchange
+        exchange.start()
+        queue.asyncAfter(deadline: .now() + Self.commandTimeoutS) { [weak exchange] in
             exchange?.end()
         }
     }

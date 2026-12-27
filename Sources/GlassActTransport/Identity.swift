@@ -317,6 +317,10 @@ public final class AuthorizedViewers: Sendable {
         }
     }
 
+    public func entry(_ fingerprint: String) -> Entry? {
+        entries.withLock { $0[QUICIdentity.normalize(fingerprint)] }
+    }
+
     /// Approved to watch only (no input, clipboard or window changes).
     public func isViewOnly(_ fingerprint: String) -> Bool {
         entries.withLock { $0[QUICIdentity.normalize(fingerprint)]?.viewOnly ?? false }

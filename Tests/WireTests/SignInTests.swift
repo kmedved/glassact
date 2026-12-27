@@ -5,6 +5,22 @@ import GlassActTestSupport
 /// §3.9 — the sign-in exchange. Anyone can send these (the sign-in ALPN
 /// admits any key), so the parser is held to INV-6 like the session's.
 @Suite struct SignInWireTests {
+    @Test func macCommandRoundTrip() {
+        #expect(MacCommand.lock.encoded() == [1, 1])
+        #expect(MacCommand.sleep.encoded() == [1, 2])
+        #expect(MacCommand.Request.parse(MacCommand.lock.encoded()) == .known(.lock))
+        #expect(MacCommand.Request.parse(MacCommand.sleep.encoded()) == .known(.sleep))
+        #expect(MacCommand.Request.parse([1, 3]) == .unknown)
+        #expect(MacCommand.Request.parse([2, 1]) == nil)
+        #expect(MacCommand.Request.parse([1]) == nil)
+        #expect(MacCommand.Request.parse([1, 1, 0]) == nil)
+        for status in [MacCommandStatus.ok, .notAllowed, .failed, .unknownCommand] {
+            #expect(status.encoded() == [1, status.rawValue])
+            #expect(MacCommandStatus.parse(status.encoded()) == status)
+        }
+        #expect(MacCommandStatus.parse([1, 0, 0]) == nil)
+    }
+
     @Test func requestRoundTrips() {
         let requests = [
             SignInRequest(op: .query, device: "Alex’s MacBook Air"),
