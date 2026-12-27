@@ -110,10 +110,12 @@ final class MetalDirectKernel: Sendable {
 
     /// `presented` gets the host time `drawable` reached the display, or 0 if it never did.
     func present(_ picture: any MTLTexture, at placement: Placement, on drawable: any CAMetalDrawable,
+                 completed: @escaping @Sendable (any MTLCommandBuffer) -> Void,
                  presented: @escaping @Sendable (CFTimeInterval) -> Void) -> Bool {
         guard let commands = queue.makeCommandBuffer(),
               encode(picture, at: placement, into: drawable.texture, commands: commands) else { return false }
         drawable.addPresentedHandler { presented($0.presentedTime) }
+        commands.addCompletedHandler(completed)
         commands.present(drawable)
         commands.commit()
         return true
@@ -142,8 +144,13 @@ final class MetalDirectPresenter {
     private var generation = 0
     private var lastPresent = 0
 
-    /// A present waits for a drawable: start no other frame until it has one.
-    private(set) var awaitingDrawable = false
+    /// The source is still reserved while a drawable waits or the GPU reads it.
+    private(set) var sourceInUse = false
+    private lazy var sourceCompleted: @Sendable (any MTLCommandBuffer) -> Void = { [weak self] _ in
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { self?.sourceInUse = false }
+        }
+    }
     /// A present reached the display, this long after it was asked for (nil: it never did), and
     /// whether it's still the last one.
     var onPresented: ((_ flipToGlassUS: UInt64?, _ isLast: Bool) -> Void)?
@@ -177,7 +184,6 @@ final class MetalDirectPresenter {
         layer?.removeFromSuperlayer()
         layer = nil
         textures.removeAll()
-        awaitingDrawable = false
     }
 
     /// True: the size changed, and the picture has to be presented again at it.
@@ -194,7 +200,7 @@ final class MetalDirectPresenter {
     /// Shows `surface`, asked for at `since` (media time). False: not now, there's no drawable for
     /// it yet; ask again at the next tick.
     func present(_ surface: IOSurface, at placement: MetalDirectKernel.Placement, since: CFTimeInterval) -> Bool {
-        guard let layer, !awaitingDrawable else { return false }
+        guard let layer, !sourceInUse else { return false }
         guard let texture = texture(for: surface) else {
             onUnavailable?()
             return false
@@ -206,24 +212,25 @@ final class MetalDirectPresenter {
                 MainActor.assumeIsolated { self?.presented(number, generation: generation, at: time, since: since) }
             }
         }
-        awaitingDrawable = true
+        sourceInUse = true
         // (`nextDrawable()` is made for any thread, and nothing writes through the texture)
         nonisolated(unsafe) let source = layer, picture = texture
-        drawables.async { [kernel, weak self] in
+        drawables.async { [kernel, sourceCompleted, weak self] in
             let sent = source.nextDrawable().map {
-                kernel.present(picture, at: placement, on: $0, presented: presented)
+                kernel.present(picture, at: placement, on: $0, completed: sourceCompleted, presented: presented)
             } ?? false
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.drawableCame(sent, generation: generation) }
+            if !sent {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self?.sourceFailed(generation: generation) }
+                }
             }
         }
         return true
     }
 
-    private func drawableCame(_ sent: Bool, generation: Int) {
-        guard generation == self.generation else { return }
-        awaitingDrawable = false
-        if !sent { onUnavailable?() }
+    private func sourceFailed(generation: Int) {
+        sourceInUse = false
+        if generation == self.generation { onUnavailable?() }
     }
 
     private func presented(_ number: Int, generation: Int, at time: CFTimeInterval, since: CFTimeInterval) {

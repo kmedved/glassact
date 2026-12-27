@@ -166,6 +166,8 @@ final class CanvasView: NSView {
         contentLayer.addSublayer(cursorLayer)
         noteHostCursor() // (what came before the window opened)
         controller.onCursorUpdate = { [weak self] in self?.hostCursorChanged() }
+        controller.onViewOnlyChanged = { [weak self] in self?.viewOnly = $0 }
+        viewOnly = controller.viewOnly
         if MetalDirectMode.current != .off {
             MetalDirectKernel.load { [weak self] kernel in self?.metalLoaded(kernel) }
         }
@@ -567,9 +569,9 @@ final class CanvasView: NSView {
         // One blit at a time, started on a display tick or as a still picture
         // changes: the surface it writes was flipped away from at least one
         // tick earlier. Nothing new (asked lock-free): no hop to the engine's
-        // queue and back. Nor while the Metal layer waits for a drawable: a
-        // later start shows later content.
-        if direct == .on, metal?.awaitingDrawable == true { return }
+        // queue and back. Metal's source must survive both the drawable wait
+        // and the GPU read, even while switching presentation modes.
+        if metal?.sourceInUse == true { return }
         let presenter = self.presenter
         let engine = controller.engine
         guard !presents.inFlight, presenter.wantsBlit(from: engine), let generation = presents.begin() else { return }

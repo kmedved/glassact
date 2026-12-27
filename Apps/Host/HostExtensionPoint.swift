@@ -151,12 +151,12 @@ protocol HostControls: AnyObject, Sendable {
     /// Options toggle, View Only, a session's start and end: it can run
     /// without a change to what it reads). Kept for the Host's lifetime.
     @MainActor func addAgentAccessObserver(_ observer: @escaping @MainActor () -> Void)
-    /// Main thread: the person watching stopped the agent (`reason`: shown
+    /// Engine queue: the person watching stopped the agent (`reason`: shown
     /// in the status menu and told to the agent in AGENT_SCOPE), or let it
     /// go on, as Pause Agent in the menu does; audited. The extension
     /// decides who may ask.
-    @MainActor func pauseAgentFromViewer(reason: String)
-    @MainActor func resumeAgentFromViewer()
+    func pauseAgentFromViewer(reason: String)
+    func resumeAgentFromViewer()
 
     // The shared window (single-window mode).
 
@@ -178,7 +178,7 @@ protocol HostControls: AnyObject, Sendable {
     /// live session, the screen locked, Screen Recording off, a viewer that
     /// may not pick one (View Only, an agent paused), no such window, or the
     /// calling task cancelled meanwhile.
-    @MainActor func shareWindowByID(_ windowID: UInt32) async -> Bool
+    @MainActor func shareWindowByID(_ windowID: UInt32, stillAllowed: @MainActor () -> Bool) async -> Bool
 
     // Typed text.
 

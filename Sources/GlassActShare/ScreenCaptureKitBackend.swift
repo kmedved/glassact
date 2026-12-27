@@ -36,11 +36,18 @@ public struct ScreenCaptureKitBackend: CaptureBackend {
         }
     }
 
-    public func makeStream(filter: SCContentFilter, settings: CaptureSettings, frames: LatestFrameSlot,
+    public func makeStream(filter: SCContentFilter, settings: CaptureSettings, frames: LatestFrameSlot.Source,
                            onFrame: @escaping @Sendable () -> Void,
                            onStop: @escaping @Sendable (CaptureStop) -> Void) throws -> SCKCaptureStream {
         try SCKCaptureStream(filter: filter, settings: settings, queue: queue,
                              frames: frames, onFrame: onFrame, onStop: onStop, onStatus: onStatus)
+    }
+
+    public func makeStream(filter: SCContentFilter, settings: CaptureSettings, frames: LatestFrameSlot,
+                           onFrame: @escaping @Sendable () -> Void,
+                           onStop: @escaping @Sendable (CaptureStop) -> Void) throws -> SCKCaptureStream {
+        try makeStream(filter: filter, settings: settings, frames: frames.nextSource(),
+                       onFrame: onFrame, onStop: onStop)
     }
 
     public func screenRecordingAllowed() -> Bool { CGPreflightScreenCaptureAccess() }
@@ -68,7 +75,7 @@ public final class SCKCaptureStream: CaptureStream, @unchecked Sendable {
     /// The newest `apply`, and whether the stream was stopped: what a failed update's retry checks.
     private let updates = OSAllocatedUnfairLock(initialState: (latest: 0, stopped: false))
 
-    init(filter: SCContentFilter, settings: CaptureSettings, queue: DispatchQueue, frames: LatestFrameSlot,
+    init(filter: SCContentFilter, settings: CaptureSettings, queue: DispatchQueue, frames: LatestFrameSlot.Source,
          onFrame: @escaping @Sendable () -> Void, onStop: @escaping @Sendable (CaptureStop) -> Void,
          onStatus: @escaping @Sendable (String) -> Void) throws {
         configuration.pixelFormat = kCVPixelFormatType_32BGRA
@@ -160,11 +167,11 @@ public final class SCKCaptureStream: CaptureStream, @unchecked Sendable {
     }
 
     private final class Output: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-        private let frames: LatestFrameSlot
+        private let frames: LatestFrameSlot.Source
         private let onFrame: @Sendable () -> Void
         private let onStop: @Sendable (CaptureStop) -> Void
 
-        init(frames: LatestFrameSlot, onFrame: @escaping @Sendable () -> Void,
+        init(frames: LatestFrameSlot.Source, onFrame: @escaping @Sendable () -> Void,
              onStop: @escaping @Sendable (CaptureStop) -> Void) {
             self.frames = frames
             self.onFrame = onFrame
@@ -176,8 +183,7 @@ public final class SCKCaptureStream: CaptureStream, @unchecked Sendable {
                     of type: SCStreamOutputType) {
             guard type == .screen, sampleBuffer.isValid,
                   let attachments = FrameInfo.attachments(of: sampleBuffer),
-                  FrameInfo.isComplete(attachments) else { return }
-            frames.publish(sampleBuffer)
+                  FrameInfo.isComplete(attachments), frames.publish(sampleBuffer) else { return }
             onFrame()
         }
 

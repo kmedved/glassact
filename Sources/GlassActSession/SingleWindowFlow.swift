@@ -29,6 +29,11 @@ public struct SingleWindowFlow: Equatable, Sendable {
         case updateBanner(CanvasBanner?)
     }
 
+    public enum WindowListAction: Equatable, Sendable {
+        case showPicker
+        case restoreWindow(UInt32)
+    }
+
     /// The user chose "One Window" for this session; stays true across temporary
     /// full-display Lock Screen interludes.
     public private(set) var userChoseSingleWindow = false
@@ -95,7 +100,7 @@ public struct SingleWindowFlow: Equatable, Sendable {
     /// The initial `HELLO` configured the canvas.
     public mutating func sessionConfigured(hostSupportsWindowList: Bool) -> [Action] {
         configured = true
-        if userChoseSingleWindow && selectedWindowID == 0 {
+        if userChoseSingleWindow {
             if (hostSupportsWindowList || unlockedBeforeConfigure) && hostNotice != HostNotice.screenLocked {
                 unlockedBeforeConfigure = false
                 sharingSingleWindow = true
@@ -104,29 +109,30 @@ public struct SingleWindowFlow: Equatable, Sendable {
             }
             // Either the host is locked (omitted `WireCaps.windowList`; `HOST_NOTICE(screenLocked)`
             // already arrived or arrives 1 RTT later) or doesn't support window sharing.
+            selectedWindowID = 0
             sharingSingleWindow = false
             if hostNotice == HostNotice.screenLocked {
                 awaitingUnlockForPicker = true
             }
             return [.presentFullDisplay(closeExistingCanvas: false), .updateBanner(banner)]
         }
-        if hostNotice == HostNotice.screenLocked && userChoseSingleWindow {
-            // Reconnected after a pick to a now-locked host.
-            selectedWindowID = 0
-            sharingSingleWindow = false
-            awaitingUnlockForPicker = true
-            return [.presentFullDisplay(closeExistingCanvas: false), .updateBanner(banner)]
-        }
-        sharingSingleWindow = userChoseSingleWindow && selectedWindowID != 0
-        return [sharingSingleWindow ? .presentPickedWindow : .presentFullDisplay(closeExistingCanvas: false)]
+        return [.presentFullDisplay(closeExistingCanvas: false)]
     }
 
-    /// `WINDOW_LIST` arrived from the host. Returns true if the picker should open.
-    public mutating func receivedWindowList() -> Bool {
-        guard windowListRequested, hostNotice != HostNotice.screenLocked else { return false }
+    /// On a redial the first canvas can be the desktop. Reselect from a fresh list before presenting.
+    public mutating func receivedWindowList(_ ids: [UInt32]) -> WindowListAction? {
+        guard windowListRequested, hostNotice != HostNotice.screenLocked else { return nil }
+        windowListRequested = false
+        if selectedWindowID != 0, ids.contains(selectedWindowID) { return .restoreWindow(selectedWindowID) }
+        reopenPicker()
+        return .showPicker
+    }
+
+    /// The chosen window is gone, so offer the latest list.
+    public mutating func reopenPicker() {
         windowListRequested = false
         pickerOpen = true
-        return true
+        selectedWindowID = 0
     }
 
     /// The user chose a window in the picker.

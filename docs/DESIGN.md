@@ -438,6 +438,8 @@ A viewer the host hasn't approved can sign in with the host Mac's account
 - The callback holds the newest sample in a one-deep **latest slot**: newest
   replaces unprocessed older, which is the drop we want. It then signals
   `encodeQueue`. A replaced frame's dirty rects are merged in, not lost.
+  Each stream has its own generation. Starting a replacement discards the
+  slot's previous sample and ignores late callbacks from the old stream.
 - Frames with no content (`.idle`, `.complete`) are skipped. `dirtyRects` are
   treated as hints.
 - **`bytesPerRow` is padded, so every tile address is stride-aware.**
@@ -1708,11 +1710,19 @@ session never redials.
 **Single window:**
 - WINDOW_LIST and WINDOW_SELECT rebuild the SCK filter around one window. A
   pick of a window closed since the list went out gets a fresh WINDOW_LIST.
+  The list waits for the replacement engine's handshake if necessary, and
+  an enumeration failure answers with an empty list. The Host checks that
+  the requesting session still has access before sending the result.
   The Host unhides and activates the window's app and unminimizes and
   raises the window on every pick (Wave 13A): input maps through screen
   coordinates, and SCK's `isOnScreen` is true for a window wholly covered
   by another, whose pixels the filter streams anyway.
-- WINDOW_CONTROL drives the window's chrome.
+- On redial, the Viewer gets a fresh window list and reselects the last
+  window if it is still listed. The first canvas on the new connection can
+  be the display, so the Viewer waits for the new window canvas and picture
+  before presenting it. If the window is gone, the Viewer opens the picker.
+- WINDOW_CONTROL drives the window's chrome. Returning Home requires control
+  access. If access was lost while sharing a window, Home ends the connection.
 - If the shared window closes, the session ends without a redial.
 - **Behind the lock screen:** `SCContentFilter(desktopIndependentWindow:)` can
   capture a window even while macOS's Lock Screen is up, so the Host gates
@@ -1743,11 +1753,15 @@ for byte so its iPhone app works with this Host.
 - The viewer asks with DISPLAY_SELECT 0. The host answers with DISPLAY_LIST
   (each display's place, size, scale and a small picture, the one shown
   marked) and sends it again when displays are added, removed or moved.
+  Results go to the session that requested them while it still has access.
+  Making a viewer View Only clears its display list subscription.
 - DISPLAY_SELECT n shares display n: the viewer's pick while the host offers
   it, else the display chosen at the Mac or the main one, never "the first
   listed" (`DisplayChoice.displayToShare`). With a point, the host puts the
   pointer there, inside the new display (`DisplayChoice.pointerPlacement`);
   else in its middle.
+  The Host checks the session, its access and the current sharing choice
+  again after it enumerates displays. A later window or display pick wins.
 - DISPLAY_SELECTED answers each pick once the new session runs (or refuses
   it at once: not offered, not now, or failed). The viewer sends one pick at
   a time; a newer one waiting replaces an older waiting one, and those still
@@ -1989,10 +2003,16 @@ the bitmap ACK. That covers records that were:
 - The surfaces are tagged sRGB (§3.2). Core Animation shows an untagged
   surface's values as the screen's own colours, which oversaturates sRGB
   content on a P3 screen.
+- For direct fullscreen presentation on Mac, the next blit waits while the
+  source IOSurface is queued for a drawable or being read by the GPU. This
+  applies while the direct layer starts and while switching back to Core
+  Animation.
 - `magnificationFilter = .nearest` at whole-number zoom, linear otherwise.
 
 **Cursor:** with the `cursor` cap, the pointer is a separate layer positioned
 from CURSOR_POS and drawn from CURSOR_IMAGE. It never touches the canvas.
+A Darko Mac Viewer uses the Host's live access report to keep drawing the
+Host's pointer in View Only mode, even when the local mouse moves.
 
 ---
 
@@ -2572,7 +2592,11 @@ What an observer still sees:
   covers the viewer's first-use trust.
 - `approved_viewers` has one line per key:
   `<key ID> [view] [kind=] [label=] [device=] [name=] [addr=] [approved=] [seen=]`.
-  A bare key ID means full control.
+  A bare key ID means full control and learns its kind on the first connection.
+  A key already approved as an agent needs a fresh approval to connect as a
+  viewer. A viewer approval also admits the key as an agent and keeps its kind.
+  Forgetting an active viewer revokes its control and releases its held input
+  before sending the courtesy disconnect on that viewer's transport.
 - Another process may edit `approved_viewers` and `known_host_keys` too (a
   fork's command line). Each change is a read-modify-write under
   `FileStoreLock`, an exclusive `flock` on `<file>.lock` beside the file
@@ -3041,6 +3065,8 @@ scale measured then (`HostInputPoster.scale`, for pointer input).
 - Policy is asked right before each post: INPUT through `admit`, TEXT_INPUT
   through `admitText` (agent control and its audit). A release of what the
   session holds always goes through, except for a key that may only watch.
+  Darko's composed text and agent pause are decided on the engine queue,
+  in stream order with subsequent input. The agent's pause survives inactivity.
 - A down's or up's button index posts as 1 right, 2 other, anything else
   left, and is held as the button it posted (bits 0–2), so the release of
   everything lets go of it.

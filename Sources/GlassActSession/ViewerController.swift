@@ -27,6 +27,14 @@ public final class ViewerController: @unchecked Sendable {
     public var engine: ViewerEngine { session.engine }
     public var onStatus: (String) -> Void = { _ in }
 
+    /// A fork's live report of the person's access to this session.
+    @MainActor public var viewOnly = false {
+        didSet {
+            if viewOnly != oldValue { onViewOnlyChanged?(viewOnly) }
+        }
+    }
+    @MainActor public var onViewOnlyChanged: ((Bool) -> Void)?
+
     /// The host key this dial saw (for trust-on-first-use and for reporting
     /// a changed key). Any thread.
     public var observedHostFingerprint: String? { session.observedHostFingerprint }

@@ -28,7 +28,7 @@ public protocol CaptureBackend: Sendable {
     /// A stream of `filter`, not yet started. Each frame goes into `frames`
     /// and is then announced with `onFrame` (on the capture queue);
     /// `onStop` reports the system stopping the stream (any thread).
-    func makeStream(filter: Filter, settings: CaptureSettings, frames: LatestFrameSlot,
+    func makeStream(filter: Filter, settings: CaptureSettings, frames: LatestFrameSlot.Source,
                     onFrame: @escaping @Sendable () -> Void,
                     onStop: @escaping @Sendable (CaptureStop) -> Void) throws -> Stream
 

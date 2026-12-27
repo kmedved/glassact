@@ -1,9 +1,10 @@
 import CoreGraphics
+import CoreMedia
 import Foundation
 import ScreenCaptureKit
 import Testing
 import GlassActCore
-import GlassActShare
+@testable import GlassActShare
 
 /// Dirty rects as ScreenCaptureKit attaches them: dictionaries of rects in
 /// the source's backing pixels (§4.3).
@@ -40,5 +41,24 @@ import GlassActShare
         #expect(FrameInfo.isComplete([:]))
         #expect(FrameInfo.isComplete([.status: SCFrameStatus.complete.rawValue]))
         #expect(!FrameInfo.isComplete([.status: SCFrameStatus.idle.rawValue]))
+    }
+
+    @Test func aReplacementStreamDropsOldFramesFromTheSlot() throws {
+        var sample: CMSampleBuffer?
+        let status = CMSampleBufferCreate(allocator: nil, dataBuffer: nil, dataReady: true,
+                                          makeDataReadyCallback: nil, refcon: nil, formatDescription: nil,
+                                          sampleCount: 0, sampleTimingEntryCount: 0, sampleTimingArray: nil,
+                                          sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &sample)
+        try #require(status == noErr)
+        let buffer = try #require(sample)
+        let slot = LatestFrameSlot()
+        let old = slot.nextSource()
+        #expect(old.publish(buffer))
+        let replacement = slot.nextSource()
+        #expect(slot.take() == nil)
+        #expect(replacement.publish(buffer))
+        #expect(!old.publish(buffer))
+        let taken = try #require(slot.take())
+        #expect(slot.isCurrent(taken.generation) && taken.superseded.isEmpty)
     }
 }
