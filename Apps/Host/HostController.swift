@@ -2352,10 +2352,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let filter = SCContentFilter(desktopIndependentWindow: window)
         displaySwitchRequest &+= 1
         if savedDisplayFilter == nil { savedDisplayFilter = lastFilter }
+        if singleWindowID != window.windowID {
+            sharedWindowFrameOwnedByExtension = false // a new pick: the Host snapshots its frame
+            originalWindowFrame = nil
+        } // the same one again (a redial): its own size is the one from before the first pick
         singleWindowID = window.windowID
-        sharedWindowFrameOwnedByExtension = false // a new pick: the Host snapshots its frame
-        originalWindowFrame = nil
         sharedAXWindow = nil
+        var frame: CGRect?
         // The pick must be the frontmost window, whatever ScreenCaptureKit
         // says: input maps through SCREEN coordinates, so a window that is
         // hidden, minimized or only covered would stream pixels (the
@@ -2381,7 +2384,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
             }
             AXUIElementPerformAction(ax, kAXRaiseAction as CFString)
-            originalWindowFrame = axFrame(ax)
+            frame = axFrame(ax)
+            if originalWindowFrame == nil, !sharedWindowFrameOwnedByExtension { originalWindowFrame = frame }
         }
         let scale = CGFloat(filter.pointPixelScale)
         let pw = max(2, Int(filter.contentRect.width * scale)) & ~1
@@ -2391,7 +2395,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // independent window filter's contentRect.origin is content-relative
         // (~0,0), which would send clicks to the screen corner and keep the
         // cursor out of frame — use the AX (or SCWindow) screen frame instead.
-        let origin = originalWindowFrame?.origin ?? window.frame.origin
+        let origin = frame?.origin ?? window.frame.origin
         onStatus("sharing window \(window.windowID)")
         restartCapture(pixelWidth: pw, pixelHeight: ph, pointScale: scale,
                        origin: origin, inSession: true)
