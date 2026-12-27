@@ -1717,6 +1717,10 @@ session never redials.
   raises the window on every pick (Wave 13A): input maps through screen
   coordinates, and SCK's `isOnScreen` is true for a window wholly covered
   by another, whose pixels the filter streams anyway.
+- On redial, the Viewer gets a fresh window list and reselects the last
+  window if it is still listed. The first canvas on the new connection can
+  be the display, so the Viewer waits for the new window canvas and picture
+  before presenting it. If the window is gone, the Viewer opens the picker.
 - WINDOW_CONTROL drives the window's chrome. Returning Home requires control
   access. If access was lost while sharing a window, Home ends the connection.
 - If the shared window closes, the session ends without a redial.
@@ -1999,10 +2003,16 @@ the bitmap ACK. That covers records that were:
 - The surfaces are tagged sRGB (§3.2). Core Animation shows an untagged
   surface's values as the screen's own colours, which oversaturates sRGB
   content on a P3 screen.
+- For direct fullscreen presentation on Mac, the next blit waits while the
+  source IOSurface is queued for a drawable or being read by the GPU. This
+  applies while the direct layer starts and while switching back to Core
+  Animation.
 - `magnificationFilter = .nearest` at whole-number zoom, linear otherwise.
 
 **Cursor:** with the `cursor` cap, the pointer is a separate layer positioned
 from CURSOR_POS and drawn from CURSOR_IMAGE. It never touches the canvas.
+A Darko Mac Viewer uses the Host's live access report to keep drawing the
+Host's pointer in View Only mode, even when the local mouse moves.
 
 ---
 
