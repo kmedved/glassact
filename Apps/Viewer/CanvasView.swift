@@ -324,6 +324,7 @@ final class CanvasView: NSView {
         showNotice(nil)
         showStatus(nil)
         moveCap.discardHeld()
+        syntheticKeyZero.reset()
         leavePicture()
         stopWatchingKey()
         CATransaction.begin()
@@ -875,9 +876,15 @@ final class CanvasView: NSView {
     /// every remote click a ⌘-click). The pointer is the other window's then too, and while this one
     /// has it, AppKit hands over every mouse event rather than one a frame (`moveCap` thins them).
     private var keyObservers: [any NSObjectProtocol] = []
+    /// Optional hook for synthetic Unicode typing (`keyCode == 0` with Unicode payload):
+    /// returns true if handled on a text path so `CanvasView` suppresses the `keyCode 0` pair.
+    var onSyntheticText: ((String) -> Bool)?
+    private var syntheticKeyZero = SyntheticKeyZeroTracker()
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         stopWatchingKey()
+        syntheticKeyZero.reset()
         fullScreenSettled = window?.styleMask.contains(.fullScreen) == true
         updateDirect()
         guard let window else { return }
@@ -889,6 +896,7 @@ final class CanvasView: NSView {
             center.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    self.syntheticKeyZero.reset()
                     self.leavePicture() // (sends the held move, so first)
                     self.controller.releaseHeldInput()
                     self.restoreCoalescing()
@@ -1053,11 +1061,35 @@ final class CanvasView: NSView {
 
     override func keyDown(with event: NSEvent) {
         prepareInput()
+        if let onSyntheticText,
+           let text = SyntheticUnicodeKey.extract(
+               keyCode: event.keyCode,
+               isRepeat: event.isARepeat,
+               modifiers: Self.syntheticModifiers(event.modifierFlags),
+               cgEvent: event.cgEvent,
+               characters: event.characters,
+               charactersIgnoringModifiers: event.charactersIgnoringModifiers
+           ),
+           onSyntheticText(text) {
+            syntheticKeyZero.noteSyntheticKeyDown()
+            return
+        }
+        syntheticKeyZero.notePhysicalKeyDown(keyCode: event.keyCode)
         controller.sendInput(kind: 5, x: Int(event.keyCode), y: 0, a: flags(event), b: 0)
     }
     override func keyUp(with event: NSEvent) {
+        if syntheticKeyZero.shouldSuppressKeyUp(keyCode: event.keyCode) { return }
         prepareInput()
         controller.sendInput(kind: 6, x: Int(event.keyCode), y: 0, a: flags(event), b: 0)
+    }
+    private static func syntheticModifiers(_ flags: NSEvent.ModifierFlags) -> SyntheticUnicodeKey.Modifiers {
+        var out: SyntheticUnicodeKey.Modifiers = []
+        if flags.contains(.shift) { out.insert(.shift) }
+        if flags.contains(.capsLock) { out.insert(.capsLock) }
+        if flags.contains(.control) { out.insert(.control) }
+        if flags.contains(.option) { out.insert(.option) }
+        if flags.contains(.command) { out.insert(.command) }
+        return out
     }
     override func flagsChanged(with event: NSEvent) {
         guard let down = KeyModifiers.isDown(keyCode: event.keyCode, modifierFlags: event.modifierFlags.rawValue)

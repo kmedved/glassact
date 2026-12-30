@@ -311,10 +311,15 @@ public final class ViewerController: @unchecked Sendable {
         sendInputIfAccepted(kind: kind, x: x, y: y, a: a, b: b)
     }
 
+    /// The person at this viewer touched the session (an attached agent yields).
+    public func noteHumanInput() {
+        agentDriver?.noteHumanInput()
+    }
+
     /// The same input, reporting whether it passed the synchronous input check.
     @discardableResult
     public func sendInputIfAccepted(kind: UInt8, x: Int, y: Int, a: Int, b: Int) -> Bool {
-        agentDriver?.noteHumanInput()
+        noteHumanInput()
         guard prepareAndSend(HeldInput.Event(kind: kind, x: x, y: y, a: a, b: b)) else { return false }
         held.sent(kind: kind, x: x, y: y, b: b)
         return true

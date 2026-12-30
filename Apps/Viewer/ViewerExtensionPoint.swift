@@ -74,6 +74,10 @@ protocol ViewerExtension: AnyObject {
     /// forgets what it keeps under that key (a saved Mac's record, its other
     /// addresses' pins), so its next dial doesn't pin the old key again.
     func hostKeyForgotten(host: String, port: UInt16, fingerprint: String)
+    /// Synthetic Unicode text extracted from a `keyCode == 0` keyboard event
+    /// (e.g. `CGEventKeyboardSetUnicodeString`): true when the extension handled it
+    /// (so `CanvasView` suppresses the `keyCode 0` down/up pair instead of forwarding `'a'`).
+    func sendSyntheticText(_ text: String) -> Bool
 }
 
 extension ViewerExtension {
@@ -92,6 +96,7 @@ extension ViewerExtension {
     func sessionWillStart(_ controller: ViewerController, host: String, port: UInt16) {}
     func sessionDidEnd() {}
     func hostKeyForgotten(host: String, port: UInt16, fingerprint: String) {}
+    func sendSyntheticText(_ text: String) -> Bool { false }
 }
 
 /// The connect window's Connect (`ViewerExtension.connectTyped`): what was

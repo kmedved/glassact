@@ -1726,6 +1726,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         window.center()
         let canvas = CanvasView(controller: controller, grid: grid, panMode: panMode, cursorMetadata: cursorMetadata)
+        canvas.onSyntheticText = { [weak self] text in
+            self?.extensions.contains(where: { $0.sendSyntheticText(text) }) ?? false
+        }
         canvas.frame = NSRect(origin: .zero, size: size)
         canvas.autoresizingMask = [.width, .height]
         if !sharedWindow && !temporaryLockDisplay {
